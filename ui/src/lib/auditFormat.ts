@@ -1,3 +1,9 @@
+/**
+ * Human-readable formatter for security and operational audit log events (`AuditLogResponse`).
+ *
+ * Translates raw backend event keys and JSON metadata payloads into display labels and concise
+ * summaries for the Security Settings audit log viewer while preserving raw payloads for inspection.
+ */
 import type { AuditLogResponse } from '@/api/security';
 
 export interface FormattedAuditEvent {
@@ -19,6 +25,12 @@ const EVENT_LABELS: Record<string, string> = {
   'auth.permission_denied': 'Permission Denied',
   'auth.rate_limited': 'Sign-In Rate Limited',
   'auth.admin_recovery': 'Admin Recovery Used',
+  'auth.auto_provisioned': 'User Auto-Provisioned',
+  'auth.external_roles_synced': 'External Roles Synced',
+  'auth.external_access_granted': 'External Access Granted',
+  'auth.external_access_revoked': 'External Access Revoked',
+  'account.plex_linked': 'Plex Account Linked',
+  'account.plex_unlinked': 'Plex Account Unlinked',
   'session.revoked': 'Session Revoked',
   'session.revoked_all': 'All Other Sessions Revoked',
 
@@ -26,11 +38,26 @@ const EVENT_LABELS: Record<string, string> = {
   'api_key.created': 'API Key Created',
   'api_key.updated': 'API Key Updated',
   'api_key.deleted': 'API Key Revoked',
+  'security.permission_denied': 'Permission Denied',
+  'security.api_key_rate_limited': 'API Key Rate Limited',
   'security.rate_limited': 'Rate Limit Triggered',
   'security.csrf_rejected': 'Blocked Invalid Request (CSRF)',
   'iam.user_created': 'User Created',
   'iam.user_updated': 'User Updated',
   'iam.user_deleted': 'User Deleted',
+  'iam.user_overrides_updated': 'User Overrides Updated',
+  'iam.identity_revoked': 'External Identity Unlinked',
+  'iam.role_created': 'Role Created',
+  'iam.role_updated': 'Role Updated',
+  'iam.role_deleted': 'Role Deleted',
+  'invites.created': 'Invite Created',
+  'invites.revoked': 'Invite Revoked',
+  'invites.redeemed': 'Invite Redeemed',
+  'requests.role_policy_updated': 'Role Request Policy Updated',
+  'requests.user_policy_updated': 'User Request Policy Updated',
+  'import_list.created': 'Import List Created',
+  'import_list.updated': 'Import List Updated',
+  'import_list.deleted': 'Import List Deleted',
 
   // Media & Libraries
   'media.target_deleted': 'Library Entry Removed',

@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Wanted missing and cutoff-unmet media view (`/wanted`).
+ *
+ * Uses `useAuthStore` and `useShellStore` with `InteractiveReleasePickerModal` for automatic
+ * and interactive release searches across missing and upgrade-eligible targets.
+ * Route requires `library.view`; search and grab actions require `library.manage` / `queue.manage`.
+ */
 import { computed, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search, Zap } from 'lucide-vue-next';

@@ -1,18 +1,31 @@
+//! Cached, encrypted-at-rest key/value configuration store over the `settings` table.
+//!
+//! Owns `ConfigStore`, setting-bound ChaCha20-Poly1305 AAD encryption/decryption, atomic
+//! public+secret JSON upserts, and epoch-guarded Moka caching (`INSTANCE_CLIENT_ID_SETTING_KEY`).
+//! Does *not* own typed settings validation (`settings`) or backup/restore policy (`system::backups`).
+//! Invariants: reads use `ReadDb`; writes run in `write_tx` and bump `epoch` to prevent stale
+//! cache fills; plaintext writes cannot overwrite encrypted rows.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 use moka::future::Cache;
-use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set, sea_query::OnConflict};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::settings};
 
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
+
+/// Canonical `settings` key storing this Marquee instance's stable client/device identifier
+/// (shared across Plex `X-Plex-Client-Identifier` and Jellyfin/Emby `DeviceId` headers).
+pub const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
 
 #[derive(Clone, Debug)]
 struct CachedSetting {
@@ -86,6 +99,10 @@ impl ConfigStore {
 
     pub fn db(&self) -> &DbPools {
         &self.db
+    }
+
+    pub(crate) fn secret_key(&self) -> &Arc<SecretKey> {
+        &self.secret_key
     }
 
     pub fn invalidate_all(&self) {
@@ -294,6 +311,18 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Returns this instance's persistent client/device identifier (`auth.plex_client_id`),
+    /// creating and persisting one race-safely on first access.
+    pub async fn get_or_create_instance_client_id(&self) -> Result<String, CoreError> {
+        if let Some(raw) = self.get_raw(INSTANCE_CLIENT_ID_SETTING_KEY).await? {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+        get_or_create_instance_client_id_db(&self.db, Some(self)).await
+    }
+
     pub async fn delete(&self, key: &str) -> Result<(), CoreError> {
         let key_owned = key.to_string();
         self.db
@@ -307,6 +336,124 @@ impl ConfigStore {
             .await?;
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate(key).await;
+        Ok(())
+    }
+
+    /// Invalidates a cached setting entry after an out-of-band transactional write
+    /// (e.g., role rename updating `settings.auth` or CLI admin recovery).
+    pub async fn invalidate_key(&self, key: &str) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.cache.invalidate(key).await;
+    }
+
+    /// Reads and parses a plaintext JSON setting inside an existing `DatabaseTransaction`.
+    pub(crate) async fn get_json_tx<T: DeserializeOwned>(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+    ) -> Result<Option<T>, CoreError> {
+        let Some(row) = settings::Entity::find_by_id(key).one(tx).await? else {
+            return Ok(None);
+        };
+        if row.encrypted {
+            return Err(CoreError::Internal(anyhow::anyhow!(
+                "Setting '{key}' is encrypted; use get_secret_json_tx"
+            )));
+        }
+        let parsed = serde_json::from_str(&row.value_text)
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Corrupt JSON for '{key}': {e}")))?;
+        Ok(Some(parsed))
+    }
+
+    /// Reads and decrypts an AEAD-encrypted JSON setting inside an existing `DatabaseTransaction`.
+    pub(crate) async fn get_secret_json_tx<T: DeserializeOwned>(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+    ) -> Result<Option<T>, CoreError> {
+        let Some(row) = settings::Entity::find_by_id(key).one(tx).await? else {
+            return Ok(None);
+        };
+        let plaintext = if row.encrypted {
+            self.decrypt_entry(key, &row.value_text)?
+        } else {
+            SecretString::from(row.value_text)
+        };
+        let parsed = serde_json::from_str(plaintext.expose_secret())
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Corrupt JSON for '{key}': {e}")))?;
+        Ok(Some(parsed))
+    }
+
+    /// Upserts a plaintext JSON setting inside an existing caller-managed `DatabaseTransaction`.
+    /// Callers MUST invoke [`Self::invalidate_key`] after the transaction commits.
+    pub(crate) async fn upsert_json_tx<T: Serialize>(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value: &T,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        let serialized = serde_json::to_string(value)
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to serialize '{key}': {e}")))?;
+        Self::upsert_raw_tx(tx, key, serialized, false, schema_version).await
+    }
+
+    /// Upserts an AEAD-encrypted JSON setting inside an existing caller-managed `DatabaseTransaction`.
+    /// Callers MUST invoke [`Self::invalidate_key`] after the transaction commits.
+    pub(crate) async fn upsert_secret_json_tx<T: Serialize>(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value: &T,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        let serialized = serde_json::to_string(value)
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to serialize '{key}': {e}")))?;
+        let encrypted = self
+            .secret_key
+            .encrypt_with_aad(&serialized, &Self::setting_aad(key))
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to encrypt '{key}': {e}")))?;
+        Self::upsert_raw_tx(tx, key, encrypted, true, schema_version).await
+    }
+
+    async fn upsert_raw_tx(
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value_text: String,
+        encrypted: bool,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        if !encrypted
+            && let Some(existing) = settings::Entity::find_by_id(key).one(tx).await?
+            && existing.encrypted
+        {
+            return Err(CoreError::validation(
+                format!("Setting '{key}' is encrypted; plaintext overwrites are disallowed"),
+                Some("key"),
+            ));
+        }
+
+        let now = Utc::now().fixed_offset();
+        let model = settings::ActiveModel {
+            key: Set(key.to_string()),
+            schema_version: Set(schema_version),
+            value_text: Set(value_text),
+            encrypted: Set(encrypted),
+            updated_at: Set(now),
+        };
+        settings::Entity::insert(model)
+            .on_conflict(
+                OnConflict::column(settings::Column::Key)
+                    .update_columns([
+                        settings::Column::SchemaVersion,
+                        settings::Column::ValueText,
+                        settings::Column::Encrypted,
+                        settings::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
+            .exec_without_returning(tx)
+            .await?;
         Ok(())
     }
 
@@ -366,4 +513,89 @@ impl ConfigStore {
         self.cache.invalidate(key).await;
         Ok(())
     }
+}
+
+/// Returns this instance's persistent client/device identifier (`auth.plex_client_id`),
+/// using `config_store`'s cache when available and falling back to a direct DB lookup/upsert
+/// for standalone unit/integration tests that do not construct a `ConfigStore`.
+pub(crate) async fn get_or_create_instance_client_id_db(
+    db: &DbPools,
+    config_store: Option<&ConfigStore>,
+) -> Result<String, CoreError> {
+    if let Some(store) = config_store
+        && let Some(raw) = store.get_raw(INSTANCE_CLIENT_ID_SETTING_KEY).await?
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    } else if config_store.is_none()
+        && let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+            .one(db.read().conn())
+            .await?
+    {
+        let trimmed = row.value_text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let generated = format!("marquee-auth-{}", Uuid::new_v4());
+    let now = Utc::now().fixed_offset();
+    let stored = db
+        .write_tx(|tx| {
+            let generated = generated.clone();
+            Box::pin(async move {
+                if let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+                    .one(tx)
+                    .await?
+                {
+                    let trimmed = row.value_text.trim();
+                    if !trimmed.is_empty() {
+                        return Ok::<String, CoreError>(trimmed.to_string());
+                    }
+                    let mut active: settings::ActiveModel = row.into();
+                    active.value_text = Set(generated.clone());
+                    active.updated_at = Set(now);
+                    active.update(tx).await?;
+                    return Ok(generated);
+                }
+
+                match settings::Entity::insert(settings::ActiveModel {
+                    key: Set(INSTANCE_CLIENT_ID_SETTING_KEY.to_string()),
+                    schema_version: Set(1),
+                    value_text: Set(generated.clone()),
+                    encrypted: Set(false),
+                    updated_at: Set(now),
+                })
+                .on_conflict(
+                    OnConflict::column(settings::Column::Key)
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec(tx)
+                .await
+                {
+                    Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                    Err(err) => return Err(CoreError::from(err)),
+                }
+
+                if let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+                    .one(tx)
+                    .await?
+                {
+                    let trimmed = row.value_text.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+                Ok(generated)
+            })
+        })
+        .await?;
+
+    if let Some(store) = config_store {
+        store.invalidate_key(INSTANCE_CLIENT_ID_SETTING_KEY).await;
+    }
+    Ok(stored)
 }

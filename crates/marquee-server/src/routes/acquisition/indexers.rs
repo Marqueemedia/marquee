@@ -1,3 +1,9 @@
+//! Indexer CRUD, health testing, search, RSS sync, and sweep HTTP routes (`/indexers/*`).
+//!
+//! Owns `utoipa` DTOs, bounded vector validation, and URL/key redaction while delegating indexer
+//! management, interactive release search, and background job enqueuing to `marquee-core::acquisition`.
+//! Invariants: CRUD/testing require `system.settings`; search/sync/sweep enforce `library.manage` or `queue.manage`.
+
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -33,6 +39,7 @@ use super::{
 };
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage, RequireQueueManage, RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -420,7 +427,7 @@ async fn list_indexers(
 async fn create_indexer(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveIndexerBody>,
 ) -> Result<(StatusCode, Json<IndexerResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -481,7 +488,7 @@ async fn get_indexer(
 async fn update_indexer(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveIndexerBody>,
 ) -> Result<Json<IndexerResponse>, ApiError> {
@@ -575,7 +582,7 @@ async fn test_indexer(
 )]
 async fn test_indexer_config(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<TestIndexerConfigBody>,
 ) -> Result<Json<IndexerCapabilities>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -628,7 +635,7 @@ async fn reset_indexer_health(
 )]
 async fn search_indexers(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<SearchTargetBody>,
 ) -> Result<Json<TargetSearchResponse>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -705,7 +712,7 @@ const MAX_BULK_SEARCH_TARGETS: usize = 2_000;
 )]
 async fn trigger_bulk_search(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireQueueManage(principal): RequireQueueManage,
     Json(body): Json<BulkSearchTargetsBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("queue.manage")?;

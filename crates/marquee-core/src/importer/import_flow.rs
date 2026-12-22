@@ -1,3 +1,10 @@
+//! End-to-end single-file import orchestration (`ImportService::import_file`).
+//!
+//! Owns hygiene validation, optional `ffprobe` inspection, naming/relocation coordination,
+//! atomic `media_files` + `activity_history` + outbox commits, and post-commit hook/event dispatch.
+//! Does *not* own blocking disk transfers (`importer::transfer`) or relocation rules (`importer::relocation`).
+//! Invariants: honors Read-Only Safe Mode, acquires per-target lock, and runs ffprobe/disk I/O outside write TXs.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -324,12 +331,8 @@ impl ImportService {
             req.tracked_download_id,
             is_upgrade,
         );
-        for (request_id, user_id, status) in reconciled_requests {
-            self.events.publish(DomainEvent::RequestUpdated {
-                request_id,
-                user_id,
-                status,
-            });
+        for ev in reconciled_requests {
+            self.events.publish(ev);
         }
 
         let media_file = model_to_media_file_view(
@@ -424,17 +427,12 @@ impl ImportService {
     async fn commit_import_tx(
         &self,
         input: ImportCommitInput,
-    ) -> Result<
-        (
-            media_files::Model,
-            ActivityHistoryId,
-            Vec<(marquee_domain::MediaRequestId, marquee_domain::UserId, marquee_domain::RequestStatus)>,
-        ),
-        CoreError,
-    > {
+    ) -> Result<(media_files::Model, ActivityHistoryId, Vec<DomainEvent>), CoreError> {
         let now = Utc::now().fixed_offset();
+        let target_hooks = self.target_hooks.clone();
         self.db
             .write_tx(|tx| {
+                let target_hooks = target_hooks.clone();
                 Box::pin(async move {
                     let existing_same = media_files::Entity::find()
                         .filter(media_files::Column::VersionTargetId.eq(input.target_id))
@@ -495,6 +493,7 @@ impl ImportService {
                             .await?;
                     }
 
+                    let mut hook_events = Vec::new();
                     if let Some((
                         new_lib_id,
                         new_rf_id,
@@ -505,6 +504,17 @@ impl ImportService {
                     )) = input.reloc_tx_info
                     {
                         if let Some(rep_id) = replace_sib_id {
+                            for hook in &target_hooks {
+                                hook_events.extend(
+                                    hook.on_target_replaced_tx(
+                                        tx,
+                                        VersionTargetId::new(rep_id),
+                                        VersionTargetId::new(input.target_id),
+                                        LibraryId::new(new_lib_id),
+                                    )
+                                    .await?,
+                                );
+                            }
                             version_targets::Entity::delete_by_id(rep_id)
                                 .exec(tx)
                                 .await?;
@@ -656,17 +666,17 @@ impl ImportService {
                     )
                     .await?;
 
-                    let reconciled_requests =
-                        crate::requests::reconcile::reconcile_requests_for_target_tx(
-                            tx,
-                            VersionTargetId::new(input.target_id),
-                        )
-                        .await?;
+                    for hook in &target_hooks {
+                        hook_events.extend(
+                            hook.on_target_changed_tx(tx, VersionTargetId::new(input.target_id))
+                                .await?,
+                        );
+                    }
 
                     Ok::<_, CoreError>((
                         saved,
                         ActivityHistoryId::new(history_row.id),
-                        reconciled_requests,
+                        hook_events,
                     ))
                 })
             })

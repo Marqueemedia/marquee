@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Person biography and filmography view (`/person/:tmdbId`).
+ *
+ * Uses `useAuthStore` to cross-reference a person's TMDB cast/crew credits against local
+ * libraries and open `AddMediaModal` for missing titles.
+ * Route requires `library.view` or `requests.create`; adding titles requires `library.manage`.
+ */
 import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {

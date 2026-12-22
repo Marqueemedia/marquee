@@ -42,6 +42,7 @@ const jobsStore = useJobsStore();
 
 const filterMediaType = ref<'' | MediaType>('');
 const filterLibraryId = ref('');
+const includePinned = ref(false);
 const loading = ref(false);
 const items = ref<ReconcileItemPreviewResponse[]>([]);
 const rows = ref<Record<string, ReconcileRowState>>({});
@@ -118,6 +119,7 @@ async function loadPreview(): Promise<void> {
     const res = await previewRoutingReconcile({
       library_id: filterLibraryId.value || undefined,
       media_type: filterMediaType.value || undefined,
+      include_pinned: includePinned.value || undefined,
     });
     items.value = res;
     emit('countChange', res.length);
@@ -236,6 +238,16 @@ onMounted(() => {
           <RefreshCw v-else class="h-4 w-4" />
           <span>Scan Diff</span>
         </button>
+        <label class="inline-flex items-center gap-2 text-xs text-fg pb-2 cursor-pointer">
+          <input
+            v-model="includePinned"
+            type="checkbox"
+            class="accent-[var(--accent)]"
+            :disabled="loading || !canManage"
+            @change="loadPreview"
+          />
+          <span>Include pinned</span>
+        </label>
       </div>
 
       <div v-if="canManage" class="flex flex-wrap items-center gap-3">
@@ -283,9 +295,18 @@ onMounted(() => {
 
     <div
       v-else-if="items.length === 0"
-      class="border border-border bg-card rounded-ui p-8 text-center text-sm text-muted"
+      class="border border-border bg-card rounded-ui p-8 text-center text-sm text-muted space-y-1.5"
     >
-      All auto-routed version targets already match their winning library routing rules.
+      <p>
+        {{
+          includePinned
+            ? 'All version targets already match their winning library routing rules.'
+            : 'All auto-routed version targets already match their winning library routing rules.'
+        }}
+      </p>
+      <p v-if="!includePinned" class="text-xs text-subtle">
+        Targets with manual (Pinned) routing are skipped by default — enable <strong class="text-fg">Include pinned</strong> above to inspect them too.
+      </p>
     </div>
 
     <div v-else class="space-y-2.5">
@@ -310,6 +331,12 @@ onMounted(() => {
                 </span>
                 <span class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg rounded-chip">
                   {{ item.current_label }}
+                </span>
+                <span
+                  v-if="item.routing_mode === 'pinned'"
+                  class="px-1.5 py-0.5 font-mono text-[10px] border border-warn/40 bg-warn-soft text-warn rounded-chip"
+                >
+                  Pinned
                 </span>
                 <span v-if="item.total_size_bytes > 0" class="font-mono text-[11px] text-muted">
                   {{ formatBytes(item.total_size_bytes) }}

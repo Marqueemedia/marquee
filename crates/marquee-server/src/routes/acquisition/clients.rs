@@ -1,3 +1,9 @@
+//! Download client and remote path mapping HTTP routes (`/downloads/clients/*`, `/downloads/mappings/*`).
+//!
+//! Owns DTO mapping, secret redaction in `Debug`, and audit logging while delegating CRUD and
+//! connection tests to `marquee-core::acquisition`.
+//! Invariants: every endpoint requires `AuthUser` with `system.settings` permission.
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -24,6 +30,7 @@ use marquee_integrations::ClientTestResult;
 use super::{MAX_TAG_IDS, default_true, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -228,7 +235,7 @@ async fn list_download_clients(
 async fn create_download_client(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveDownloadClientBody>,
 ) -> Result<(StatusCode, Json<DownloadClientResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -289,7 +296,7 @@ async fn get_download_client(
 async fn update_download_client(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveDownloadClientBody>,
 ) -> Result<Json<DownloadClientResponse>, ApiError> {
@@ -382,7 +389,7 @@ async fn test_download_client(
 )]
 async fn test_download_client_config(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<TestDownloadClientConfigBody>,
 ) -> Result<Json<ClientTestResult>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -428,7 +435,7 @@ async fn list_mappings(
 async fn create_mapping(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveRemotePathMappingBody>,
 ) -> Result<(StatusCode, Json<RemotePathMappingResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -470,7 +477,7 @@ async fn create_mapping(
 async fn update_mapping(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveRemotePathMappingBody>,
 ) -> Result<Json<RemotePathMappingResponse>, ApiError> {

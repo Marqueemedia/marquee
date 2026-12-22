@@ -1,3 +1,10 @@
+//! Pure library routing rule evaluation, edition-regex compilation, and version collision detection.
+//!
+//! Owns `RoutingConditions`, `RoutingRuleSpec`, `CompiledRoutingRuleset`, `RoutingEvalContext`,
+//! `evaluate_routing_rules`, `assess_target_collision`, and `compile_edition_regex`. Does *not*
+//! own routing rule DB storage or file moves (`marquee-core::routing`).
+//! Invariants: empty conditions fail closed (never match as catch-all), and `edition_regex` enforces length/DFA DoS caps.
+
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;

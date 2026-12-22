@@ -1,5 +1,13 @@
+//! Indexer search, RSS sync, and missing/upgrade sweep subsystem for `AcquisitionService`.
+//!
+//! Owns search DTOs (`EvaluatedReleaseView`, `TargetSearchResult`, `RssSyncSummary`, `SweepSummary`,
+//! `AutoSearchOutcome`), tag/protocol helpers, and submodule wiring for `target_search`, `query_and_rank`,
+//! `matching`, `auto_sweep`, and `rss_sync`. Does *not* own download submission (`acquisition::grab`).
+//! Invariant: `EvaluatedReleaseView::download_url` is skipped during serialization; clients only see `download_url_redacted`.
+
 mod auto_sweep;
 mod matching;
+mod query_and_rank;
 mod rss_sync;
 mod target_search;
 

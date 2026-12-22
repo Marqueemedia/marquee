@@ -22,7 +22,9 @@
     "monitored": "Monitored",
     "unmonitored": "Unmonitored",
     "demoPreview": "Preview Mode",
-    "demoPreviewDesc": "Backend API unreachable in standalone Vite dev mode — running interactive local preview."
+    "demoPreviewDesc": "Backend API unreachable in standalone Vite dev mode — running interactive local preview.",
+    "accessDenied": "Access restricted",
+    "accessDeniedDesc": "You do not have permission to open that page."
   },
   "status": {
     "ok": "Cutoff Met",
@@ -98,7 +100,7 @@
       },
       "mediaServers": {
         "label": "Media Servers",
-        "desc": "Plex, Jellyfin, and Emby library refresh integrations."
+        "desc": "Plex, Jellyfin, Emby, and Silo library refresh integrations."
       },
       "integrations": {
         "label": "External Apps",
@@ -106,11 +108,11 @@
       },
       "metadata": {
         "label": "Metadata",
-        "desc": "TMDB, TVMaze, MDBList, Fribb Anime Mappings, IMDb Ratings, and catalog language & region preferences."
+        "desc": "TMDB, TVDB, TVMaze, MDBList, Trakt, Fribb Anime Mappings, IMDb Ratings, and catalog language & region preferences."
       },
       "importLists": {
         "label": "Import Lists",
-        "desc": "Subscribe to MDBList and external lists for automated library additions, requests, and custom Discover shelves."
+        "desc": "Subscribe to MDBList, Trakt, and external lists for automated library additions, requests, and custom Discover shelves."
       },
       "notifications": {
         "label": "Notifications",

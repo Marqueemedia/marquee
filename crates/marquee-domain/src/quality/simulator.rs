@@ -1,3 +1,10 @@
+//! Pure quality-profile live simulator scoring representative sample releases and optional custom titles.
+//!
+//! Owns `SimulatedReleaseVerdict`, `SimulationResponse`, `simulate_profile`,
+//! `simulate_profile_with_bad_groups`, and `simulate_profile_with_ruleset`. Does *not* query
+//! indexers (`marquee-integrations`) or persist profiles (`marquee-core::quality`).
+//! Invariant: applies `GlobalSizeLimits`, selects default runtimes by media type (24m anime / 45m TV / 120m movie), and ranks accepted candidates deterministically.
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

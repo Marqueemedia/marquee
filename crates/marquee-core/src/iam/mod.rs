@@ -1,8 +1,21 @@
+//! Core Identity & Access Management (users, roles, overrides, sessions, identity revocation, audit).
+//!
+//! Owns CRUD for `users`, `roles`, `role_permissions`, `user_roles`, `user_permission_overrides`,
+//! admin session/identity revocation, and audit log querying.
+//! Does *not* own external IdP protocol handshakes (`external_auth/`), password/API-key auth
+//! (`auth/`), or sidecar tables (`invites/`, `requests/`, `watchlist/`).
+//! Invariants: delegates sidecar role-delete and identity-unlink cleanup through `RoleDeleteGuard`
+//! and `IdentityLifecycleHook` traits; redacts passwords in `Debug`; filters non-login provider
+//! tokens out of `UserView.identities`.
+
+pub(crate) mod contracts;
 mod roles;
 mod sessions_audit;
 pub(crate) mod users;
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,8 +27,14 @@ use marquee_domain::{
 };
 
 use crate::auth::AuthService;
+use crate::config_store::ConfigStore;
+use crate::hooks::{IdentityLifecycleHook, RoleDeleteGuard};
 
+pub(crate) use self::contracts::{
+    ManageRoleOptions, ManageUserOptions, ProvisionUserSpec, RoleRbacSummary, UserRbacSummary,
+};
 pub use self::sessions_audit::{AuditLogPruningJobHandler, SessionCleanupJobHandler};
+pub(crate) use self::users::resolve_actor_context_tx;
 
 pub const JOB_SESSION_CLEANUP: &str = "session_cleanup";
 pub const JOB_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
@@ -25,8 +44,17 @@ pub const MAX_PREFERENCES_JSON_BYTES: usize = 64 * 1024;
 pub struct UserIdentityView {
     pub id: UserIdentityId,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_issuer: Option<String>,
     pub provider_subject: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserRoleAssignmentView {
+    pub role_id: RoleId,
+    pub role_name: String,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +71,8 @@ pub struct UserView {
     pub disabled: bool,
     pub has_local_password: bool,
     pub roles: Vec<String>,
+    #[serde(default)]
+    pub role_assignments: Vec<UserRoleAssignmentView>,
     pub permissions: BTreeSet<String>,
     pub overrides: Vec<PermissionOverrideInput>,
     pub identities: Vec<UserIdentityView>,
@@ -50,7 +80,7 @@ pub struct UserView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CreateUserInput {
     pub username: String,
     pub email: Option<String>,
@@ -61,13 +91,37 @@ pub struct CreateUserInput {
     pub disabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl fmt::Debug for CreateUserInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateUserInput")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("role_ids", &self.role_ids)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct UpdateUserInput {
     pub username: Option<String>,
     pub email: Option<Option<String>>,
     pub password: Option<String>,
     pub role_ids: Option<Vec<RoleId>>,
     pub disabled: Option<bool>,
+}
+
+impl fmt::Debug for UpdateUserInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateUserInput")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("role_ids", &self.role_ids)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +149,8 @@ pub struct SessionView {
     pub user_id: UserId,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
+    #[serde(default)]
+    pub auth_provider: Option<String>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -132,10 +188,34 @@ pub struct AuditLogPageResponse {
 pub struct IamService {
     db: DbPools,
     auth: AuthService,
+    config_store: Option<ConfigStore>,
+    role_delete_guards: Vec<Arc<dyn RoleDeleteGuard>>,
+    identity_hooks: Vec<Arc<dyn IdentityLifecycleHook>>,
 }
 
 impl IamService {
     pub fn new(db: DbPools, auth: AuthService) -> Self {
-        Self { db, auth }
+        Self {
+            db,
+            auth,
+            config_store: None,
+            role_delete_guards: Vec::new(),
+            identity_hooks: Vec::new(),
+        }
+    }
+
+    pub fn with_config_store(mut self, config_store: ConfigStore) -> Self {
+        self.config_store = Some(config_store);
+        self
+    }
+
+    pub fn with_role_delete_guard(mut self, guard: Arc<dyn RoleDeleteGuard>) -> Self {
+        self.role_delete_guards.push(guard);
+        self
+    }
+
+    pub fn with_identity_hook(mut self, hook: Arc<dyn IdentityLifecycleHook>) -> Self {
+        self.identity_hooks.push(hook);
+        self
     }
 }

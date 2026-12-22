@@ -1,3 +1,11 @@
+//! qBittorrent WebUI API v2 (`/api/v2/*`) download client adapter.
+//!
+//! Owns qBittorrent auth handshakes, torrent submission, queue polling, file listing, tracker
+//! error inspection, and post-import relocation (`setLocation`). Does *not* own payload prefetch
+//! (`downloads::payload`) or CDH state transitions (`marquee-core`).
+//! Quirks: caches `SID` session cookies per `(url, user, secret_digest)` in `HttpClientFactory`
+//! with automatic 403 re-login retry; supports BitTorrent v1/v2 infohashes and category/tag mapping.
+
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
@@ -379,8 +387,11 @@ async fn fetch_queue_paginated(
         let offset_str = offset.to_string();
         let (res, _) = send_authed(http, factory, conn, |a| {
             apply_auth(
-                http.get(&url)
-                    .query(&[("limit", limit_str.as_str()), ("offset", offset_str.as_str())]),
+                http.get(&url).query(&[
+                    ("sort", "added_on"),
+                    ("limit", limit_str.as_str()),
+                    ("offset", offset_str.as_str()),
+                ]),
                 a,
             )
         })
@@ -637,6 +648,38 @@ pub async fn relocate_download(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct QbitShareLimitsSnapshot {
+    #[serde(default)]
+    ratio_limit: Option<f64>,
+    #[serde(default)]
+    seeding_time_limit: Option<i64>,
+    #[serde(default)]
+    inactive_seeding_time_limit: Option<i64>,
+}
+
+async fn fetch_existing_share_limits(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    hash: &str,
+) -> Option<QbitShareLimitsSnapshot> {
+    let url = format!("{}/api/v2/torrents/info", clean_base(conn));
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(http.get(&url).query(&[("hashes", hash)]), a)
+    })
+    .await
+    .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let rows: Vec<QbitShareLimitsSnapshot> =
+        read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .ok()?;
+    rows.into_iter().next()
+}
+
 pub async fn set_seed_limits(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
@@ -652,10 +695,38 @@ pub async fn set_seed_limits(
     if ratio_opt.is_none() && mins_opt.is_none() {
         return Ok(());
     }
+    // qBittorrent's `setShareLimits` overwrites all three share-limit axes on every call.
+    // Query the current torrent properties first so setting only ratio (or only seeding time)
+    // preserves any existing per-torrent override on the other axes instead of resetting to `-2`.
+    let existing = fetch_existing_share_limits(http, factory, conn, hash).await;
     let ratio_str = ratio_opt
         .map(|r| format!("{r:.2}"))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|e| e.ratio_limit)
+                .filter(|r| r.is_finite())
+                .map(|r| {
+                    if r < 0.0 {
+                        format!("{}", r as i64)
+                    } else {
+                        format!("{r:.2}")
+                    }
+                })
+        })
         .unwrap_or_else(|| "-2".to_string());
     let mins_str = mins_opt
+        .map(|m| m.to_string())
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|e| e.seeding_time_limit)
+                .map(|m| m.to_string())
+        })
+        .unwrap_or_else(|| "-2".to_string());
+    let inactive_str = existing
+        .as_ref()
+        .and_then(|e| e.inactive_seeding_time_limit)
         .map(|m| m.to_string())
         .unwrap_or_else(|| "-2".to_string());
     let (res, _) = send_authed(http, factory, conn, |a| {
@@ -664,7 +735,7 @@ pub async fn set_seed_limits(
                 ("hashes", hash),
                 ("ratioLimit", ratio_str.as_str()),
                 ("seedingTimeLimit", mins_str.as_str()),
-                ("inactiveSeedingTimeLimit", "-2"),
+                ("inactiveSeedingTimeLimit", inactive_str.as_str()),
             ]),
             a,
         )
@@ -1039,5 +1110,56 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn set_seed_limits_preserves_unset_axis_from_existing_torrent_properties() {
+        use serde_json::json;
+        use wiremock::matchers::{body_string_contains, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("hashes", hash))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": hash,
+                    "ratio_limit": 2.5,
+                    "seeding_time_limit": 1440,
+                    "inactive_seeding_time_limit": 720
+                }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setShareLimits"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("ratioLimit=3.00"))
+            .and(body_string_contains("seedingTimeLimit=1440"))
+            .and(body_string_contains("inactiveSeedingTimeLimit=720"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        set_seed_limits(&http, &factory, &conn, hash, Some(3.0), None)
+            .await
+            .unwrap();
     }
 }

@@ -1,3 +1,10 @@
+//! Media folder and filename rendering entry points backed by TRaSH/Arr-compatible templates.
+//!
+//! Owns `render_movie_folder`, `render_movie_filename`, `render_series_folder`,
+//! `render_season_folder`, `render_episode_filename`, and `EpisodeFormatKind`, re-exporting
+//! `config`, `previews`, `sanitize`, and `template`. Does *not* perform disk renames (`marquee-core::importer`).
+//! Invariant: guarantees non-empty sanitized single-segment output with safe fallbacks and no duplicate extensions.
+
 mod config;
 mod previews;
 mod sanitize;

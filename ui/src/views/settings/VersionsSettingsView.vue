@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Multi-library versions, routing rules, simulator, and reconciliation settings view (`/settings/versions`).
+ *
+ * Uses `useAuthStore` to coordinate `RoutingRulesTab`, `RoutingSimulatorTab`, and `RoutingReconcileTab`.
+ * Route requires `system.settings` or `library.manage`; rule edits require `system.settings` and destructive reconciles require `library.delete`.
+ */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { FolderGit2, Loader2, Plus, Save } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

@@ -1,3 +1,9 @@
+//! Self-service API key, active session, and security audit log HTTP routes (`/security/*`).
+//!
+//! Delegates API key lifecycle, session revocation, and audit log queries to `marquee-core::auth`.
+//! Invariants: all API key and session endpoints require an interactive `SessionUser` (rejecting
+//! `AuthMethod::ApiKey`) and scope strictly to the signed-in user; `/security/audit-logs` requires `system.audit`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -14,12 +20,12 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use marquee_core::{
-    ApiKeySummary, AuditLogFilter, AuditLogPageResponse, AuditLogView, AuthMethod,
+    ApiKeySummary, AuditLogFilter, AuditLogPageResponse, AuditLogView,
 };
 use marquee_domain::{ApiKeyId, AuditLogId, SessionId, UserId};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState};
+use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 const MAX_API_KEY_SCOPES: usize = 64;
@@ -90,16 +96,6 @@ impl std::fmt::Debug for CreatedApiKeyResponse {
     }
 }
 
-fn require_session_auth(method: AuthMethod) -> Result<(), ApiError> {
-    if method == AuthMethod::Session {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(
-            "API key management requires an interactive session login".to_string(),
-        ))
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/security/api-keys",
@@ -113,9 +109,8 @@ fn require_session_auth(method: AuthMethod) -> Result<(), ApiError> {
 )]
 async fn list_api_keys(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<Vec<ApiKeyResponse>>, ApiError> {
-    require_session_auth(principal.auth_method)?;
     let keys = state
         .runtime
         .auth
@@ -140,10 +135,9 @@ async fn list_api_keys(
 async fn create_api_key(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<CreateApiKeyBody>,
 ) -> Result<(StatusCode, Json<CreatedApiKeyResponse>), ApiError> {
-    require_session_auth(principal.auth_method)?;
     if body
         .scopes
         .as_ref()
@@ -192,11 +186,10 @@ async fn create_api_key(
 async fn update_api_key(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<i64>,
     Json(body): Json<UpdateApiKeyBody>,
 ) -> Result<Json<ApiKeyResponse>, ApiError> {
-    require_session_auth(principal.auth_method)?;
     if let Some(Some(ref scopes)) = body.scopes
         && scopes.len() > MAX_API_KEY_SCOPES
     {
@@ -236,10 +229,9 @@ async fn update_api_key(
 async fn delete_api_key(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    require_session_auth(principal.auth_method)?;
     state
         .runtime
         .auth
@@ -254,6 +246,7 @@ pub struct SessionResponse {
     pub user_id: UserId,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
+    pub auth_provider: Option<String>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub is_current: bool,
@@ -333,9 +326,8 @@ impl From<AuditLogPageResponse> for AuditLogPageDto {
 async fn list_sessions(
     State(state): State<Arc<ServerState>>,
     jar: CookieJar,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<Vec<SessionResponse>>, ApiError> {
-    require_session_auth(principal.auth_method)?;
     let rows = state
         .runtime
         .iam
@@ -357,6 +349,7 @@ async fn list_sessions(
                 user_id: s.user_id,
                 ip_address: s.ip_address,
                 user_agent: s.user_agent,
+                auth_provider: s.auth_provider,
                 expires_at: s.expires_at,
                 created_at: s.created_at,
             })
@@ -378,9 +371,8 @@ async fn revoke_other_sessions(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     jar: CookieJar,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<RevokeSessionsResponse>, ApiError> {
-    require_session_auth(principal.auth_method)?;
     let current_sid = match jar.get(SESSION_COOKIE_NAME) {
         Some(cookie) => state
             .runtime
@@ -412,10 +404,9 @@ async fn revoke_other_sessions(
 async fn revoke_session(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    require_session_auth(principal.auth_method)?;
     let owner_scope = if principal.has_permission("system.users") {
         None
     } else {
@@ -424,10 +415,11 @@ async fn revoke_session(
     state
         .runtime
         .iam
-        .revoke_session(
+        .revoke_session_with_actor_permissions(
             SessionId::new(id),
             owner_scope,
             Some(principal.user_id),
+            Some(&principal.permissions),
             ctx.audit_context(),
         )
         .await?;

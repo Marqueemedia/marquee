@@ -1,3 +1,11 @@
+//! NZBGet JSON-RPC 1.1 (`/jsonrpc`) download client adapter.
+//!
+//! Owns HTTP Basic-authenticated JSON-RPC calls for version checks, base64 NZB `append`,
+//! `listgroups` + `history` queue mapping, targeted `lookup_missing_ids`, and item removal.
+//! Does *not* own NZB prefetch (`downloads::payload`) or CDH orchestration (`marquee-core`).
+//! Quirks: merges active groups and history into a single queue view; does not support
+//! API-driven `seed_relocate_path` relocation.
+
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};

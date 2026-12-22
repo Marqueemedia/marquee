@@ -1,3 +1,10 @@
+/**
+ * Reactive routing & draft-version composable for `AddMediaModal.vue`.
+ *
+ * Owns library/profile/tag metadata loading, per-draft `evaluateRouting` async requests with
+ * sequence-number cancellation, and draft mutation handlers. Pure label/folder-path/validation
+ * calculations live in `addMediaRoutingHelpers.ts`.
+ */
 import { computed, ref, type Ref } from 'vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import type { MediaLookupResult, MediaType } from '@/api/media';
@@ -5,7 +12,6 @@ import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality'
 import {
   evaluateRouting,
   getVersionsSettings,
-  type EvaluateRoutingResponse,
   type VersionFolderLayout,
 } from '@/api/routing';
 import { listTags, type TagResponse } from '@/api/tags';
@@ -18,36 +24,20 @@ import {
 } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import {
-  suggestLabelFromTargetingFields,
-  suggestSeparateVersionFolderPath,
-} from '@/lib/targets';
+  applyAutoFolderPaths,
+  applyAutoLabels,
+  defaultProfileIdFor,
+  defaultRootFolderIdFor,
+  defaultTagIdsFor,
+  getSavedLastProfileId,
+  hasSameFolderCollision,
+  nextDraftKey,
+  saveLastProfileId,
+  validateDraftTargets,
+  type DraftVersionTarget,
+} from './addMediaRoutingHelpers';
 
-const LAST_PROFILE_KEY = 'marquee.last_quality_profile_id';
-
-export interface DraftVersionTarget {
-  key: string;
-  libraryId: string;
-  rootFolderId: string;
-  profileId: string;
-  label: string;
-  labelTouched: boolean;
-  edition: string;
-  preferredLanguage: string;
-  monitored: boolean;
-  monitorPreset: MonitorPreset;
-  minimumAvailability: MinimumAvailability;
-  useSeasonFolders: boolean;
-  tagIds: string[];
-  tagsTouched: boolean;
-  folderPath: string;
-  folderPathTouched: boolean;
-  routingMode: RoutingMode;
-  routingOverridden: boolean;
-  routingEval: EvaluateRoutingResponse | null;
-  evaluatingRouting: boolean;
-  created: boolean;
-  showAdvanced: boolean;
-}
+export { getSavedLastProfileId, saveLastProfileId, type DraftVersionTarget };
 
 export interface UseAddMediaRoutingOptions {
   open: Ref<boolean>;
@@ -58,31 +48,6 @@ export interface UseAddMediaRoutingOptions {
   minimumAvailability: Ref<MinimumAvailability>;
   useSeasonFolders: Ref<boolean>;
   onError: (msg: string) => void;
-}
-
-let draftCounter = 0;
-
-function nextDraftKey(): string {
-  draftCounter += 1;
-  return `draft-${draftCounter}`;
-}
-
-export function getSavedLastProfileId(): string {
-  try {
-    return typeof localStorage !== 'undefined' ? (localStorage.getItem(LAST_PROFILE_KEY) ?? '') : '';
-  } catch {
-    return '';
-  }
-}
-
-export function saveLastProfileId(id: string): void {
-  try {
-    if (typeof localStorage !== 'undefined' && id) {
-      localStorage.setItem(LAST_PROFILE_KEY, id);
-    }
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
@@ -131,151 +96,29 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     return libraryById(libId)?.root_folders ?? [];
   }
 
-  function defaultRootFolderIdFor(lib: LibraryResponse): string {
-    const def = lib.root_folders.find((r) => r.is_default) ?? lib.root_folders[0];
-    return def ? String(def.id) : '';
-  }
-
-  function defaultProfileIdFor(lib: LibraryResponse): string {
-    const pool = compatibleProfiles.value;
-    if (lib.default_quality_profile_id) {
-      const id = String(lib.default_quality_profile_id);
-      if (pool.some((p) => String(p.id) === id) || profiles.value.some((p) => String(p.id) === id)) {
-        return id;
-      }
-    }
-    const last = getSavedLastProfileId();
-    if (last && pool.some((p) => String(p.id) === last)) {
-      return last;
-    }
-    return pool[0] ? String(pool[0].id) : '';
-  }
-
   function profileNameFor(profileId: string): string {
     if (!profileId) return '';
     return profiles.value.find((p) => String(p.id) === profileId)?.name ?? '';
   }
 
-  function defaultTagIdsFor(lib: LibraryResponse): string[] {
-    return (lib.default_tags ?? []).map((t) => String(t.id));
-  }
-
-  /**
-   * Computes non-colliding labels for all untouched drafts while respecting:
-   * 1. Explicit targeting fields (Edition / Target Audio Language)
-   * 2. Active routing rule label suggestion
-   * 3. Owning Library name (when multiple distinct libraries are involved and unique per library)
-   * 4. Quality Profile name (when multiple versions share the same library)
-   * 5. 'Default' for a single untouched version with no siblings
-   */
   function recomputeAutoLabels(): void {
-    const list = drafts.value;
-    if (list.length === 0) return;
-
-    const existingCountsByLib = new Map<string, number>();
-    const usedLabelsByLib = new Map<string, Set<string>>();
-
-    for (const existing of existingTargets.value) {
-      const libId = String(existing.library_id);
-      existingCountsByLib.set(libId, (existingCountsByLib.get(libId) ?? 0) + 1);
-      if (!usedLabelsByLib.has(libId)) usedLabelsByLib.set(libId, new Set());
-      usedLabelsByLib.get(libId)!.add((existing.label ?? '').trim().toLowerCase());
-    }
-
-    const draftCountsByLib = new Map<string, number>();
-    const allLibIds = new Set<string>(existingLibraryIds.value);
-    for (const d of list) {
-      draftCountsByLib.set(d.libraryId, (draftCountsByLib.get(d.libraryId) ?? 0) + 1);
-      if (d.libraryId) allLibIds.add(d.libraryId);
-      if (d.labelTouched && d.label.trim()) {
-        if (!usedLabelsByLib.has(d.libraryId)) usedLabelsByLib.set(d.libraryId, new Set());
-        usedLabelsByLib.get(d.libraryId)!.add(d.label.trim().toLowerCase());
-      }
-    }
-
-    const isMultiLibContext = allLibIds.size > 1;
-    const totalVersions = list.length + existingTargets.value.length;
-
-    for (let i = 0; i < list.length; i += 1) {
-      const d = list[i]!;
-      if (d.labelTouched || d.created) continue;
-
-      const lib = libraryById(d.libraryId);
-      const totalInThisLib =
-        (draftCountsByLib.get(d.libraryId) ?? 0) + (existingCountsByLib.get(d.libraryId) ?? 0);
-      const targetingLabel = suggestLabelFromTargetingFields(d.edition, d.preferredLanguage);
-      const matchedRuleLabel =
-        !d.routingOverridden &&
-        d.routingEval?.evaluation.matched_rule_id &&
-        String(d.routingEval.evaluation.target_library_id) === d.libraryId
-          ? (d.routingEval.resolved_label ?? d.routingEval.evaluation.default_label ?? null)
-          : null;
-      const profName = profileNameFor(d.profileId);
-
-      let candidate: string;
-      if (targetingLabel) {
-        candidate = targetingLabel;
-      } else if (matchedRuleLabel) {
-        candidate = matchedRuleLabel;
-      } else if (totalInThisLib === 1 && isMultiLibContext && defaultLabelFromLibrary.value && lib) {
-        candidate = lib.name;
-      } else if (totalInThisLib > 1 && profName) {
-        candidate = profName;
-      } else if (totalVersions === 1) {
-        candidate = 'Default';
-      } else if (profName) {
-        candidate = profName;
-      } else if (lib && defaultLabelFromLibrary.value) {
-        candidate = lib.name;
-      } else {
-        candidate = `Version ${i + 1}`;
-      }
-
-      if (!usedLabelsByLib.has(d.libraryId)) usedLabelsByLib.set(d.libraryId, new Set());
-      const taken = usedLabelsByLib.get(d.libraryId)!;
-      let unique = candidate;
-      if (taken.has(unique.toLowerCase())) {
-        let suffix = 2;
-        while (taken.has(`${candidate} ${suffix}`.toLowerCase())) {
-          suffix += 1;
-        }
-        unique = `${candidate} ${suffix}`;
-      }
-      taken.add(unique.toLowerCase());
-      d.label = unique;
-    }
+    applyAutoLabels(drafts.value, {
+      existingTargets: existingTargets.value,
+      existingLibraryIds: existingLibraryIds.value,
+      defaultLabelFromLibrary: defaultLabelFromLibrary.value,
+      libraryById,
+      profileNameFor,
+    });
   }
 
-  /** Keeps untouched per-version folder paths in sync with baseFolderName and folderLayout. */
   function recomputeAutoFolderPaths(): void {
-    const base = opts.baseFolderName.value.trim();
-    const list = drafts.value;
-    if (list.length === 0) return;
-
-    const countsByLib = new Map<string, number>();
-    for (const existing of existingTargets.value) {
-      const libId = String(existing.library_id);
-      countsByLib.set(libId, (countsByLib.get(libId) ?? 0) + 1);
-    }
-    for (const d of list) {
-      countsByLib.set(d.libraryId, (countsByLib.get(d.libraryId) ?? 0) + 1);
-    }
-
-    const seenFirstInLib = new Set<string>(existingLibraryIds.value);
-    for (const d of list) {
-      if (d.folderPathTouched || d.created) {
-        seenFirstInLib.add(d.libraryId);
-        continue;
-      }
-      const multipleInSameLib = (countsByLib.get(d.libraryId) ?? 0) > 1;
-      const isSecondaryInLib = seenFirstInLib.has(d.libraryId);
-      if (folderLayout.value === 'separate_folders' && multipleInSameLib && isSecondaryInLib) {
-        d.folderPath = suggestSeparateVersionFolderPath(base, d.edition, d.label);
-      } else {
-        d.folderPath = base;
-      }
-      seenFirstInLib.add(d.libraryId);
-    }
+    applyAutoFolderPaths(
+      drafts.value,
+      existingTargets.value,
+      existingLibraryIds.value,
+      opts.baseFolderName.value,
+      folderLayout.value,
+    );
   }
 
   function makeDraftForLibrary(lib: LibraryResponse): DraftVersionTarget {
@@ -283,7 +126,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       key: nextDraftKey(),
       libraryId: String(lib.id),
       rootFolderId: defaultRootFolderIdFor(lib),
-      profileId: defaultProfileIdFor(lib),
+      profileId: defaultProfileIdFor(lib, compatibleProfiles.value, profiles.value),
       label: 'Default',
       labelTouched: false,
       edition: '',
@@ -397,7 +240,9 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       (opts.libraryId.value
         ? matching.find((l) => String(l.id) === opts.libraryId.value)
         : null) ??
+      matching.find((l) => l.is_default && !existingSet.has(String(l.id))) ??
       matching.find((l) => !existingSet.has(String(l.id))) ??
+      matching.find((l) => l.is_default) ??
       matching[0]!;
 
     opts.minimumAvailability.value = (preferred.default_minimum_availability ??
@@ -437,7 +282,9 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       ...existingLibraryIds.value,
     ]);
     const unusedLib =
+      matching.find((l) => l.is_default && !usedLibIds.has(String(l.id))) ??
       matching.find((l) => !usedLibIds.has(String(l.id))) ??
+      matching.find((l) => l.is_default && !drafts.value.some((d) => d.libraryId === String(l.id))) ??
       matching.find((l) => !drafts.value.some((d) => d.libraryId === String(l.id))) ??
       null;
 
@@ -495,8 +342,13 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       draft.profileId = String(lib.default_quality_profile_id);
     }
     draft.monitorPreset = (lib.default_monitor_preset ?? 'all') as MonitorPreset;
-    draft.routingOverridden = true;
-    draft.routingMode = 'pinned';
+    // Only pin when overriding an actively matched routing rule; selecting a library
+    // when no rule matched keeps the target in 'auto' so future routing rules apply.
+    const matchedRule = draft.routingEval?.evaluation.matched_rule_id;
+    if (matchedRule) {
+      draft.routingOverridden = true;
+      draft.routingMode = 'pinned';
+    }
     recomputeAutoLabels();
     recomputeAutoFolderPaths();
   }
@@ -505,8 +357,10 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     const draft = drafts.value.find((d) => d.key === draftKey);
     if (!draft || draft.created) return;
     draft.rootFolderId = nextRootFolderId;
-    draft.routingOverridden = true;
-    draft.routingMode = 'pinned';
+    if (draft.routingEval?.evaluation.matched_rule_id) {
+      draft.routingOverridden = true;
+      draft.routingMode = 'pinned';
+    }
   }
 
   function updateDraftProfile(draftKey: string, nextProfileId: string): void {
@@ -620,63 +474,15 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     recomputeAutoFolderPaths();
   }
 
-  /** Maps draft.key -> inline validation error when duplicate (library, label) or missing fields exist. */
-  const draftValidationErrors = computed<Record<string, string>>(() => {
-    const errors: Record<string, string> = {};
-    const existingKeys = new Set(
-      existingTargets.value.map((t) => `${t.library_id}::${(t.label ?? '').trim().toLowerCase()}`),
-    );
-    const seenDraftKeys = new Map<string, string[]>();
-
-    for (const d of drafts.value) {
-      if (d.created) continue;
-      if (!d.libraryId || !d.rootFolderId) {
-        errors[d.key] = 'Select a library and root folder.';
-        continue;
-      }
-      const normLabel = d.label.trim().toLowerCase();
-      if (!normLabel) {
-        errors[d.key] = 'Version label is required.';
-        continue;
-      }
-      const composite = `${d.libraryId}::${normLabel}`;
-      if (existingKeys.has(composite)) {
-        const libName = libraryById(d.libraryId)?.name ?? 'this library';
-        errors[d.key] = `Label "${d.label.trim()}" already exists in ${libName}. Use a different label.`;
-        continue;
-      }
-      const list = seenDraftKeys.get(composite) ?? [];
-      list.push(d.key);
-      seenDraftKeys.set(composite, list);
-    }
-
-    for (const keys of seenDraftKeys.values()) {
-      if (keys.length > 1) {
-        for (const k of keys) {
-          errors[k] = 'Duplicate version label in the same library. Each version needs a unique label.';
-        }
-      }
-    }
-    return errors;
-  });
+  const draftValidationErrors = computed<Record<string, string>>(() =>
+    validateDraftTargets(drafts.value, existingTargets.value, (libId) => libraryById(libId)?.name),
+  );
 
   const hasValidationErrors = computed(() => Object.keys(draftValidationErrors.value).length > 0);
 
-  /** True when 2+ versions (drafts or existing targets) share the exact same destination folder. */
-  const sameFolderCollisionWarning = computed(() => {
-    const seen = new Set<string>();
-    for (const existing of existingTargets.value) {
-      const k = `${existing.library_id}::${existing.root_folder_id}::${(existing.folder_path ?? '').trim().toLowerCase()}`;
-      seen.add(k);
-    }
-    for (const d of drafts.value) {
-      const folder = (d.folderPath.trim() || opts.baseFolderName.value.trim()).toLowerCase();
-      const k = `${d.libraryId}::${d.rootFolderId}::${folder}`;
-      if (seen.has(k)) return true;
-      seen.add(k);
-    }
-    return false;
-  });
+  const sameFolderCollisionWarning = computed(() =>
+    hasSameFolderCollision(drafts.value, existingTargets.value, opts.baseFolderName.value),
+  );
 
   async function loadExistingTargetsForItem(localMediaItemId: string | null | undefined): Promise<void> {
     const seq = ++existingTargetsSeq;

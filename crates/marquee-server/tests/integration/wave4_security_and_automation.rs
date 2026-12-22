@@ -149,23 +149,35 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
         .await
         .unwrap();
 
-    // 1. OpenAPI document advertises both new calendar feed-token endpoints.
-    let (st, openapi) = get_json(&app, "/api/v1/openapi.json").await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(openapi["paths"].get("/api/v1/calendar/feed-token").is_some());
+    // 1. Full OpenAPI document advertises both cookie-only calendar feed-token endpoints,
+    //    while the curated public runtime spec intentionally omits them.
+    let full_openapi = serde_json::to_value(marquee_server::openapi_document()).unwrap();
     assert!(
-        openapi["paths"]
+        full_openapi["paths"]
+            .get("/api/v1/calendar/feed-token")
+            .is_some()
+    );
+    assert!(
+        full_openapi["paths"]
             .get("/api/v1/calendar/feed-token/rotate")
             .is_some()
     );
+    let (st, public_openapi) = get_json(&app, "/api/v1/openapi.json").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        public_openapi["paths"]
+            .get("/api/v1/calendar/feed-token")
+            .is_none()
+    );
+    assert!(public_openapi["paths"].get("/api/v1/calendar/feed.ics").is_some());
 
     // 2. Unauthenticated feed.ics is rejected with 401.
     let (st, _, _, _) =
         send_with_raw(&app, Method::GET, "/api/v1/calendar/feed.ics", &[], None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // 3. GET /api/v1/calendar/feed-token succeeds for Viewer (library.view) and auto-generates token.
-    let (st, tok_body) = send_json(
+    // 3. API keys (even Admin or Viewer) cannot read or rotate calendar feed tokens (`SessionUser` required).
+    let (st, _) = send_json(
         &app,
         Method::GET,
         "/api/v1/calendar/feed-token",
@@ -173,11 +185,101 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
         None,
     )
     .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/calendar/feed-token",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. API keys (even Admin or Viewer) cannot rotate/mint calendar feed tokens (`SessionUser` required).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/calendar/feed-token/rotate",
+        Some(&viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/calendar/feed-token/rotate",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Log in interactively as viewer; GET /calendar/feed-token is strictly read-only (`ReadDb`)
+    //    and returns `null` before minting (`F-09`).
+    let (_, viewer_cookie_opt, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "cal_viewer", "password": "ViewerPass123!" })),
+    )
+    .await;
+    let viewer_cookie = viewer_cookie_opt.expect("viewer session cookie");
+    let (st, _, tok_body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/calendar/feed-token",
+        &[("Cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let token1 = tok_body["token"].as_str().unwrap().to_string();
+    assert!(
+        tok_body["token"].is_null(),
+        "GET /calendar/feed-token must not auto-generate on ReadDb: {tok_body}"
+    );
+
+    // Cookie-auth rotate without X-Requested-With fails CSRF (403).
+    let (st_no_csrf, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/calendar/feed-token/rotate",
+        &[("Cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st_no_csrf, StatusCode::FORBIDDEN);
+
+    // 6. Viewer with interactive session + CSRF mints their own personal token (`calendar.view`).
+    let (st_rot1, rot_body1) = {
+        let (st, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/calendar/feed-token/rotate",
+            &[("Cookie", &viewer_cookie), ("X-Requested-With", "Marquee")],
+            None,
+        )
+        .await;
+        (st, body)
+    };
+    assert_eq!(st_rot1, StatusCode::OK);
+    let token1 = rot_body1["token"].as_str().unwrap().to_string();
     assert!(token1.starts_with("mqc_"));
 
-    // 4. GET /api/v1/calendar/feed.ics?token=<token1> succeeds without cookie or API key header!
+    // Subsequent interactive GET returns the user's minted token; feed.ics accepts it without cookie/API key.
+    let (st, _, tok_after) = send(
+        &app,
+        Method::GET,
+        "/api/v1/calendar/feed-token",
+        &[("Cookie", &viewer_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tok_after["token"].as_str(), Some(token1.as_str()));
+
     let (st, _, raw_ics, _) = send_with_raw(
         &app,
         Method::GET,
@@ -189,7 +291,7 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
     assert_eq!(st, StatusCode::OK);
     assert!(raw_ics.contains("BEGIN:VCALENDAR"));
 
-    // 5. Invalid ?token= is rejected with 401; normal API key auth still works.
+    // Invalid ?token= is rejected with 401; normal API key auth still works.
     let (st, _, _, _) = send_with_raw(
         &app,
         Method::GET,
@@ -211,17 +313,8 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
     assert_eq!(st, StatusCode::OK);
     assert!(raw_ics_hdr.contains("BEGIN:VCALENDAR"));
 
-    // 6. Viewer cannot rotate (403); cookie-auth rotate without X-Requested-With fails CSRF (403).
-    let (st, _) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/calendar/feed-token/rotate",
-        Some(&viewer_key),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
+    // 7. Admin has an isolated personal token; rotating Viewer's token invalidates Viewer's old
+    //    token without affecting Admin's token, and disabling Viewer immediately invalidates Viewer's token!
     let (_, admin_cookie_opt, _) = send(
         &app,
         Method::POST,
@@ -231,27 +324,28 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
     )
     .await;
     let admin_cookie = admin_cookie_opt.expect("admin session cookie");
-    let (st_no_csrf, _, _) = send(
+    let (st_admin_rot, _, admin_rot_body) = send(
         &app,
         Method::POST,
         "/api/v1/calendar/feed-token/rotate",
-        &[("Cookie", &admin_cookie)],
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
         None,
     )
     .await;
-    assert_eq!(st_no_csrf, StatusCode::FORBIDDEN);
+    assert_eq!(st_admin_rot, StatusCode::OK);
+    let admin_token = admin_rot_body["token"].as_str().unwrap().to_string();
+    assert_ne!(admin_token, token1);
 
-    // 7. Admin rotates token -> old token immediately stops working, new token works!
-    let (st_rot, rot_body) = send_json(
+    let (st_rot2, _, rot_body2) = send(
         &app,
         Method::POST,
         "/api/v1/calendar/feed-token/rotate",
-        Some(&admin_key),
+        &[("Cookie", &viewer_cookie), ("X-Requested-With", "Marquee")],
         None,
     )
     .await;
-    assert_eq!(st_rot, StatusCode::OK);
-    let token2 = rot_body["token"].as_str().unwrap().to_string();
+    assert_eq!(st_rot2, StatusCode::OK);
+    let token2 = rot_body2["token"].as_str().unwrap().to_string();
     assert_ne!(token1, token2);
 
     let (st_old, _, _, _) = send_with_raw(
@@ -274,11 +368,48 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
     .await;
     assert_eq!(st_new, StatusCode::OK);
     assert!(raw_ics_new.contains("BEGIN:VCALENDAR"));
+
+    // Disabling Viewer immediately revokes Viewer's feed token while Admin's token still works.
+    runtime
+        .iam
+        .update_user(
+            viewer.id,
+            marquee_core::UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: Some(true),
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (st_disabled, _, _, _) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/calendar/feed.ics?token={token2}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_disabled, StatusCode::UNAUTHORIZED);
+
+    let (st_admin_ok, _, _, _) = send_with_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/calendar/feed.ics?token={admin_token}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_admin_ok, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn route_vec_bounds_reject_oversized_iam_security_and_auth_settings_arrays() {
-    let (_dir, _runtime, app, admin, admin_key) =
+    let (_dir, _runtime, app, admin, _admin_key) =
         boot_admin_env("wave4_vec_bounds.sqlite", ProxyConfig::default()).await;
 
     let (_, admin_cookie_opt, _) = send(
@@ -291,13 +422,13 @@ async fn route_vec_bounds_reject_oversized_iam_security_and_auth_settings_arrays
     .await;
     let admin_cookie = admin_cookie_opt.expect("admin cookie");
 
-    // 1. IAM create_user role_ids > 64 -> 400
+    // 1. IAM create_user role_ids > 64 -> 400 (requires cookie session)
     let many_roles: Vec<i64> = (1..=65).collect();
-    let (st, _) = send_json(
+    let (st, _, _) = send(
         &app,
         Method::POST,
         "/api/v1/iam/users",
-        Some(&admin_key),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
         Some(json!({
             "username": "too_many_roles",
             "password": "StrongPassword123!",
@@ -307,27 +438,27 @@ async fn route_vec_bounds_reject_oversized_iam_security_and_auth_settings_arrays
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 2. IAM set_user_overrides > 128 -> 400
+    // 2. IAM set_user_overrides > 128 -> 400 (requires cookie session)
     let many_overrides: Vec<_> = (0..129)
         .map(|i| json!({ "permission": format!("p.{i}"), "effect": "grant" }))
         .collect();
-    let (st, _) = send_json(
+    let (st, _, _) = send(
         &app,
         Method::PUT,
         &format!("/api/v1/iam/users/{}/overrides", admin.user_id),
-        Some(&admin_key),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
         Some(json!({ "overrides": many_overrides })),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 3. IAM create_role permissions > 128 -> 400
+    // 3. IAM create_role permissions > 128 -> 400 (requires cookie session)
     let many_perms: Vec<String> = (0..129).map(|i| format!("perm.{i}")).collect();
-    let (st, _) = send_json(
+    let (st, _, _) = send(
         &app,
         Method::POST,
         "/api/v1/iam/roles",
-        Some(&admin_key),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
         Some(json!({
             "name": "HugeRole",
             "permissions": many_perms
@@ -422,6 +553,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_path.to_string_lossy().to_string()],
             default_tag_ids: Vec::new(),
         })
@@ -472,6 +604,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
     <item>
       <title>{title}</title>
       <guid>guid-{tmdb_id}</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
       <link>magnet:?xt=urn:btih:{hash}</link>
       <size>8000000000</size>
       <torznab:attr name="seeders" value="50"/>
@@ -611,8 +744,8 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
         .missing_upgrade_sweep(25, CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(s1.targets_checked, 1);
-    assert_eq!(s1.grabs_triggered, 1);
+    assert_eq!(s1.targets_checked, 1, "s1={s1:?}");
+    assert_eq!(s1.grabs_triggered, 1, "s1={s1:?}");
 
     // 2. With 1 active download (Movie One is Queued) and max_concurrent_downloads = 1,
     //    an automatic grab (bypass_delay = false) for Movie Two must be rejected with Conflict!
@@ -756,6 +889,7 @@ async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_sea
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

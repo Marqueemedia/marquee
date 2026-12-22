@@ -110,4 +110,47 @@ describe('OIDC POST callback (Audit 07 #1)', () => {
     });
     expect(mockRouterReplace).toHaveBeenCalledWith('/');
   });
+
+  it('OidcCallbackView restores sanitized post-login redirect from sessionStorage', async () => {
+    sessionStorage.setItem('marquee_oidc_redirect', '/settings/iam');
+    mockRoute.query = { state: 'st-redir', code: 'cd-redir' };
+
+    const mockPrincipal = {
+      user_id: '01900000-0000-7000-8000-000000000001',
+      username: 'oidc-user',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['system.users'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const target = String(input);
+      if (target.endsWith('/api/v1/auth/oidc/callback')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(mockPrincipal), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    });
+
+    mount(OidcCallbackView, {
+      global: {
+        stubs: { MarqueeLogo: true },
+      },
+    });
+    await flushPromises();
+
+    expect(mockRouterReplace).toHaveBeenCalledWith('/settings/iam');
+    expect(sessionStorage.getItem('marquee_oidc_redirect')).toBeNull();
+  });
 });

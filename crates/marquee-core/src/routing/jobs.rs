@@ -1,3 +1,11 @@
+//! Background job handler for `routing_reconcile_apply` (`QueueClass::DiskIo`).
+//!
+//! Owns `RoutingReconcileApplyJobHandler`, sequentially applying approved target relocations with
+//! progress updates and cancellation checks. Does *not* own reconcile diffing (`routing::evaluate`)
+//! or atomic target/file moves (`targets::relocation`).
+//! Invariants: respects `ctx.cancel`, delegates every move to `TargetService::move_target`, and
+//! records per-target errors without aborting remaining items.
+
 use async_trait::async_trait;
 use marquee_domain::RoutingMode;
 use serde_json::{Value, json};

@@ -1,3 +1,10 @@
+//! Service-layer DTOs and save inputs for quality profiles, custom formats, definitions, and sync.
+//!
+//! Owns view/input structs for `quality_profiles`, `custom_formats`, `quality_definitions`,
+//! `release_profiles`, `delay_profiles`, and `profile_sync_sources`. Does *not* own pure domain
+//! scoring models (`marquee_domain::quality`) or persistence (`quality::{profiles,custom_formats,...}`).
+//! Invariants: view structs surface compile warnings and typed IDs without exposing raw DB rows.
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
@@ -184,6 +191,26 @@ pub struct SyncApplySummary {
     pub custom_formats_upserted: usize,
     pub profiles_upserted: usize,
     pub recompute_job_ids: Vec<JobId>,
+    pub warnings: Vec<String>,
+}
+
+/// Catalog entry returned by TRaSH Guides / Profilarr with local already-imported status.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogProfileEntryView {
+    pub name: String,
+    pub slug: String,
+    pub download_url: String,
+    pub kind: String,
+    pub media_type: String,
+    pub already_imported: bool,
+}
+
+/// Summary returned by selective TRaSH Guides / Profilarr catalog import.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogImportSummary {
+    pub kind: String,
+    pub formats_synced: usize,
+    pub profiles_synced: usize,
     pub warnings: Vec<String>,
 }
 

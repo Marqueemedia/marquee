@@ -1,3 +1,12 @@
+//! External import list HTTP routes (`/import-lists/*`).
+//!
+//! Owns DTO mapping, provider testing, MDBList/Trakt browsing, Trakt OAuth Device Flow endpoints,
+//! and manual/bulk sync triggers while delegating all list persistence and sync orchestration to
+//! `marquee-core::import_lists`.
+//! Invariants: all endpoints require `system.settings`; Trakt OAuth start/poll require interactive
+//! `SessionUser`; Trakt browsing uses `POST` (may rotate expiring OAuth refresh tokens); CRUD and
+//! saved-list OAuth re-authorization record audit events.
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -15,17 +24,20 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::jobs::{DEDUP_IMPORT_LIST_SYNC_ALL, import_list_sync_dedup_key};
 use marquee_core::{
-    CreateImportListInput, EnqueueJobRequest, ImportListTestOutcome, ImportListView,
-    JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
+    CreateImportListInput, EnqueueJobRequest, ImportListTestOutcome, ImportListTraktOAuthPoll,
+    ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
+    UpdateImportListInput,
 };
 use marquee_domain::{
     ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
     QualityProfileId, QueueClass, RootFolderId, TagId, UserId,
 };
-use marquee_integrations::MdbListSummary;
+use marquee_integrations::{MdbListSummary, TraktListSummary};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::extractors::JsonObject;
+use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{RequireSystemSettings, SessionSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -121,6 +133,8 @@ pub struct CreateImportListBody {
     #[schema(value_type = Option<String>)]
     pub secret_override: Option<SecretString>,
     #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
+    #[serde(default)]
     pub show_on_discover: bool,
     #[serde(default = "default_sort_order")]
     pub discover_sort_order: i32,
@@ -168,6 +182,8 @@ pub struct UpdateImportListBody {
     #[schema(value_type = Option<String>)]
     pub secret_override: Option<SecretString>,
     #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
+    #[serde(default)]
     pub show_on_discover: bool,
     #[serde(default = "default_sort_order")]
     pub discover_sort_order: i32,
@@ -207,6 +223,8 @@ pub struct TestImportListBody {
     pub config: Value,
     #[schema(value_type = Option<String>)]
     pub secret_override: Option<SecretString>,
+    #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
     pub saved_list_id: Option<ImportListId>,
 }
 
@@ -233,6 +251,58 @@ pub struct BrowseMdbListQuery {
     pub scope: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct BrowseTraktListsBody {
+    /// `"user"` (OAuth personal lists), `"trending"`, or `"popular"`.
+    pub scope: Option<String>,
+    pub grant_id: Option<String>,
+    pub saved_list_id: Option<ImportListId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListTraktOAuthStartResponse {
+    pub poll_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+impl From<ImportListTraktOAuthStart> for ImportListTraktOAuthStartResponse {
+    fn from(v: ImportListTraktOAuthStart) -> Self {
+        Self {
+            poll_id: v.poll_id,
+            user_code: v.user_code,
+            verification_url: v.verification_url,
+            expires_in: v.expires_in,
+            interval: v.interval,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ImportListTraktOAuthPollBody {
+    pub poll_id: String,
+    pub saved_list_id: Option<ImportListId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListTraktOAuthPollResponse {
+    pub status: String,
+    pub grant_id: Option<String>,
+    pub username: Option<String>,
+}
+
+impl From<ImportListTraktOAuthPoll> for ImportListTraktOAuthPollResponse {
+    fn from(v: ImportListTraktOAuthPoll) -> Self {
+        Self {
+            status: v.status,
+            grant_id: v.grant_id,
+            username: v.username,
+        }
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/import-lists",
@@ -244,7 +314,7 @@ async fn list_import_lists(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<ImportListResponse>>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let items = state.runtime.import_lists.list().await?;
     Ok(Json(items.into_iter().map(Into::into).collect()))
 }
@@ -263,43 +333,51 @@ async fn list_import_lists(
 async fn create_import_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CreateImportListBody>,
 ) -> Result<(StatusCode, Json<ImportListResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let created = state
         .runtime
         .import_lists
-        .create(CreateImportListInput {
-            name: body.name,
-            provider: body.provider,
-            enabled: body.enabled,
-            action: body.action,
-            media_filter: body.media_filter,
-            config: body.config,
-            secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
-            show_on_discover: body.show_on_discover,
-            discover_sort_order: body.discover_sort_order,
-            target_library_id: body.target_library_id,
-            quality_profile_id: body.quality_profile_id,
-            root_folder_id: body.root_folder_id,
-            monitored: body.monitored,
-            search_on_add: body.search_on_add,
-            min_rating: body.min_rating,
-            min_year: body.min_year,
-            max_items_per_sync: body.max_items_per_sync,
-            sync_interval_minutes: body.sync_interval_minutes,
-            request_user_id: body.request_user_id,
-            tag_ids: body.tag_ids,
-        })
+        .create_for_actor(
+            CreateImportListInput {
+                name: body.name,
+                provider: body.provider,
+                enabled: body.enabled,
+                action: body.action,
+                media_filter: body.media_filter,
+                config: body.config,
+                secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+                trakt_oauth_grant_id: body.trakt_oauth_grant_id,
+                show_on_discover: body.show_on_discover,
+                discover_sort_order: body.discover_sort_order,
+                target_library_id: body.target_library_id,
+                quality_profile_id: body.quality_profile_id,
+                root_folder_id: body.root_folder_id,
+                monitored: body.monitored,
+                search_on_add: body.search_on_add,
+                min_rating: body.min_rating,
+                min_year: body.min_year,
+                max_items_per_sync: body.max_items_per_sync,
+                sync_interval_minutes: body.sync_interval_minutes,
+                request_user_id: body.request_user_id,
+                tag_ids: body.tag_ids,
+            },
+            Some(&principal),
+        )
         .await?;
     state
         .record_audit(
             Some(principal.user_id),
             "import_list.created",
-            Some(&created.id.to_string()),
+            Some("import_list"),
             &ctx,
-            json!({ "name": created.name, "provider": created.provider.as_str() }),
+            json!({
+                "import_list_id": created.id.as_i64(),
+                "name": created.name,
+                "provider": created.provider.as_str(),
+            }),
         )
         .await;
     Ok((StatusCode::CREATED, Json(created.into())))
@@ -321,7 +399,7 @@ async fn get_import_list(
     AuthUser(principal): AuthUser,
     Path(id): Path<ImportListId>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let item = state.runtime.import_lists.get(id).await?;
     Ok(Json(item.into()))
 }
@@ -342,15 +420,15 @@ async fn get_import_list(
 async fn update_import_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<ImportListId>,
     Json(body): Json<UpdateImportListBody>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let updated = state
         .runtime
         .import_lists
-        .update(
+        .update_for_actor(
             id,
             UpdateImportListInput {
                 name: body.name,
@@ -359,6 +437,7 @@ async fn update_import_list(
                 media_filter: body.media_filter,
                 config: body.config,
                 secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+                trakt_oauth_grant_id: body.trakt_oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
                 target_library_id: body.target_library_id,
@@ -373,15 +452,19 @@ async fn update_import_list(
                 request_user_id: body.request_user_id,
                 tag_ids: body.tag_ids,
             },
+            Some(&principal),
         )
         .await?;
     state
         .record_audit(
             Some(principal.user_id),
             "import_list.updated",
-            Some(&id.to_string()),
+            Some("import_list"),
             &ctx,
-            json!({ "name": updated.name }),
+            json!({
+                "import_list_id": id.as_i64(),
+                "name": updated.name,
+            }),
         )
         .await;
     Ok(Json(updated.into()))
@@ -401,15 +484,15 @@ async fn delete_import_list(
     AuthUser(principal): AuthUser,
     Path(id): Path<ImportListId>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     state.runtime.import_lists.delete(id).await?;
     state
         .record_audit(
             Some(principal.user_id),
             "import_list.deleted",
-            Some(&id.to_string()),
+            Some("import_list"),
             &ctx,
-            json!({}),
+            json!({ "import_list_id": id.as_i64() }),
         )
         .await;
     Ok(StatusCode::NO_CONTENT)
@@ -429,10 +512,10 @@ async fn delete_import_list(
 )]
 async fn test_import_list(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<TestImportListBody>,
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let override_key = body
         .secret_override
         .as_ref()
@@ -440,11 +523,13 @@ async fn test_import_list(
     let outcome = state
         .runtime
         .import_lists
-        .test_list(
+        .test_list_for_actor(
             body.provider,
             &body.config,
             override_key.as_deref(),
+            body.trakt_oauth_grant_id.as_deref(),
             body.saved_list_id,
+            Some(principal.user_id),
         )
         .await?;
     Ok(Json(outcome.into()))
@@ -463,7 +548,7 @@ async fn sync_import_list(
     AuthUser(principal): AuthUser,
     Path(id): Path<ImportListId>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let _ = state.runtime.import_lists.get(id).await?;
     let enqueued = state
         .runtime
@@ -492,7 +577,7 @@ async fn sync_all_import_lists(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let enqueued = state
         .runtime
         .jobs
@@ -525,12 +610,111 @@ async fn browse_mdblist_lists(
     AuthUser(principal): AuthUser,
     Query(query): Query<BrowseMdbListQuery>,
 ) -> Result<Json<Vec<MdbListSummary>>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let scope = query.scope.as_deref().unwrap_or("user");
     let items = state
         .runtime
         .import_lists
         .browse_mdblist_lists(scope)
+        .await?;
+    Ok(Json(items))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/providers/trakt/oauth/start",
+    tag = "Import Lists",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Trakt OAuth Device Code created for Import List authorization", body = ImportListTraktOAuthStartResponse),
+        (status = 400, description = "Trakt Client ID / Secret not configured", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn start_trakt_import_list_oauth(
+    State(state): State<Arc<ServerState>>,
+    SessionUser(principal): SessionUser,
+) -> Result<Json<ImportListTraktOAuthStartResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let started = state
+        .runtime
+        .import_lists
+        .start_trakt_oauth(principal.user_id)
+        .await?;
+    Ok(Json(started.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/providers/trakt/oauth/poll",
+    tag = "Import Lists",
+    request_body = ImportListTraktOAuthPollBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Trakt OAuth Device Code poll outcome", body = ImportListTraktOAuthPollResponse),
+        (status = 400, description = "Invalid poll_id or saved_list_id", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn poll_trakt_import_list_oauth(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionSystemSettings(principal): SessionSystemSettings,
+    Json(body): Json<ImportListTraktOAuthPollBody>,
+) -> Result<Json<ImportListTraktOAuthPollResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let saved_list_id = body.saved_list_id;
+    let polled = state
+        .runtime
+        .import_lists
+        .poll_trakt_oauth(principal.user_id, &body.poll_id, saved_list_id)
+        .await?;
+    if polled.status == "authorized"
+        && let Some(lid) = saved_list_id
+    {
+        state
+            .record_audit(
+                Some(principal.user_id),
+                "import_list.trakt_oauth_updated",
+                Some("import_list"),
+                &ctx,
+                json!({
+                    "import_list_id": lid.as_i64(),
+                    "trakt_username": polled.username,
+                }),
+            )
+            .await;
+    }
+    Ok(Json(polled.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/providers/trakt/browse",
+    tag = "Import Lists",
+    request_body = BrowseTraktListsBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Available Trakt lists for selection", body = [TraktListSummary]),
+        (status = 400, description = "Trakt Client ID or OAuth not configured", body = ErrorEnvelope)
+    )
+)]
+async fn browse_trakt_lists(
+    State(state): State<Arc<ServerState>>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+    JsonObject(body): JsonObject<BrowseTraktListsBody>,
+) -> Result<Json<Vec<TraktListSummary>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let scope = body.scope.as_deref().unwrap_or("trending");
+    let items = state
+        .runtime
+        .import_lists
+        .browse_trakt_lists(
+            scope,
+            principal.user_id,
+            body.grant_id.as_deref(),
+            body.saved_list_id,
+        )
         .await?;
     Ok(Json(items))
 }
@@ -547,4 +731,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(sync_import_list))
         .routes(routes!(sync_all_import_lists))
         .routes(routes!(browse_mdblist_lists))
+        .routes(routes!(start_trakt_import_list_oauth))
+        .routes(routes!(poll_trakt_import_list_oauth))
+        .routes(routes!(browse_trakt_lists))
 }

@@ -1,3 +1,10 @@
+//! Persistent background job queue, scheduler, and declarative [`JobSpec`] registry.
+//!
+//! Owns [`JobEngine`], deduplicated enqueue/cancel lifecycle, schedule triggering/sync, and
+//! [`JobSpec`] metadata (queue class, priority, dedup keys, RBAC visibility).
+//! Does *not* own domain-specific handler implementations (each domain registers its `JobHandler`
+//! in `runtime.rs`).
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -18,65 +25,27 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{CoreError, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
 
+mod spec;
 mod types;
 mod worker;
 
+pub use spec::{
+    ALL_JOB_SPECS, DEDUP_ANIME_MAPPING_SYNC, DEDUP_AUDIT_LOG_PRUNING, DEDUP_CDH,
+    DEDUP_COLLECTION_SYNC, DEDUP_CONFIG_BACKUP, DEDUP_HOUSEKEEPING_PRUNING,
+    DEDUP_IMDB_RATINGS_SYNC, DEDUP_IMPORT_LIST_SYNC_ALL, DEDUP_LIBRARY_SCAN_ALL,
+    DEDUP_MDBLIST_RATINGS_SYNC, DEDUP_MDBLIST_WATCHLIST_SYNC, DEDUP_METADATA_REFRESH,
+    DEDUP_MISSING_UPGRADE_SWEEP, DEDUP_PLEX_WATCHLIST_SYNC, DEDUP_PROCESS_DELAYED_GRABS,
+    DEDUP_PROFILE_SYNC, DEDUP_PROWLARR_SYNC, DEDUP_RECYCLE_BIN_CLEANUP, DEDUP_RSS_SYNC,
+    DEDUP_SESSION_CLEANUP, DEDUP_TRAKT_WATCHLIST_SYNC, JOB_HOUSEKEEPING_PRUNING, JobSpec,
+    JobVisibility, canonical_schedule_dedup_key, find_job_spec, is_library_job_kind,
+    is_queue_job_kind, job_visibility, schedule_priority, schedule_queue_class,
+};
 pub use types::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobHandler, JobScheduleView, JobView,
 };
-pub use worker::HousekeepingPruneSummary;
+pub use worker::{HousekeepingPruneSummary, HousekeepingPruningJobHandler};
 
 use types::row_to_view;
-use worker::schedule_queue_class;
-
-pub const DEDUP_CDH: &str = "completed_download_handling";
-pub const DEDUP_PROCESS_DELAYED_GRABS: &str = "process_delayed_grabs";
-pub const DEDUP_RSS_SYNC: &str = "rss_sync";
-pub const DEDUP_MISSING_UPGRADE_SWEEP: &str = "missing_upgrade_sweep";
-pub const DEDUP_PROWLARR_SYNC: &str = "prowlarr_sync";
-pub const DEDUP_COLLECTION_SYNC: &str = "collection_sync";
-pub const DEDUP_ANIME_MAPPING_SYNC: &str = "anime_mapping_sync";
-pub const DEDUP_IMDB_RATINGS_SYNC: &str = "imdb_ratings_sync";
-pub const DEDUP_LIBRARY_SCAN_ALL: &str = "library_scan:all";
-pub const DEDUP_CONFIG_BACKUP: &str = "config_backup";
-pub const DEDUP_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";
-pub const DEDUP_SESSION_CLEANUP: &str = "session_cleanup";
-pub const DEDUP_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
-pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
-pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
-pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
-pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
-pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
-pub const DEDUP_MDBLIST_RATINGS_SYNC: &str = "mdblist_ratings_sync";
-pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
-
-/// Canonical `dedup_key` for scheduled tasks shared across the scheduler ticker, manual schedule
-/// trigger endpoint, `/api/v1/*` routes, and Arr v3 commands so duplicate jobs cannot run concurrently.
-pub fn canonical_schedule_dedup_key(task_key: &str) -> String {
-    match task_key {
-        "completed_download_handling" => DEDUP_CDH.to_string(),
-        "process_delayed_grabs" => DEDUP_PROCESS_DELAYED_GRABS.to_string(),
-        "rss_sync" => DEDUP_RSS_SYNC.to_string(),
-        "missing_upgrade_sweep" => DEDUP_MISSING_UPGRADE_SWEEP.to_string(),
-        "prowlarr_sync" => DEDUP_PROWLARR_SYNC.to_string(),
-        "collection_sync" => DEDUP_COLLECTION_SYNC.to_string(),
-        "anime_mapping_sync" => DEDUP_ANIME_MAPPING_SYNC.to_string(),
-        "imdb_ratings_sync" => DEDUP_IMDB_RATINGS_SYNC.to_string(),
-        "library_rescan" | "library_scan_all" => DEDUP_LIBRARY_SCAN_ALL.to_string(),
-        "config_backup" => DEDUP_CONFIG_BACKUP.to_string(),
-        "recycle_bin_cleanup" => DEDUP_RECYCLE_BIN_CLEANUP.to_string(),
-        "session_cleanup" => DEDUP_SESSION_CLEANUP.to_string(),
-        "audit_log_pruning" => DEDUP_AUDIT_LOG_PRUNING.to_string(),
-        "housekeeping_pruning" => DEDUP_HOUSEKEEPING_PRUNING.to_string(),
-        "profile_sync" => DEDUP_PROFILE_SYNC.to_string(),
-        "metadata_refresh" => DEDUP_METADATA_REFRESH.to_string(),
-        "plex_watchlist_sync" => DEDUP_PLEX_WATCHLIST_SYNC.to_string(),
-        "import_list_sync_all" => DEDUP_IMPORT_LIST_SYNC_ALL.to_string(),
-        "mdblist_ratings_sync" => DEDUP_MDBLIST_RATINGS_SYNC.to_string(),
-        "mdblist_watchlist_sync" => DEDUP_MDBLIST_WATCHLIST_SYNC.to_string(),
-        other => format!("schedule:{other}"),
-    }
-}
 
 pub fn target_search_dedup_key(target_id: impl std::fmt::Display) -> String {
     format!("target_search:{target_id}")
@@ -488,6 +457,42 @@ impl JobEngine {
         })
         .await
     }
+
+    /// Updates an existing scheduled task's `enabled` flag and `interval_secs` (clamping to at
+    /// least 60 seconds and pulling `next_run_at` forward if enabling or shortening the interval).
+    ///
+    /// Canonical Core entry point so sidecars (such as `watchlist`) and `system::backups` never
+    /// mutate `job_schedules` directly.
+    pub(crate) async fn sync_schedule_db(
+        db: &DbPools,
+        task_key: &str,
+        enabled: bool,
+        interval_secs: i32,
+    ) -> Result<(), CoreError> {
+        let clean = task_key.trim().to_string();
+        let interval = interval_secs.clamp(60, 86_400);
+        db.write_tx(|tx| {
+            let clean = clean.clone();
+            Box::pin(async move {
+                let Some(row) = job_schedules::Entity::find_by_id(&clean).one(tx).await? else {
+                    return Ok::<(), CoreError>(());
+                };
+                let now = Utc::now();
+                let mut am: job_schedules::ActiveModel = row.clone().into();
+                am.enabled = Set(enabled);
+                am.interval_secs = Set(interval);
+                if enabled {
+                    let desired_next = (now + Duration::seconds(i64::from(interval))).fixed_offset();
+                    if !row.enabled || row.next_run_at > desired_next {
+                        am.next_run_at = Set(desired_next);
+                    }
+                }
+                am.update(tx).await?;
+                Ok(())
+            })
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -542,12 +547,12 @@ mod tests {
         assert_eq!(target_search_dedup_key(42), "target_search:42");
         assert_eq!(library_scan_dedup_key(7), "scan:library:7");
         assert!(
-            worker::schedule_priority("completed_download_handling")
-                > worker::schedule_priority("collection_sync")
+            schedule_priority("completed_download_handling")
+                > schedule_priority("collection_sync")
         );
         assert!(
-            worker::schedule_priority("process_delayed_grabs")
-                > worker::schedule_priority("profile_sync")
+            schedule_priority("process_delayed_grabs")
+                > schedule_priority("profile_sync")
         );
     }
 
@@ -555,7 +560,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("jobs_unit.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let rt = Arc::new(AppRuntime::new(pools, key));
         (dir, rt)
@@ -820,5 +825,113 @@ mod tests {
         let view = rt.jobs.get(enq.job_id).await.unwrap();
         assert_eq!(view.state, JobState::Cancelled);
         assert_eq!(view.result, Some(json!({ "partial": true })));
+    }
+
+    struct WaitForShutdownHandler(Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl JobHandler for WaitForShutdownHandler {
+        async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+            self.0.notify_one();
+            ctx.cancel.cancelled().await;
+            anyhow::bail!("interrupted by shutdown")
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_requeues_running_job_without_burning_attempts_or_advancing_schedule() {
+        let (_dir, rt) = temp_runtime().await;
+        let started_notify = Arc::new(tokio::sync::Notify::new());
+        rt.jobs
+            .register_handler(
+                "rss_sync",
+                Arc::new(WaitForShutdownHandler(started_notify.clone())),
+            )
+            .await;
+
+        let past = (Utc::now() - Duration::minutes(10)).fixed_offset();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let sched = job_schedules::Entity::find_by_id("rss_sync")
+                        .one(tx)
+                        .await?
+                        .unwrap();
+                    let mut am: job_schedules::ActiveModel = sched.into();
+                    am.next_run_at = Set(past);
+                    am.update(tx).await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let enq = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
+        rt.jobs.dispatch_due_once(&rt).await.unwrap();
+        started_notify.notified().await;
+
+        assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
+
+        let view = rt.jobs.get(enq.job_id).await.unwrap();
+        assert_eq!(
+            view.state,
+            JobState::Queued,
+            "shutdown-interrupted job must be requeued cleanly"
+        );
+        assert_eq!(
+            view.attempts, 0,
+            "shutdown-interrupted job must not burn attempts"
+        );
+        assert!(view.error_message.is_none());
+
+        let sched = job_schedules::Entity::find_by_id("rss_sync")
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            sched.next_run_at.with_timezone(&Utc) < Utc::now(),
+            "shutdown-interrupted scheduled job must not advance schedule next_run_at"
+        );
+    }
+
+    struct SecretLeakingHandler;
+    #[async_trait]
+    impl JobHandler for SecretLeakingHandler {
+        async fn handle(&self, _ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+            anyhow::bail!(
+                "Upstream failed at https://admin:topsecret@indexer.local/api?apikey=supersecret12345"
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_job_redacts_secrets_in_error_message_and_schedule_last_message() {
+        let (_dir, rt) = temp_runtime().await;
+        rt.jobs
+            .register_handler("rss_sync", Arc::new(SecretLeakingHandler))
+            .await;
+
+        let enq = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
+        rt.jobs.dispatch_due_once(&rt).await.unwrap();
+        assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
+
+        let view = rt.jobs.get(enq.job_id).await.unwrap();
+        assert_eq!(view.state, JobState::Failed);
+        let err_msg = view.error_message.unwrap_or_default();
+        assert!(
+            !err_msg.contains("topsecret") && !err_msg.contains("supersecret12345"),
+            "job error_message leaked secrets: {err_msg}"
+        );
+
+        let sched = job_schedules::Entity::find_by_id("rss_sync")
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let last_msg = sched.last_message.unwrap_or_default();
+        assert!(
+            !last_msg.contains("topsecret") && !last_msg.contains("supersecret12345"),
+            "job_schedules.last_message leaked secrets: {last_msg}"
+        );
     }
 }

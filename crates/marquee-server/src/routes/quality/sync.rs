@@ -1,3 +1,8 @@
+//! Quality sync sources, TRaSH/catalog import, bad-groups list, and sync settings HTTP routes (`/quality/sync-*`, `/quality/bad-groups*`, `/quality/catalog*`, `/quality/import`).
+//!
+//! Delegates upstream sync source management, catalog/raw JSON imports, and sync jobs to `marquee-core::quality`.
+//! Invariants: all endpoints require `AuthUser` with `system.settings` and record audit entries on mutations.
+
 use std::sync::Arc;
 
 use axum::{
@@ -11,17 +16,17 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::{EnqueueJobRequest, ProfileSyncSourceView, SaveProfileSyncSourceInput};
+use marquee_core::{
+    CatalogProfileEntryView, EnqueueJobRequest, ProfileSyncSourceView, SaveProfileSyncSourceInput,
+};
 use marquee_domain::quality::BadGroupsFeed;
 use marquee_domain::{ProfileSyncSourceId, QueueClass};
-use marquee_integrations::http::redact_urls_in_text;
-use marquee_integrations::quality_sync::{
-    BadGroupsFeedOverrides, QualitySyncClient, fetch_bad_groups_feed_with_resilience,
-};
 
 use super::{MAX_SELECTED_URLS, default_true, validate_vec_bound};
 use crate::error::ApiError;
+use crate::extractors::JsonObject;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -104,12 +109,24 @@ pub struct QualitySyncSettingsResponse {
     pub github_token_configured: bool,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct UpdateQualitySyncSettingsBody {
     #[serde(default)]
     pub github_token: Option<String>,
     #[serde(default)]
     pub clear_github_token: bool,
+}
+
+impl std::fmt::Debug for UpdateQualitySyncSettingsBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateQualitySyncSettingsBody")
+            .field(
+                "github_token",
+                &self.github_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_github_token", &self.clear_github_token)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -149,6 +166,19 @@ pub struct CatalogProfileEntryResponse {
     pub already_imported: bool,
 }
 
+impl From<CatalogProfileEntryView> for CatalogProfileEntryResponse {
+    fn from(v: CatalogProfileEntryView) -> Self {
+        Self {
+            name: v.name,
+            slug: v.slug,
+            download_url: v.download_url,
+            kind: v.kind,
+            media_type: v.media_type,
+            already_imported: v.already_imported,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CatalogImportBody {
     /// `"profilarr"` or `"trash"`
@@ -165,46 +195,6 @@ pub struct CatalogImportResponse {
     pub formats_synced: usize,
     pub profiles_synced: usize,
     pub warnings: Vec<String>,
-}
-
-fn validate_bad_groups_custom_url(raw: Option<&str>) -> Result<String, ApiError> {
-    let trimmed = raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::from(marquee_core::CoreError::validation(
-                "custom_url is required when source is 'custom'",
-                Some("custom_url"),
-            ))
-        })?;
-    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
-        return Err(ApiError::from(marquee_core::CoreError::validation(
-            "custom_url must be at most 512 characters and contain no control characters",
-            Some("custom_url"),
-        )));
-    }
-    let parsed = url::Url::parse(trimmed).map_err(|_| {
-        ApiError::from(marquee_core::CoreError::validation(
-            "custom_url must be a valid http:// or https:// URL",
-            Some("custom_url"),
-        ))
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(ApiError::from(marquee_core::CoreError::validation(
-            "custom_url must use http:// or https:// without embedded credentials",
-            Some("custom_url"),
-        )));
-    }
-    marquee_integrations::http::reject_cloud_metadata_url(trimmed).map_err(|e| {
-        ApiError::from(marquee_core::CoreError::validation(
-            e.to_string(),
-            Some("custom_url"),
-        ))
-    })?;
-    Ok(trimmed.to_string())
 }
 
 #[utoipa::path(
@@ -234,7 +224,7 @@ async fn list_sync_sources(
 async fn create_sync_source(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveProfileSyncSourceBody>,
 ) -> Result<(StatusCode, Json<ProfileSyncSourceResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -282,7 +272,7 @@ async fn create_sync_source(
 async fn update_sync_source(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveProfileSyncSourceBody>,
 ) -> Result<Json<ProfileSyncSourceResponse>, ApiError> {
@@ -433,54 +423,15 @@ async fn get_bad_groups_feed(
 async fn update_bad_groups_feed(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateBadGroupsFeedBody>,
 ) -> Result<Json<BadGroupsFeed>, ApiError> {
     principal.require_permission("system.settings")?;
-    let source = body.source.trim().to_ascii_lowercase();
-    if !matches!(source.as_str(), "trash" | "dictionarry" | "both" | "custom") {
-        return Err(ApiError::from(marquee_core::CoreError::validation(
-            "source must be 'trash', 'dictionarry', 'both', or 'custom'",
-            Some("source"),
-        )));
-    }
-    let validated_custom_url = if source == "custom" {
-        Some(validate_bad_groups_custom_url(body.custom_url.as_deref())?)
-    } else {
-        None
-    };
-
-    let mut feed = state.runtime.quality.get_bad_groups_feed().await?;
-    feed.source = source.clone();
-    feed.custom_url = validated_custom_url;
-
-    if body.refresh {
-        match fetch_bad_groups_feed_with_resilience(
-            &state.runtime.http_factory,
-            &state.runtime.http_resilience,
-            &feed.source,
-            feed.custom_url.as_deref(),
-            BadGroupsFeedOverrides::default(),
-        )
-        .await
-        {
-            Ok(res) => {
-                if !res.groups.is_empty() {
-                    feed.groups = res.groups;
-                }
-                feed.last_synced_at = Some(Utc::now().to_rfc3339());
-                feed.last_error = if res.warnings.is_empty() {
-                    None
-                } else {
-                    Some(redact_urls_in_text(&res.warnings.join("; ")))
-                };
-            }
-            Err(err) => {
-                feed.last_error = Some(redact_urls_in_text(&err.to_string()));
-            }
-        }
-    }
-    state.runtime.quality.save_bad_groups_feed(&feed).await?;
+    let feed = state
+        .runtime
+        .quality
+        .update_bad_groups_feed(&body.source, body.custom_url.as_deref(), body.refresh)
+        .await?;
     state
         .record_audit(
             Some(principal.user_id),
@@ -509,38 +460,7 @@ async fn refresh_bad_groups_feed(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<BadGroupsFeed>, ApiError> {
     principal.require_permission("system.settings")?;
-    let initial = state.runtime.quality.get_bad_groups_feed().await?;
-    let fetch_res = fetch_bad_groups_feed_with_resilience(
-        &state.runtime.http_factory,
-        &state.runtime.http_resilience,
-        &initial.source,
-        initial.custom_url.as_deref(),
-        BadGroupsFeedOverrides::default(),
-    )
-    .await;
-
-    // Re-read current config so a concurrent PUT /quality/bad-groups cannot be clobbered.
-    let mut feed = state.runtime.quality.get_bad_groups_feed().await?;
-    if feed.source != initial.source || feed.custom_url != initial.custom_url {
-        return Ok(Json(feed));
-    }
-    match fetch_res {
-        Ok(res) => {
-            if !res.groups.is_empty() {
-                feed.groups = res.groups;
-            }
-            feed.last_synced_at = Some(Utc::now().to_rfc3339());
-            feed.last_error = if res.warnings.is_empty() {
-                None
-            } else {
-                Some(redact_urls_in_text(&res.warnings.join("; ")))
-            };
-        }
-        Err(err) => {
-            feed.last_error = Some(redact_urls_in_text(&err.to_string()));
-        }
-    }
-    state.runtime.quality.save_bad_groups_feed(&feed).await?;
+    let feed = state.runtime.quality.refresh_bad_groups_feed().await?;
     Ok(Json(feed))
 }
 
@@ -555,7 +475,7 @@ async fn refresh_bad_groups_feed(
 async fn import_raw_payload(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<DirectImportBody>,
 ) -> Result<Json<CatalogImportResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -611,13 +531,16 @@ async fn get_sync_settings(
     tag = "Quality",
     request_body = UpdateQualitySyncSettingsBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Updated quality sync settings", body = QualitySyncSettingsResponse))
+    responses(
+        (status = 200, description = "Updated quality sync settings", body = QualitySyncSettingsResponse),
+        (status = 400, description = "Invalid quality sync settings payload", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn update_sync_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
-    Json(body): Json<UpdateQualitySyncSettingsBody>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+    JsonObject(body): JsonObject<UpdateQualitySyncSettingsBody>,
 ) -> Result<Json<QualitySyncSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let configured = if body.clear_github_token {
@@ -651,72 +574,23 @@ async fn update_sync_settings(
     tag = "Quality",
     request_body = CatalogQueryBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Available profiles from a TRaSH Guides or Profilarr repository", body = [CatalogProfileEntryResponse]))
+    responses(
+        (status = 200, description = "Available profiles from a TRaSH Guides or Profilarr repository", body = [CatalogProfileEntryResponse]),
+        (status = 400, description = "Invalid catalog query parameters", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn list_catalog(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CatalogQueryBody>,
 ) -> Result<Json<Vec<CatalogProfileEntryResponse>>, ApiError> {
     principal.require_permission("system.settings")?;
-    let github_token = state
+    let entries = state
         .runtime
         .quality
-        .get_quality_github_token()
-        .await
-        .ok()
-        .flatten();
-    let client = QualitySyncClient::new(state.runtime.http_factory.clone())
-        .with_resilience(state.runtime.http_resilience.clone())
-        .with_github_token(github_token);
-    let entries = client
-        .list_catalog_profiles(
-            &body.kind,
-            body.repo_url.trim(),
-            body.branch.trim(),
-            body.media_type.trim(),
-        )
-        .await
-        .map_err(|e| {
-            ApiError::from(marquee_core::CoreError::External(redact_urls_in_text(
-                &e.to_string(),
-            )))
-        })?;
-
-    let existing = state.runtime.quality.list_profiles().await?;
-    let existing_ext: std::collections::HashSet<String> = existing
-        .iter()
-        .filter_map(|p| p.external_id.as_ref().map(|s| s.to_ascii_lowercase()))
-        .collect();
-    let existing_slugs: std::collections::HashSet<String> = existing
-        .iter()
-        .filter_map(|p| p.external_slug.as_ref().map(|s| s.to_ascii_lowercase()))
-        .collect();
-    let existing_names: std::collections::HashSet<String> = existing
-        .iter()
-        .map(|p| p.name.to_ascii_lowercase())
-        .collect();
-
-    let out = entries
-        .into_iter()
-        .map(|e| {
-            let slug_low = e.slug.to_ascii_lowercase();
-            let ext_key = format!("{}:{}", e.kind, slug_low).to_ascii_lowercase();
-            let already_imported = existing_ext.contains(&ext_key)
-                || existing_ext.contains(&slug_low)
-                || existing_slugs.contains(&slug_low)
-                || existing_names.contains(&e.name.to_ascii_lowercase());
-            CatalogProfileEntryResponse {
-                name: e.name,
-                slug: e.slug,
-                download_url: e.download_url,
-                kind: e.kind,
-                media_type: e.media_type,
-                already_imported,
-            }
-        })
-        .collect();
-    Ok(Json(out))
+        .list_sync_catalog_profiles(&body.kind, &body.repo_url, &body.branch, &body.media_type)
+        .await?;
+    Ok(Json(entries.into_iter().map(Into::into).collect()))
 }
 
 #[utoipa::path(
@@ -725,52 +599,29 @@ async fn list_catalog(
     tag = "Quality",
     request_body = CatalogImportBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Selective import summary for TRaSH Guides / Profilarr profiles", body = CatalogImportResponse))
+    responses(
+        (status = 200, description = "Selective import summary for TRaSH Guides / Profilarr profiles", body = CatalogImportResponse),
+        (status = 400, description = "Invalid catalog import request", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn import_catalog(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CatalogImportBody>,
 ) -> Result<Json<CatalogImportResponse>, ApiError> {
     principal.require_permission("system.settings")?;
-    if body.selected_urls.is_empty() {
-        return Err(ApiError::from(marquee_core::CoreError::validation(
-            "Select at least one profile to import",
-            Some("selected_urls"),
-        )));
-    }
     validate_vec_bound("selected_urls", body.selected_urls.len(), MAX_SELECTED_URLS)?;
-    let github_token = state
-        .runtime
-        .quality
-        .get_quality_github_token()
-        .await
-        .ok()
-        .flatten();
-    let client = QualitySyncClient::new(state.runtime.http_factory.clone())
-        .with_resilience(state.runtime.http_resilience.clone())
-        .with_github_token(github_token);
-    let bundle = client
-        .fetch_sync_bundle(
-            &body.kind,
-            body.repo_url.trim(),
-            body.branch.trim(),
-            body.media_type.trim(),
-            &body.selected_urls,
-            None,
-        )
-        .await
-        .map_err(|e| {
-            ApiError::from(marquee_core::CoreError::External(redact_urls_in_text(
-                &e.to_string(),
-            )))
-        })?;
-
     let summary = state
         .runtime
         .quality
-        .apply_sync_bundle(None, &bundle)
+        .import_sync_catalog_profiles(
+            &body.kind,
+            &body.repo_url,
+            &body.branch,
+            &body.media_type,
+            &body.selected_urls,
+        )
         .await?;
     state
         .record_audit(
@@ -779,18 +630,18 @@ async fn import_catalog(
             None,
             &ctx,
             json!({
-                "kind": bundle.kind,
+                "kind": summary.kind,
                 "repo_url": body.repo_url.trim(),
                 "selected_count": body.selected_urls.len(),
-                "formats_synced": summary.custom_formats_upserted,
-                "profiles_synced": summary.profiles_upserted,
+                "formats_synced": summary.formats_synced,
+                "profiles_synced": summary.profiles_synced,
             }),
         )
         .await;
     Ok(Json(CatalogImportResponse {
-        kind: bundle.kind,
-        formats_synced: summary.custom_formats_upserted,
-        profiles_synced: summary.profiles_upserted,
+        kind: summary.kind,
+        formats_synced: summary.formats_synced,
+        profiles_synced: summary.profiles_synced,
         warnings: summary.warnings,
     }))
 }

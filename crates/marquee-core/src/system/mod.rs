@@ -1,5 +1,16 @@
+//! System status, health diagnostics, storage topology checks, and disk space.
+//!
+//! Owns `SystemService` and read-only system probes (`status`, `health`, `diagnostics`, `diskspace`).
+//! Does *not* own backups/key-rotation (`system::backups`), log file reading (`system::logs`),
+//! branch update checking (`system::updates`), or filesystem browsing (`system::fs_browse`).
+//! Invariants: DB checks use `ReadDb`; blocking filesystem/process probes run via `spawn_blocking`
+//! or bounded caches with zero process-global state.
+
 mod backups;
+mod changelog;
+mod fs_browse;
 mod logs;
+mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,16 +49,27 @@ use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::SettingsService;
 
 pub use self::backups::{
-    BackupEntryView, BackupRestoreSummary, ConfigBackupJobHandler, JOB_CONFIG_BACKUP,
+    BackupEntryView, BackupPolicy, BackupRestoreSummary, ConfigBackupJobHandler,
+    JOB_CONFIG_BACKUP, KeyRotationSummary, SettingDescriptor, find_setting_descriptor,
+    rotate_database_secret_key, setting_descriptors,
+};
+pub use self::changelog::{ChangelogEntry, embedded_changelog};
+pub use self::fs_browse::{FsBrowseResult, FsEntryView};
+pub(in crate::system) use self::fs_browse::{
+    open_confined_regular_file, read_confined_file_bounded, remove_confined_regular_file,
+    validate_safe_filename,
 };
 pub use self::logs::{LogFileView, LogTailView};
+pub use self::updates::UpdateCheckView;
+use self::updates::CachedUpdateCheck;
 
-const MAX_FS_BROWSE_ENTRIES: usize = 2_000;
 const FFPROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatusView {
     pub version: String,
+    pub git_sha: Option<String>,
+    pub git_branch: Option<String>,
     pub os: String,
     pub arch: String,
     pub database_backend: String,
@@ -100,22 +122,6 @@ pub struct SystemDiagnosticsView {
     pub outbox_dead: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FsEntryView {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub size_bytes: Option<u64>,
-    pub modified_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FsBrowseResult {
-    pub path: String,
-    pub parent: Option<String>,
-    pub entries: Vec<FsEntryView>,
-}
-
 #[derive(Clone)]
 pub struct SystemService {
     db: DbPools,
@@ -126,7 +132,9 @@ pub struct SystemService {
     data_dir: PathBuf,
     backup_dir: PathBuf,
     log_dir: PathBuf,
+    http_factory: marquee_integrations::HttpClientFactory,
     ffprobe_cache: Arc<RwLock<Option<(bool, Instant)>>>,
+    update_cache: Arc<RwLock<std::collections::HashMap<String, CachedUpdateCheck>>>,
     last_health_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
@@ -150,9 +158,16 @@ impl SystemService {
             data_dir,
             backup_dir,
             log_dir,
+            http_factory: marquee_integrations::HttpClientFactory::new_default(),
             ffprobe_cache: Arc::new(RwLock::new(None)),
+            update_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             last_health_fingerprint: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_http_factory(mut self, http_factory: marquee_integrations::HttpClientFactory) -> Self {
+        self.http_factory = http_factory;
+        self
     }
 
     pub async fn is_ffprobe_available(&self) -> bool {
@@ -204,6 +219,8 @@ impl SystemService {
         };
         SystemStatusView {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            git_sha: option_env!("MARQUEE_BUILD_GIT_SHA").map(str::to_string),
+            git_branch: option_env!("MARQUEE_BUILD_GIT_BRANCH").map(str::to_string),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             database_backend: self.backend_label().to_string(),
@@ -344,13 +361,13 @@ impl SystemService {
             });
         }
 
-        // 5. Metadata API key
+        // 5. Metadata provider (TMDB via relay or personal API key)
         let meta = self.settings.get_metadata().await?;
-        if !meta.has_tmdb_api_key {
+        if meta.tmdb_mode == "disabled" {
             checks.push(HealthCheckItem {
                 source: "MetadataCheck".to_string(),
                 severity: HealthSeverity::Warning,
-                message: "TMDB API key is not configured.".to_string(),
+                message: "TMDB metadata is disabled; enable the Marquee Metadata Relay or configure a TMDB API key.".to_string(),
             });
         }
 
@@ -641,126 +658,6 @@ impl SystemService {
                 .await?,
         })
     }
-
-    pub async fn browse_fs(
-        &self,
-        path: Option<&str>,
-        include_files: bool,
-    ) -> Result<FsBrowseResult, CoreError> {
-        let target = match path {
-            Some(raw) => {
-                if raw.chars().any(char::is_control) {
-                    return Err(CoreError::validation(
-                        "Path must not contain control characters",
-                        Some("path"),
-                    ));
-                }
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    if cfg!(windows) {
-                        PathBuf::from("C:\\")
-                    } else {
-                        PathBuf::from("/")
-                    }
-                } else {
-                    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
-                        return Err(CoreError::validation(
-                            "Path must not contain '..' segments",
-                            Some("path"),
-                        ));
-                    }
-                    let pb = PathBuf::from(trimmed);
-                    if pb
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
-                        return Err(CoreError::validation(
-                            "Path must not contain '..' segments",
-                            Some("path"),
-                        ));
-                    }
-                    pb
-                }
-            }
-            None => {
-                if cfg!(windows) {
-                    PathBuf::from("C:\\")
-                } else {
-                    PathBuf::from("/")
-                }
-            }
-        };
-
-        let data_dir = self.data_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            let canonical = std::fs::canonicalize(&target).map_err(|e| {
-                CoreError::validation(
-                    format!("Cannot access path '{}': {e}", target.display()),
-                    Some("path"),
-                )
-            })?;
-            if !canonical.is_dir() {
-                return Err(CoreError::validation(
-                    format!("Path '{}' is not a directory", canonical.display()),
-                    Some("path"),
-                ));
-            }
-            let canonical_data_dir = std::fs::canonicalize(&data_dir).ok();
-            let in_data_dir = canonical_data_dir
-                .as_deref()
-                .is_some_and(|dd| canonical.starts_with(dd))
-                || canonical.starts_with(&data_dir);
-
-            let parent = canonical
-                .parent()
-                .map(|p| p.to_string_lossy().to_string());
-            let mut entries = Vec::new();
-            let rd = std::fs::read_dir(&canonical).map_err(|e| {
-                CoreError::validation(
-                    format!("Cannot read directory '{}': {e}", canonical.display()),
-                    Some("path"),
-                )
-            })?;
-            for item in rd.flatten() {
-                let p = item.path();
-                let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                let is_dir = meta.is_dir();
-                if !is_dir && !include_files {
-                    continue;
-                }
-                let name = item.file_name().to_string_lossy().to_string();
-                if !is_dir && in_data_dir && is_hidden_data_dir_file(&name) {
-                    continue;
-                }
-                let modified_at = meta.modified().ok().map(DateTime::<Utc>::from);
-                entries.push(FsEntryView {
-                    name,
-                    path: p.to_string_lossy().to_string(),
-                    is_dir,
-                    size_bytes: (!is_dir).then_some(meta.len()),
-                    modified_at,
-                });
-            }
-            entries.sort_by(|a, b| {
-                b.is_dir
-                    .cmp(&a.is_dir)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            entries.truncate(MAX_FS_BROWSE_ENTRIES);
-            Ok(FsBrowseResult {
-                path: canonical.to_string_lossy().to_string(),
-                parent,
-                entries,
-            })
-        })
-        .await
-        .map_err(|e| CoreError::Internal(anyhow::anyhow!("browse_fs task join failed: {e}")))?
-    }
 }
 
 struct TopologyClientInput {
@@ -922,120 +819,6 @@ fn evaluate_storage_topology(
     checks
 }
 
-fn is_hidden_data_dir_file(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "secret.key" | "marquee.db" | "marquee.db-wal" | "marquee.db-shm" | "marquee.db-journal"
-    )
-}
-
-pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError> {
-    if filename.chars().any(char::is_control) {
-        return Err(CoreError::validation(
-            "Invalid filename",
-            Some("filename"),
-        ));
-    }
-    let trimmed = filename.trim();
-    if trimmed.is_empty()
-        || trimmed != filename
-        || trimmed.len() > 200
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.starts_with('.')
-    {
-        return Err(CoreError::validation(
-            "Invalid filename",
-            Some("filename"),
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-pub(super) fn resolve_confined_regular_file(
-    dir: &Path,
-    safe_filename: &str,
-    label: &str,
-) -> Result<PathBuf, CoreError> {
-    let candidate = dir.join(safe_filename);
-    let meta = match std::fs::symlink_metadata(&candidate) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CoreError::NotFound(format!(
-                "{label} '{safe_filename}' not found"
-            )));
-        }
-        Err(e) => {
-            return Err(CoreError::Internal(anyhow::anyhow!(
-                "Failed inspecting {label} '{safe_filename}': {e}"
-            )));
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(CoreError::validation(
-            format!("{label} '{safe_filename}' must be a regular non-symlink file"),
-            Some("filename"),
-        ));
-    }
-    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!("Failed canonicalizing directory: {e}"))
-    })?;
-    let canon_file = std::fs::canonicalize(&candidate).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!("Failed canonicalizing {label}: {e}"))
-    })?;
-    if !canon_file.starts_with(&canon_dir) {
-        return Err(CoreError::validation(
-            format!("{label} '{safe_filename}' escapes its confined directory"),
-            Some("filename"),
-        ));
-    }
-    Ok(canon_file)
-}
-
-/// Strictly bounded regular-file read that avoids TOCTOU memory exhaustion if a file grows
-/// after `symlink_metadata`.
-pub(super) fn read_confined_file_bounded(
-    path: &Path,
-    max_bytes: u64,
-    label: &str,
-    safe_filename: &str,
-) -> Result<Vec<u8>, CoreError> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed opening {label} '{safe_filename}': {e}"
-        ))
-    })?;
-    let meta = file.metadata().map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed stating {label} '{safe_filename}': {e}"
-        ))
-    })?;
-    if meta.len() > max_bytes {
-        return Err(CoreError::validation(
-            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
-            Some("filename"),
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Failed reading {label} '{safe_filename}': {e}"
-            ))
-        })?;
-    if buf.len() as u64 > max_bytes {
-        return Err(CoreError::validation(
-            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
-            Some("filename"),
-        ));
-    }
-    Ok(buf)
-}
-
 fn probe_disk_usage(path: &Path) -> Option<(u64, u64)> {
     crate::media_fs::probe_disk_usage(path).map(|u| (u.total_bytes, u.available_bytes))
 }
@@ -1051,7 +834,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("health_notify.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
         let cfg = ConfigStore::new(pools.clone(), key);
         let settings = SettingsService::new(cfg.clone(), HttpClientFactory::new_default());
@@ -1112,7 +895,7 @@ mod tests {
 
         let db_path = dir.path().join("browse_fs.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
         let cfg = ConfigStore::new(pools.clone(), key);
         let settings = SettingsService::new(cfg.clone(), HttpClientFactory::new_default());

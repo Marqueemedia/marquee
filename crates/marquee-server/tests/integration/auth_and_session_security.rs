@@ -15,7 +15,7 @@ use marquee_core::{
 };
 use marquee_server::{ProxyConfig, build_router};
 
-use crate::common::{boot_admin_env, send_json};
+use crate::common::{boot_admin_env, send, send_json};
 
 async fn boot_env() -> (TempDir, Arc<AppRuntime>, axum::Router, marquee_core::AuthPrincipal, String) {
     let mut proxy = ProxyConfig::default();
@@ -533,6 +533,7 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
                 default_use_season_folders: true,
                 monitor_on_scan: false,
                 enabled: true,
+                is_default: false,
                 root_folders: vec![allowed_root.to_string_lossy().to_string()],
                 default_tag_ids: vec![],
             })
@@ -625,12 +626,66 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
         .await
         .unwrap();
 
-    // Scoped key with only `system.users` CANNOT create a role with `system.settings`.
+    // API keys (even holding `system.users`) are strictly forbidden from mutating IAM (`F-03`/`IAM-01`).
     let (st, _) = send_json(
         &app,
         Method::POST,
         "/api/v1/iam/roles",
         Some(&users_only_key),
+        Some(json!({
+            "name": "ApiKeyBlockedRole",
+            "permissions": ["system.users"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Create a delegated user with ONLY `system.users` and log in as them to obtain a session cookie.
+    let delegated_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "UserManagerOnly".to_string(),
+                description: None,
+                permissions: vec!["system.users".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _delegated_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "delegated_mgr".to_string(),
+                email: None,
+                password: Some("DelegatedPass123!".to_string()),
+                role_ids: vec![delegated_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, delegated_session) = runtime
+        .auth
+        .login_local("delegated_mgr", "DelegatedPass123!", None, None)
+        .await
+        .unwrap();
+    let delegated_cookie = format!("marquee_v2_session={delegated_session}");
+    let delegated_headers = [
+        ("Cookie", delegated_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Delegated user with only `system.users` CANNOT create a role with `system.settings`.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        &delegated_headers,
         Some(json!({
             "name": "EscalatedRole",
             "permissions": ["system.settings"]
@@ -639,12 +694,12 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // Scoped key with only `system.users` CANNOT create a user with the Admin role.
-    let (st, _) = send_json(
+    // Delegated user with only `system.users` CANNOT create a user with the Admin role.
+    let (st, _, _) = send(
         &app,
         Method::POST,
         "/api/v1/iam/users",
-        Some(&users_only_key),
+        &delegated_headers,
         Some(json!({
             "username": "sneaky_admin",
             "password": "SneakyPassword123!",
@@ -655,23 +710,23 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // Scoped key with only `system.users` CANNOT reset Admin's password.
-    let (st, _) = send_json(
+    // Delegated user with only `system.users` CANNOT reset Admin's password.
+    let (st, _, _) = send(
         &app,
         Method::PATCH,
         &format!("/api/v1/iam/users/{}", admin.user_id),
-        Some(&users_only_key),
+        &delegated_headers,
         Some(json!({ "password": "HijackedPassword123!" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // Scoped key CAN create a role with `system.users` (subset of its own permissions).
-    let (st, created_role) = send_json(
+    // Delegated user CAN create a role with `system.users` (subset of its own permissions).
+    let (st, _, created_role) = send(
         &app,
         Method::POST,
         "/api/v1/iam/roles",
-        Some(&users_only_key),
+        &delegated_headers,
         Some(json!({
             "name": "DelegatedHelper",
             "permissions": ["system.users"]
@@ -681,12 +736,12 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
     assert_eq!(st, StatusCode::CREATED);
     let helper_role_id = created_role["id"].as_str().unwrap().parse::<i64>().unwrap();
 
-    // Create a user with only `DelegatedHelper`, then verify that user CANNOT grant themselves `system.settings`.
-    let (st, created_user) = send_json(
+    // Create a user with only `DelegatedHelper`, then verify delegated manager CANNOT grant `system.settings`.
+    let (st, _, created_user) = send(
         &app,
         Method::POST,
         "/api/v1/iam/users",
-        Some(&users_only_key),
+        &delegated_headers,
         Some(json!({
             "username": "helper_user",
             "password": "HelperPassword123!",
@@ -698,11 +753,11 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
     assert_eq!(st, StatusCode::CREATED);
     let helper_uid = created_user["id"].as_str().unwrap();
 
-    let (st, _) = send_json(
+    let (st, _, _) = send(
         &app,
         Method::PUT,
         &format!("/api/v1/iam/users/{helper_uid}/overrides"),
-        Some(&users_only_key),
+        &delegated_headers,
         Some(json!({
             "overrides": [{ "permission": "system.settings", "effect": "grant" }]
         })),

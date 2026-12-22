@@ -1,3 +1,11 @@
+//! Global quality-definition MB/min size limits and preset application.
+//!
+//! Owns `list_quality_definitions`, `update_quality_definition`, `apply_size_limit_preset`, and
+//! `global_size_limits` over `quality_definitions`. Does *not* own per-profile tier overrides
+//! (`quality::profiles`) or preset definitions (`marquee_domain::quality::preset_size_limits`).
+//! Invariants: reads use `ReadDb`; updates enforce finite non-negative bounds (`min <= pref <= max`)
+//! and clamp existing preferred values when applying presets in `write_tx`.
+
 use marquee_db::entities::quality_definitions;
 use marquee_domain::QualityDefinitionId;
 use marquee_domain::quality::{GlobalSizeLimits, TierSizeLimit, preset_size_limits};

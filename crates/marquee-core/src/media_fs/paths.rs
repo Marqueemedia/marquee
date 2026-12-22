@@ -1,3 +1,9 @@
+//! Filesystem path confinement, symlink rejection, system-path guards, and disk-space probes.
+//!
+//! Owns root/recycle-bin/data-dir boundary checks, `ensure_within_root`, `reject_ancestor_symlinks`,
+//! target directory resolution, and `probe_disk_usage`. Does *not* transfer files (`media_fs::transfer`).
+//! Invariants: rejects `..` traversal, symlinks, protected system prefixes, and `data_dir` overlap.
+
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -749,38 +755,21 @@ pub struct DiskUsage {
 pub fn probe_disk_usage(path: &Path) -> Option<DiskUsage> {
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::mem::MaybeUninit;
-        use std::os::unix::ffi::OsStrExt;
-
         let mut cur = path.to_path_buf();
         while !cur.exists() {
             if !cur.pop() {
                 return None;
             }
         }
-        let c_path = CString::new(cur.as_os_str().as_bytes()).ok()?;
-        let mut st = MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: `c_path` is a valid NUL-terminated C string and `st` points to writable
-        // `libc::statvfs` storage; we only read `st` if `libc::statvfs` returns 0.
-        let rc = unsafe { libc::statvfs(c_path.as_ptr(), st.as_mut_ptr()) };
-        if rc != 0 {
-            return None;
-        }
-        // SAFETY: `statvfs` returned 0 and initialized `st`.
-        let st = unsafe { st.assume_init() };
-        #[allow(clippy::unnecessary_cast)]
-        let frsize = st.f_frsize as u64;
-        #[allow(clippy::unnecessary_cast)]
-        let bsize = st.f_bsize as u64;
+        let st = rustix::fs::statvfs(&cur).ok()?;
+        let frsize = st.f_frsize;
+        let bsize = st.f_bsize;
         let block_size = if frsize > 0 { frsize } else { bsize };
         if block_size == 0 {
             return None;
         }
-        #[allow(clippy::unnecessary_cast)]
-        let total_bytes = (st.f_blocks as u64).saturating_mul(block_size);
-        #[allow(clippy::unnecessary_cast)]
-        let available_bytes = (st.f_bavail as u64).saturating_mul(block_size);
+        let total_bytes = st.f_blocks.saturating_mul(block_size);
+        let available_bytes = st.f_bavail.saturating_mul(block_size);
         Some(DiskUsage {
             total_bytes,
             available_bytes,

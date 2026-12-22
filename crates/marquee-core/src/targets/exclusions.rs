@@ -1,3 +1,11 @@
+//! Import exclusion list CRUD and transactional exclusion recording on media deletion.
+//!
+//! Owns `TargetService` methods (`list_import_exclusions`, `add_import_exclusion`,
+//! `remove_import_exclusion`, `is_excluded`) and `record_import_exclusion_in_tx` over
+//! `import_exclusions`. Does *not* own import-list sync scheduling (`import_lists`).
+//! Invariants: reads use `ReadDb`; `record_import_exclusion_in_tx` runs inside the caller's
+//! `DatabaseTransaction` using dual SQLite/PostgreSQL `ON CONFLICT DO NOTHING`.
+
 use chrono::Utc;
 use marquee_domain::{ExternalIdProvider, ImportExclusionId, MediaType};
 use sea_orm::sea_query::OnConflict;
@@ -123,11 +131,9 @@ pub(super) async fn record_import_exclusion_in_tx(
     item: &media_items::Model,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
-    let provider = if item.media_type == MediaType::Movie.as_str() {
-        ExternalIdProvider::TmdbMovie
-    } else {
-        ExternalIdProvider::TmdbTv
-    };
+    let provider = ExternalIdProvider::tmdb_for(
+        item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series),
+    );
     if let Some(ext) = media_external_ids::Entity::find()
         .filter(media_external_ids::Column::MediaItemId.eq(item.id))
         .filter(media_external_ids::Column::Provider.eq(provider.as_str()))

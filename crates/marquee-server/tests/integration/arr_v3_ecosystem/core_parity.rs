@@ -1,0 +1,1491 @@
+//! Recyclarr/Profilarr quality parity, Seerr/Bazarr/Maintainerr scoped multi-version, routing, and hardening tests.
+
+use super::*;
+
+#[tokio::test]
+async fn recyclarr_profilarr_quality_and_config_parity() {
+    let (_dir, _rt, app, api_key) = boot_arr_env().await;
+
+    // 1. System status across Radarr & Sonarr mounts (both header and ?apikey= query auth)
+    let (st, radarr_status) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/system/status",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(radarr_status["appName"], "Radarr");
+
+    let (st, sonarr_status) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/system/status?apikey={api_key}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sonarr_status["appName"], "Sonarr");
+
+    // 2. Custom Format schema + CRUD
+    let (st, schema) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/customformat/schema",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!schema.as_array().unwrap().is_empty());
+
+    let (st, cf) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/customformat",
+        Some(&api_key),
+        Some(json!({
+            "name": "DV HDR10",
+            "includeCustomFormatWhenRenaming": true,
+            "specifications": [
+                {
+                    "name": "Dolby Vision",
+                    "implementation": "ReleaseTitleSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [{ "name": "value", "value": "(?i)\\bDV\\b" }]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cf_id = cf["id"].as_i64().unwrap();
+
+    // 3. Quality Profile CRUD referencing the custom format
+    let (st, qp) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/qualityprofile",
+        Some(&api_key),
+        Some(json!({
+            "name": "TRaSH 4K Remux",
+            "upgradeAllowed": true,
+            "cutoff": 1,
+            "minFormatScore": 0,
+            "cutoffFormatScore": 1000,
+            "items": [
+                { "quality": { "id": 3, "name": "WEBDL-2160p" }, "allowed": true, "items": [] },
+                { "quality": { "id": 1, "name": "Remux-2160p" }, "allowed": true, "items": [] }
+            ],
+            "formatItems": [
+                { "format": cf_id, "name": "DV HDR10", "score": 500 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qp_id = qp["id"].as_i64().unwrap();
+
+    let (st, qp_get) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/qualityprofile/{qp_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(qp_get["name"], "TRaSH 4K Remux");
+    let scored_cf = qp_get["formatItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["format"].as_i64() == Some(cf_id))
+        .unwrap();
+    assert_eq!(scored_cf["score"], 500);
+
+    // 4. Quality definitions + Tags + Delay/Release profiles + Naming/MediaManagement + Parse
+    let (st, defs) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/qualitydefinition",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!defs.as_array().unwrap().is_empty());
+
+    let (st, tag) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/tag",
+        Some(&api_key),
+        Some(json!({ "label": "uhd" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tag_id = tag["id"].as_i64().unwrap();
+
+    let (st, dp) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/delayprofile",
+        Some(&api_key),
+        Some(json!({
+            "preferredProtocol": "usenet",
+            "usenetDelay": 0,
+            "torrentDelay": 120,
+            "bypassIfHighestQuality": true,
+            "tags": [tag_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(dp["torrentDelay"], 120);
+
+    let (st, rp) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/releaseprofile",
+        Some(&api_key),
+        Some(json!({
+            "name": "No CAM",
+            "enabled": true,
+            "required": [],
+            "ignored": ["CAM", "TS"],
+            "tags": [tag_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(rp["name"], "No CAM");
+
+    let (st, naming) = arr_req(
+        &app,
+        Method::PUT,
+        "/radarr/api/v3/config/naming",
+        Some(&api_key),
+        Some(json!({ "renameMovies": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(naming["renameMovies"], true);
+
+    let (st, parsed) = arr_req(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/parse?title=Severance.S01E05.1080p.WEB-DL.DDP5.1.H.264-NTb",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(parsed["parsedEpisodeInfo"]["seasonNumber"], 1);
+    assert_eq!(parsed["parsedEpisodeInfo"]["episodeNumbers"], json!([5]));
+}
+#[tokio::test]
+async fn seerr_bazarr_maintainerr_library_scoped_multi_version_and_commands() {
+    let (dir, runtime, app, api_key) = boot_arr_env().await;
+
+    let root_1080 = dir.path().join("movies_1080p");
+    let root_4k = dir.path().join("movies_4k");
+    let root_tv = dir.path().join("tv");
+    std::fs::create_dir_all(&root_1080).unwrap();
+    std::fs::create_dir_all(&root_4k).unwrap();
+    std::fs::create_dir_all(&root_tv).unwrap();
+
+    let lib_1080 = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies 1080p".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_1080.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let lib_4k = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies 4K".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_4k.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let lib_tv = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Shows".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_tv.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let base_1080 = format!("/arr/library/{}/api/v3", lib_1080.id.as_i64());
+    let base_4k = format!("/arr/library/{}/api/v3", lib_4k.id.as_i64());
+    let base_tv = format!("/arr/library/{}/api/v3", lib_tv.id.as_i64());
+
+    // 1. Dynamic library-scoped appName and root folders
+    let (st, st_4k) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_4k}/system/status"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_4k["appName"], "Radarr");
+
+    let (st, st_tv) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_tv}/system/status"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_tv["appName"], "Sonarr");
+
+    let (st, rfs_4k) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_4k}/rootfolder"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rfs_4k.as_array().unwrap().len(), 1);
+    assert_eq!(rfs_4k[0]["path"], root_4k.to_string_lossy().as_ref());
+
+    // 2. Add the SAME movie (Dune, tmdbId 438631) to both 1080p and 4K library-scoped endpoints
+    let (st, m_1080) = arr_req(
+        &app,
+        Method::POST,
+        &format!("{base_1080}/movie"),
+        Some(&api_key),
+        Some(json!({
+            "title": "Dune",
+            "year": 2021,
+            "tmdbId": 438631,
+            "monitored": true,
+            "rootFolderPath": root_1080.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let id_1080 = m_1080["id"].as_i64().unwrap();
+
+    let (st, m_4k) = arr_req(
+        &app,
+        Method::POST,
+        &format!("{base_4k}/movie"),
+        Some(&api_key),
+        Some(json!({
+            "title": "Dune",
+            "year": 2021,
+            "tmdbId": 438631,
+            "monitored": true,
+            "rootFolderPath": root_4k.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let id_4k = m_4k["id"].as_i64().unwrap();
+    assert_ne!(id_1080, id_4k);
+
+    // 3. Strict library isolation: 1080p scope sees ONLY id_1080 and gets 404 for id_4k
+    let (st, list_1080) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_1080}/movie"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_1080.as_array().unwrap().len(), 1);
+    assert_eq!(list_1080[0]["id"], id_1080);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_1080}/movie/{id_4k}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 4. Import a file into 1080p target & verify /moviefile for Bazarr
+    let src = dir.path().join("Dune.2021.1080p.BluRay.x264.mkv");
+    std::fs::write(&src, vec![0u8; 2048]).unwrap();
+    let imp = runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src,
+            version_target_id: VersionTargetId::new(id_1080),
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Dune.2021.1080p.BluRay.x264".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .expect("import movie");
+
+    let (st, mfiles) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_1080}/moviefile?movieId={id_1080}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mfiles.as_array().unwrap().len(), 1);
+    assert_eq!(mfiles[0]["id"], imp.media_file.id.as_i64());
+
+    // 5. Maintainerr delete on 4K scope leaves 1080p intact
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("{base_4k}/movie/{id_4k}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, still_there) = arr_req(
+        &app,
+        Method::GET,
+        &format!("{base_1080}/movie/{id_1080}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(still_there["hasFile"], true);
+
+    // 6. Sonarr series + episodes + episode monitor + languages
+    let (st, series) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&api_key),
+        Some(json!({
+            "title": "Severance",
+            "year": 2022,
+            "tvdbId": 371980,
+            "monitored": true,
+            "rootFolderPath": root_tv.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let series_id = series["id"].as_i64().unwrap();
+    let series_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_target.summary.media_item_id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2022-02-18".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Good News About Hell".to_string()),
+                    overview: None,
+                    air_date: Some("2022-02-18".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(55),
+                }],
+            }],
+            Some(&runtime.quality),
+        )
+        .await
+        .unwrap();
+
+    let (st, eps) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/episode?seriesId={series_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(eps.as_array().unwrap().len(), 1);
+    let ep_id = eps[0]["id"].as_i64().unwrap();
+
+    let (st, _) = arr_req(
+        &app,
+        Method::PUT,
+        "/sonarr/api/v3/episode/monitor",
+        Some(&api_key),
+        Some(json!({
+            "seriesId": series_id,
+            "episodeIds": [ep_id],
+            "monitored": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, eps_after) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/episode?seriesId={series_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(eps_after[0]["monitored"], false);
+
+    // 7. Persistent /command backed by JobEngine + queue/wanted/history/calendar/health
+    let (st, cmd) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "RssSync" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cmd_id = cmd["id"].as_i64().unwrap();
+    assert_eq!(cmd["status"], "queued");
+
+    let (st, cmd_get) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/command/{cmd_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cmd_get["name"], "RssSync");
+
+    for endpoint in [
+        "/radarr/api/v3/queue",
+        "/radarr/api/v3/queue/details",
+        "/radarr/api/v3/queue/status",
+        "/radarr/api/v3/calendar",
+        "/radarr/api/v3/history",
+        "/radarr/api/v3/wanted/missing",
+        "/radarr/api/v3/wanted/cutoff",
+        "/radarr/api/v3/health",
+        "/radarr/api/v3/diskspace",
+        "/sonarr/api/v3/language",
+        "/sonarr/api/v3/languageprofile",
+    ] {
+        let (st, _) = arr_req(&app, Method::GET, endpoint, Some(&api_key), None).await;
+        assert_eq!(st, StatusCode::OK, "Expected 200 OK for GET {endpoint}");
+    }
+}
+#[tokio::test]
+async fn arr_v3_routing_precedence_scoped_vs_unified() {
+    let (dir, runtime, app, api_key) = boot_arr_env().await;
+
+    let std_dir = dir.path().join("movies-std");
+    let uhd_dir = dir.path().join("movies-uhd");
+    std::fs::create_dir_all(&std_dir).unwrap();
+    std::fs::create_dir_all(&uhd_dir).unwrap();
+
+    let std_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Standard Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![std_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let uhd_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "4K Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![uhd_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let uhd_rf = uhd_lib.root_folders[0].id;
+
+    let tag_soft = runtime.tags.create("uhd-soft").await.unwrap();
+    let tag_force = runtime.tags.create("uhd-force").await.unwrap();
+
+    let rule_soft = runtime
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Soft 4K Rule".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_soft.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let rule_force = runtime
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Forced Unified 4K Rule".to_string(),
+            priority: Some(20),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_force.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+
+    // 1. Library-scoped endpoint ALWAYS pins to the scoped library and ignores routing rules.
+    let scoped_url = format!("/arr/library/{}/api/v3/movie", std_lib.id.as_i64());
+    let (st, scoped_body) = arr_req(
+        &app,
+        Method::POST,
+        &scoped_url,
+        Some(&api_key),
+        Some(json!({
+            "title": "Scoped Pin Movie",
+            "year": 2024,
+            "tmdbId": 910001,
+            "monitored": true,
+            "tags": [tag_force.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let scoped_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(scoped_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(scoped_target.summary.library_id, std_lib.id);
+    assert_eq!(scoped_target.summary.routing_mode, RoutingMode::Pinned);
+    assert_eq!(scoped_target.summary.routed_by_rule_id, None);
+
+    // 2. Unified endpoint with explicit rootFolderPath & apply_to_unified_arr = false respects rootFolderPath.
+    let (st, explicit_body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Unified Explicit Root",
+            "year": 2024,
+            "tmdbId": 910002,
+            "monitored": true,
+            "rootFolderPath": std_dir.to_string_lossy(),
+            "tags": [tag_soft.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let explicit_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(explicit_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(explicit_target.summary.library_id, std_lib.id);
+    assert_eq!(explicit_target.summary.routing_mode, RoutingMode::Auto);
+    assert_eq!(explicit_target.summary.routed_by_rule_id, None);
+
+    // 3. Unified endpoint with omitted rootFolderPath routes via matching rule even when apply_to_unified_arr = false.
+    let (st, omitted_body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Unified Omitted Root",
+            "year": 2024,
+            "tmdbId": 910003,
+            "monitored": true,
+            "tags": [tag_soft.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let omitted_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(omitted_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(omitted_target.summary.library_id, uhd_lib.id);
+    assert_eq!(omitted_target.summary.routed_by_rule_id, Some(rule_soft.id));
+    assert_eq!(omitted_target.summary.label, "4K");
+
+    // 4. Unified endpoint with explicit rootFolderPath & apply_to_unified_arr = true overrides to the matched rule.
+    let (st, forced_body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Unified Forced Override",
+            "year": 2024,
+            "tmdbId": 910004,
+            "monitored": true,
+            "rootFolderPath": std_dir.to_string_lossy(),
+            "tags": [tag_force.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let forced_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(forced_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(forced_target.summary.library_id, uhd_lib.id);
+    assert_eq!(forced_target.summary.routed_by_rule_id, Some(rule_force.id));
+    assert_eq!(forced_target.summary.label, "4K");
+}
+#[tokio::test]
+async fn arr_v3_scope_isolation_and_custom_format_parity() {
+    let (dir, runtime, app, api_key) = boot_arr_env().await;
+
+    let movies_root = dir.path().join("movies");
+    let tv_root = dir.path().join("tv");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Add a movie via Radarr v3 and a series via Sonarr v3.
+    let (st, movie_json) = send_json(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Arrival",
+            "year": 2016,
+            "tmdbId": 329865,
+            "rootFolderPath": movies_root.to_string_lossy(),
+            "monitored": true,
+            "addOptions": { "searchForMovie": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_i64().unwrap();
+
+    let (st, series_json) = send_json(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&api_key),
+        Some(json!({
+            "title": "Severance",
+            "year": 2022,
+            "tvdbId": 371980,
+            "rootFolderPath": tv_root.to_string_lossy(),
+            "monitored": true,
+            "addOptions": { "monitor": "firstSeason", "searchForMissingEpisodes": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let series_id = series_json["id"].as_i64().unwrap();
+
+    // Import an episode file into the series so we can test cross-media-type /moviefile isolation.
+    let series_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_target.summary.media_item_id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2022-02-18".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Good News About Hell".to_string()),
+                    overview: None,
+                    air_date: Some("2022-02-18".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(57),
+                }],
+            }],
+            Some(&runtime.quality),
+        )
+        .await
+        .unwrap();
+    let refreshed_series = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    let ep_id = refreshed_series.episodes[0].episode_id;
+
+    let src_ep = dir.path().join("Severance.S01E01.1080p.WEB-DL.mkv");
+    std::fs::write(&src_ep, b"fake video data").unwrap();
+    let imp = runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_ep,
+            version_target_id: VersionTargetId::new(series_id),
+            episode_ids: vec![ep_id],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Severance.S01E01.1080p.WEB-DL".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+    let ep_file_id = imp.media_file.id.as_i64();
+
+    // 1. REV4-015: Cross-media-type isolation on /series/{movie_id} and /moviefile/{ep_file_id}.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/series/{movie_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/moviefile/{ep_file_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, movie_files) = send_json(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/moviefile",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(movie_files.as_array().unwrap().len(), 0);
+
+    // 2. REV4-013: /radarr/api/v3/history must NOT return TV import history.
+    let (st, radarr_hist) = send_json(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/history",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(radarr_hist["totalRecords"].as_u64().unwrap(), 0);
+
+    let (st, sonarr_hist) = send_json(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/history",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sonarr_hist["totalRecords"].as_u64().unwrap() >= 1);
+
+    // 3. REV4-014: Library-scoped /command/{id} isolation.
+    let (st, cmd) = send_json(
+        &app,
+        Method::POST,
+        &format!("/arr/library/{}/api/v3/command", movie_lib.id.as_i64()),
+        Some(&api_key),
+        Some(json!({ "name": "RescanMovie" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cmd_id = cmd["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/arr/library/{}/api/v3/command/{cmd_id}", tv_lib.id.as_i64()),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 4. REV4-034: PUT /sonarr/api/v3/episode/monitor returns EpisodeResource[].
+    let (st, mon_res) = send_json(
+        &app,
+        Method::PUT,
+        "/sonarr/api/v3/episode/monitor",
+        Some(&api_key),
+        Some(json!({ "episodeIds": [ep_id.as_i64()], "monitored": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mon_arr = mon_res.as_array().expect("must return JSON array");
+    assert_eq!(mon_arr.len(), 1);
+    assert_eq!(mon_arr[0]["monitored"].as_bool(), Some(false));
+
+    // 5. REV4-018: Custom Format SizeSpecification & QualityModifierSpecification round-trip.
+    let (st, cf) = send_json(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/customformat",
+        Some(&api_key),
+        Some(json!({
+            "name": "Remux Size Guard",
+            "includeCustomFormatWhenRenaming": false,
+            "specifications": [
+                {
+                    "name": "Remux Modifier",
+                    "implementation": "QualityModifierSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [{ "name": "value", "value": 5 }]
+                },
+                {
+                    "name": "Size Range",
+                    "implementation": "SizeSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [
+                        { "name": "min", "value": 10.5 },
+                        { "name": "max", "value": 80.0 }
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let specs = cf["specifications"].as_array().unwrap();
+    assert_eq!(specs[0]["implementation"], "QualityModifierSpecification");
+    assert_eq!(specs[0]["fields"][0]["value"], 5);
+    assert_eq!(specs[1]["implementation"], "SizeSpecification");
+    assert_eq!(specs[1]["fields"][0]["name"], "min");
+    assert_eq!(specs[1]["fields"][0]["value"], 10.5);
+    assert_eq!(specs[1]["fields"][1]["name"], "max");
+    assert_eq!(specs[1]["fields"][1]["value"], 80.0);
+}
+#[tokio::test]
+async fn arr_v3_part_5_hardening_and_parity() {
+    let (dir, runtime, app, admin, api_key) =
+        boot_admin_env("arr_v3_part5.sqlite", ProxyConfig::default()).await;
+
+    let movies_root = dir.path().join("movies");
+    let tv_root = dir.path().join("tv");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. Reject non-positive library_id in library-scoped mount.
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/arr/library/0/api/v3/system/status",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Backup command requires system.settings (not just library.manage), and command payload
+    //    strips internal JobEngine control fields & blocks cross-scope libraryId.
+    let (_key_meta, limited_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "Library Manager Only",
+            Some(vec!["library.view".to_string(), "library.manage".to_string()]),
+        )
+        .await
+        .unwrap();
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&limited_key),
+        Some(json!({ "name": "Backup" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&limited_key),
+        Some(json!({ "name": "RssSync" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&limited_key),
+        Some(json!({ "name": "RescanMovie" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "RescanMovie", "libraryId": tv_lib.id.as_i64() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, scoped_cmd) = arr_req(
+        &app,
+        Method::POST,
+        &format!("/arr/library/{}/api/v3/command", movie_lib.id.as_i64()),
+        Some(&api_key),
+        Some(json!({
+            "name": "RescanMovie",
+            "version_target_id": 9999,
+            "media_item_id": 8888
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let stored_job = runtime
+        .jobs
+        .get(JobId::new(scoped_cmd["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert!(stored_job.payload.get("version_target_id").is_none());
+    assert!(stored_job.payload.get("media_item_id").is_none());
+    assert_eq!(
+        stored_job.payload["library_id"].as_i64(),
+        Some(movie_lib.id.as_i64())
+    );
+
+    // 3. Read-Only Safe Mode MUST block DELETE /movie/{id}?deleteFiles=true and keep file on disk.
+    let (st, movie_json) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Dune",
+            "year": 2021,
+            "tmdbId": 438631,
+            "rootFolderPath": movies_root.to_string_lossy(),
+            "monitored": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_i64().unwrap();
+
+    // Verify fast-path ?tmdbId= lookup works.
+    let (st, by_tmdb) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/movie?tmdbId=438631",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_tmdb.as_array().unwrap().len(), 1);
+    assert_eq!(by_tmdb[0]["id"], movie_id);
+
+    let src_movie = dir.path().join("Dune.2021.1080p.BluRay.x264.mkv");
+    std::fs::write(&src_movie, vec![7u8; 1024]).unwrap();
+    let imp_movie = runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_movie,
+            version_target_id: VersionTargetId::new(movie_id),
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Dune.2021.1080p.BluRay.x264".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+    assert!(imp_movie.destination_path.exists());
+
+    let mut mm_cfg = runtime.importer.get_media_management_config().await.unwrap();
+    mm_cfg.read_only_mode = true;
+    runtime
+        .importer
+        .update_media_management_config(mm_cfg.clone())
+        .await
+        .unwrap();
+
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/movie/{movie_id}?deleteFiles=true"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(imp_movie.destination_path.exists());
+
+    mm_cfg.read_only_mode = false;
+    runtime
+        .importer
+        .update_media_management_config(mm_cfg)
+        .await
+        .unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/movie/{movie_id}?deleteFiles=true"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!imp_movie.destination_path.exists());
+
+    // 4. Series season monitoring via PUT /series/{id}, per-season sizeOnDisk, and real
+    //    seasonNumber on GET /episodefile without seriesId.
+    let (st, series_json) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&api_key),
+        Some(json!({
+            "title": "Severance",
+            "year": 2022,
+            "tvdbId": 371980,
+            "rootFolderPath": tv_root.to_string_lossy(),
+            "monitored": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let series_id = series_json["id"].as_i64().unwrap();
+    let series_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_target.summary.media_item_id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2022-02-18".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S1E1".to_string()),
+                        overview: None,
+                        air_date: Some("2022-02-18".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(55),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2025-01-17".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(10),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S2E1".to_string()),
+                        overview: None,
+                        air_date: Some("2025-01-17".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(55),
+                    }],
+                },
+            ],
+            Some(&runtime.quality),
+        )
+        .await
+        .unwrap();
+
+    let refreshed = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    let s2_ep = refreshed
+        .episodes
+        .iter()
+        .find(|e| e.season_number == 2)
+        .unwrap()
+        .episode_id;
+
+    let src_s2 = dir.path().join("Severance.S02E01.1080p.WEB-DL.mkv");
+    std::fs::write(&src_s2, vec![9u8; 4096]).unwrap();
+    let imp_s2 = runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_s2,
+            version_target_id: VersionTargetId::new(series_id),
+            episode_ids: vec![s2_ep],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Severance.S02E01.1080p.WEB-DL".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    // PUT /series/{id} toggles Season 1 monitoring to false while keeping Season 2 true.
+    let (st, updated_series) = arr_req(
+        &app,
+        Method::PUT,
+        &format!("/sonarr/api/v3/series/{series_id}"),
+        Some(&api_key),
+        Some(json!({
+            "monitored": true,
+            "seasons": [
+                { "seasonNumber": 1, "monitored": false },
+                { "seasonNumber": 2, "monitored": true }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let seasons = updated_series["seasons"].as_array().unwrap();
+    let s1_json = seasons.iter().find(|s| s["seasonNumber"] == 1).unwrap();
+    let s2_json = seasons.iter().find(|s| s["seasonNumber"] == 2).unwrap();
+    assert_eq!(s1_json["monitored"], false);
+    assert_eq!(s2_json["monitored"], true);
+    assert_eq!(s2_json["statistics"]["sizeOnDisk"], 4096);
+
+    // GET /episodefile without seriesId resolves real seasonNumber (2, not hardcoded 1).
+    let (st, ep_files) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/sonarr/api/v3/episodefile?episodeFileIds={}",
+            imp_s2.media_file.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ep_files.as_array().unwrap().len(), 1);
+    assert_eq!(ep_files[0]["seasonNumber"], 2);
+
+    // Fast-path ?tvdbId= lookup works.
+    let (st, by_tvdb) = arr_req(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/series?tvdbId=371980",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_tvdb.as_array().unwrap().len(), 1);
+    assert_eq!(by_tvdb[0]["id"], series_id);
+
+    // 5. PUT /radarr/api/v3/qualityprofile/{id} preserves VirtualMediaType::Any so it stays
+    //    visible on Sonarr.
+    let (st, any_qp) = arr_req(
+        &app,
+        Method::POST,
+        "/api/v3/qualityprofile",
+        Some(&api_key),
+        Some(json!({
+            "name": "Shared Any Profile",
+            "upgradeAllowed": true,
+            "cutoff": 1,
+            "items": [
+                { "quality": { "id": 1, "name": "Remux-2160p" }, "allowed": true, "items": [] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let any_qp_id = any_qp["id"].as_i64().unwrap();
+
+    let (st, _) = arr_req(
+        &app,
+        Method::PUT,
+        &format!("/radarr/api/v3/qualityprofile/{any_qp_id}"),
+        Some(&api_key),
+        Some(json!({
+            "name": "Shared Any Profile Updated",
+            "upgradeAllowed": true,
+            "cutoff": 1,
+            "items": [
+                { "quality": { "id": 1, "name": "Remux-2160p" }, "allowed": true, "items": [] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sonarr_qp) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/qualityprofile/{any_qp_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sonarr_qp["name"], "Shared Any Profile Updated");
+
+    // 6. PUT /config/naming persists colonReplacementFormat & multiEpisodeStyle, and
+    //    GET /calendar rejects ranges exceeding 366 days.
+    let (st, naming) = arr_req(
+        &app,
+        Method::PUT,
+        "/radarr/api/v3/config/naming",
+        Some(&api_key),
+        Some(json!({
+            "colonReplacementFormat": "spaceDash",
+            "multiEpisodeStyle": 4
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(naming["colonReplacementFormat"], "spaceDash");
+    assert_eq!(naming["multiEpisodeStyle"], "range");
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/calendar?start=2025-01-01&end=2027-01-01",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

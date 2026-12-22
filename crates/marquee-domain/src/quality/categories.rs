@@ -1,3 +1,10 @@
+//! UI-facing custom-format categorization, score-to-stance mapping, and quality display labels.
+//!
+//! Owns `categorize_custom_format`, `score_to_stance`, and `quality_display_label` for presenting
+//! quality tiers and TRaSH/custom formats in plain English. Does *not* own custom-format condition
+//! matching (`conditions.rs`) or narrative summaries (`summary.rs`).
+//! Invariant: uses ASCII word-boundary token matching (`text_has_token`) to avoid substring misclassification.
+
 use super::types::FormatCondition;
 
 fn text_has_token(text: &str, token: &str) -> bool {

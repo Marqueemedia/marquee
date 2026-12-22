@@ -1,3 +1,9 @@
+/**
+ * Composable for `MediaDetailView.vue` data loading, active target selection, and SSE live updates.
+ *
+ * Fetches media detail, version targets, quality profiles, tags, item queue, delayed grabs, and
+ * paginated activity history; derives RBAC capability flags and tracks active item background jobs.
+ */
 import { computed, onUnmounted, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import type { LifecycleTone } from '@/components/primitives/types';
@@ -22,6 +28,7 @@ import {
   type VersionTargetDetailResponse,
 } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
+import { isTargetUnaired, targetHasUpgradeableEpisode } from '@/lib/targetPresentation';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
@@ -129,15 +136,37 @@ export function useMediaDetail(
     if (targets.value.length === 0) return { tone: 'muted', label: 'No Target' };
     const monitored = targets.value.filter((t) => t.summary.monitored);
     if (monitored.length === 0) return { tone: 'muted', label: 'Unmonitored' };
+    const mediaType = media.value?.media_type ?? 'movie';
     if (monitored.every((t) => t.summary.cutoff_met)) return { tone: 'ok', label: 'Cutoff Met' };
     if (
-      media.value &&
-      media.value.media_type !== 'movie' &&
+      mediaType !== 'movie' &&
       monitored.some((t) => (t.summary.missing_monitored_count ?? 0) > 0)
     ) {
       return { tone: 'err', label: 'Missing' };
     }
-    if (monitored.some((t) => t.summary.file_count > 0)) return { tone: 'warn', label: 'Upgrade Wanted' };
+    const needsUpgrade = monitored.some((t) => {
+      const s = t.summary;
+      if (s.cutoff_met || s.file_count <= 0) return false;
+      if (mediaType !== 'movie' && t.episodes.length > 0) {
+        return targetHasUpgradeableEpisode(t);
+      }
+      return true;
+    });
+    if (needsUpgrade) return { tone: 'warn', label: 'Upgrade Wanted' };
+    if (mediaType !== 'movie') {
+      const isEffectivelyMet = (t: VersionTargetDetailResponse): boolean =>
+        t.summary.cutoff_met ||
+        (t.summary.file_count > 0 && t.episodes.length > 0 && !targetHasUpgradeableEpisode(t));
+      if (monitored.every((t) => isTargetUnaired(t, mediaType))) {
+        return { tone: 'muted', label: 'Unaired' };
+      }
+      if (
+        monitored.some((t) => isEffectivelyMet(t)) &&
+        monitored.every((t) => isEffectivelyMet(t) || isTargetUnaired(t, mediaType))
+      ) {
+        return { tone: 'ok', label: 'Cutoff Met' };
+      }
+    }
     return { tone: 'err', label: 'Missing' };
   });
 

@@ -1,3 +1,10 @@
+//! Strictly read-only (`ReadDb`) calendar projection for upcoming episode airings and movie releases.
+//!
+//! Owns `ReadModelService::calendar` and iCalendar feed entry assembly across `episodes`,
+//! `movie_details`, `version_targets`, and `version_target_episodes`. Does *not* own calendar
+//! feed token management (`auth::calendar_tokens`) or HTTP iCal rendering (`marquee-server`).
+//! Invariants: queries start from indexed date-range filters and chunk `IN` lookups by `IN_CHUNK_SIZE`.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 

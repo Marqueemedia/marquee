@@ -366,6 +366,7 @@ async fn bad_groups_feed_supports_trash_dictionarry_both_custom_and_ssrf_block()
         BadGroupsFeedOverrides {
             trash_urls: Some(&trash_refs),
             dictionarry_url: Some(&dict_url),
+            ..Default::default()
         },
     )
     .await
@@ -819,6 +820,7 @@ async fn seadex_redirect_guard_and_bad_groups_feed_resilience() {
             BadGroupsFeedOverrides {
                 trash_urls: Some(&[&format!("{}/html-error.json", server.uri())]),
                 dictionarry_url: None,
+                ..Default::default()
             },
         )
         .await

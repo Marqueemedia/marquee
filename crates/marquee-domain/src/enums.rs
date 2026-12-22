@@ -1,3 +1,10 @@
+//! Canonical closed domain enums serialized across DB columns, `/api/v1/*`, and OpenAPI schemas.
+//!
+//! Owns `MediaType`, `VirtualMediaType`, `SeriesType`, `EpisodeOrdering`, `MinimumAvailability`,
+//! `MonitorPreset`, `ScanProfileMode`, `ScanLabelMode`, `SourceKind`, `ExternalIdProvider`,
+//! `ProfileMode`, and related string-backed enums. Does *not* own RBAC enums (`permissions.rs`)
+//! or download states (`download_state.rs`). Invariant: case-insensitive `FromStr` + snake_case `serde`/`utoipa` parity.
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -134,6 +141,17 @@ define_str_enum!(ExternalIdProvider, "external_id_provider" {
     Mal => "mal",
 });
 
+impl ExternalIdProvider {
+    /// Returns the canonical TMDB external ID provider (`TmdbMovie` vs `TmdbTv`) for a media type.
+    #[must_use]
+    pub const fn tmdb_for(media_type: MediaType) -> Self {
+        match media_type {
+            MediaType::Movie => Self::TmdbMovie,
+            MediaType::Series | MediaType::Anime => Self::TmdbTv,
+        }
+    }
+}
+
 define_str_enum!(ProfileMode, "profile_mode" {
     Simple => "simple",
     Advanced => "advanced",
@@ -195,6 +213,7 @@ define_str_enum!(MediaServerType, "media_server_type" {
     Plex => "plex",
     Jellyfin => "jellyfin",
     Emby => "emby",
+    Silo => "silo",
 });
 
 define_str_enum!(NotificationChannelType, "notification_channel_type" {
@@ -316,6 +335,7 @@ define_str_enum!(RequestSource, "request_source" {
     Manual => "manual",
     PlexWatchlist => "plex_watchlist",
     MdbListWatchlist => "mdblist_watchlist",
+    TraktWatchlist => "trakt_watchlist",
     ImportList => "import_list",
 });
 
@@ -330,10 +350,12 @@ define_str_enum!(WatchlistSource, "watchlist_source" {
     Local => "local",
     Plex => "plex",
     MdbList => "mdblist",
+    Trakt => "trakt",
 });
 
 define_str_enum!(ImportListProviderType, "import_list_provider" {
     MdbList => "mdblist",
+    Trakt => "trakt",
 });
 
 define_str_enum!(ImportListAction, "import_list_action" {
@@ -506,7 +528,12 @@ mod tests {
             ActivityEventType::Relocated,
             ActivityEventType::Deleted,
         ]);
-        assert_roundtrip(&[MediaServerType::Plex, MediaServerType::Jellyfin, MediaServerType::Emby]);
+        assert_roundtrip(&[
+            MediaServerType::Plex,
+            MediaServerType::Jellyfin,
+            MediaServerType::Emby,
+            MediaServerType::Silo,
+        ]);
         assert_roundtrip(&[
             NotificationChannelType::Discord,
             NotificationChannelType::Ntfy,
@@ -566,14 +593,19 @@ mod tests {
             RequestSource::Manual,
             RequestSource::PlexWatchlist,
             RequestSource::MdbListWatchlist,
+            RequestSource::TraktWatchlist,
             RequestSource::ImportList,
         ]);
         assert_roundtrip(&[
             WatchlistSource::Local,
             WatchlistSource::Plex,
             WatchlistSource::MdbList,
+            WatchlistSource::Trakt,
         ]);
-        assert_roundtrip(&[ImportListProviderType::MdbList]);
+        assert_roundtrip(&[
+            ImportListProviderType::MdbList,
+            ImportListProviderType::Trakt,
+        ]);
         assert_roundtrip(&[
             ImportListAction::BrowseOnly,
             ImportListAction::AddToLibrary,

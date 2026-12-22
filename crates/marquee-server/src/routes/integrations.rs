@@ -1,3 +1,10 @@
+//! Media server and notification channel HTTP routes (`/media-servers/*`, `/notifications/*`).
+//!
+//! Delegates CRUD, connectivity tests, Plex PIN auth flow, and library refresh triggers to
+//! `marquee-core::media_servers` and `marquee-core::notifications`.
+//! Invariants: configuration/test endpoints require `system.settings`; refreshes require `library.manage`;
+//! Plex PIN creation/polling require an interactive `SessionUser` with `system.settings`.
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -28,7 +35,8 @@ use marquee_integrations::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{RequireLibraryManage, RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 fn default_true() -> bool {
@@ -51,6 +59,7 @@ pub struct MediaServerResponse {
     pub path_mappings: Vec<PathMapping>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
+    pub machine_id: Option<String>,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
@@ -75,6 +84,7 @@ impl From<MediaServerView> for MediaServerResponse {
             path_mappings: v.path_mappings,
             server_name: v.server_name,
             server_version: v.server_version,
+            machine_id: v.machine_id,
             last_status: v.last_status,
             last_error: v.last_error,
             last_synced_at: v.last_synced_at,
@@ -352,7 +362,7 @@ async fn list_media_servers(
 async fn create_media_server(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<(StatusCode, Json<MediaServerResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -416,7 +426,7 @@ async fn get_media_server(
 async fn update_media_server(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<Json<MediaServerResponse>, ApiError> {
@@ -509,7 +519,7 @@ async fn test_media_server(
 )]
 async fn test_unsaved_media_server(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<Json<MediaServerTestResult>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -534,7 +544,7 @@ async fn test_unsaved_media_server(
 )]
 async fn refresh_media_server(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     body: Option<Json<Option<RefreshMediaServerBody>>>,
 ) -> Result<Json<MediaServerRefreshOutcomeResponse>, ApiError> {
@@ -561,7 +571,7 @@ async fn refresh_media_server(
 )]
 async fn refresh_all_media_servers(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     body: Option<Json<Option<RefreshMediaServerBody>>>,
 ) -> Result<Json<Vec<MediaServerRefreshOutcomeResponse>>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -581,12 +591,16 @@ async fn refresh_all_media_servers(
     post,
     path = "/media-servers/plex/pin",
     tag = "MediaServers",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Plex PIN created for server discovery", body = PlexPinResponse))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Plex PIN created for server discovery", body = PlexPinResponse),
+        (status = 403, description = "Requires interactive session with system.settings", body = crate::error::ErrorEnvelope),
+        (status = 503, description = "Upstream Plex.tv service unavailable", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn create_plex_pin(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<PlexPinResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let uid = principal.user_id.to_string();
@@ -599,12 +613,17 @@ async fn create_plex_pin(
     path = "/media-servers/plex/pin/{pin_id}",
     tag = "MediaServers",
     params(("pin_id" = i64, Path, description = "Plex PIN ID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Plex PIN poll status and discovered servers", body = PlexDiscoveryPollResponse))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Plex PIN poll status and discovered servers", body = PlexDiscoveryPollResponse),
+        (status = 403, description = "Requires interactive session with system.settings or PIN belongs to another user", body = crate::error::ErrorEnvelope),
+        (status = 404, description = "Plex PIN is unknown, expired, or already consumed", body = crate::error::ErrorEnvelope),
+        (status = 503, description = "Upstream Plex.tv service unavailable", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn poll_plex_pin(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(pin_id): Path<i64>,
 ) -> Result<Json<PlexDiscoveryPollResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -648,7 +667,7 @@ async fn list_notifications(
 async fn create_notification(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<(StatusCode, Json<NotificationChannelResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -704,7 +723,7 @@ async fn get_notification(
 async fn update_notification(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
@@ -769,11 +788,14 @@ async fn delete_notification(
     tag = "Notifications",
     request_body = SaveNotificationChannelBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Test notification sent for unsaved configuration"))
+    responses(
+        (status = 204, description = "Test notification sent for unsaved configuration"),
+        (status = 400, description = "Notification channel configuration is incomplete or invalid", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn test_unsaved_notification(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;
@@ -792,7 +814,11 @@ async fn test_unsaved_notification(
     tag = "Notifications",
     params(("id" = NotificationChannelId, Path, description = "Notification channel ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Test notification sent"))
+    responses(
+        (status = 204, description = "Test notification sent"),
+        (status = 400, description = "Notification channel configuration is incomplete or invalid", body = crate::error::ErrorEnvelope),
+        (status = 404, description = "Notification channel not found", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn test_notification(
     State(state): State<Arc<ServerState>>,

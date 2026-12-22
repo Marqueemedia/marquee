@@ -19,6 +19,7 @@ pub struct Model {
     pub default_use_season_folders: bool,
     pub monitor_on_scan: bool,
     pub enabled: bool,
+    pub is_default: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

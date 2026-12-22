@@ -1,0 +1,385 @@
+//! Declarative [`JobSpec`] registry — single source of truth for background job metadata.
+//!
+//! Owns the canonical registry of all scheduled and on-demand job kinds, their queue classes,
+//! default priorities, canonical deduplication keys, default schedule intervals, and RBAC
+//! visibility tiers (`Library`, `Queue`, `System`).
+//! Does *not* own job execution (`worker.rs`) or handler implementations (owned by each domain).
+
+use marquee_domain::QueueClass;
+
+pub const JOB_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
+
+pub const DEDUP_CDH: &str = "completed_download_handling";
+pub const DEDUP_PROCESS_DELAYED_GRABS: &str = "process_delayed_grabs";
+pub const DEDUP_RSS_SYNC: &str = "rss_sync";
+pub const DEDUP_MISSING_UPGRADE_SWEEP: &str = "missing_upgrade_sweep";
+pub const DEDUP_PROWLARR_SYNC: &str = "prowlarr_sync";
+pub const DEDUP_COLLECTION_SYNC: &str = "collection_sync";
+pub const DEDUP_ANIME_MAPPING_SYNC: &str = "anime_mapping_sync";
+pub const DEDUP_IMDB_RATINGS_SYNC: &str = "imdb_ratings_sync";
+pub const DEDUP_LIBRARY_SCAN_ALL: &str = "library_scan:all";
+pub const DEDUP_CONFIG_BACKUP: &str = "config_backup";
+pub const DEDUP_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";
+pub const DEDUP_SESSION_CLEANUP: &str = "session_cleanup";
+pub const DEDUP_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
+pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
+pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
+pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
+pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
+pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
+pub const DEDUP_MDBLIST_RATINGS_SYNC: &str = "mdblist_ratings_sync";
+pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
+pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
+
+/// Minimum RBAC visibility tier required to inspect a job kind via `/api/v1/jobs` or `/api/v3/command`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobVisibility {
+    /// Visible to `library.view` (and `system.settings`).
+    Library,
+    /// Visible to `queue.view` on Arr v3 (and `system.settings`).
+    Queue,
+    /// Restricted strictly to `system.settings`.
+    System,
+}
+
+/// Declarative metadata for a background job kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobSpec {
+    pub kind: &'static str,
+    pub queue_class: QueueClass,
+    pub default_priority: i32,
+    pub schedule_dedup_key: Option<&'static str>,
+    pub default_interval_secs: Option<i32>,
+    pub visibility: JobVisibility,
+}
+
+/// Canonical registry of all Marquee background job kinds (scheduled and on-demand).
+pub const ALL_JOB_SPECS: &[JobSpec] = &[
+    // --- Scheduled system & maintenance tasks ---
+    JobSpec {
+        kind: "session_cleanup",
+        queue_class: QueueClass::Fast,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_SESSION_CLEANUP),
+        default_interval_secs: Some(3600),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "audit_log_pruning",
+        queue_class: QueueClass::Fast,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_AUDIT_LOG_PRUNING),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: JOB_HOUSEKEEPING_PRUNING,
+        queue_class: QueueClass::Fast,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_HOUSEKEEPING_PRUNING),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "config_backup",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_CONFIG_BACKUP),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "recycle_bin_cleanup",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_RECYCLE_BIN_CLEANUP),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    // --- Scheduled acquisition & queue tasks ---
+    JobSpec {
+        kind: "completed_download_handling",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 10,
+        schedule_dedup_key: Some(DEDUP_CDH),
+        default_interval_secs: Some(60),
+        visibility: JobVisibility::Queue,
+    },
+    JobSpec {
+        kind: "process_delayed_grabs",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 10,
+        schedule_dedup_key: Some(DEDUP_PROCESS_DELAYED_GRABS),
+        default_interval_secs: Some(60),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "rss_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 5,
+        schedule_dedup_key: Some(DEDUP_RSS_SYNC),
+        default_interval_secs: Some(900),
+        visibility: JobVisibility::Queue,
+    },
+    JobSpec {
+        kind: "missing_upgrade_sweep",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 5,
+        schedule_dedup_key: Some(DEDUP_MISSING_UPGRADE_SWEEP),
+        default_interval_secs: Some(3600),
+        visibility: JobVisibility::Queue,
+    },
+    JobSpec {
+        kind: "profile_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_PROFILE_SYNC),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "prowlarr_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_PROWLARR_SYNC),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    // --- Scheduled catalog, library, and sidecar sync tasks ---
+    JobSpec {
+        kind: "anime_mapping_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_ANIME_MAPPING_SYNC),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "imdb_ratings_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_IMDB_RATINGS_SYNC),
+        default_interval_secs: Some(604_800),
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "metadata_refresh",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_METADATA_REFRESH),
+        default_interval_secs: Some(43_200),
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "library_rescan",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_LIBRARY_SCAN_ALL),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "collection_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_COLLECTION_SYNC),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "plex_watchlist_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_PLEX_WATCHLIST_SYNC),
+        default_interval_secs: Some(1800),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "import_list_sync_all",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_IMPORT_LIST_SYNC_ALL),
+        default_interval_secs: Some(3600),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "mdblist_ratings_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_MDBLIST_RATINGS_SYNC),
+        default_interval_secs: Some(86_400),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "mdblist_watchlist_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_MDBLIST_WATCHLIST_SYNC),
+        default_interval_secs: Some(1800),
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "trakt_watchlist_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_TRAKT_WATCHLIST_SYNC),
+        default_interval_secs: Some(1800),
+        visibility: JobVisibility::System,
+    },
+    // --- On-demand jobs ---
+    JobSpec {
+        kind: "library_scan",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "library_scan_all",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_LIBRARY_SCAN_ALL),
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "organize_apply",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "organize_apply_bulk",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "routing_reconcile_apply",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "target_move",
+        queue_class: QueueClass::DiskIo,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "target_search",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "recompute_profile_cutoffs",
+        queue_class: QueueClass::Fast,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::System,
+    },
+    JobSpec {
+        kind: "import_list_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: None,
+        default_interval_secs: None,
+        visibility: JobVisibility::System,
+    },
+];
+
+/// Looks up the declarative [`JobSpec`] for a job kind.
+pub fn find_job_spec(kind: &str) -> Option<&'static JobSpec> {
+    ALL_JOB_SPECS.iter().find(|spec| spec.kind == kind)
+}
+
+/// Returns the RBAC visibility tier for a job kind (defaults to [`JobVisibility::System`] for
+/// unknown kinds so unlisted jobs fail closed).
+pub fn job_visibility(kind: &str) -> JobVisibility {
+    if kind.starts_with("library.") {
+        return JobVisibility::Library;
+    }
+    find_job_spec(kind)
+        .map(|s| s.visibility)
+        .unwrap_or(JobVisibility::System)
+}
+
+/// Returns `true` when a job kind is visible to callers holding `library.view`.
+pub fn is_library_job_kind(kind: &str) -> bool {
+    job_visibility(kind) == JobVisibility::Library
+}
+
+/// Returns `true` when a job kind is visible to Arr v3 callers holding `queue.view`.
+pub fn is_queue_job_kind(kind: &str) -> bool {
+    job_visibility(kind) == JobVisibility::Queue
+}
+
+/// Canonical `dedup_key` for scheduled tasks shared across the scheduler ticker, manual schedule
+/// trigger endpoint, `/api/v1/*` routes, and Arr v3 commands so duplicate jobs cannot run concurrently.
+pub fn canonical_schedule_dedup_key(task_key: &str) -> String {
+    find_job_spec(task_key)
+        .and_then(|s| s.schedule_dedup_key)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("schedule:{task_key}"))
+}
+
+/// Default scheduling priority for a scheduled task key.
+pub fn schedule_priority(task_key: &str) -> i32 {
+    find_job_spec(task_key)
+        .map(|s| s.default_priority)
+        .unwrap_or(0)
+}
+
+/// Default [`QueueClass`] for a scheduled task key.
+pub fn schedule_queue_class(task_key: &str) -> QueueClass {
+    find_job_spec(task_key)
+        .map(|s| s.queue_class)
+        .unwrap_or(QueueClass::Fast)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn all_job_specs_have_unique_kinds_and_valid_schedule_metadata() {
+        let mut seen = BTreeSet::new();
+        let mut scheduled_count = 0usize;
+        for spec in ALL_JOB_SPECS {
+            assert!(
+                seen.insert(spec.kind),
+                "duplicate JobSpec kind '{}'",
+                spec.kind
+            );
+            if let Some(interval) = spec.default_interval_secs {
+                scheduled_count += 1;
+                assert!(interval >= 60, "schedule '{}' interval too short", spec.kind);
+                assert!(
+                    spec.schedule_dedup_key.is_some(),
+                    "scheduled job '{}' must declare schedule_dedup_key",
+                    spec.kind
+                );
+            }
+        }
+        assert_eq!(scheduled_count, 21);
+        assert!(is_library_job_kind("library_scan"));
+        assert!(is_library_job_kind("library.custom"));
+        assert!(is_queue_job_kind("rss_sync"));
+        assert_eq!(job_visibility("unknown_custom_job"), JobVisibility::System);
+    }
+}

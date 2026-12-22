@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, toRef, watch } from 'vue';
+/**
+ * Media detail view orchestrating hero, version targets, episode accordion, credits, activity,
+ * metadata rail, and action drawers/modals.
+ *
+ * Delegates data loading to `useMediaDetail.ts`, actions to `useMediaActions.ts`, watchlist
+ * membership/toggle to `useMediaWatchlist.ts`, and status banners to `MediaDetailStatusBanners.vue`.
+ */
+import { computed, ref, toRef } from 'vue';
 import { useRouter } from 'vue-router';
-import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  Loader2,
-  Sparkles,
-} from 'lucide-vue-next';
+import { AlertCircle, CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
@@ -23,16 +24,15 @@ import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
 import DeleteMediaModal from '@/components/media/detail/DeleteMediaModal.vue';
 import FixMatchModal from '@/components/media/detail/FixMatchModal.vue';
 import MediaActivityHistory from '@/components/media/detail/MediaActivityHistory.vue';
+import MediaDetailStatusBanners from '@/components/media/detail/MediaDetailStatusBanners.vue';
 import MediaManualImportModal from '@/components/media/detail/MediaManualImportModal.vue';
 import type { MediaItemDetailResponse } from '@/api/media';
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import type { VersionTargetDetailResponse } from '@/api/targets';
-import { addWatchlistItem, listWatchlist, removeWatchlistItem } from '@/api/watchlist';
 import { useMediaActions } from '@/composables/useMediaActions';
 import { useMediaDetail } from '@/composables/useMediaDetail';
-import { errorMessage } from '@/lib/api';
+import { useMediaWatchlist } from '@/composables/useMediaWatchlist';
 import { useAuthStore } from '@/stores/auth';
-import { useToastStore } from '@/stores/toasts';
 
 const props = defineProps<{
   id: string;
@@ -40,13 +40,10 @@ const props = defineProps<{
 
 const router = useRouter();
 const auth = useAuthStore();
-const toasts = useToastStore();
 const idRef = toRef(props, 'id');
 
 const requestModalOpen = ref(false);
 const requestPreselectedSeason = ref<number | null>(null);
-const inWatchlist = ref(false);
-const watchlistBusy = ref(false);
 
 // Drawers & Modals
 const releasePickerOpen = ref(false);
@@ -244,17 +241,17 @@ function requestRemoveTarget(targetId?: string): void {
   removeTargetId.value = id;
 }
 
-function handleMatched(updated: MediaItemDetailResponse, tmdbId: number): void {
+function handleMatched(updated: MediaItemDetailResponse, matchLabel: string): void {
   if (String(updated.id) !== String(props.id)) {
     banner.value = {
       tone: 'ok',
-      text: `Merged into "${updated.title}" (TMDB #${tmdbId}) as a new version.`,
+      text: `Merged into "${updated.title}" (${matchLabel}) as a new version.`,
     };
     void router.replace(`/media/${updated.id}`);
     return;
   }
   media.value = updated;
-  banner.value = { tone: 'ok', text: `Re-matched to "${updated.title}" (TMDB #${tmdbId}).` };
+  banner.value = { tone: 'ok', text: `Re-matched to "${updated.title}" (${matchLabel}).` };
   void loadAll();
 }
 
@@ -289,13 +286,7 @@ function handleReleaseGrabbed(): void {
   void loadItemQueue();
 }
 
-const mediaTmdbId = computed<number | null>(() => {
-  if (!media.value) return null;
-  const provider = media.value.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';
-  const raw = media.value.external_ids.find((e) => e.provider === provider)?.external_id;
-  const parsed = raw ? Number(raw) : NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-});
+const { mediaTmdbId, inWatchlist, watchlistBusy, handleToggleWatchlist } = useMediaWatchlist(media);
 
 const canRequestHere = computed(
   () => auth.canCreateRequests && mediaTmdbId.value !== null,
@@ -310,73 +301,6 @@ const availableVersionLabels = computed(() => {
   }
   return [...new Set(labels)];
 });
-
-let watchlistSeq = 0;
-const matchedWatchlistMediaType = ref<'movie' | 'series' | 'anime' | null>(null);
-
-function normalizeWatchlistMediaType(mediaType: 'movie' | 'series' | 'anime'): 'movie' | 'series' {
-  return mediaType === 'movie' ? 'movie' : 'series';
-}
-
-watch(
-  () => [media.value?.id, mediaTmdbId.value] as const,
-  async ([, tmdbId]) => {
-    const seq = ++watchlistSeq;
-    inWatchlist.value = false;
-    matchedWatchlistMediaType.value = null;
-    const currentMedia = media.value;
-    if (!currentMedia || !tmdbId) return;
-    const targetType = normalizeWatchlistMediaType(currentMedia.media_type);
-    try {
-      const wl = await listWatchlist({ page: 1, page_size: 200 });
-      if (seq !== watchlistSeq) return;
-      const matched = wl.items.find(
-        (item) => normalizeWatchlistMediaType(item.media_type) === targetType && item.tmdb_id === tmdbId,
-      );
-      inWatchlist.value = Boolean(matched);
-      matchedWatchlistMediaType.value = matched?.media_type ?? null;
-    } catch {
-      if (seq !== watchlistSeq) return;
-      inWatchlist.value = false;
-      matchedWatchlistMediaType.value = null;
-    }
-  },
-  { immediate: true },
-);
-
-async function handleToggleWatchlist(): Promise<void> {
-  if (!media.value || !mediaTmdbId.value || watchlistBusy.value) return;
-  const prevVal = inWatchlist.value;
-  const prevMatchedType = matchedWatchlistMediaType.value;
-  const nextVal = !prevVal;
-  const title = media.value.title;
-  const canonicalType = normalizeWatchlistMediaType(media.value.media_type);
-  inWatchlist.value = nextVal;
-  watchlistBusy.value = true;
-  try {
-    if (nextVal) {
-      await addWatchlistItem({
-        media_type: canonicalType,
-        tmdb_id: mediaTmdbId.value,
-        title,
-        year: media.value.year ?? null,
-        poster_url: media.value.poster_url ?? null,
-      });
-      matchedWatchlistMediaType.value = canonicalType;
-      toasts.success('Added to Watchlist', title);
-    } else {
-      await removeWatchlistItem(prevMatchedType ?? canonicalType, mediaTmdbId.value);
-      matchedWatchlistMediaType.value = null;
-      toasts.info('Removed from Watchlist', title);
-    }
-  } catch (err) {
-    inWatchlist.value = prevVal;
-    matchedWatchlistMediaType.value = prevMatchedType;
-    toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
-  } finally {
-    watchlistBusy.value = false;
-  }
-}
 
 function openRequestModal(seasonNumber: number | null = null): void {
   if (!canRequestHere.value) return;
@@ -443,112 +367,19 @@ function openRequestModal(seasonNumber: number | null = null): void {
 
     <!-- Loaded Content -->
     <template v-else-if="media">
-      <!-- Feedback Banner -->
-      <div
-        v-if="banner"
-        class="flex items-center justify-between gap-2 px-3.5 py-2.5 border rounded-ui text-xs font-mono"
-        :class="
-          banner.tone === 'ok'
-            ? 'border-ok/40 bg-ok-soft text-ok'
-            : banner.tone === 'warn'
-              ? 'border-warn/40 bg-warn-soft text-warn'
-              : 'border-err/40 bg-err-soft text-err'
-        "
-        role="status"
-      >
-        <div class="flex items-center gap-2 min-w-0">
-          <CheckCircle2 v-if="banner.tone === 'ok'" class="h-4 w-4 shrink-0" />
-          <AlertTriangle v-else-if="banner.tone === 'warn'" class="h-4 w-4 shrink-0" />
-          <AlertCircle v-else class="h-4 w-4 shrink-0" />
-          <span class="break-words">{{ banner.text }}</span>
-        </div>
-        <button
-          type="button"
-          class="text-xs underline shrink-0 cursor-pointer"
-          @click="banner = null"
-        >
-          Dismiss
-        </button>
-      </div>
-
-      <!-- Inline Background Job Progress Strip -->
-      <div v-if="activeItemJobs.length > 0" class="space-y-1.5" role="status">
-        <div
-          v-for="job in activeItemJobs"
-          :key="job.jobId"
-          class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border rounded-ui text-xs font-mono"
-          :class="
-            job.state === 'failed'
-              ? 'border-err/40 bg-err-soft text-err'
-              : 'border-accent/40 bg-accent-soft text-accent'
-          "
-        >
-          <div class="flex items-center gap-2 min-w-0">
-            <Loader2 v-if="job.state === 'running'" class="h-3.5 w-3.5 animate-spin shrink-0" />
-            <AlertCircle v-else class="h-3.5 w-3.5 shrink-0" />
-            <span class="truncate">
-              {{ job.kind }} #{{ job.jobId }}
-              <template v-if="job.message"> · {{ job.message }}</template>
-              <template v-else-if="job.state === 'failed' && job.error"> · {{ job.error }}</template>
-            </span>
-          </div>
-          <div class="flex items-center gap-2 shrink-0">
-            <span v-if="job.total > 0" class="tabular-nums">
-              {{ job.current }} / {{ job.total }}
-            </span>
-            <button
-              v-if="job.state === 'failed'"
-              type="button"
-              class="underline cursor-pointer"
-              @click="dismissTrackedJob(job.jobId)"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Non-blocking Routing Suggestion Banner -->
-      <div
-        v-if="pendingSuggestion"
-        class="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 border border-accent/40 bg-accent-soft text-fg rounded-ui text-xs"
-        role="status"
-      >
-        <div class="flex items-center gap-2 min-w-0">
-          <Sparkles class="h-4 w-4 text-accent shrink-0" />
-          <span class="break-words">
-            Matches routing rule <strong>"{{ pendingSuggestion.suggestion.matched_rule_name }}"</strong>
-            → <strong>{{ pendingSuggestion.suggestion.dest_library_name }}</strong>.
-          </span>
-        </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <button
-            v-if="canManage"
-            type="button"
-            class="btn btn-sm btn-primary"
-            :title="effectiveReadOnly ? 'DB-only move in Read-Only Safe Mode' : undefined"
-            @click="openMoveModal(pendingSuggestion.targetId, pendingSuggestion.suggestion)"
-          >
-            Move now
-          </button>
-          <button
-            v-if="canManage"
-            type="button"
-            class="btn btn-sm"
-            :disabled="pinningSuggestion"
-            @click="dismissAndPinSuggestion"
-          >
-            Dismiss &amp; Pin
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            @click="dismissSuggestion"
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
+      <MediaDetailStatusBanners
+        :banner="banner"
+        :active-item-jobs="activeItemJobs"
+        :pending-suggestion="pendingSuggestion"
+        :pinning-suggestion="pinningSuggestion"
+        :can-manage="canManage"
+        :read-only-mode="effectiveReadOnly"
+        @dismiss-banner="banner = null"
+        @dismiss-job="dismissTrackedJob"
+        @move-suggestion="openMoveModal"
+        @dismiss-and-pin-suggestion="dismissAndPinSuggestion"
+        @dismiss-suggestion="dismissSuggestion"
+      />
 
       <MediaHero
         :media="media"

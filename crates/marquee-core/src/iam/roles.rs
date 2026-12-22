@@ -1,10 +1,24 @@
+//! IAM role CRUD, case-insensitive uniqueness, `settings.auth` referential integrity, and delete guards.
+//!
+//! Owns creating, updating, listing, and deleting custom and built-in Marquee roles.
+//! Does *not* own sidecar tables (`user_invites`, `role_request_*`); delegates sidecar deletion
+//! checks through `RoleDeleteGuard` hooks registered on `IamService`.
+//! Invariants: locks target role rows on Postgres during update/delete; atomically updates
+//! `settings.auth` role references on custom role rename; blocks deleting roles referenced by
+//! active users, `settings.auth`, or registered sidecar `RoleDeleteGuard`s.
+
+use marquee_db::PgLockExt;
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
-use serde_json::json;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    sea_query::{Expr, ExprTrait, Func},
+};
+use serde_json::{Value, json};
 
-use marquee_db::entities::{role_permissions, roles};
+use marquee_db::entities::{role_permissions, roles, settings, user_roles};
 use marquee_domain::{
     RoleId, UserId,
     permissions::{
@@ -14,6 +28,7 @@ use marquee_domain::{
 
 use crate::auth::{AuditContext, record_audit_tx};
 use crate::error::{CoreError, is_unique_violation};
+use crate::settings::CONFIG_KEY_AUTH;
 
 use super::users::{ensure_perms_subset, resolve_actor_permissions_tx};
 use super::{IamService, RoleView, SaveRoleInput};
@@ -23,7 +38,8 @@ const MAX_ROLE_DESC_LEN: usize = 512;
 
 fn validate_role_name(raw: &str) -> Result<String, CoreError> {
     let name = raw.trim();
-    if name.is_empty() || name.len() > MAX_ROLE_NAME_LEN {
+    if name.is_empty() || name.chars().count() > MAX_ROLE_NAME_LEN || name.len() > MAX_ROLE_NAME_LEN
+    {
         return Err(CoreError::validation(
             format!("Role name must be between 1 and {MAX_ROLE_NAME_LEN} characters"),
             Some("name"),
@@ -62,6 +78,116 @@ fn validate_permissions(perms: &[String]) -> Result<Vec<String>, CoreError> {
         out.insert(trimmed.to_string());
     }
     Ok(out.into_iter().collect())
+}
+
+/// Checks whether `settings.auth` references `role_name` in any provider `default_role` or
+/// `group_role_map` value (IAM-03).
+fn auth_settings_references_role(val: &Value, role_name: &str) -> bool {
+    for ptr in [
+        "/oidc/default_role",
+        "/plex/default_role",
+        "/jellyfin/default_role",
+        "/forward_auth/default_role",
+    ] {
+        if val
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case(role_name))
+        {
+            return true;
+        }
+    }
+    for ptr in ["/oidc/group_role_map", "/forward_auth/group_role_map"] {
+        if let Some(map) = val.pointer(ptr).and_then(Value::as_object)
+            && map
+                .values()
+                .filter_map(Value::as_str)
+                .any(|r| r.eq_ignore_ascii_case(role_name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Atomically rewrites any `settings.auth` role references from `old_name` to `new_name` inside
+/// the role rename transaction, returning `true` if `settings.auth` was modified (IAM-03).
+async fn rewrite_auth_settings_role_name_tx(
+    tx: &DatabaseTransaction,
+    old_name: &str,
+    new_name: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let Some(row) = settings::Entity::find_by_id(CONFIG_KEY_AUTH).one(tx).await? else {
+        return Ok(false);
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&row.value_text) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for section in ["oidc", "plex", "jellyfin", "forward_auth"] {
+        if let Some(obj) = val.get_mut(section).and_then(Value::as_object_mut) {
+            if let Some(Value::String(dr)) = obj.get_mut("default_role")
+                && dr.eq_ignore_ascii_case(old_name)
+            {
+                *dr = new_name.to_string();
+                changed = true;
+            }
+            if let Some(Value::Object(map)) = obj.get_mut("group_role_map") {
+                for mapped in map.values_mut() {
+                    if let Value::String(r) = mapped
+                        && r.eq_ignore_ascii_case(old_name)
+                    {
+                        *r = new_name.to_string();
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        let encoded =
+            serde_json::to_string(&val).map_err(|e| CoreError::Internal(e.into()))?;
+        let mut am: settings::ActiveModel = row.into();
+        am.value_text = Set(encoded);
+        am.updated_at = Set(now);
+        am.update(tx).await?;
+    }
+    Ok(changed)
+}
+
+/// Case-insensitive Unicode-safe role collision check (SQLite `LOWER()` is ASCII-only).
+async fn role_name_exists_ci(
+    tx: &DatabaseTransaction,
+    name: &str,
+    exclude_id: Option<i64>,
+) -> Result<bool, CoreError> {
+    let name_lower = name.to_lowercase();
+    let mut indexed_q = roles::Entity::find()
+        .filter(Expr::expr(Func::lower(Expr::col(roles::Column::Name))).eq(name_lower.clone()));
+    if let Some(id) = exclude_id {
+        indexed_q = indexed_q.filter(roles::Column::Id.ne(id));
+    }
+    if indexed_q
+        .all(tx)
+        .await?
+        .into_iter()
+        .any(|r| r.name.to_lowercase() == name_lower)
+    {
+        return Ok(true);
+    }
+    if name.is_ascii() {
+        return Ok(false);
+    }
+    let mut scan_q = roles::Entity::find();
+    if let Some(id) = exclude_id {
+        scan_q = scan_q.filter(roles::Column::Id.ne(id));
+    }
+    Ok(scan_q
+        .all(tx)
+        .await?
+        .into_iter()
+        .any(|r| r.name.to_lowercase() == name_lower))
 }
 
 impl IamService {
@@ -140,12 +266,23 @@ impl IamService {
                     if let Some(actor_perms) =
                         resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
                     {
+                        if !actor_perms.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
                         let requested: BTreeSet<String> = perms.iter().cloned().collect();
                         ensure_perms_subset(
                             &actor_perms,
                             &requested,
                             "Cannot create a role with permissions you do not hold",
                         )?;
+                    }
+                    // Unicode-safe case-insensitive collision check (SQLite LOWER is ASCII-only).
+                    if role_name_exists_ci(tx, &name, None).await? {
+                        return Err(CoreError::Conflict(
+                            "A role with this name already exists".into(),
+                        ));
                     }
                     let row = roles::ActiveModel {
                         name: Set(name.clone()),
@@ -228,7 +365,7 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
 
-        let saved = self
+        let (saved, auth_settings_updated) = self
             .db
             .write_tx(|tx| {
                 let name = name.clone();
@@ -239,6 +376,7 @@ impl IamService {
                 let audit = audit.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;
@@ -250,6 +388,11 @@ impl IamService {
                     if let Some(actor_perms) =
                         resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
                     {
+                        if !actor_perms.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
                         let existing_perm_rows: Vec<String> = role_permissions::Entity::find()
                             .filter(role_permissions::Column::RoleId.eq(existing.id))
                             .all(tx)
@@ -285,6 +428,15 @@ impl IamService {
                             "Role name '{name}' conflicts with a built-in role"
                         )));
                     }
+
+                    let old_name = existing.name.clone();
+                    let renamed = old_name != name;
+                    if renamed && role_name_exists_ci(tx, &name, Some(existing.id)).await? {
+                        return Err(CoreError::Conflict(
+                            "A role with this name already exists".into(),
+                        ));
+                    }
+
                     let mut am: roles::ActiveModel = existing.into();
                     am.name = Set(name.clone());
                     am.description = Set(description);
@@ -296,6 +448,12 @@ impl IamService {
                             CoreError::from(e)
                         }
                     })?;
+
+                    let auth_updated = if renamed {
+                        rewrite_auth_settings_role_name_tx(tx, &old_name, &name, now).await?
+                    } else {
+                        false
+                    };
 
                     role_permissions::Entity::delete_many()
                         .filter(role_permissions::Column::RoleId.eq(row.id))
@@ -316,14 +474,22 @@ impl IamService {
                         None,
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(json!({ "role_id": row.id, "role_name": name, "permissions": perms })),
+                        Some(json!({
+                            "role_id": row.id,
+                            "role_name": name,
+                            "previous_name": renamed.then_some(old_name),
+                            "permissions": perms,
+                        })),
                     )
                     .await?;
-                    Ok::<_, CoreError>(row)
+                    Ok::<_, CoreError>((row, auth_updated))
                 })
             })
             .await?;
 
+        if auth_settings_updated && let Some(ref config_store) = self.config_store {
+            config_store.invalidate_key(CONFIG_KEY_AUTH).await;
+        }
         self.auth.sessions().invalidate_all().await;
 
         Ok(RoleView {
@@ -360,13 +526,16 @@ impl IamService {
     ) -> Result<(), CoreError> {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let guards = self.role_delete_guards.clone();
         self.db
             .write_tx(|tx| {
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let guards = guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;
@@ -380,6 +549,11 @@ impl IamService {
                     if let Some(actor_perms) =
                         resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
                     {
+                        if !actor_perms.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
                         let existing_perm_rows: Vec<String> = role_permissions::Entity::find()
                             .filter(role_permissions::Column::RoleId.eq(existing.id))
                             .all(tx)
@@ -399,32 +573,35 @@ impl IamService {
                         )?;
                     }
                     let role_name = existing.name.clone();
-                    let now = Utc::now();
-                    let role_invites = marquee_db::entities::user_invites::Entity::find()
-                        .filter(marquee_db::entities::user_invites::Column::RoleId.eq(id.as_i64()))
-                        .all(tx)
+
+                    // Block deletion while any user is still assigned this role (IAM-03).
+                    let assigned_users = user_roles::Entity::find()
+                        .filter(user_roles::Column::RoleId.eq(id.as_i64()))
+                        .count(tx)
                         .await?;
-                    let has_active_invite = role_invites.iter().any(|inv| {
-                        inv.revoked_at.is_none()
-                            && inv
-                                .expires_at
-                                .is_none_or(|exp| exp.with_timezone(&Utc) > now)
-                            && inv.max_uses.is_none_or(|m| inv.uses_count < m)
-                    });
-                    if has_active_invite {
-                        return Err(CoreError::Conflict(
-                            "Cannot delete role while active invites reference it. Revoke those invites first."
-                                .to_string(),
-                        ));
+                    if assigned_users > 0 {
+                        return Err(CoreError::Conflict(format!(
+                            "Cannot delete role '{role_name}' while it is assigned to {assigned_users} user(s). Reassign those users first."
+                        )));
                     }
-                    if !role_invites.is_empty() {
-                        marquee_db::entities::user_invites::Entity::delete_many()
-                            .filter(
-                                marquee_db::entities::user_invites::Column::RoleId.eq(id.as_i64()),
-                            )
-                            .exec(tx)
-                            .await?;
+
+                    // Block deletion while settings.auth references this role (IAM-03).
+                    if let Some(auth_row) = settings::Entity::find_by_id(CONFIG_KEY_AUTH)
+                        .one(tx)
+                        .await?
+                        && let Ok(val) = serde_json::from_str::<Value>(&auth_row.value_text)
+                        && auth_settings_references_role(&val, &role_name)
+                    {
+                        return Err(CoreError::Conflict(format!(
+                            "Cannot delete role '{role_name}' because it is referenced in Auth Settings (default_role or group_role_map). Update Auth Settings first."
+                        )));
                     }
+
+                    // Invoke registered sidecar RoleDeleteGuards (e.g. InviteRoleDeleteGuard).
+                    for guard in &guards {
+                        guard.before_role_delete_tx(tx, id.as_i64()).await?;
+                    }
+
                     roles::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
                         .await
@@ -481,5 +658,18 @@ mod tests {
         .unwrap();
         assert_eq!(perms, vec!["library.view", "queue.view"]);
         assert!(validate_permissions(&["not.a.perm".to_string()]).is_err());
+    }
+
+    #[test]
+    fn auth_settings_references_role_detects_default_and_group_map() {
+        let val = json!({
+            "oidc": {
+                "default_role": "CustomOps",
+                "group_role_map": { "devs": "Engineer" }
+            }
+        });
+        assert!(auth_settings_references_role(&val, "customops"));
+        assert!(auth_settings_references_role(&val, "Engineer"));
+        assert!(!auth_settings_references_role(&val, "Viewer"));
     }
 }

@@ -1,9 +1,20 @@
+//! Canonical RBAC roles, typed permissions, authorization policies, and login-provider registry.
+//!
+//! Owns the closed [`Permission`] enum, [`AuthPolicy`] algebra, built-in role constants,
+//! [`LOGIN_IDENTITY_PROVIDERS`], and pure [`compute_effective_permissions`] resolution.
+//! Does *not* own database persistence, session caching, or HTTP extraction (`marquee-core` /
+//! `marquee-server`).
+//! Invariants: system `Admin` always expands to all 13 canonical permissions and cannot be
+//! stripped by `Deny` overrides; non-login providers (e.g. `mdblist`) are never login identities.
+
 use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::PermissionEffect;
+use crate::{ParseEnumError, PermissionEffect};
 
 pub const ROLE_ADMIN: &str = "Admin";
 pub const ROLE_MODERATOR: &str = "Moderator";
@@ -30,6 +41,143 @@ pub fn is_builtin_role_case_insensitive(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case(ROLE_USER)
         || trimmed.eq_ignore_ascii_case(ROLE_REQUESTER)
         || trimmed.eq_ignore_ascii_case(ROLE_VIEWER)
+}
+
+/// Canonical external providers permitted to authenticate a Marquee user login.
+///
+/// Non-login integration tokens (such as personal MDBList Watchlist keys) must NEVER be
+/// included here or stored in `user_identities`, so lockout-protection checks count usable
+/// authentication methods only.
+pub const LOGIN_IDENTITY_PROVIDERS: &[&str] =
+    &["oidc", "plex", "jellyfin", "forward_auth", "silo"];
+
+/// Returns `true` when `provider` is a canonical external login identity provider.
+pub fn is_login_identity_provider(provider: &str) -> bool {
+    let normalized = provider.trim().to_ascii_lowercase();
+    LOGIN_IDENTITY_PROVIDERS.contains(&normalized.as_str())
+}
+
+/// Strongly typed canonical RBAC permission enforced across `/api/v1/*`, `/api/v3/*`, SSE,
+/// and `marquee-core` service mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
+pub enum Permission {
+    #[serde(rename = "library.view")]
+    LibraryView,
+    #[serde(rename = "library.manage")]
+    LibraryManage,
+    #[serde(rename = "library.delete")]
+    LibraryDelete,
+    #[serde(rename = "calendar.view")]
+    CalendarView,
+    #[serde(rename = "queue.view")]
+    QueueView,
+    #[serde(rename = "queue.manage")]
+    QueueManage,
+    #[serde(rename = "requests.create")]
+    RequestsCreate,
+    #[serde(rename = "requests.auto_approve")]
+    RequestsAutoApprove,
+    #[serde(rename = "requests.unlimited")]
+    RequestsUnlimited,
+    #[serde(rename = "requests.manage")]
+    RequestsManage,
+    #[serde(rename = "system.settings")]
+    SystemSettings,
+    #[serde(rename = "system.users")]
+    SystemUsers,
+    #[serde(rename = "system.audit")]
+    SystemAudit,
+}
+
+impl Permission {
+    /// All 13 canonical [`Permission`] variants in canonical order.
+    pub const ALL: &'static [Permission] = &[
+        Self::LibraryView,
+        Self::LibraryManage,
+        Self::LibraryDelete,
+        Self::CalendarView,
+        Self::QueueView,
+        Self::QueueManage,
+        Self::RequestsCreate,
+        Self::RequestsAutoApprove,
+        Self::RequestsUnlimited,
+        Self::RequestsManage,
+        Self::SystemSettings,
+        Self::SystemUsers,
+        Self::SystemAudit,
+    ];
+
+    /// Canonical wire/DB string representation (e.g. `"library.manage"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LibraryView => "library.view",
+            Self::LibraryManage => "library.manage",
+            Self::LibraryDelete => "library.delete",
+            Self::CalendarView => "calendar.view",
+            Self::QueueView => "queue.view",
+            Self::QueueManage => "queue.manage",
+            Self::RequestsCreate => "requests.create",
+            Self::RequestsAutoApprove => "requests.auto_approve",
+            Self::RequestsUnlimited => "requests.unlimited",
+            Self::RequestsManage => "requests.manage",
+            Self::SystemSettings => "system.settings",
+            Self::SystemUsers => "system.users",
+            Self::SystemAudit => "system.audit",
+        }
+    }
+}
+
+impl fmt::Display for Permission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Permission {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "library.view" => Ok(Self::LibraryView),
+            "library.manage" => Ok(Self::LibraryManage),
+            "library.delete" => Ok(Self::LibraryDelete),
+            "calendar.view" => Ok(Self::CalendarView),
+            "queue.view" => Ok(Self::QueueView),
+            "queue.manage" => Ok(Self::QueueManage),
+            "requests.create" => Ok(Self::RequestsCreate),
+            "requests.auto_approve" => Ok(Self::RequestsAutoApprove),
+            "requests.unlimited" => Ok(Self::RequestsUnlimited),
+            "requests.manage" => Ok(Self::RequestsManage),
+            "system.settings" => Ok(Self::SystemSettings),
+            "system.users" => Ok(Self::SystemUsers),
+            "system.audit" => Ok(Self::SystemAudit),
+            other => Err(ParseEnumError {
+                kind: "Permission",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Declarative route/service authorization policy evaluated against an authenticated principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPolicy {
+    /// Intentionally unauthenticated endpoint (health, login, OAuth/invite handshake).
+    Public,
+    /// Authenticated via session or API key; data strictly scoped to `principal.user_id`.
+    SelfServiceRead,
+    /// Requires interactive `AuthMethod::Session`; strictly scoped to `principal.user_id`.
+    SelfServiceSession,
+    /// Session or API key holding every listed permission.
+    RequireAll(&'static [Permission]),
+    /// Session or API key holding at least one listed permission.
+    RequireAny(&'static [Permission]),
+    /// Interactive `AuthMethod::Session` holding every listed permission (rejects API keys).
+    SessionAll(&'static [Permission]),
+    /// Interactive `AuthMethod::Session` holding at least one listed permission (rejects API keys).
+    SessionAny(&'static [Permission]),
+    /// Interactive `AuthMethod::Session` AND effective system `Admin` role (rejects API keys).
+    SessionAdmin,
 }
 
 /// All 13 canonical permissions actively enforced across Marquee's API and scoped API keys.
@@ -186,6 +334,21 @@ mod tests {
         assert!(!is_builtin_role_case_insensitive("CustomRole"));
 
         assert_eq!(ALL_PERMISSIONS.len(), 13);
+        assert_eq!(Permission::ALL.len(), ALL_PERMISSIONS.len());
+        for (perm, raw) in Permission::ALL.iter().zip(ALL_PERMISSIONS.iter()) {
+            assert_eq!(perm.as_str(), *raw);
+            assert_eq!(perm.to_string(), *raw);
+            assert_eq!(Permission::from_str(raw).unwrap(), *perm);
+        }
+        assert!(Permission::from_str("*").is_err());
+        assert!(Permission::from_str("library.admin").is_err());
+        assert!(is_login_identity_provider("plex"));
+        assert!(is_login_identity_provider("OIDC"));
+        assert!(is_login_identity_provider("jellyfin"));
+        assert!(is_login_identity_provider("forward_auth"));
+        assert!(is_login_identity_provider("silo"));
+        assert!(!is_login_identity_provider("mdblist"));
+        assert!(!is_login_identity_provider(""));
         assert!(is_valid_permission("library.view"));
         assert!(is_valid_permission("requests.create"));
         assert!(is_valid_permission("requests.manage"));

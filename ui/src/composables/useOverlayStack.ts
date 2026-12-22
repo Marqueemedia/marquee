@@ -1,3 +1,9 @@
+/**
+ * Composable coordinating stacked modals, slide-over drawers, and inspectors.
+ *
+ * Reference-counts `document.body` scroll locking across nested overlays and routes `Escape`
+ * key presses exclusively to the top-most active overlay entry.
+ */
 import { onScopeDispose, watch, type Ref } from 'vue';
 
 interface OverlayEntry {

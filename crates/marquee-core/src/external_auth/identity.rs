@@ -1,8 +1,19 @@
+//! Federated identity resolution, auto-provisioning, and IdP group-to-role synchronization.
+//!
+//! Owns `resolve_or_provision_identity`, `sync_provider_roles_if_changed`, case-insensitive
+//! unique username allocation, and group claim mapping.
+//! Does *not* own provider HTTP handshakes (`oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`).
+//! Invariants: scopes identities by `(provider, provider_issuer, provider_subject)`; verifies
+//! `!user.disabled` before syncing roles or mutating user state; cleans up stale `source = provider`
+//! roles when `group_role_map` is cleared while protecting the last active usable Admin; writes
+//! `auth.external_roles_synced` audit rows on every role change.
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
+    sea_query::{Expr, ExprTrait, Func},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -16,7 +27,7 @@ use crate::auth::{
 };
 use crate::error::{CoreError, is_unique_violation};
 
-use super::{ExternalAuthService, MAX_SUBJECT_LEN, non_empty_trimmed};
+use super::{ExternalAuthService, MAX_SUBJECT_LEN, non_empty_trimmed, normalize_provider_issuer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedRoles {
@@ -41,6 +52,7 @@ impl ResolvedRoles {
 
 pub(super) struct IdentityResolutionInput<'a> {
     pub provider: &'a str,
+    pub provider_issuer: &'a str,
     pub subject: &'a str,
     pub username_hint: &'a str,
     pub email: Option<&'a str>,
@@ -79,7 +91,8 @@ pub(super) fn extract_claim_groups(
 /// Resolve all Marquee roles mapped from an external provider's groups.
 ///
 /// - When `group_role_map` is empty, returns `[default_role]` with `sync_existing = false`
-///   so manually managed Marquee roles are untouched on subsequent logins.
+///   so manually managed Marquee roles are untouched on subsequent logins (and any legacy
+///   stale `source == provider` rows from an earlier mapping are cleaned up safely).
 /// - When `group_role_map` is non-empty, collects **all** matching roles (exact match first
 ///   per group, else case-insensitive match), deduplicated in deterministic order, falling back
 ///   to `[default_role]` when no groups match, with `sync_existing = true` so provider-sourced
@@ -130,6 +143,12 @@ pub(super) fn resolve_mapped_roles(
 }
 
 pub(super) fn validate_subject(raw: &str, field: &'static str) -> Result<String, CoreError> {
+    if raw.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            format!("{field} must not contain control characters"),
+            Some(field),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::validation(
@@ -166,8 +185,8 @@ pub(super) fn sanitize_username_base(hint: &str, provider: &str) -> String {
     }
 }
 
-/// Allocate a unique username inside an active write transaction using a single `IN (...)` query
-/// instead of up to 20 sequential `SELECT` round-trips.
+/// Allocate a case-insensitively unique username inside an active write transaction using a
+/// single `LOWER(username) IN (...)` query (IAM-04).
 pub(crate) async fn allocate_unique_username(
     tx: &DatabaseTransaction,
     hint: &str,
@@ -179,16 +198,22 @@ pub(crate) async fn allocate_unique_username(
     for suffix in 1..=20 {
         candidates.push(format!("{base}_{suffix}"));
     }
+    let lower_candidates: Vec<String> = candidates.iter().map(|c| c.to_lowercase()).collect();
 
-    let existing: HashSet<String> = users::Entity::find()
-        .filter(users::Column::Username.is_in(candidates.clone()))
+    let existing_lower: HashSet<String> = users::Entity::find()
+        .filter(
+            Expr::expr(Func::lower(Expr::col(users::Column::Username))).is_in(lower_candidates),
+        )
         .all(tx)
         .await?
         .into_iter()
-        .map(|u| u.username)
+        .map(|u| u.username.to_lowercase())
         .collect();
 
-    if let Some(free) = candidates.into_iter().find(|c| !existing.contains(c)) {
+    if let Some(free) = candidates
+        .into_iter()
+        .find(|c| !existing_lower.contains(&c.to_lowercase()))
+    {
         return Ok(free);
     }
 
@@ -214,8 +239,9 @@ pub(crate) fn build_identity_metadata_json(
 
 impl ExternalAuthService {
     /// Resolve an existing linked identity on the read pool (zero write-lock overhead on the
-    /// hot path), sync provider-managed roles if `group_role_map` is configured and drifted,
-    /// or auto-provision a new user + identity inside a single write transaction.
+    /// hot path), reject disabled users before touching roles, sync provider-managed roles if
+    /// `group_role_map` is configured (or clean up stale provider roles if cleared), or
+    /// auto-provision a new user + identity inside a single write transaction.
     pub(super) async fn resolve_or_provision_identity(
         &self,
         input: IdentityResolutionInput<'_>,
@@ -223,11 +249,18 @@ impl ExternalAuthService {
         let subject = validate_subject(input.subject, "subject").map_err(|_| {
             CoreError::Unauthorized("External identity provider returned an invalid subject".into())
         })?;
-        let email = normalize_and_validate_email(input.email, "email")?;
+        let issuer = normalize_provider_issuer(input.provider_issuer);
+        // External providers (e.g. Tailscale `@github` logins or internal IdP addresses) may send
+        // non-RFC email strings; degrade unparseable external emails to `None` rather than blocking
+        // authentication for linked or auto-provisioned users.
+        let email = normalize_and_validate_email(input.email, "email")
+            .ok()
+            .flatten();
 
         // Fast-path read lookup so returning logins do not acquire SQLite's write lock.
         if let Some(existing_ident) = user_identities::Entity::find()
             .filter(user_identities::Column::Provider.eq(input.provider))
+            .filter(user_identities::Column::ProviderIssuer.eq(&issuer))
             .filter(user_identities::Column::ProviderSubject.eq(&subject))
             .one(self.db.read().conn())
             .await?
@@ -235,11 +268,37 @@ impl ExternalAuthService {
             let uid: UserId = existing_ident.user_id.parse().map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Invalid user UUID: {e}"))
             })?;
+            // Verify user is active BEFORE syncing provider roles or persisting tokens (MED-2).
+            let Some(user) = users::Entity::find_by_id(&existing_ident.user_id)
+                .one(self.db.read().conn())
+                .await?
+            else {
+                return Err(CoreError::Unauthorized("Linked user not found".into()));
+            };
+            if user.disabled {
+                self.record_login_failure(
+                    input.provider,
+                    Some(&existing_ident.user_id),
+                    input.audit,
+                    "account_disabled",
+                )
+                .await;
+                return Err(CoreError::Unauthorized("Account is disabled".into()));
+            }
             if input.roles.sync_existing {
                 self.sync_provider_roles_if_changed(
                     uid,
                     input.provider,
                     &input.roles.role_names,
+                    input.audit,
+                )
+                .await?;
+            } else {
+                self.clear_stale_provider_roles_if_any(
+                    uid,
+                    input.provider,
+                    &input.roles.role_names,
+                    input.audit,
                 )
                 .await?;
             }
@@ -261,6 +320,7 @@ impl ExternalAuthService {
         }
 
         let provider_owned = input.provider.to_string();
+        let issuer_owned = issuer.clone();
         let uname_hint = input.username_hint.trim().to_string();
         let meta_json = build_identity_metadata_json(&uname_hint, email.as_deref());
         let desired_roles = input.roles;
@@ -270,6 +330,7 @@ impl ExternalAuthService {
             .db
             .write_tx(|tx| {
                 let provider = provider_owned.clone();
+                let issuer = issuer_owned.clone();
                 let subject = subject.clone();
                 let uname_hint = uname_hint.clone();
                 let email = email.clone();
@@ -280,6 +341,7 @@ impl ExternalAuthService {
                     // Double-check inside write_tx to handle concurrent first-time logins.
                     if let Some(existing_id) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(&provider))
+                        .filter(user_identities::Column::ProviderIssuer.eq(&issuer))
                         .filter(user_identities::Column::ProviderSubject.eq(&subject))
                         .one(tx)
                         .await?
@@ -287,6 +349,13 @@ impl ExternalAuthService {
                         let uid: UserId = existing_id.user_id.parse().map_err(|e| {
                             CoreError::Internal(anyhow::anyhow!("Invalid user UUID: {e}"))
                         })?;
+                        if let Some(u) = users::Entity::find_by_id(&existing_id.user_id)
+                            .one(tx)
+                            .await?
+                            && u.disabled
+                        {
+                            return Err(CoreError::Unauthorized("Account is disabled".into()));
+                        }
                         return Ok::<(UserId, bool), CoreError>((uid, true));
                     }
 
@@ -317,6 +386,7 @@ impl ExternalAuthService {
                     user_identities::ActiveModel {
                         user_id: Set(new_uid.to_string()),
                         provider: Set(provider.clone()),
+                        provider_issuer: Set(issuer),
                         provider_subject: Set(subject),
                         metadata_json: Set(meta_json),
                         created_at: Set(now),
@@ -333,10 +403,18 @@ impl ExternalAuthService {
                         }
                     })?;
 
+                    // When group_role_map is active (`sync_existing`), tag roles with `source = provider`
+                    // so subsequent IdP logins keep them in sync; otherwise tag with `source = "manual"`
+                    // so admins own them locally in Marquee (IAM-02).
+                    let initial_source = if desired_roles.sync_existing {
+                        provider.as_str()
+                    } else {
+                        "manual"
+                    };
                     let assigned_role_names = assign_roles_for_source_tx(
                         tx,
                         &new_uid.to_string(),
-                        &provider,
+                        initial_source,
                         &desired_roles.role_names,
                     )
                     .await?;
@@ -361,12 +439,145 @@ impl ExternalAuthService {
             })
             .await?;
 
-        if synced_existing && desired_roles.sync_existing {
-            self.sync_provider_roles_if_changed(uid, input.provider, &desired_roles.role_names)
+        if synced_existing {
+            if desired_roles.sync_existing {
+                self.sync_provider_roles_if_changed(
+                    uid,
+                    input.provider,
+                    &desired_roles.role_names,
+                    input.audit,
+                )
                 .await?;
+            } else {
+                self.clear_stale_provider_roles_if_any(
+                    uid,
+                    input.provider,
+                    &desired_roles.role_names,
+                    input.audit,
+                )
+                .await?;
+            }
         }
 
         Ok(uid)
+    }
+
+    /// Cleans up stale `source == provider` role rows when an admin clears `group_role_map`
+    /// (`sync_existing == false`). If clearing leaves the user with no remaining roles, seeds
+    /// `fallback_role_names` as `manual`; never demotes the last usable active Admin (IAM-02).
+    async fn clear_stale_provider_roles_if_any(
+        &self,
+        user_id: UserId,
+        provider: &str,
+        fallback_role_names: &[String],
+        audit: &AuditContext,
+    ) -> Result<(), CoreError> {
+        let uid_str = user_id.to_string();
+        let conn = self.db.read().conn();
+        let has_stale = user_roles::Entity::find()
+            .filter(user_roles::Column::UserId.eq(&uid_str))
+            .filter(user_roles::Column::Source.eq(provider))
+            .one(conn)
+            .await?
+            .is_some();
+        if !has_stale {
+            return Ok(());
+        }
+
+        let provider_owned = provider.to_string();
+        let fallback_owned = fallback_role_names.to_vec();
+        let audit_owned = audit.clone();
+        let changed = self
+            .db
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let provider = provider_owned.clone();
+                let fallback = fallback_owned.clone();
+                let audit = audit_owned.clone();
+                Box::pin(async move {
+                    if let Some(u) = users::Entity::find_by_id(&uid_str).one(tx).await?
+                        && u.disabled
+                    {
+                        return Ok::<bool, CoreError>(false);
+                    }
+                    let all_links = user_roles::Entity::find()
+                        .filter(user_roles::Column::UserId.eq(&uid_str))
+                        .all(tx)
+                        .await?;
+                    let provider_ids: BTreeSet<i64> = all_links
+                        .iter()
+                        .filter(|ur| ur.source == provider)
+                        .map(|ur| ur.role_id)
+                        .collect();
+                    if provider_ids.is_empty() {
+                        return Ok(false);
+                    }
+                    let other_ids: BTreeSet<i64> = all_links
+                        .iter()
+                        .filter(|ur| ur.source != provider)
+                        .map(|ur| ur.role_id)
+                        .collect();
+
+                    let mut keep_provider_ids = BTreeSet::new();
+                    if let Some(admin_role) = roles::Entity::find()
+                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
+                        .one(tx)
+                        .await?
+                        && provider_ids.contains(&admin_role.id)
+                        && !other_ids.contains(&admin_role.id)
+                        && ensure_not_last_admin(tx, user_id).await.is_err()
+                    {
+                        keep_provider_ids.insert(admin_role.id);
+                    }
+
+                    let to_remove: Vec<i64> = provider_ids
+                        .difference(&keep_provider_ids)
+                        .copied()
+                        .collect();
+                    if to_remove.is_empty() {
+                        return Ok(false);
+                    }
+                    for rid in &to_remove {
+                        user_roles::Entity::delete_many()
+                            .filter(user_roles::Column::UserId.eq(&uid_str))
+                            .filter(user_roles::Column::RoleId.eq(*rid))
+                            .filter(user_roles::Column::Source.eq(&provider))
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    // If user now has no roles at all, assign the configured default role manually.
+                    let mut seeded_fallback = Vec::new();
+                    if other_ids.is_empty() && keep_provider_ids.is_empty() && !fallback.is_empty()
+                    {
+                        seeded_fallback =
+                            assign_roles_for_source_tx(tx, &uid_str, "manual", &fallback).await?;
+                    }
+
+                    record_audit_tx(
+                        tx,
+                        Some(&uid_str),
+                        "auth.external_roles_synced",
+                        Some(&provider),
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(json!({
+                            "removed_role_ids": to_remove,
+                            "added_role_ids": Vec::<i64>::new(),
+                            "fallback_manual_roles": seeded_fallback,
+                            "reason": "group_role_map_cleared",
+                        })),
+                    )
+                    .await?;
+                    Ok(true)
+                })
+            })
+            .await?;
+
+        if changed {
+            self.auth.sessions().invalidate_user(user_id).await;
+        }
+        Ok(())
     }
 
     /// Syncs `user_roles` rows with `source == provider` to match `desired_role_names`,
@@ -377,6 +588,7 @@ impl ExternalAuthService {
         user_id: UserId,
         provider: &str,
         desired_role_names: &[String],
+        audit: &AuditContext,
     ) -> Result<(), CoreError> {
         let uid_str = user_id.to_string();
         let conn = self.db.read().conn();
@@ -420,13 +632,21 @@ impl ExternalAuthService {
 
         let provider_owned = provider.to_string();
         let desired_names_owned = desired_role_names.to_vec();
+        let audit_owned = audit.clone();
         let changed = self
             .db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let provider = provider_owned.clone();
                 let desired_names = desired_names_owned.clone();
+                let audit = audit_owned.clone();
                 Box::pin(async move {
+                    if let Some(u) = users::Entity::find_by_id(&uid_str).one(tx).await?
+                        && u.disabled
+                    {
+                        return Ok::<bool, CoreError>(false);
+                    }
+
                     let target_roles = if desired_names.is_empty() {
                         Vec::new()
                     } else {
@@ -474,7 +694,16 @@ impl ExternalAuthService {
                         return Ok::<bool, CoreError>(false);
                     }
 
-                    for removed_role_id in current_provider_ids.difference(&desired_ids) {
+                    let removed_ids: Vec<i64> = current_provider_ids
+                        .difference(&desired_ids)
+                        .copied()
+                        .collect();
+                    let added_ids: Vec<i64> = desired_ids
+                        .difference(&current_provider_ids)
+                        .copied()
+                        .collect();
+
+                    for removed_role_id in &removed_ids {
                         user_roles::Entity::delete_many()
                             .filter(user_roles::Column::UserId.eq(&uid_str))
                             .filter(user_roles::Column::RoleId.eq(*removed_role_id))
@@ -482,7 +711,7 @@ impl ExternalAuthService {
                             .exec(tx)
                             .await?;
                     }
-                    for added_role_id in desired_ids.difference(&current_provider_ids) {
+                    for added_role_id in &added_ids {
                         user_roles::ActiveModel {
                             user_id: Set(uid_str.clone()),
                             role_id: Set(*added_role_id),
@@ -491,6 +720,20 @@ impl ExternalAuthService {
                         .insert(tx)
                         .await?;
                     }
+
+                    record_audit_tx(
+                        tx,
+                        Some(&uid_str),
+                        "auth.external_roles_synced",
+                        Some(&provider),
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(json!({
+                            "removed_role_ids": removed_ids,
+                            "added_role_ids": added_ids,
+                        })),
+                    )
+                    .await?;
                     Ok(true)
                 })
             })
@@ -613,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn email_and_subject_validation_enforces_column_bounds() {
+    fn email_and_subject_validation_enforces_column_bounds_and_controls() {
         assert_eq!(normalize_and_validate_email(Some("   "), "email").unwrap(), None);
         assert_eq!(
             normalize_and_validate_email(Some(" a@b.co "), "email").unwrap(),
@@ -623,6 +866,7 @@ mod tests {
         assert!(normalize_and_validate_email(Some(&too_long_email), "email").is_err());
 
         assert!(validate_subject("   ", "external_id").is_err());
+        assert!(validate_subject("sub\ninject", "external_id").is_err());
         let too_long_sub = "x".repeat(256);
         assert!(validate_subject(&too_long_sub, "external_id").is_err());
     }

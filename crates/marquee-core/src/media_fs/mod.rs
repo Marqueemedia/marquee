@@ -1,3 +1,10 @@
+//! Shared media filesystem utilities, media-management config, and hygiene policy persistence.
+//!
+//! Owns `CONFIG_KEY_MEDIA_MANAGEMENT` / `CONFIG_KEY_HYGIENE_POLICY` load/save helpers,
+//! `MARQUEE_READ_ONLY` safe-mode detection, `hash_dedup_key`, and re-exports from `paths`,
+//! `transfer`, and `metadata`. Does *not* own DB catalog rows (`importer/`, `scanner/`).
+//! Invariants: validates octal chmod modes and recycle-bin path safety before persisting config.
+
 use std::path::Path;
 
 use marquee_domain::hygiene::HygienePolicy;
@@ -8,14 +15,17 @@ use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 
 mod metadata;
+mod os_primitives;
 mod paths;
+mod recycle_bin;
 mod transfer;
 
 pub const CONFIG_KEY_MEDIA_MANAGEMENT: &str = "media_management";
 pub const CONFIG_KEY_HYGIENE_POLICY: &str = "hygiene_policy";
-pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
-pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
-pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
+pub use crate::outbox::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+};
 
 pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
 pub use paths::{
@@ -27,12 +37,16 @@ pub use paths::{
     validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
     validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
+pub use os_primitives::{open_regular_file_nofollow, rename_noreplace, sync_parent_dir};
+pub use recycle_bin::{
+    RecycleBinCleanupSummary, cleanup_expired_recycle_bin,
+    cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
+    prune_empty_dirs_up_to,
+};
 pub(crate) use transfer::create_dir_all_with_perms;
 pub use transfer::{
-    RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
-    atomic_transfer_file_with_fallback, cleanup_expired_recycle_bin,
-    cleanup_expired_recycle_bin_with_data_dir, is_case_only_same_file, move_to_recycle_bin,
-    move_to_recycle_bin_as, prune_empty_dirs_up_to,
+    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
+    is_case_only_same_file,
 };
 
 use transfer::parse_safe_unix_mode;

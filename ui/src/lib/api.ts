@@ -1,3 +1,10 @@
+/**
+ * Core HTTP transport, `PUBLIC_URL` subpath resolution, CSRF header injection, and error normalization.
+ *
+ * Owns `resolveBasePath`, `apiUrl`, `ApiClientError`, `apiFetch`, and the global `401` unauthorized
+ * hook. Every `/api/v1/*` and mutating request automatically attaches `X-Requested-With: Marquee`
+ * and sends same-origin session cookies.
+ */
 export interface ApiErrorEnvelope {
   error: string;
   code: string;

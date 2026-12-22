@@ -1,5 +1,5 @@
 /**
- * Generic Import Lists management (MDBList first provider) + MDBList list picker.
+ * Generic Import Lists management (MDBList & Trakt providers) + list pickers & Trakt OAuth.
  */
 import { api, type Schema } from '@/lib/http';
 
@@ -9,6 +9,9 @@ export type UpdateImportListBody = Schema<'UpdateImportListBody'>;
 export type TestImportListBody = Schema<'TestImportListBody'>;
 export type ImportListTestResponse = Schema<'ImportListTestResponse'>;
 export type MdbListSummary = Schema<'MdbListSummary'>;
+export type TraktListSummary = Schema<'TraktListSummary'>;
+export type ImportListTraktOAuthStartResponse = Schema<'ImportListTraktOAuthStartResponse'>;
+export type ImportListTraktOAuthPollResponse = Schema<'ImportListTraktOAuthPollResponse'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 
 export function listImportLists(signal?: AbortSignal): Promise<ImportListResponse[]> {
@@ -49,5 +52,35 @@ export function browseMdbListLists(
   return api.get('/api/v1/import-lists/providers/mdblist/browse', {
     query: { scope },
     signal,
+  });
+}
+
+export function startTraktImportListOAuth(): Promise<ImportListTraktOAuthStartResponse> {
+  return api.post('/api/v1/import-lists/providers/trakt/oauth/start');
+}
+
+export function pollTraktImportListOAuth(
+  pollId: string,
+  savedListId?: string | number | null,
+): Promise<ImportListTraktOAuthPollResponse> {
+  return api.post('/api/v1/import-lists/providers/trakt/oauth/poll', {
+    body: {
+      poll_id: pollId,
+      saved_list_id: savedListId != null ? String(savedListId) : null,
+    },
+  });
+}
+
+export function browseTraktLists(
+  scope: 'user' | 'trending' | 'popular' = 'trending',
+  options?: { grantId?: string | null; savedListId?: string | number | null; signal?: AbortSignal },
+): Promise<TraktListSummary[]> {
+  return api.post('/api/v1/import-lists/providers/trakt/browse', {
+    body: {
+      scope,
+      grant_id: options?.grantId || null,
+      saved_list_id: options?.savedListId != null ? String(options.savedListId) : null,
+    },
+    signal: options?.signal,
   });
 }

@@ -1,12 +1,23 @@
+//! Media Requests sidecar (`RequestService`), profile grants, quotas, fulfillment, and reconciliation.
+//!
+//! Owns `RequestService` and re-exports request DTOs, policy constants, and `RequestTargetLifecycleHook`.
+//! Does *not* own Core media catalog/target tables (`catalog`, `targets`) or Core auth/IAM tables
+//! (`auth`, `iam`, `external_auth`).
+//! Invariants: strictly one-way sidecar — plugs into Core pipelines exclusively via `TargetLifecycleHook`
+//! and never mutates Core IAM/RBAC tables directly.
+
 mod fulfill;
-mod policy;
+mod fulfill_catalog;
+mod options;
+pub(crate) mod policy;
 pub(crate) mod reconcile;
 mod service;
 mod types;
 
 pub use policy::CONFIG_KEY_REQUESTS_SETTINGS;
+pub use reconcile::RequestTargetLifecycleHook;
 pub(crate) use policy::{
-    resolve_principal_profile_grants_conn, sync_plex_watchlist_schedule,
+    ensure_actor_can_grant_policy_privileges, resolve_principal_profile_grants_conn,
     validate_and_dedup_user_overrides, validate_quota_override,
 };
 pub use types::{

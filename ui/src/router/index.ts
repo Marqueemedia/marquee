@@ -1,9 +1,11 @@
 import { createRouter, createWebHistory, type RouteComponent, type RouteRecordRaw } from 'vue-router';
+import { i18n } from '@/i18n';
 import { resolveBasePath, setUnauthorizedHandler } from '@/lib/api';
 import { firstAccessibleSettingsPath, sanitizeRedirectPath } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
+import { useToastStore } from '@/stores/toasts';
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -190,7 +192,7 @@ export const routes: RouteRecordRaw[] = [
   settings('integrations', 'integrations', () => import('@/views/settings/IntegrationsSettingsView.vue')),
   settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('import-lists', 'import-lists', () => import('@/views/settings/ImportListsSettingsView.vue'), [
-    'library.manage',
+    'system.settings',
   ]),
   settings('notifications', 'notifications', () => import('@/views/settings/NotificationsSettingsView.vue')),
   settings('auth', 'auth', () => import('@/views/settings/AuthSettingsView.vue')),
@@ -269,6 +271,12 @@ export function createAppRouter() {
 
     const required = to.meta.permissions;
     if (required && required.length > 0 && !auth.hasAnyPermission(required)) {
+      if (to.path !== '/') {
+        useToastStore().warn(
+          i18n.global.t('common.accessDenied'),
+          i18n.global.t('common.accessDeniedDesc'),
+        );
+      }
       return to.path === '/' ? true : '/';
     }
 

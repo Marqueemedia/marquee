@@ -1,3 +1,9 @@
+//! Custom format CRUD HTTP routes (`/quality/formats/*`).
+//!
+//! Owns custom format request/response DTOs and specification bounds while delegating persistence
+//! and validation to `marquee-core::quality`.
+//! Invariants: read endpoints require `library.view`; create, update, and delete require `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -18,6 +24,7 @@ use marquee_domain::quality::{FormatCondition, compiled::CompileWarning};
 use super::{MAX_CONDITIONS, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -89,7 +96,7 @@ async fn list_custom_formats(
 )]
 async fn create_custom_format(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveCustomFormatBody>,
 ) -> Result<(StatusCode, Json<CustomFormatResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -140,7 +147,7 @@ async fn get_custom_format(
 )]
 async fn update_custom_format(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveCustomFormatBody>,
 ) -> Result<Json<CustomFormatResponse>, ApiError> {

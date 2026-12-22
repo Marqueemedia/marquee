@@ -1,3 +1,10 @@
+//! Core parser output structs, video extension registry, and alphanumeric tokenization helpers.
+//!
+//! Owns `ParsedRelease`, `ReleaseRevision`, `strip_known_extension`, `make_sort_title`,
+//! `VIDEO_EXTENSIONS`, and internal `TokenSpan` matching primitives. Does *not* own parsing
+//! orchestration (`parser/mod.rs`) or quality-tier resolution (`quality/resolution.rs`).
+//! Invariant: `ReleaseRevision::cmp_rank` ties `PROPER`/`REPACK` on `(real, version)` while keeping `Eq` exact.
+
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};

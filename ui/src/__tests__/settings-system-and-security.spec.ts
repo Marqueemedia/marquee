@@ -7,6 +7,7 @@ import MediaServersSettingsView from '@/views/settings/MediaServersSettingsView.
 import NotificationsSettingsView from '@/views/settings/NotificationsSettingsView.vue';
 import IntegrationsSettingsView from '@/views/settings/IntegrationsSettingsView.vue';
 import MetadataSettingsView from '@/views/settings/MetadataSettingsView.vue';
+import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
 import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import AuthSettingsView from '@/views/settings/AuthSettingsView.vue';
 import IamSettingsView from '@/views/settings/IamSettingsView.vue';
@@ -58,13 +59,16 @@ vi.mock('@/api/integrations', () => ({
       updated_at: '2026-01-01T00:00:00Z',
     },
   ]),
-  createMediaServer: vi.fn(),
+  createMediaServer: vi.fn().mockImplementation((b) => Promise.resolve({ id: '9', ...b })),
   updateMediaServer: vi.fn(),
   deleteMediaServer: vi.fn(),
   testMediaServer: vi.fn(),
+  testUnsavedMediaServer: vi.fn(),
+  startPlexPin: vi.fn(),
+  pollPlexPin: vi.fn(),
   refreshMediaServer: vi.fn(),
   refreshAllMediaServers: vi.fn(),
-  createNotificationChannel: vi.fn(),
+  createNotificationChannel: vi.fn().mockImplementation((b) => Promise.resolve({ id: '9', ...b })),
   updateNotificationChannel: vi.fn(),
   deleteNotificationChannel: vi.fn(),
   testNotificationChannel: vi.fn(),
@@ -126,16 +130,23 @@ vi.mock('@/api/settings', () => ({
   }),
   putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getMetadataSettings: vi.fn().mockResolvedValue({
+    use_marquee_relay: true,
+    relay_available: true,
+    tmdb_mode: 'api_key',
+    tvdb_mode: 'relay',
     has_tmdb_api_key: true,
+    tmdb_base_url: '',
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
+    tvdb_base_url: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
     include_adult: false,
-    default_episode_ordering: 'tmdb_aired',
+    default_episode_ordering: 'tvdb_aired',
     anime_mapping_sync_enabled: true,
     imdb_ratings_sync_enabled: false,
+    tvmaze_enabled: true,
   }),
   putMetadataSettings: vi.fn(),
   testTmdb: vi.fn(),
@@ -216,10 +227,22 @@ vi.mock('@/api/iam', () => ({
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
+    {
+      id: 'r2',
+      name: 'Viewer',
+      description: 'Read-only access',
+      is_system: true,
+      permissions: ['library.view', 'calendar.view', 'queue.view'],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
   ]),
   createUser: vi.fn(),
   updateUser: vi.fn(),
   deleteUser: vi.fn(),
+  setUserOverrides: vi.fn(),
+  listUserSessionsAdmin: vi.fn().mockResolvedValue([]),
+  revokeUserIdentityAdmin: vi.fn(),
   createRole: vi.fn(),
   updateRole: vi.fn(),
   deleteRole: vi.fn(),
@@ -236,6 +259,7 @@ vi.mock('@/api/security', () => ({
     },
   ]),
   createApiKey: vi.fn(),
+  updateApiKey: vi.fn(),
   deleteApiKey: vi.fn(),
   listSessions: vi.fn().mockResolvedValue([]),
   revokeSession: vi.fn(),
@@ -291,16 +315,58 @@ describe('Settings — Integrations, Access & System', () => {
     setActivePinia(createPinia());
   });
 
-  it('renders MediaServersSettingsView', async () => {
-    const wrapper = mount(MediaServersSettingsView, { global: { plugins: [i18n] } });
+  it('renders MediaServersSettingsView and supports Silo target in MediaServerFormModal', async () => {
+    const wrapper = mount(MediaServersSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Living Room Plex');
+
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Media Server'));
+    expect(addBtn).toBeDefined();
+    await addBtn!.trigger('click');
+    await flushPromises();
+
+    const typeSelect = wrapper.find('select');
+    const options = typeSelect.findAll('option').map((o) => o.attributes('value'));
+    expect(options).toEqual(['plex', 'jellyfin', 'emby', 'silo']);
+
+    await typeSelect.setValue('silo');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Admin API Key');
+    expect(wrapper.text()).toContain(':8090');
+    expect(wrapper.text()).not.toContain('PLEX ACCOUNT SIGN-IN');
+    const urlInput = wrapper.find('input[type="url"]');
+    expect(urlInput.attributes('placeholder')).toBe('http://silo:8090');
   });
 
-  it('renders NotificationsSettingsView', async () => {
-    const wrapper = mount(NotificationsSettingsView, { global: { plugins: [i18n] } });
+  it('renders NotificationsSettingsView and drives NotificationChannelModal fields from descriptors', async () => {
+    const wrapper = mount(NotificationsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Homelab Discord');
+
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Channel'));
+    expect(addBtn).toBeDefined();
+    await addBtn!.trigger('click');
+    await flushPromises();
+
+    const providerSelect = wrapper.find('select');
+    await providerSelect.setValue('ntfy');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Basic Auth Username (optional)');
+    expect(wrapper.text()).toContain('Priority (1–5, optional)');
+    expect(wrapper.text()).toContain('HTTP Basic Auth password when Username is also set');
+
+    await providerSelect.setValue('telegram');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Bot Token');
+    expect(wrapper.text()).toContain('Chat ID');
+
+    await providerSelect.setValue('webhook');
+    await flushPromises();
+    expect(wrapper.text()).toContain('HMAC Signing Secret (optional)');
   });
 
   it('renders IntegrationsSettingsView with *arr v3 endpoints', async () => {
@@ -319,17 +385,34 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('https://marquee.lab/sonarr');
   });
 
-  it('renders MetadataSettingsView provider cards, hides TVDB, and opens TMDB config modal', async () => {
+  it('renders MetadataSettingsView relay, TheTVDB and TMDB provider cards, and opens config modals', async () => {
     const wrapper = mount(MetadataSettingsView, {
       global: { plugins: [i18n], stubs: { Teleport: true } },
     });
     await flushPromises();
+    expect(wrapper.text()).toContain('Marquee Metadata Relay');
+    expect(wrapper.text()).toContain('TheTVDB');
+    expect(wrapper.text()).toContain('Primary · TV & Anime');
+    expect(wrapper.text()).toContain('Marquee Relay');
     expect(wrapper.text()).toContain('TMDB');
-    expect(wrapper.text()).toContain('Configured');
+    expect(wrapper.text()).toContain('Personal Key');
     expect(wrapper.text()).toContain('TVMaze');
     expect(wrapper.text()).toContain('Anime Mappings');
     expect(wrapper.text()).toContain('IMDb Ratings');
-    expect(wrapper.text()).not.toContain('TVDB');
+    expect(wrapper.text()).toContain('TVDB Aired');
+
+    // Open TheTVDB config modal
+    const setTvdbBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Set API Key');
+    expect(setTvdbBtn).toBeTruthy();
+    await setTvdbBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Configure TheTVDB');
+    expect(wrapper.text()).toContain('TheTVDB v4 API Key');
+
+    // Close and open TMDB config modal
+    const cancelBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Cancel');
+    await cancelBtn!.trigger('click');
+    await flushPromises();
 
     const configureBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Configure');
     expect(configureBtn).toBeTruthy();
@@ -521,13 +604,38 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('OIDC / SSO');
   });
 
-  it('renders IamSettingsView users and roles', async () => {
+  it('renders IamSettingsView users and roles, defaults new users to Viewer, and prevents self-delete', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: 'u1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.users', 'system.settings', 'library.view', 'calendar.view', 'queue.view'],
+      read_only_mode: false,
+    });
     const wrapper = mount(IamSettingsView, {
-      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' }, Teleport: true } },
     });
     await flushPromises();
     expect(wrapper.text()).toContain('admin');
     expect(wrapper.text()).toContain('Admin');
+    expect(wrapper.text()).toContain('You');
+
+    // Self-delete button must be disabled.
+    const deleteSelfBtn = wrapper.find('button[aria-label="Delete user admin"]');
+    expect(deleteSelfBtn.exists()).toBe(true);
+    expect((deleteSelfBtn.element as HTMLButtonElement).disabled).toBe(true);
+
+    // Open Add User modal -> Viewer (least-privilege) must be selected, NOT Admin!
+    const addUserBtn = wrapper.findAll('button').find((b) => b.text().includes('Add User'));
+    await addUserBtn!.trigger('click');
+    await flushPromises();
+    const roleBtns = wrapper.findAll('#iam-user-form button[type="button"]');
+    const viewerRoleBtn = roleBtns.find((b) => b.text().trim() === 'Viewer');
+    const adminRoleBtn = roleBtns.find((b) => b.text().trim() === 'Admin');
+    expect(viewerRoleBtn?.classes()).toContain('bg-accent');
+    expect(adminRoleBtn?.classes()).not.toContain('bg-accent');
   });
 
   it('renders SecuritySettingsView API keys, presets, and pointer to External Apps', async () => {
@@ -691,5 +799,37 @@ describe('Settings — Integrations, Access & System', () => {
     await flushPromises();
     expect(wrapper.text()).toContain('2.0.0-alpha.1');
     expect(wrapper.text()).toContain('No health issues detected.');
+  });
+
+  it('TvdbConfigModal renders saveError and never emits hidden setDefaultTvdbOrdering=true', async () => {
+    const wrapper = mount(TvdbConfigModal, {
+      props: {
+        open: true,
+        hasTvdbKey: false,
+        hasTvdbPin: false,
+        initialBaseUrl: '',
+        currentDefaultOrdering: 'tmdb_aired',
+        relayActive: true,
+        saving: false,
+        saveError: 'Invalid TVDB base URL',
+      },
+      global: {
+        plugins: [i18n],
+        stubs: { Teleport: true },
+      },
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Invalid TVDB base URL');
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
+
+    await wrapper.find('form').trigger('submit');
+    const emitted = wrapper.emitted('save');
+    expect(emitted).toBeTruthy();
+    expect(emitted![0][0]).toEqual({
+      apiKey: '',
+      pin: '',
+      baseUrl: '',
+      setDefaultTvdbOrdering: false,
+    });
   });
 });

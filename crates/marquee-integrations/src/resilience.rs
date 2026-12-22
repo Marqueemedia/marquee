@@ -1,3 +1,10 @@
+//! Outbound HTTP rate limiting, exponential-backoff retries, circuit breakers, and response caching.
+//!
+//! Owns `HttpResilience`, `ClassifiedHttpError`, `TransientError`, `GatedRetryError`,
+//! `CircuitBreakerOpenError`, and `Retry-After` parsing. Does *not* build `reqwest::Client`
+//! instances or enforce DNS SSRF rules (`http.rs`).
+//! Invariants: instance-owned state (zero globals), never retries permanent 4xx/SSRF blocks, and caps response cache at 64 MiB.
+
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;

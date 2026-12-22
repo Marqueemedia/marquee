@@ -1,0 +1,126 @@
+//! Core-to-Sidecar lifecycle hook contracts.
+//!
+//! Owns narrow, one-way trait interfaces (`RoleDeleteGuard`, `IdentityLifecycleHook`,
+//! `TargetLifecycleHook`) so Core Kernel modules (`iam`, `external_auth`, `catalog`, `targets`,
+//! `scanner`, `importer`) never import sidecar modules or sidecar SeaORM entities (`requests`,
+//! `invites`, `watchlist`, `import_lists`).
+//! Does *not* own any concrete sidecar implementations (those live inside each sidecar and are
+//! wired during `AppRuntime` bootstrap).
+//! Invariants: all hooks execute inside the caller's existing `DatabaseTransaction` — hooks must
+//! never perform external network I/O or slow disk I/O inside `tx`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sea_orm::{DatabaseConnection, DatabaseTransaction};
+
+use marquee_domain::{LibraryId, MediaItemId, UserId, VersionTargetId};
+
+use crate::error::CoreError;
+use crate::events::DomainEvent;
+
+/// Hook invoked by `IamService::delete_role` inside the role-deletion write transaction.
+///
+/// Sidecars (such as `invites`) implement this trait to block role deletion when active
+/// references exist and atomically clean up expired/inactive references without `iam/` ever
+/// importing sidecar tables.
+#[async_trait]
+pub trait RoleDeleteGuard: Send + Sync {
+    async fn before_role_delete_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        role_id: i64,
+    ) -> Result<(), CoreError>;
+}
+
+/// Hook invoked by `ExternalAuthService` when a login identity is unlinked or reassigned.
+///
+/// Sidecars (such as `watchlist`) implement this trait to clean up provider-synced rows
+/// atomically inside the same write transaction without `external_auth/` importing sidecar tables.
+#[async_trait]
+pub trait IdentityLifecycleHook: Send + Sync {
+    async fn on_identity_unlinked_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _user_id: UserId,
+        _provider: &str,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn on_identity_reassigned_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _from_user_id: UserId,
+        _to_user_id: UserId,
+        _provider: &str,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Optional post-commit notification (e.g. publishing `DomainEvent::WatchlistUpdated`).
+    async fn after_identity_changed(&self, _affected_users: &[UserId], _provider: &str) {}
+
+    /// Optional read-only hook returning the most recent sync timestamp maintained by a sidecar
+    /// for `(user_id, provider)` (e.g. Plex Watchlist last-synced timestamp).
+    async fn last_synced_at_conn(
+        &self,
+        _conn: &DatabaseConnection,
+        _user_id: UserId,
+        _provider: &str,
+    ) -> Result<Option<DateTime<Utc>>, CoreError> {
+        Ok(None)
+    }
+}
+
+/// Hook invoked by core media pipelines (`scanner`, `importer`, `targets`, `catalog`) when a
+/// version target changes state, replaces a sibling target, is deleted, or media items merge.
+///
+/// Sidecars (such as `requests`) implement this trait to reconcile request status/links inside
+/// the same write transaction without core media modules importing `media_requests`.
+/// Each method returns post-commit [`DomainEvent`]s for the caller to publish after `write_tx`
+/// succeeds.
+#[async_trait]
+pub trait TargetLifecycleHook: Send + Sync {
+    async fn on_target_changed_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _version_target_id: VersionTargetId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn on_target_replaced_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _replaced_target_id: VersionTargetId,
+        _new_target_id: VersionTargetId,
+        _new_library_id: LibraryId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn before_target_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _version_target_id: VersionTargetId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn before_media_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn on_media_merged_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _from_media_item_id: MediaItemId,
+        _to_media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+}

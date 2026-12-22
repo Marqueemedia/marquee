@@ -1,3 +1,11 @@
+//! Release scoring orchestration, community bad-groups feed storage, and draft profile simulation.
+//!
+//! Owns `score_releases_with_ruleset`, `score_release_for_profile`, `get_bad_groups_feed`,
+//! `save_bad_groups_feed`, `active_bad_groups`, and `simulate_draft_profile`. Does *not* own pure
+//! scoring algorithms (`marquee_domain::quality`) or profile CRUD (`quality::profiles`).
+//! Invariants: candidate batches `>= 16` offload regex evaluation to `spawn_blocking`; bad-groups
+//! penalties respect `AutomationSettings.bad_groups_enabled` and fall back to built-in seeds.
+
 use std::sync::Arc;
 
 use marquee_domain::QualityProfileId;
@@ -233,7 +241,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_domain::quality::{SimpleProfileConfig, default_all_tiers};
     use marquee_domain::{ProfileMode, VirtualMediaType};
 
@@ -245,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn score_release_for_profile_hydrates_active_bad_groups_and_respects_toggle() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
         let quality = QualityService::new(db).with_config_store(store.clone());
 
@@ -306,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn score_releases_for_profile_handles_inline_and_spawn_blocking_batches() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
         let quality = QualityService::new(db).with_config_store(store);
 

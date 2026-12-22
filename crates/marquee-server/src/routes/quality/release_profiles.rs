@@ -1,3 +1,9 @@
+//! Release profile (must-contain/must-not-contain/preferred terms) HTTP routes (`/quality/release-profiles/*`).
+//!
+//! Owns release profile DTOs and bounded term validation while delegating persistence to
+//! `marquee-core::quality` and auditing deletions.
+//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -18,6 +24,7 @@ use marquee_domain::{IndexerId, ReleaseProfileId, TagId};
 use super::{MAX_RELEASE_TERMS, MAX_TAG_IDS, default_true, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -91,7 +98,7 @@ async fn list_release_profiles(
 )]
 async fn create_release_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveReleaseProfileBody>,
 ) -> Result<(StatusCode, Json<ReleaseProfileResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -146,7 +153,7 @@ async fn get_release_profile(
 )]
 async fn update_release_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveReleaseProfileBody>,
 ) -> Result<Json<ReleaseProfileResponse>, ApiError> {

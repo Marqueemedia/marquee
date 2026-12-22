@@ -1,17 +1,25 @@
+//! Request fulfillment orchestration bridging approved requests to catalog targets and search jobs.
+//!
+//! Owns `fulfill_approved_request`: upserting catalog media items, evaluating routing rules,
+//! creating/updating `version_targets`, and enqueueing `JOB_TARGET_SEARCH`. Does *not* own
+//! request approval/policy checks (`requests::service`) or post-import status reconciliation
+//! (`requests::reconcile`).
+//! Invariant: external TMDB fetches happen outside DB write transactions; target locks guard mutations.
+
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use chrono::Utc;
 use marquee_db::entities::{
-    libraries, media_external_ids, media_request_seasons, media_requests, quality_profiles,
-    root_folders, version_targets,
+    libraries, media_request_seasons, media_requests, quality_profiles, root_folders,
+    version_targets,
 };
 use marquee_domain::{
-    EpisodeOrdering, ExternalIdProvider, LibraryId, MediaItemId, MediaRequestId, MediaType,
-    MinimumAvailability, MonitorPreset, QualityProfileId, QueueClass, RequestStatus, RootFolderId,
-    RoutingMode, RoutingRuleId, RoutingStage, SeriesType, SourceKind, UserId, VersionTargetId,
+    LibraryId, MediaItemId, MediaRequestId, MediaType, MinimumAvailability, MonitorPreset,
+    QualityProfileId, QueueClass, RequestStatus, RootFolderId, RoutingMode, RoutingRuleId,
+    RoutingStage, SourceKind, UserId, VersionTargetId,
 };
-use marquee_integrations::metadata::{TmdbEpisodeSummary, TmdbMovieDetails, TmdbTvDetails};
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -19,24 +27,14 @@ use serde_json::json;
 
 use super::RequestService;
 use super::reconcile::reconcile_requests_for_target_tx;
+use super::service::update_request_seasons_status_tx;
 use super::types::MediaRequestView;
 use crate::acquisition::JOB_TARGET_SEARCH;
-use crate::catalog::{
-    UpsertAliasInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
-    detect_daily_series,
-};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::jobs::{EnqueueJobRequest, target_search_dedup_key};
 use crate::routing::EvaluateRoutingInput;
 use crate::targets::CreateVersionTargetInput;
-
-pub(super) fn tmdb_provider_for(media_type: MediaType) -> ExternalIdProvider {
-    match media_type {
-        MediaType::Movie => ExternalIdProvider::TmdbMovie,
-        MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-    }
-}
 
 fn sanitize_folder_segment(title: &str, year: Option<i32>) -> String {
     let cleaned: String = title
@@ -78,35 +76,6 @@ fn pick_non_colliding_label(preferred: &str, existing_labels: &BTreeSet<String>)
         }
     }
     format!("{base}-{}", Utc::now().timestamp())
-}
-
-fn tmdb_aliases_to_inputs(
-    title: &str,
-    original_title: Option<&str>,
-    original_language: Option<&str>,
-    alternative_titles: Vec<String>,
-) -> Vec<UpsertAliasInput> {
-    let mut out = Vec::new();
-    if let Some(orig) = original_title.map(str::trim).filter(|s| !s.is_empty())
-        && !orig.eq_ignore_ascii_case(title.trim())
-    {
-        out.push(UpsertAliasInput {
-            alias: orig.to_string(),
-            language: original_language.map(str::to_string),
-            source: "tmdb".to_string(),
-        });
-    }
-    for alt in alternative_titles {
-        let trimmed = alt.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(title.trim()) {
-            out.push(UpsertAliasInput {
-                alias: trimmed.to_string(),
-                language: None,
-                source: "tmdb".to_string(),
-            });
-        }
-    }
-    out
 }
 
 struct DestinationResolution {
@@ -207,42 +176,51 @@ impl RequestService {
                 self.load_request_view_by_id(request_id).await
             }
             Err(err) => {
-                let reason = err.to_string();
+                let reason = redact_secrets_in_text(&err.to_string());
                 let now = Utc::now().fixed_offset();
-                self.db
+                let transitioned_to_failed = self
+                    .db
                     .write_tx(|tx| {
                         let reason = reason.clone();
                         Box::pin(async move {
+                            let lock_key = format!("marquee:req:id:{}", request_id.as_i64());
+                            marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
                             if let Some(row) =
                                 media_requests::Entity::find_by_id(request_id.as_i64())
                                     .one(tx)
                                     .await?
                             {
+                                let current = RequestStatus::from_str(&row.status)?;
+                                if !matches!(
+                                    current,
+                                    RequestStatus::Approved
+                                        | RequestStatus::Processing
+                                        | RequestStatus::Failed
+                                ) {
+                                    return Ok::<_, CoreError>(false);
+                                }
                                 let mut active: media_requests::ActiveModel = row.into();
                                 active.status = Set(RequestStatus::Failed.as_str().to_string());
                                 active.failure_reason = Set(Some(reason));
                                 active.updated_at = Set(now);
                                 active.update(tx).await?;
 
-                                let srows = media_request_seasons::Entity::find()
-                                    .filter(
-                                        media_request_seasons::Column::RequestId
-                                            .eq(request_id.as_i64()),
-                                    )
-                                    .all(tx)
-                                    .await?;
-                                for srow in srows {
-                                    let mut sa: media_request_seasons::ActiveModel = srow.into();
-                                    sa.status = Set(RequestStatus::Failed.as_str().to_string());
-                                    sa.updated_at = Set(now);
-                                    sa.update(tx).await?;
-                                }
+                                update_request_seasons_status_tx(
+                                    tx,
+                                    request_id.as_i64(),
+                                    RequestStatus::Failed,
+                                    now,
+                                )
+                                .await?;
+                                return Ok::<_, CoreError>(true);
                             }
-                            Ok::<_, CoreError>(())
+                            Ok::<_, CoreError>(false)
                         })
                     })
                     .await?;
-                if let Ok(uid) = req_row.user_id.parse::<UserId>() {
+                if transitioned_to_failed
+                    && let Ok(uid) = req_row.user_id.parse::<UserId>()
+                {
                     self.events.publish(DomainEvent::RequestUpdated {
                         request_id,
                         user_id: uid,
@@ -425,10 +403,24 @@ impl RequestService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let lock_key = format!("marquee:req:id:{req_id}");
+                    marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let Some(row) = media_requests::Entity::find_by_id(req_id).one(tx).await?
                     else {
                         return Err(CoreError::NotFound(format!("Request {req_id} not found")));
                     };
+                    let current = RequestStatus::from_str(&row.status)?;
+                    if !matches!(
+                        current,
+                        RequestStatus::Approved | RequestStatus::Processing | RequestStatus::Failed
+                    ) {
+                        return Err(CoreError::Conflict(format!(
+                            "Request {req_id} transitioned to '{}' during fulfillment",
+                            current.as_str()
+                        )));
+                    }
+
                     let mut active: media_requests::ActiveModel = row.into();
                     active.media_item_id = Set(Some(media_item_id.as_i64()));
                     active.version_target_id = Set(Some(target_id.as_i64()));
@@ -437,16 +429,8 @@ impl RequestService {
                     active.updated_at = Set(now);
                     active.update(tx).await?;
 
-                    let srows = media_request_seasons::Entity::find()
-                        .filter(media_request_seasons::Column::RequestId.eq(req_id))
-                        .all(tx)
+                    update_request_seasons_status_tx(tx, req_id, RequestStatus::Processing, now)
                         .await?;
-                    for srow in srows {
-                        let mut sa: media_request_seasons::ActiveModel = srow.into();
-                        sa.status = Set(RequestStatus::Processing.as_str().to_string());
-                        sa.updated_at = Set(now);
-                        sa.update(tx).await?;
-                    }
 
                     let changed = reconcile_requests_for_target_tx(tx, target_id).await?;
                     let final_st = changed
@@ -460,257 +444,6 @@ impl RequestService {
             .await?;
 
         Ok((media_item_id, target_id, final_status))
-    }
-
-    async fn ensure_catalog_item_for_request(
-        &self,
-        req: &media_requests::Model,
-        media_type: MediaType,
-        requested_seasons: &[i32],
-    ) -> Result<(MediaItemId, MediaType), CoreError> {
-        let provider = tmdb_provider_for(media_type);
-        let existing_id = media_external_ids::Entity::find()
-            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
-            .filter(media_external_ids::Column::ExternalId.eq(req.tmdb_id.to_string()))
-            .one(self.db.read().conn())
-            .await?
-            .map(|row| MediaItemId::new(row.media_item_id));
-
-        if let Some(mid) = existing_id {
-            let actual_media_type =
-                marquee_db::entities::media_items::Entity::find_by_id(mid.as_i64())
-                    .one(self.db.read().conn())
-                    .await?
-                    .and_then(|m| MediaType::from_str(&m.media_type).ok())
-                    .unwrap_or(media_type);
-            return Ok((mid, actual_media_type));
-        }
-
-        // Best-effort TMDB fetch outside any DB transaction.
-        match media_type {
-            MediaType::Movie => {
-                let tmdb_movie: Option<TmdbMovieDetails> =
-                    if let Ok(client) = self.settings.tmdb_client().await {
-                        client.movie_details(req.tmdb_id).await.ok()
-                    } else {
-                        None
-                    };
-                let input = if let Some(d) = tmdb_movie {
-                    let mut ext_ids = vec![(ExternalIdProvider::TmdbMovie, d.tmdb_id.to_string())];
-                    if let Some(ref imdb) = d.imdb_id {
-                        ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    let aliases = tmdb_aliases_to_inputs(
-                        &d.title,
-                        d.original_title.as_deref(),
-                        d.original_language.as_deref(),
-                        d.alternative_titles,
-                    );
-                    UpsertMovieInput {
-                        title: d.title,
-                        year: d.year.or(req.year),
-                        overview: d.overview,
-                        status: Some(d.status),
-                        poster_url: d.poster_url.or_else(|| req.poster_url.clone()),
-                        backdrop_url: d.backdrop_url,
-                        runtime_mins: d.runtime_mins,
-                        content_rating: d.content_rating,
-                        original_language: d.original_language,
-                        collection_id: None,
-                        in_cinemas_date: d.in_cinemas_date,
-                        digital_release_date: d.digital_release_date,
-                        physical_release_date: d.physical_release_date,
-                        external_ids: ext_ids,
-                        aliases,
-                        genres: d.genres,
-                        synced_now: true,
-                    }
-                } else {
-                    let mut ext_ids = vec![(ExternalIdProvider::TmdbMovie, req.tmdb_id.to_string())];
-                    if let Some(ref imdb) = req.imdb_id {
-                        ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    UpsertMovieInput {
-                        title: req.title.clone(),
-                        year: req.year,
-                        overview: None,
-                        status: Some("released".to_string()),
-                        poster_url: req.poster_url.clone(),
-                        backdrop_url: None,
-                        runtime_mins: None,
-                        content_rating: None,
-                        original_language: None,
-                        collection_id: None,
-                        in_cinemas_date: None,
-                        digital_release_date: None,
-                        physical_release_date: None,
-                        external_ids: ext_ids,
-                        aliases: Vec::new(),
-                        genres: Vec::new(),
-                        synced_now: false,
-                    }
-                };
-                let detail = self.catalog.upsert_movie(input).await?;
-                Ok((detail.id, MediaType::Movie))
-            }
-            MediaType::Series | MediaType::Anime => {
-                let (tmdb_tv, season_eps): (
-                    Option<TmdbTvDetails>,
-                    Vec<(i32, Vec<TmdbEpisodeSummary>)>,
-                ) = if let Ok(client) = self.settings.tmdb_client().await {
-                    if let Ok(details) = client.tv_details(req.tmdb_id).await {
-                        let seasons_to_fetch: BTreeSet<i32> = details
-                            .seasons
-                            .iter()
-                            .map(|s| s.season_number)
-                            .chain(requested_seasons.iter().copied())
-                            .collect();
-                        let mut fetched_eps = Vec::new();
-                        for sn in seasons_to_fetch {
-                            if let Ok(eps) = client.tv_season_episodes(req.tmdb_id, sn).await {
-                                fetched_eps.push((sn, eps));
-                            }
-                        }
-                        (Some(details), fetched_eps)
-                    } else {
-                        (None, Vec::new())
-                    }
-                } else {
-                    (None, Vec::new())
-                };
-
-                let series_type = if media_type == MediaType::Anime {
-                    SeriesType::Anime
-                } else {
-                    SeriesType::Standard
-                };
-
-                let (input, seasons_in) = if let Some(d) = tmdb_tv {
-                    let mut ext_ids = vec![(ExternalIdProvider::TmdbTv, d.tmdb_id.to_string())];
-                    if let Some(tvdb) = d.tvdb_id.or(req.tvdb_id) {
-                        ext_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
-                    }
-                    if let Some(imdb) = d.imdb_id.as_ref().or(req.imdb_id.as_ref()) {
-                        ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    let mut eps_map: std::collections::HashMap<i32, Vec<TmdbEpisodeSummary>> =
-                        season_eps.into_iter().collect();
-                    let seasons_in: Vec<UpsertSeasonInput> = d
-                        .seasons
-                        .into_iter()
-                        .map(|s| {
-                            let eps = eps_map
-                                .remove(&s.season_number)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|e| UpsertEpisodeInput {
-                                    episode_number: e.episode_number,
-                                    absolute_number: None,
-                                    scene_season_number: None,
-                                    scene_episode_number: None,
-                                    scene_absolute_number: None,
-                                    title: e.title,
-                                    overview: e.overview,
-                                    air_date: e.air_date,
-                                    air_timestamp: None,
-                                    runtime_mins: e.runtime_mins,
-                                })
-                                .collect();
-                            UpsertSeasonInput {
-                                season_number: s.season_number,
-                                name: s.name,
-                                overview: s.overview,
-                                poster_url: s.poster_url,
-                                air_date: s.air_date,
-                                episodes: eps,
-                            }
-                        })
-                        .collect();
-                    let detected_series_type = if media_type == MediaType::Anime {
-                        SeriesType::Anime
-                    } else if detect_daily_series(
-                        d.show_type.as_deref(),
-                        &d.genres,
-                        &seasons_in,
-                    ) {
-                        SeriesType::Daily
-                    } else {
-                        SeriesType::Standard
-                    };
-                    let aliases = tmdb_aliases_to_inputs(
-                        &d.title,
-                        d.original_name.as_deref(),
-                        d.original_language.as_deref(),
-                        d.alternative_titles,
-                    );
-                    (
-                        UpsertSeriesInput {
-                            media_type,
-                            title: d.title,
-                            year: d.year.or(req.year),
-                            overview: d.overview,
-                            status: Some(d.status),
-                            poster_url: d.poster_url.or_else(|| req.poster_url.clone()),
-                            backdrop_url: d.backdrop_url,
-                            runtime_mins: d.runtime_mins,
-                            content_rating: d.content_rating,
-                            original_language: d.original_language,
-                            series_type: detected_series_type,
-                            broadcast_type: None,
-                            network_name: d.network_name,
-                            episode_ordering: EpisodeOrdering::TmdbAired,
-                            tmdb_episode_group_id: None,
-                            external_ids: ext_ids,
-                            aliases,
-                            genres: d.genres,
-                            synced_now: true,
-                        },
-                        seasons_in,
-                    )
-                } else {
-                    let mut ext_ids = vec![(ExternalIdProvider::TmdbTv, req.tmdb_id.to_string())];
-                    if let Some(tvdb) = req.tvdb_id {
-                        ext_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
-                    }
-                    if let Some(ref imdb) = req.imdb_id {
-                        ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    (
-                        UpsertSeriesInput {
-                            media_type,
-                            title: req.title.clone(),
-                            year: req.year,
-                            overview: None,
-                            status: Some("continuing".to_string()),
-                            poster_url: req.poster_url.clone(),
-                            backdrop_url: None,
-                            runtime_mins: None,
-                            content_rating: None,
-                            original_language: None,
-                            series_type,
-                            broadcast_type: None,
-                            network_name: None,
-                            episode_ordering: EpisodeOrdering::TmdbAired,
-                            tmdb_episode_group_id: None,
-                            external_ids: ext_ids,
-                            aliases: Vec::new(),
-                            genres: Vec::new(),
-                            synced_now: false,
-                        },
-                        Vec::new(),
-                    )
-                };
-
-                let detail = self.catalog.upsert_series(input).await?;
-                if !seasons_in.is_empty() {
-                    let _ = self
-                        .catalog
-                        .sync_seasons_and_episodes(detail.id, seasons_in, None)
-                        .await;
-                }
-                Ok((detail.id, detail.media_type))
-            }
-        }
     }
 
     async fn resolve_destination_for_request(
@@ -813,6 +546,7 @@ impl RequestService {
         let matching_libs = libraries::Entity::find()
             .filter(libraries::Column::MediaType.eq(media_type.as_str()))
             .filter(libraries::Column::Enabled.eq(true))
+            .order_by_desc(libraries::Column::IsDefault)
             .order_by_asc(libraries::Column::Id)
             .all(conn)
             .await?;

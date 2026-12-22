@@ -1,3 +1,8 @@
+//! Media catalog route composition and shared query/input validation helpers.
+//!
+//! Merges `catalog`, `lookup`, `people`, `targets`, `collections`, and `unmatched` OpenAPI routers
+//! and centralizes bounded string, URL, vector, and positive-ID validators for media DTOs.
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};

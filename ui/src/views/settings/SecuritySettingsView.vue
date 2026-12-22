@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+/**
+ * Security & Audit settings view (`/settings/security`).
+ * Owns scoped API key CRUD (defaulting to least-privilege restricted scopes + optional expiration),
+ * active session inspection/revocation with provider provenance, and paginated audit log browsing
+ * with category & actor filtering.
+ */
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   Check,
@@ -8,6 +14,7 @@ import {
   KeyRound,
   Link2,
   LogOut,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -15,7 +22,9 @@ import {
   Trash2,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import { listUsers, type UserResponse } from '@/api/iam';
 import {
   createApiKey,
   deleteApiKey,
@@ -24,6 +33,7 @@ import {
   listSessions,
   revokeOtherSessions,
   revokeSession,
+  updateApiKey,
   type ApiKeyResponse,
   type AuditLogResponse,
   type SessionResponse,
@@ -37,8 +47,12 @@ import { useAuthStore } from '@/stores/auth';
 type AuditCategory =
   | ''
   | 'auth.'
+  | 'account.'
   | 'api_key.'
   | 'iam.'
+  | 'invites.'
+  | 'requests.'
+  | 'import_list.'
   | 'security.'
   | 'settings.'
   | 'integration.'
@@ -53,6 +67,10 @@ const ALL_SCOPES = [
   'calendar.view',
   'queue.view',
   'queue.manage',
+  'requests.create',
+  'requests.auto_approve',
+  'requests.unlimited',
+  'requests.manage',
   'system.settings',
   'system.users',
   'system.audit',
@@ -120,8 +138,12 @@ const API_KEY_PRESETS = [
 const AUDIT_CATEGORIES: { id: AuditCategory; label: string }[] = [
   { id: '', label: 'All' },
   { id: 'auth.', label: 'Auth' },
+  { id: 'account.', label: 'Account' },
   { id: 'api_key.', label: 'API Keys' },
   { id: 'iam.', label: 'IAM' },
+  { id: 'invites.', label: 'Invites' },
+  { id: 'requests.', label: 'Requests' },
+  { id: 'import_list.', label: 'Import Lists' },
   { id: 'security.', label: 'Security' },
   { id: 'settings.', label: 'Settings' },
   { id: 'integration.', label: 'Integrations' },
@@ -140,16 +162,31 @@ const feedback = ref('');
 const apiKeys = ref<ApiKeyResponse[]>([]);
 const sessions = ref<SessionResponse[]>([]);
 const auditLogs = ref<AuditLogResponse[]>([]);
+const knownUsers = ref<UserResponse[]>([]);
 
 const newKeyName = ref('');
-const keyScopeMode = ref<'full' | 'restricted'>('full');
+const keyScopeMode = ref<'full' | 'restricted'>('restricted');
 const selectedScopes = ref<string[]>([]);
+const keyExpiresPreset = ref<'never' | '30d' | '90d' | '365d'>('never');
 const activePresetId = ref<string | null>(null);
 const creatingKey = ref(false);
 const revealedKey = ref<string | null>(null);
 const copiedKey = ref(false);
 
+// Edit API Key modal
+const editingKey = ref<ApiKeyResponse | null>(null);
+const savingEditKey = ref(false);
+const editKeyError = ref('');
+const editKeyForm = reactive({
+  name: '',
+  scopeMode: 'restricted' as 'full' | 'restricted',
+  scopes: [] as string[],
+  expiresAt: '',
+  initialExpiresAt: '',
+});
+
 const auditCategory = ref<AuditCategory>('');
+const auditUserId = ref('');
 const auditSearch = ref('');
 const auditPage = ref(1);
 const auditPageSize = ref<25 | 50>(25);
@@ -191,11 +228,41 @@ function closeDeleteModal(): void {
 
 const canViewAudit = computed(() => auth.hasPermission('system.audit'));
 const canViewSettings = computed(() => auth.hasPermission('system.settings'));
+const canManageUsers = computed(() => auth.hasPermission('system.users'));
+
+const userNameById = computed(() => {
+  const map = new Map<string, string>();
+  for (const u of knownUsers.value) {
+    map.set(String(u.id), u.username);
+  }
+  return map;
+});
+
+function formatAuditActor(userId: string | null | undefined): string | null {
+  if (!userId) return null;
+  return userNameById.value.get(userId) ?? `${userId.slice(0, 8)}…`;
+}
+
+function isKeyExpired(iso: string | null | undefined): boolean {
+  if (!iso) return false;
+  return new Date(iso).getTime() <= Date.now();
+}
+
+function computeExpiryFromPreset(preset: 'never' | '30d' | '90d' | '365d'): string | null {
+  if (preset === 'never') return null;
+  const days = preset === '30d' ? 30 : preset === '90d' ? 90 : 365;
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+}
 
 const availableScopes = computed(() => {
-  const userPerms = auth.principal?.permissions ?? [];
-  if (userPerms.length > 0) return [...userPerms].sort();
+  if (auth.principal) return [...auth.principal.permissions].sort();
   return ALL_SCOPES;
+});
+
+const editVisibleScopes = computed(() => {
+  const merged = new Set<string>(availableScopes.value);
+  for (const s of editKeyForm.scopes) merged.add(s);
+  return Array.from(merged).sort();
 });
 
 const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
@@ -208,11 +275,13 @@ const filteredAuditLogs = computed(() => {
   const q = auditSearch.value.trim().toLowerCase();
   if (!q) return formattedAuditLogs.value;
   return formattedAuditLogs.value.filter(({ ev, fmt }) => {
+    const actorName = ev.user_id ? userNameById.value.get(ev.user_id) ?? '' : '';
     const hay = [
       fmt.label,
       fmt.summary,
       ev.event_type,
       ev.user_id ?? '',
+      actorName,
       ev.provider ?? '',
       ev.ip_address ?? '',
       ev.details ? JSON.stringify(ev.details) : '',
@@ -244,6 +313,12 @@ function toggleScope(scope: string): void {
   const idx = selectedScopes.value.indexOf(scope);
   if (idx >= 0) selectedScopes.value.splice(idx, 1);
   else selectedScopes.value.push(scope);
+}
+
+function toggleEditScope(scope: string): void {
+  const idx = editKeyForm.scopes.indexOf(scope);
+  if (idx >= 0) editKeyForm.scopes.splice(idx, 1);
+  else editKeyForm.scopes.push(scope);
 }
 
 function applyPreset(presetId: string): void {
@@ -295,10 +370,14 @@ async function loadTab(): Promise<void> {
       if (seq !== loadSeq) return;
       sessions.value = list;
     } else {
+      if (canManageUsers.value && knownUsers.value.length === 0) {
+        knownUsers.value = await listUsers().catch(() => []);
+      }
       const page = await listAuditLogs({
         page: auditPage.value,
         page_size: auditPageSize.value,
         event_type: auditCategory.value || undefined,
+        user_id: auditUserId.value.trim() || undefined,
       });
       if (seq !== loadSeq) return;
       auditLogs.value = page.items;
@@ -328,17 +407,64 @@ async function handleCreateKey(): Promise<void> {
     const res = await createApiKey({
       name: newKeyName.value.trim(),
       scopes: keyScopeMode.value === 'restricted' ? [...selectedScopes.value] : null,
+      expires_at: computeExpiryFromPreset(keyExpiresPreset.value),
     });
     revealedKey.value = res.raw_key;
     newKeyName.value = '';
-    keyScopeMode.value = 'full';
+    keyScopeMode.value = 'restricted';
     selectedScopes.value = [];
+    keyExpiresPreset.value = 'never';
     activePresetId.value = null;
     await loadTab();
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to create API key.';
   } finally {
     creatingKey.value = false;
+  }
+}
+
+function openEditKeyModal(k: ApiKeyResponse): void {
+  if (isKeyExpired(k.expires_at)) return;
+  editingKey.value = k;
+  editKeyError.value = '';
+  editKeyForm.name = k.name;
+  editKeyForm.scopeMode = k.scopes && k.scopes.length > 0 ? 'restricted' : 'full';
+  editKeyForm.scopes = [...(k.scopes ?? [])];
+  const datePart = k.expires_at ? k.expires_at.slice(0, 10) : '';
+  editKeyForm.expiresAt = datePart;
+  editKeyForm.initialExpiresAt = datePart;
+}
+
+async function handleSaveEditKey(): Promise<void> {
+  if (!editingKey.value) return;
+  const name = editKeyForm.name.trim();
+  if (!name) {
+    editKeyError.value = 'API key name is required.';
+    return;
+  }
+  if (editKeyForm.scopeMode === 'restricted' && editKeyForm.scopes.length === 0) {
+    editKeyError.value = 'Select at least one permission scope for a restricted API key.';
+    return;
+  }
+  savingEditKey.value = true;
+  editKeyError.value = '';
+  try {
+    const expiresChanged = editKeyForm.expiresAt.trim() !== editKeyForm.initialExpiresAt.trim();
+    const expiresIso = editKeyForm.expiresAt.trim()
+      ? new Date(`${editKeyForm.expiresAt.trim()}T23:59:59Z`).toISOString()
+      : null;
+    const updated = await updateApiKey(String(editingKey.value.id), {
+      name,
+      scopes: editKeyForm.scopeMode === 'restricted' ? [...editKeyForm.scopes] : null,
+      ...(expiresChanged ? { expires_at: expiresIso } : {}),
+    });
+    apiKeys.value = apiKeys.value.map((k) => (String(k.id) === String(updated.id) ? updated : k));
+    feedback.value = `Updated API key "${updated.name}".`;
+    editingKey.value = null;
+  } catch (err) {
+    editKeyError.value = err instanceof ApiClientError ? err.message : 'Failed to update API key.';
+  } finally {
+    savingEditKey.value = false;
   }
 }
 
@@ -369,7 +495,7 @@ async function confirmDelete(): Promise<void> {
       if (target.isCurrent) {
         closeDeleteModal();
         await auth.logout();
-        if (router) await router.replace('/login');
+        if (router) await router.replace({ path: '/login', query: { logged_out: '1' } });
         return;
       }
       feedback.value = 'Session revoked.';
@@ -387,7 +513,7 @@ async function confirmDelete(): Promise<void> {
 }
 
 watch(activeTab, () => void loadTab());
-watch([auditCategory, auditPageSize], () => {
+watch([auditCategory, auditUserId, auditPageSize], () => {
   auditPage.value = 1;
   expandedAuditIds.value = new Set();
   if (activeTab.value === 'audit') void loadTab();
@@ -398,7 +524,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
       Manage your account's scoped API keys and active sessions, and inspect the instance-wide security audit log.
     </p>
@@ -464,6 +590,16 @@ onMounted(() => {
             placeholder="Key name (e.g. Jellyseerr, Homepage)"
             required
           />
+          <select
+            v-model="keyExpiresPreset"
+            aria-label="API key expiration"
+            class="field w-auto text-base sm:text-xs font-mono"
+          >
+            <option value="never">No expiry</option>
+            <option value="30d">Expires in 30d</option>
+            <option value="90d">Expires in 90d</option>
+            <option value="365d">Expires in 1y</option>
+          </select>
           <button type="submit" class="btn btn-primary shrink-0" :disabled="creatingKey">
             <Plus class="h-3.5 w-3.5" />
             <span>Generate API Key</span>
@@ -472,12 +608,12 @@ onMounted(() => {
 
         <div class="flex flex-wrap items-center gap-4 text-xs">
           <label class="inline-flex items-center gap-1.5 cursor-pointer">
-            <input v-model="keyScopeMode" type="radio" value="full" class="accent-[var(--accent)]" />
-            <span>Full Account Access</span>
-          </label>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer">
             <input v-model="keyScopeMode" type="radio" value="restricted" class="accent-[var(--accent)]" />
             <span>Restricted Scopes (Recommended)</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="keyScopeMode" type="radio" value="full" class="accent-[var(--accent)]" />
+            <span>Full Account Access</span>
           </label>
         </div>
 
@@ -519,6 +655,12 @@ onMounted(() => {
               <span class="text-sm font-semibold text-fg truncate">{{ k.name }}</span>
               <span class="font-mono text-xs text-muted">{{ k.key_prefix }}…</span>
               <span
+                v-if="isKeyExpired(k.expires_at)"
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-err-soft text-err rounded-chip"
+              >
+                Expired
+              </span>
+              <span
                 v-if="!k.scopes || k.scopes.length === 0"
                 class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
               >
@@ -535,17 +677,30 @@ onMounted(() => {
             <div class="font-mono text-[11px] text-muted">
               Created {{ formatDateTime(k.created_at) }}
               <template v-if="k.last_used_at"> · Last used {{ formatRelative(k.last_used_at) }}</template>
+              <template v-if="k.expires_at"> · Expires {{ formatDateTime(k.expires_at) }}</template>
             </div>
           </div>
-          <button
-            type="button"
-            class="btn btn-sm text-err shrink-0"
-            :aria-label="`Revoke API key ${k.name}`"
-            title="Revoke API key"
-            @click="requestDelete({ kind: 'key', id: String(k.id), label: k.name })"
-          >
-            <Trash2 class="h-3.5 w-3.5" />
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              v-if="!isKeyExpired(k.expires_at)"
+              type="button"
+              class="btn btn-sm"
+              :aria-label="`Edit API key ${k.name}`"
+              title="Edit API key"
+              @click="openEditKeyModal(k)"
+            >
+              <Pencil class="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm text-err"
+              :aria-label="`Revoke API key ${k.name}`"
+              title="Revoke API key"
+              @click="requestDelete({ kind: 'key', id: String(k.id), label: k.name })"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -600,6 +755,12 @@ onMounted(() => {
             <div class="flex flex-wrap items-center gap-2">
               <Shield class="h-3.5 w-3.5 text-accent shrink-0" />
               <span class="text-fg break-all">{{ s.user_agent || 'Browser session' }}</span>
+              <span
+                v-if="s.auth_provider"
+                class="px-1.5 py-0.5 text-[10px] uppercase border border-border bg-obi text-muted rounded-chip"
+              >
+                {{ s.auth_provider }}
+              </span>
               <span v-if="s.is_current" class="px-1.5 py-0.5 text-[10px] uppercase bg-ok-soft text-ok rounded-chip">
                 Current
               </span>
@@ -634,7 +795,18 @@ onMounted(() => {
             {{ cat.label }}
           </button>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <select
+            v-if="canManageUsers && knownUsers.length > 0"
+            v-model="auditUserId"
+            aria-label="Filter audit events by user"
+            class="field w-auto max-w-full text-base sm:text-xs font-mono"
+          >
+            <option value="">All users</option>
+            <option v-for="u in knownUsers" :key="u.id" :value="String(u.id)">
+              {{ u.username }}
+            </option>
+          </select>
           <div class="relative">
             <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
@@ -668,6 +840,13 @@ onMounted(() => {
                 :title="fmt.rawType"
               >
                 {{ fmt.label }}
+              </span>
+              <span
+                v-if="formatAuditActor(ev.user_id)"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-fg rounded-chip"
+                :title="ev.user_id ?? undefined"
+              >
+                {{ formatAuditActor(ev.user_id) }}
               </span>
               <span v-if="ev.provider" class="font-mono text-[11px] text-muted">{{ ev.provider }}</span>
               <span v-if="ev.ip_address" class="font-mono text-[11px] text-subtle">{{ ev.ip_address }}</span>
@@ -743,6 +922,64 @@ onMounted(() => {
         </div>
       </div>
     </section>
+
+    <ArchitecturalModal
+      :open="editingKey !== null"
+      title="Edit API Key"
+      size="md"
+      :busy="savingEditKey"
+      @close="editingKey = null"
+    >
+      <form id="security-edit-key-form" class="space-y-4" @submit.prevent="handleSaveEditKey">
+        <p v-if="editKeyError" class="alert alert-err text-xs" role="alert">{{ editKeyError }}</p>
+        <label class="block space-y-1">
+          <span class="micro-label">Key Name</span>
+          <input v-model="editKeyForm.name" type="text" class="field text-base sm:text-sm" maxlength="128" required />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">Expiration Date (optional, UTC)</span>
+          <input v-model="editKeyForm.expiresAt" type="date" class="field text-base sm:text-sm font-mono" />
+        </label>
+        <div class="flex flex-wrap items-center gap-4 text-xs">
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="editKeyForm.scopeMode" type="radio" value="restricted" class="accent-[var(--accent)]" />
+            <span>Restricted Scopes</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="editKeyForm.scopeMode" type="radio" value="full" class="accent-[var(--accent)]" />
+            <span>Full Account Access</span>
+          </label>
+        </div>
+        <div
+          v-if="editKeyForm.scopeMode === 'restricted'"
+          class="border border-border bg-bg rounded-ui p-3 grid grid-cols-1 sm:grid-cols-2 gap-2"
+        >
+          <label
+            v-for="scope in editVisibleScopes"
+            :key="scope"
+            class="inline-flex items-center gap-2 text-xs font-mono text-fg cursor-pointer"
+          >
+            <input
+              type="checkbox"
+              class="accent-[var(--accent)]"
+              :checked="editKeyForm.scopes.includes(scope)"
+              :disabled="!availableScopes.includes(scope) && !editKeyForm.scopes.includes(scope)"
+              @change="toggleEditScope(scope)"
+            />
+            <span>
+              {{ scope }}
+              <span v-if="!availableScopes.includes(scope)" class="text-[10px] text-warn">(uncheck to remove)</span>
+            </span>
+          </label>
+        </div>
+      </form>
+      <template #footer>
+        <button type="button" class="btn" :disabled="savingEditKey" @click="editingKey = null">Cancel</button>
+        <button type="submit" form="security-edit-key-form" class="btn btn-primary" :disabled="savingEditKey">
+          Save Changes
+        </button>
+      </template>
+    </ArchitecturalModal>
 
     <ConfirmModal
       :open="Boolean(deleteTarget)"

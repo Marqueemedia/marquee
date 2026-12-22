@@ -1,3 +1,11 @@
+//! rTorrent XML-RPC download client adapter.
+//!
+//! Owns XML-RPC 1.0 request serialization and `quick_xml` response parsing for `system.client_version`,
+//! `load.raw_start`/`load.start`, `d.multicall2` queue polling, file listing, and `d.erase`.
+//! Does *not* own torrent prefetch (`downloads::payload`) or CDH orchestration (`marquee-core`).
+//! Quirks: strips illegal XML 1.0 control characters on encode; supports optional Basic Auth;
+//! does *not* support API-driven `seed_relocate_path` relocation.
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use quick_xml::{Reader, events::Event};

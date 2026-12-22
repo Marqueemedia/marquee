@@ -1,0 +1,1371 @@
+//! Request policies, three-tier quotas, per-season TV merges, routing fulfillment, and Stage 1A parity tests.
+
+use super::*;
+
+#[tokio::test]
+async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
+    let (dir, rt) = test_runtime_without_ffprobe("req_grants.sqlite", false).await;
+    let (_admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let p_1080 = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+    let p_4k = create_simple_profile(&rt, "Movies 4K", VirtualMediaType::Movie).await;
+
+    let movie_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movie_root).unwrap();
+    create_test_library(
+        &rt,
+        "Movies",
+        MediaType::Movie,
+        Some(p_1080),
+        vec![movie_root.to_string_lossy().to_string()],
+    )
+    .await;
+
+    // Initially Requester has zero granted profiles -> 403 Forbidden.
+    let denied = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(denied, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // Grant 1080p to Requester role with manual approval.
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let opts = rt
+        .requests
+        .get_request_options(&requester, MediaType::Movie, 603)
+        .await
+        .unwrap();
+    assert_eq!(opts.profiles.len(), 1);
+    assert_eq!(opts.profiles[0].quality_profile_id, p_1080);
+    assert!(!opts.profiles[0].auto_approve);
+
+    // 4K is still forbidden for Requester.
+    let denied_4k = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: p_4k,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(
+        denied_4k,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Per-user override: deny 1080p, grant 4K with auto_approve = true.
+    rt.requests
+        .put_user_policy(
+            requester.user_id,
+            UpdateUserRequestPolicyInput {
+                profile_overrides: vec![
+                    UserProfileGrantOverrideSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_1080,
+                        effect: PermissionEffect::Deny,
+                        auto_approve: None,
+                    },
+                    UserProfileGrantOverrideSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_4k,
+                        effect: PermissionEffect::Grant,
+                        auto_approve: Some(true),
+                    },
+                ],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let opts_after = rt
+        .requests
+        .get_request_options(&requester, MediaType::Movie, 603)
+        .await
+        .unwrap();
+    assert_eq!(opts_after.profiles.len(), 1);
+    assert_eq!(opts_after.profiles[0].quality_profile_id, p_4k);
+    assert!(opts_after.profiles[0].auto_approve);
+
+    // Submitting 4K auto-approves, fulfills into catalog + target, and enqueues target_search job.
+    let created = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: Some("tt0133093".to_string()),
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: p_4k,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: Some("Please get the 4K remaster".to_string()),
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .expect("auto-approved 4K request succeeds");
+    assert_eq!(created.status, RequestStatus::Processing);
+    assert!(created.media_item_id.is_some());
+    assert!(created.version_target_id.is_some());
+    assert_eq!(created.note.as_deref(), Some("Please get the 4K remaster"));
+
+    let search_jobs = jobs::Entity::find()
+        .filter(jobs::Column::Kind.eq(JOB_TARGET_SEARCH))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(search_jobs.len(), 1);
+
+    // Duplicate movie request for the same profile must fail with Conflict.
+    let dup = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: p_4k,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(dup, Err(marquee_core::CoreError::Conflict(_))));
+}
+#[tokio::test]
+async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
+    let (_dir, rt) = test_runtime_without_ffprobe("req_quotas.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let p_movie = create_simple_profile(&rt, "HD Movie", VirtualMediaType::Movie).await;
+    let p_tv = create_simple_profile(&rt, "HD TV", VirtualMediaType::Series).await;
+
+    // 1. Global defaults: 1 movie / 7d, 2 TV seasons / 7d.
+    rt.requests
+        .update_settings(UpdateRequestSettingsInput {
+            movie_limit: Some(1),
+            movie_window_days: Some(7),
+            tv_limit: Some(2),
+            tv_window_days: Some(7),
+            tv_quota_mode: Some(TvQuotaMode::Season),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 2. Role defaults: grant profiles (manual approval) and raise movie_limit to 2.
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_movie,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Series,
+                        quality_profile_id: p_tv,
+                        auto_approve: Some(false),
+                    },
+                ],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: None,
+                    tv_window_days: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let q_role = rt.requests.get_user_quota(&requester).await.unwrap();
+    assert_eq!(q_role.movie.limit, 2);
+    assert_eq!(q_role.tv.limit, 2);
+
+    // 3. Per-user override tightens movie_limit back to 1; watchlist auto-request prefs live in WatchlistService.
+    rt.requests
+        .put_user_policy(
+            requester.user_id,
+            UpdateUserRequestPolicyInput {
+                profile_overrides: Vec::new(),
+                quota_override: QuotaOverrideSpec {
+                    movie_limit: Some(1),
+                    movie_window_days: None,
+                    tv_limit: None,
+                    tv_window_days: None,
+                },
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let default_prefs = rt
+        .watchlist
+        .get_user_preferences(requester.user_id)
+        .await
+        .unwrap();
+    assert!(!default_prefs.plex_auto_request_movies);
+    assert!(!default_prefs.plex_auto_request_tv);
+
+    let prefs = rt
+        .watchlist
+        .put_user_preferences(
+            requester.user_id,
+            UpdateUserRequestPreferencesInput {
+                plex_auto_request_movies: Some(true),
+                plex_auto_request_tv: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(prefs.plex_auto_request_movies);
+    assert!(!prefs.plex_auto_request_tv);
+
+    let updated_prefs = rt
+        .watchlist
+        .put_user_preferences(
+            requester.user_id,
+            UpdateUserRequestPreferencesInput {
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(updated_prefs.plex_auto_request_movies);
+    assert!(updated_prefs.plex_auto_request_tv);
+
+    // Request movie #1 -> ok; movie #2 -> TooManyRequests.
+    let m1 = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 101,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Movie One".to_string()),
+                year: Some(2020),
+                poster_url: None,
+                quality_profile_id: p_movie,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(m1.status, RequestStatus::Pending);
+
+    let q_used = rt.requests.get_user_quota(&requester).await.unwrap();
+    assert_eq!(q_used.movie.used, 1);
+    assert_eq!(q_used.movie.remaining, Some(0));
+    assert!(q_used.movie.resets_at.is_some());
+
+    let m2_err = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 102,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Movie Two".to_string()),
+                year: Some(2021),
+                poster_url: None,
+                quality_profile_id: p_movie,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(
+        m2_err,
+        Err(marquee_core::CoreError::TooManyRequests(_))
+    ));
+
+    // Requester cancels pending movie #1 -> quota restored immediately.
+    rt.requests
+        .cancel_or_delete_request(&requester, m1.id)
+        .await
+        .unwrap();
+    let q_after_cancel = rt.requests.get_user_quota(&requester).await.unwrap();
+    assert_eq!(q_after_cancel.movie.used, 0);
+    assert_eq!(q_after_cancel.movie.remaining, Some(1));
+
+    // Movie #2 now succeeds; then admin declines it -> quota restored again.
+    let m2 = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 102,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Movie Two".to_string()),
+                year: Some(2021),
+                poster_url: None,
+                quality_profile_id: p_movie,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    let declined = rt
+        .requests
+        .decline_request(
+            &admin,
+            m2.id,
+            DeclineRequestInput {
+                reason: Some("Not available yet".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(declined.status, RequestStatus::Declined);
+    assert_eq!(
+        declined.decline_reason.as_deref(),
+        Some("Not available yet")
+    );
+    assert_eq!(
+        rt.requests.get_user_quota(&requester).await.unwrap().movie.used,
+        0
+    );
+
+    // Season quota mode: 2 seasons in one request consumes 2 of 2 TV quota.
+    let tv1 = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 1396,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Breaking Bad".to_string()),
+                year: Some(2008),
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1, 2],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tv1.seasons.len(), 2);
+    assert_eq!(
+        rt.requests.get_user_quota(&requester).await.unwrap().tv.used,
+        2
+    );
+
+    // Season 3 exceeds TV season quota (2/2).
+    let tv_over = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 1396,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Breaking Bad".to_string()),
+                year: Some(2008),
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![3],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(
+        tv_over,
+        Err(marquee_core::CoreError::TooManyRequests(_))
+    ));
+
+    // Switching tv_quota_mode to Series counts that request as 1 series -> remaining = 1.
+    rt.requests
+        .update_settings(UpdateRequestSettingsInput {
+            tv_quota_mode: Some(TvQuotaMode::Series),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let q_series = rt.requests.get_user_quota(&requester).await.unwrap();
+    assert_eq!(q_series.tv.used, 1);
+    assert_eq!(q_series.tv.remaining, Some(1));
+}
+#[tokio::test]
+async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
+    let (dir, rt) = test_runtime_without_ffprobe("req_tv_seasons.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let p_tv = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+    let tv_root = dir.path().join("tv");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    create_test_library(
+        &rt,
+        "TV Shows",
+        MediaType::Series,
+        Some(p_tv),
+        vec![tv_root.to_string_lossy().to_string()],
+    )
+    .await;
+
+    // Seed series + 2 seasons x 2 aired episodes in catalog.
+    let series = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "95396".to_string())],
+            aliases: Vec::new(),
+            genres: Vec::new(),
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            series.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2022-02-18".to_string()),
+                    episodes: vec![
+                        UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: None,
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Good News About Hell".to_string()),
+                            overview: None,
+                            air_date: Some("2022-02-18".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(57),
+                        },
+                        UpsertEpisodeInput {
+                            episode_number: 2,
+                            absolute_number: None,
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Half Loop".to_string()),
+                            overview: None,
+                            air_date: Some("2022-02-18".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(55),
+                        },
+                    ],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2025-01-17".to_string()),
+                    episodes: vec![
+                        UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: None,
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Hello, Ms. Cobel".to_string()),
+                            overview: None,
+                            air_date: Some("2025-01-17".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(52),
+                        },
+                        UpsertEpisodeInput {
+                            episode_number: 2,
+                            absolute_number: None,
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Goodbye, Mrs. Selvig".to_string()),
+                            overview: None,
+                            air_date: Some("2025-01-24".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(47),
+                        },
+                    ],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let detail = rt.catalog.get_item(series.id).await.unwrap();
+    let s1e1 = detail.seasons[0].episodes[0].id;
+    let s1e2 = detail.seasons[0].episodes[1].id;
+    let s2e1 = detail.seasons[1].episodes[0].id;
+    let s2e2 = detail.seasons[1].episodes[1].id;
+
+    // Grant TV profile (manual approval).
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Series,
+                    quality_profile_id: p_tv,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Request Season 1 only.
+    let req_s1 = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 95396,
+                tvdb_id: None,
+                imdb_id: None,
+                title: None,
+                year: None,
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_s1.status, RequestStatus::Pending);
+    assert_eq!(req_s1.title, "Severance");
+    assert_eq!(req_s1.seasons.len(), 1);
+    assert_eq!(req_s1.seasons[0].season_number, 1);
+
+    // Admin approves Season 1 -> creates target with ONLY Season 1 monitored.
+    let approved_s1 = rt
+        .requests
+        .approve_request(&admin, req_s1.id, ApproveRequestInput::default())
+        .await
+        .unwrap();
+    assert_eq!(approved_s1.status, RequestStatus::Processing);
+    let target_id = approved_s1.version_target_id.expect("linked target");
+
+    let vtes = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(target_id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    let is_mon = |eid: marquee_domain::EpisodeId| {
+        vtes.iter()
+            .find(|v| v.episode_id == eid.as_i64())
+            .is_some_and(|v| v.monitored)
+    };
+    assert!(is_mon(s1e1) && is_mon(s1e2), "Season 1 episodes must be monitored");
+    assert!(
+        !is_mon(s2e1) && !is_mon(s2e2),
+        "Season 2 episodes must remain unmonitored"
+    );
+
+    // Duplicate Season 1 request must fail with Conflict.
+    let dup_s1 = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 95396,
+                tvdb_id: None,
+                imdb_id: None,
+                title: None,
+                year: None,
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(dup_s1, Err(marquee_core::CoreError::Conflict(_))));
+
+    // Additive Season 2 request succeeds and merges onto the SAME version_target!
+    let req_s2 = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 95396,
+                tvdb_id: None,
+                imdb_id: None,
+                title: None,
+                year: None,
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![2],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    let approved_s2 = rt
+        .requests
+        .approve_request(&admin, req_s2.id, ApproveRequestInput::default())
+        .await
+        .unwrap();
+    assert_eq!(approved_s2.version_target_id, Some(target_id));
+
+    // Both Season 1 and Season 2 are now monitored on the single version_target.
+    let vtes2 = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(target_id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(vtes2.iter().all(|v| v.monitored));
+
+    // Subscribe to DomainEvent bus and simulate episode files arriving via TargetService::upsert_media_file.
+    let mut rx = rt.events.subscribe();
+
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: target_id,
+            relative_path: "Season 01/Severance.S01E01.1080p.WEB-DL.mkv".to_string(),
+            size_bytes: 1_500_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("h264".to_string()),
+            hdr_format: None,
+            audio_codec: Some("eac3".to_string()),
+            audio_channels: Some("5.1".to_string()),
+            audio_languages: Some("en".to_string()),
+            subtitle_languages: None,
+            release_group: Some("NTb".to_string()),
+            quality_source: Some("webdl".to_string()),
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![s1e1],
+        })
+        .await
+        .unwrap();
+
+    // Season 1 request is now partially_available; Season 2 is still processing.
+    let s1_mid = rt.requests.get_request(&requester, req_s1.id).await.unwrap();
+    assert_eq!(s1_mid.status, RequestStatus::PartiallyAvailable);
+    assert_eq!(s1_mid.seasons[0].status, RequestStatus::PartiallyAvailable);
+    assert_eq!(
+        rt.requests
+            .get_request(&requester, req_s2.id)
+            .await
+            .unwrap()
+            .status,
+        RequestStatus::Processing
+    );
+
+    // Deliver S01E02 -> Season 1 becomes Available + outbox notification + RequestUpdated event.
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: target_id,
+            relative_path: "Season 01/Severance.S01E02.1080p.WEB-DL.mkv".to_string(),
+            size_bytes: 1_500_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("h264".to_string()),
+            hdr_format: None,
+            audio_codec: Some("eac3".to_string()),
+            audio_channels: Some("5.1".to_string()),
+            audio_languages: Some("en".to_string()),
+            subtitle_languages: None,
+            release_group: Some("NTb".to_string()),
+            quality_source: Some("webdl".to_string()),
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![s1e2],
+        })
+        .await
+        .unwrap();
+
+    let s1_done = rt.requests.get_request(&requester, req_s1.id).await.unwrap();
+    assert_eq!(s1_done.status, RequestStatus::Available);
+    assert_eq!(s1_done.seasons[0].status, RequestStatus::Available);
+
+    // Check outbox contains request_available event for req_s1.
+    let outbox_rows = outbox_events::Entity::find()
+        .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_NOTIFICATION_DISPATCH))
+        .filter(
+            outbox_events::Column::DedupKey
+                .eq(format!("request_available:{}", req_s1.id.as_i64())),
+        )
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows.len(), 1);
+
+    // Confirm DomainEvent::RequestUpdated(Available) was published.
+    let mut saw_available_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let DomainEvent::RequestUpdated {
+            request_id, status, ..
+        } = ev
+            && request_id == req_s1.id
+            && status == RequestStatus::Available
+        {
+            saw_available_event = true;
+        }
+    }
+    assert!(saw_available_event, "expected RequestUpdated(Available) event");
+}
+#[tokio::test]
+async fn routing_rule_fulfilled_request_failure_retry_and_import_flow_reconcile() {
+    let (dir, rt) = test_runtime_without_ffprobe("req_routing_import.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let p_1080 = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+    let p_4k = create_simple_profile(&rt, "Movies 4K", VirtualMediaType::Movie).await;
+
+    let root_1080 = dir.path().join("movies-1080");
+    let root_4k = dir.path().join("movies-4k");
+    std::fs::create_dir_all(&root_1080).unwrap();
+    std::fs::create_dir_all(&root_4k).unwrap();
+
+    let lib_1080 = create_test_library(
+        &rt,
+        "Movies 1080p",
+        MediaType::Movie,
+        Some(p_1080),
+        vec![root_1080.to_string_lossy().to_string()],
+    )
+    .await;
+    let lib_4k = create_test_library(&rt, "Movies 4K", MediaType::Movie, Some(p_4k), Vec::new())
+        .await;
+
+    // Grant 4K profile with auto_approve = true.
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_4k,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Temporarily disable lib_1080 so there is NO enabled movie library with a root folder -> graceful failure!
+    rt.libraries
+        .update(
+            lib_1080,
+            marquee_core::UpdateLibraryInput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let failed = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 27205,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Inception".to_string()),
+                year: Some(2010),
+                poster_url: None,
+                quality_profile_id: p_4k,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .expect("failed fulfillment returns failed view rather than dropping request");
+    assert_eq!(failed.status, RequestStatus::Failed);
+    assert!(failed.failure_reason.is_some());
+
+    // Add root folder to 4K library, re-enable 1080p library, and add a routing rule sending p_4k -> lib_4k.
+    let rf_4k = rt
+        .libraries
+        .add_root_folder(lib_4k, &root_4k.to_string_lossy(), true)
+        .await
+        .unwrap();
+    rt.libraries
+        .update(
+            lib_1080,
+            marquee_core::UpdateLibraryInput {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Route 4K Movies".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_4k,
+            target_root_folder_id: rf_4k.id,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                quality_profile_ids: vec![p_4k],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    // Retry fulfillment -> routes into lib_4k with label "4K"!
+    let retried = rt
+        .requests
+        .retry_request(&admin, failed.id)
+        .await
+        .expect("retry succeeds");
+    assert_eq!(retried.status, RequestStatus::Processing);
+    assert!(retried.failure_reason.is_none());
+    let target_id = retried.version_target_id.expect("target created");
+    let target_detail = rt.targets.get_target(target_id).await.unwrap();
+    assert_eq!(target_detail.summary.library_id, lib_4k);
+    assert_eq!(target_detail.summary.label, "4K");
+    assert_eq!(target_detail.summary.routed_by_rule_id, Some(rule.id));
+
+    // Import an actual video file via ImportService -> reconciles request to Available!
+    let dl_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let src_file = dl_dir.join("Inception.2010.1080p.BluRay.x264-GRP.mkv");
+    std::fs::write(&src_file, vec![0u8; 64 * 1024]).unwrap();
+
+    rt.importer
+        .import_file(ImportFileRequest {
+            version_target_id: target_id,
+            source_path: src_file,
+            episode_ids: Vec::new(),
+            mode: ImportMode::Copy,
+            source_title: Some("Inception.2010.1080p.BluRay.x264-GRP".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+            tracked_download_id: None,
+            replace_existing: true,
+        })
+        .await
+        .expect("import movie file");
+
+    let after_import = rt.requests.get_request(&requester, failed.id).await.unwrap();
+    assert_eq!(after_import.status, RequestStatus::Available);
+
+    // Summary reflects 1 available request.
+    let summary = rt.requests.summary(&admin, false).await.unwrap();
+    assert_eq!(summary.total, 1);
+    assert_eq!(summary.available, 1);
+}
+#[tokio::test]
+async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
+    let (dir, rt) = test_runtime_without_ffprobe("fulfill_future_fail.sqlite", false).await;
+    let (admin, _requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+    let p1080 = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+    let tv_root = dir.path().join("tv_future");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = create_test_library(
+        &rt,
+        "TV Future",
+        MediaType::Series,
+        Some(p1080),
+        vec![tv_root.to_string_lossy().to_string()],
+    )
+    .await;
+
+    // 1. Auto-approved TV request with `monitor_future_seasons = true` sets target preset to `future`.
+    let created = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 888_420,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Future Season Show".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p1080,
+                target_library_id: Some(tv_lib),
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: true,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, RequestStatus::Processing);
+    let vt_id = created.version_target_id.expect("target created");
+    let vt = marquee_db::entities::version_targets::Entity::find_by_id(vt_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(vt.monitor_preset, "future");
+
+    // 2. When fulfillment fails (disable all TV libraries), child season rows are also marked Failed.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::libraries::Entity::update_many()
+                    .col_expr(
+                        marquee_db::entities::libraries::Column::Enabled,
+                        sea_orm::sea_query::Expr::value(false),
+                    )
+                    .filter(marquee_db::entities::libraries::Column::MediaType.eq("series"))
+                    .exec(tx)
+                    .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let failed = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 888_421,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("No Library Show".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p1080,
+                target_library_id: None,
+                seasons: vec![1, 2],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status, RequestStatus::Failed);
+    assert_eq!(failed.seasons.len(), 2);
+    assert!(
+        failed
+            .seasons
+            .iter()
+            .all(|s| s.status == RequestStatus::Failed),
+        "child request seasons must be marked Failed when fulfillment fails"
+    );
+}
+#[tokio::test]
+async fn stage1a_multi_target_availability_batched_policies_and_summary_parity() {
+    let (_tmp, rt) = test_runtime_without_ffprobe("stage1a_requests.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let tv_profile = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+    let movie_profile = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Series,
+                        quality_profile_id: tv_profile,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: movie_profile,
+                        auto_approve: Some(false),
+                    },
+                ],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(5),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(4),
+                    tv_window_days: Some(7),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Multi-target series availability: target A has 0 files, target B (same profile) has all S1 episodes.
+    let lib_dir = tempfile::tempdir().unwrap();
+    let lib_id = create_test_library(
+        &rt,
+        "TV",
+        MediaType::Series,
+        Some(tv_profile),
+        vec![lib_dir.path().to_string_lossy().into_owned()],
+    )
+    .await;
+    let lib = rt.libraries.get(lib_id).await.unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    let series = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Multi Target Show".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "90123".to_string())],
+            aliases: Vec::new(),
+            genres: Vec::new(),
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            series.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: None,
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Pilot".to_string()),
+                    overview: None,
+                    air_date: None,
+                    air_timestamp: None,
+                    runtime_mins: None,
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Target A: empty
+    let _target_a = rt
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Empty Copy".to_string(),
+            folder_path: "Multi Target Show (2024) - A".to_string(),
+            quality_profile_id: Some(tv_profile),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: Vec::new(),
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Target B: same quality_profile_id, has S01E01 available
+    let target_b = rt
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Available Copy".to_string(),
+            folder_path: "Multi Target Show (2024) - B".to_string(),
+            quality_profile_id: Some(tv_profile),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: Vec::new(),
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let vte_rows = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(target_b.summary.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(vte_rows.len(), 1);
+    let vte_vt_id = vte_rows[0].version_target_id;
+    let vte_ep_id = vte_rows[0].episode_id;
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = version_target_episodes::Entity::find_by_id((vte_vt_id, vte_ep_id))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: version_target_episodes::ActiveModel = row.into();
+                am.has_file = Set(true);
+                am.update(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // get_request_options must see Season 1 as Available across target B even though target A is empty.
+    let opts = rt
+        .requests
+        .get_request_options(&requester, MediaType::Series, 90123)
+        .await
+        .unwrap();
+    let s1 = opts
+        .seasons
+        .iter()
+        .find(|s| s.season_number == 1)
+        .expect("Season 1 present");
+    assert_eq!(
+        s1.profiles[0].status,
+        marquee_core::SeasonRequestOptionStatus::Available
+    );
+
+    // create_request for Season 1 must be rejected as Conflict (already available in target B).
+    let err = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 90123,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Multi Target Show".to_string()),
+                year: Some(2024),
+                poster_url: None,
+                quality_profile_id: tv_profile,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, marquee_core::CoreError::Conflict(_)),
+        "expected Conflict when second target with same profile already has season, got {err:?}"
+    );
+
+    // 2. Create one movie request as requester and verify batched list_user_policies == get_user_policy
+    //    AND summary_with_mine returns accurate scope vs mine counts in a single query.
+    let _req = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: movie_profile,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+
+    let listed = rt.requests.list_user_policies().await.unwrap();
+    for user_pol in &listed {
+        let single = rt.requests.get_user_policy(user_pol.user_id).await.unwrap();
+        assert_eq!(user_pol.quota_usage.movie.limit, single.quota_usage.movie.limit);
+        assert_eq!(user_pol.quota_usage.movie.used, single.quota_usage.movie.used);
+        assert_eq!(
+            user_pol.quota_usage.movie.unlimited,
+            single.quota_usage.movie.unlimited
+        );
+        assert_eq!(user_pol.quota_usage.tv.limit, single.quota_usage.tv.limit);
+        assert_eq!(user_pol.quota_usage.tv.used, single.quota_usage.tv.used);
+        assert_eq!(user_pol.quota_usage.tv.unlimited, single.quota_usage.tv.unlimited);
+    }
+
+    let (admin_scope, admin_mine) = rt.requests.summary_with_mine(&admin).await.unwrap();
+    assert_eq!(admin_scope.total, 1);
+    assert_eq!(admin_scope.pending, 1);
+    assert_eq!(admin_mine.total, 0);
+    assert_eq!(admin_mine.pending, 0);
+
+    let (req_scope, req_mine) = rt.requests.summary_with_mine(&requester).await.unwrap();
+    assert_eq!(req_scope.total, 1);
+    assert_eq!(req_scope.pending, 1);
+    assert_eq!(req_mine.total, 1);
+    assert_eq!(req_mine.pending, 1);
+}

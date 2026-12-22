@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Quality engine settings view (`/settings/quality`).
+ *
+ * Orchestrates Simple/Advanced quality profiles (`QualityProfileEditor`), custom formats,
+ * quality tier size definitions, and TRaSH/catalog sync sources. Route requires `system.settings`.
+ */
 import { computed, defineAsyncComponent, onMounted, reactive, ref } from 'vue';
 import {
   AlertTriangle,
@@ -388,7 +394,7 @@ onMounted(() => void loadAll());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-7xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
         Choose Plain-English Simple Lifecycle profiles or full TRaSH Guides / Profilarr Custom Format scoring.

@@ -13,6 +13,8 @@ services:
     image: postgres:17-alpine
     container_name: marquee-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-marquee}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -34,6 +36,7 @@ services:
     image: ghcr.io/marqueemedia/marquee:latest
     container_name: marquee
     restart: unless-stopped
+    stop_grace_period: 20s
     security_opt:
       - no-new-privileges:true
     depends_on:

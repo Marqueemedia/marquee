@@ -1,3 +1,14 @@
+//! External service adapters, provider traits, and outbound HTTP resilience for Marquee v2.
+//!
+//! Owns pluggable integration modules (`auth_providers`, `downloads`, `indexers`, `lists`,
+//! `media_servers`, `metadata`, `notifications`, `quality_sync`, `cross_seed`), `mediainfo`,
+//! `http`, and `resilience`. Does *not* own DB tables or orchestration (`marquee-core`).
+//! Invariants: 100% `rustls` (zero OpenSSL), zero mutable globals, and SSRF/secret-redaction guards.
+
+#![forbid(unsafe_code)]
+
+pub mod auth_providers;
+pub mod cross_seed;
 pub mod downloads;
 pub mod http;
 pub mod indexers;
@@ -8,14 +19,20 @@ pub mod metadata;
 pub mod notifications;
 pub mod quality_sync;
 pub mod resilience;
+pub mod update_check;
 
+pub use auth_providers::{
+    OidcDiscoveryDoc, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
+    OidcTokenResponse,
+};
+pub use cross_seed::send_cross_seed_webhook;
 pub use downloads::{
-    AddDownloadRequest, AddDownloadResult, ClientConnection, ClientTestResult, DownloadClient,
-    HttpDownloadClient, QueueItem, RemotePathMappingRule, ResolvedNzbPayload,
+    AddDownloadRequest, AddDownloadResult, ClientCapabilities, ClientConnection, ClientTestResult,
+    DownloadClient, HttpDownloadClient, QueueItem, RemotePathMappingRule, ResolvedNzbPayload,
     ResolvedTorrentPayload, TorrentFileEntry, apply_remote_path_mappings, build_download_client,
-    client_protocol, extract_magnet_infohash, is_blackhole, looks_like_nzb_xml,
-    normalize_client_tags, resolve_nzb_payload_with_proxy, resolve_torrent_payload,
-    resolve_torrent_payload_with_proxy,
+    client_capabilities, client_external_ids_match, client_protocol, extract_magnet_infohash,
+    is_blackhole, looks_like_nzb_xml, normalize_client_tags, resolve_nzb_payload_with_proxy,
+    resolve_torrent_payload, resolve_torrent_payload_with_proxy,
 };
 pub use http::{
     HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,
@@ -32,35 +49,51 @@ pub use indexers::{
     search_indexer,
 };
 pub use lists::{
-    ExternalListItem, ExternalListSummary, ImportListProvider, MdbListImportConfig,
-    MdbListImportListProvider,
+    ExternalListItem, ExternalListSummary, ImportListCapabilities, ImportListProvider,
+    ImportListProviderClient, MdbListImportConfig, MdbListImportListProvider, TraktImportConfig,
+    TraktImportListKind, TraktImportListProvider, TraktMediaScope, build_import_list_provider,
+    import_list_capabilities, validate_provider_config,
 };
 pub use media_servers::{
-    DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, MediaServerClient, MediaServerEvent,
-    MediaServerTestResult, PathMapping, PlexDiscoveryStore, PlexWatchlistClient,
-    PlexWatchlistEntry, PlexWatchlistError, PlexWatchlistGuids, RemoteLibraryInfo,
-    apply_path_mappings, parse_plex_guid_strings,
+    DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, JellyfinAuthClient, JellyfinAuthError,
+    JellyfinAuthenticatedUser, JellyfinDirectoryUser, JellyfinMediaServerClient,
+    JellyfinPublicInfo, MediaServerCapabilities, MediaServerClient, MediaServerConfig,
+    MediaServerContext, MediaServerEvent, MediaServerSectionCache, MediaServerTestResult,
+    PathMapping, PlexDiscoveryStore, PlexMediaServerClient, PlexPinCreated, PlexSectionCache,
+    PlexTvClient, PlexTvError, PlexUserProfile, PlexWatchlistClient, PlexWatchlistEntry,
+    PlexWatchlistError, PlexWatchlistFetchResult, PlexWatchlistGuids, RemoteLibraryInfo,
+    SiloMediaServerClient, apply_path_mappings, build_media_server_client,
+    media_server_capabilities, mediabrowser_auth_header, parse_plex_guid_strings,
 };
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
 pub use metadata::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
-    CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex, FribbSyncResult,
-    MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListMediaInfo,
+    ConditionalFetch, CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex,
+    FribbSyncResult,
+    MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListItemsPage,
+    MdbListMediaInfo,
     MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
-    MetadataProvider, MetadataSearchResult, ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
+    ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
     TmdbCollectionDetails,
     TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbEpisodeGroupDetails,
     TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
     TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,
     TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails,
-    TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta, TvdbClient, TvdbEpisode, TvdbSeriesExtended,
-    TvdbTestOutcome,
+    DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,
+    TraktChartType, TraktClient, TraktDeviceCode, TraktDevicePollResult, TraktItem, TraktItemsPage,
+    TraktLastActivities, TraktListSummary, TraktMediaKind, TraktOAuthToken, TraktPeriod,
+    TraktQueryFilters, TraktTestOutcome, TraktUserFeed, TraktUserProfile, parse_trakt_list_url,
+    TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta, TvdbClient, TvdbEpisode, TvdbPreferences,
+    TvdbSearchResult, TvdbSeasonSummary, TvdbSeriesExtended, TvdbTestOutcome, TvdbUpdateRecord,
+    bcp47_to_tvdb_lang, iso2_to_tvdb_country,
     XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes, episode_group_type_label,
     normalize_episode_ordering,
 };
 pub use notifications::{
-    ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
-    NotificationEvent, NotificationPayload, hmac_sha256_hex,
+    ChannelPublicConfig, ChannelSecretConfig, DiscordChannel, GotifyChannel,
+    HttpNotificationChannel, NotificationChannel, NotificationChannelCapabilities,
+    NotificationEvent, NotificationPayload, NtfyChannel, PushoverChannel, TelegramChannel,
+    WebhookChannel, build_notification_channel, hmac_sha256_hex, notification_channel_capabilities,
 };
 pub use quality_sync::{
     BadGroupsFeedOverrides, BadGroupsFetchResult, CatalogKind, CatalogProfileEntry,
@@ -71,3 +104,8 @@ pub use quality_sync::{
     match_release_to_seadex, slug_from_url, slugify,
 };
 pub use resilience::{HttpResilience, TransientError, is_transient_status};
+pub use update_check::{
+    BranchUpdateFetchResult, BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE,
+    DEFAULT_UPDATE_REPO_NAME, DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry,
+    check_github_branch_update, parse_workspace_cargo_version, validate_update_branch,
+};

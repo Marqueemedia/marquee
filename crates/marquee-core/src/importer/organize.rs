@@ -1,3 +1,10 @@
+//! Single-target and bulk file rename/organize preview and apply engine.
+//!
+//! Owns `preview_organize`, `apply_organize`, `preview_organize_bulk`, and `apply_organize_bulk`
+//! on `ImportService`, staging atomic two-phase renames and emitting debounced media-server refreshes.
+//! Does *not* own naming templates (`importer::naming`) or job scheduling (`importer::jobs`).
+//! Invariants: holds per-target locks during apply and executes filesystem moves outside DB write TXs.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 

@@ -1,3 +1,9 @@
+/**
+ * Declarative navigation registry, topbar breadcrumb resolver, and URL safety helpers.
+ *
+ * Defines Activity and Settings sidebar structures with per-item RBAC permissions, resolves the
+ * first accessible settings path for a principal, and validates safe internal redirects and HTTP URLs.
+ */
 import type { LibraryResponse, VirtualLibrarySummary } from '@/api/libraries';
 
 export type ActivityIconName =
@@ -191,7 +197,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/media-servers',
         labelKey: 'nav.settingsPages.mediaServers.label',
         descKey: 'nav.settingsPages.mediaServers.desc',
-        keywords: ['plex', 'jellyfin', 'emby', 'media servers', 'refresh'],
+        keywords: ['plex', 'jellyfin', 'emby', 'silo', 'media servers', 'refresh'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/media-servers'],
       },
@@ -209,7 +215,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/metadata',
         labelKey: 'nav.settingsPages.metadata.label',
         descKey: 'nav.settingsPages.metadata.desc',
-        keywords: ['tmdb', 'tvmaze', 'anime', 'fribb', 'imdb', 'mdblist', 'ratings', 'posters', 'metadata', 'language', 'region', 'adult', 'episode ordering'],
+        keywords: ['tmdb', 'tvdb', 'relay', 'tvmaze', 'anime', 'fribb', 'imdb', 'mdblist', 'trakt', 'ratings', 'posters', 'metadata', 'language', 'region', 'adult', 'episode ordering'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/metadata'],
       },
@@ -218,8 +224,8 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/import-lists',
         labelKey: 'nav.settingsPages.importLists.label',
         descKey: 'nav.settingsPages.importLists.desc',
-        keywords: ['import', 'lists', 'mdblist', 'discover', 'shelves', 'auto-add', 'sync', 'exclusions'],
-        permissions: ['library.manage'],
+        keywords: ['import', 'lists', 'mdblist', 'trakt', 'discover', 'shelves', 'auto-add', 'sync', 'exclusions'],
+        permissions: ['system.settings'],
         actionPrefixes: ['/settings/import-lists'],
       },
       {

@@ -164,7 +164,8 @@ watch(
   () => form.media_type,
   () => {
     if (!matchingLibraries.value.some((l) => String(l.id) === form.target_library_id)) {
-      const first = matchingLibraries.value[0] ?? null;
+      const first =
+        matchingLibraries.value.find((l) => l.is_default) ?? matchingLibraries.value[0] ?? null;
       form.target_library_id = first ? String(first.id) : '';
       const rf = first?.root_folders.find((f) => f.is_default) ?? first?.root_folders[0];
       form.target_root_folder_id = rf ? String(rf.id) : '';

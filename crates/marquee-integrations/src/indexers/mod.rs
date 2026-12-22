@@ -1,3 +1,10 @@
+//! Indexer trait, connection/search contracts, and Prowlarr/Torznab/Newznab module exports.
+//!
+//! Owns `IndexerClient`, `HttpIndexerClient`, `IndexerConfig`, `IndexerCapabilities`,
+//! `SearchQueryParams`, `RawRelease`, and `IndexerError`, re-exporting `client` and `prowlarr`.
+//! Does *not* own release scoring, DB indexer records, or grab orchestration (`marquee-core`).
+//! Invariant: `IndexerConfig`'s `Debug` impl masks API keys and redacts URL/param secrets.
+
 pub mod client;
 pub mod prowlarr;
 

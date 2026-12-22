@@ -1,32 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import {
-  AlertTriangle,
-  Archive,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Copy,
-  Download,
-  Loader2,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Trash2,
-  Upload,
-} from 'lucide-vue-next';
+/**
+ * System status, background tasks, backups, and live log viewer settings view (`/settings/system`).
+ *
+ * Orchestrates tab loading and SSE refresh, delegating the Updates card and Tasks/Backups/Logs
+ * tabs to `components/settings/system/*`. Route requires `system.settings`; restoring backups
+ * additionally requires an interactive Admin session (`system.users`).
+ */
+import { computed, onMounted, ref, watch } from 'vue';
+import { AlertTriangle, ArrowRight, CheckCircle2 } from 'lucide-vue-next';
 import { RouterLink } from 'vue-router';
-import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
-import { getGeneralSettings, putGeneralSettings } from '@/api/settings';
-import { copyToClipboard } from '@/lib/clipboard';
-import { useAuthStore } from '@/stores/auth';
+import SystemBackupsTab from '@/components/settings/system/SystemBackupsTab.vue';
+import SystemLogsTab from '@/components/settings/system/SystemLogsTab.vue';
+import SystemTasksTab from '@/components/settings/system/SystemTasksTab.vue';
+import SystemUpdateCard from '@/components/settings/system/SystemUpdateCard.vue';
+import { getGeneralSettings } from '@/api/settings';
 import {
-  backupDownloadUrl,
-  createBackup,
-  deleteBackup,
   getDiagnostics,
   getDiskSpace,
   getSystemHealth,
@@ -35,11 +25,7 @@ import {
   listBackups,
   listLogFiles,
   listSchedules,
-  logFileDownloadUrl,
-  restoreBackup,
-  restoreBackupUpload,
   runSchedule,
-  tailLogs,
   type BackupEntryResponse,
   type DiskSpaceResponse,
   type HealthCheckResponse,
@@ -50,89 +36,11 @@ import {
 } from '@/api/system';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
-import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format';
+import { formatBytes, formatDuration } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 
 const auth = useAuthStore();
 const canRestoreBackups = computed(() => auth.hasPermission('system.users'));
-
-const TASK_META: Record<string, { label: string; description: string }> = {
-  session_cleanup: {
-    label: 'Session Cleanup',
-    description: 'Prune expired user login sessions from the database.',
-  },
-  audit_log_pruning: {
-    label: 'Audit Log Pruning',
-    description: 'Trim aged security audit log entries past retention.',
-  },
-  housekeeping_pruning: {
-    label: 'Housekeeping & Job Pruning',
-    description: 'Clean up completed job history and delivered outbox events.',
-  },
-  config_backup: {
-    label: 'Scheduled Config Backup',
-    description: 'Create an automatic snapshot of Marquee settings.',
-  },
-  recycle_bin_cleanup: {
-    label: 'Recycle Bin Cleanup',
-    description: 'Delete recycled media files older than your retention window.',
-  },
-  completed_download_handling: {
-    label: 'Completed Download Handling',
-    description: 'Poll download clients, import finished releases, and clean stalled items.',
-  },
-  process_delayed_grabs: {
-    label: 'Process Delayed Grabs',
-    description: 'Evaluate releases held by Delay Profiles and grab ready candidates.',
-  },
-  rss_sync: {
-    label: 'RSS Sync',
-    description: 'Fetch latest indexer RSS feeds and grab matching wanted releases.',
-  },
-  missing_upgrade_sweep: {
-    label: 'Missing & Upgrade Sweep',
-    description: 'Search indexers for monitored missing items and quality upgrades.',
-  },
-  profile_sync: {
-    label: 'Community Profile Sync',
-    description: 'Refresh TRaSH Guides, Profilarr, and Bad Groups feeds.',
-  },
-  prowlarr_sync: {
-    label: 'Prowlarr Sync',
-    description: 'Sync indexers and download clients from Prowlarr.',
-  },
-  anime_mapping_sync: {
-    label: 'Anime ID Mapping Sync',
-    description: 'Refresh Fribb TMDB / AniList / MAL / AniDB mappings.',
-  },
-  imdb_ratings_sync: {
-    label: 'IMDb Ratings Sync',
-    description: 'Update ratings from the public non-commercial IMDb dataset.',
-  },
-  metadata_refresh: {
-    label: 'Metadata Refresh',
-    description: 'Refresh catalog titles, episode air dates, and artwork from TMDB/TVMaze.',
-  },
-  library_rescan: {
-    label: 'Library Disk Rescan',
-    description: 'Scan configured root folders for new, moved, or removed files.',
-  },
-  collection_sync: {
-    label: 'Collection Sync',
-    description: 'Refresh TMDB movie collections and monitored sequels.',
-  },
-  plex_watchlist_sync: {
-    label: 'Plex Watchlist Sync',
-    description: 'Sync Plex Discover Watchlists for linked users and process auto-requests.',
-  },
-};
-
-function taskLabel(taskKey: string): string {
-  return TASK_META[taskKey]?.label ?? taskKey;
-}
-
-function taskDescription(taskKey: string): string | null {
-  return TASK_META[taskKey]?.description ?? null;
-}
 
 const activeTab = ref<'status' | 'tasks' | 'backups' | 'logs'>('status');
 const loading = ref(true);
@@ -146,40 +54,8 @@ const diskSpaces = ref<DiskSpaceResponse[]>([]);
 const schedules = ref<JobScheduleResponse[]>([]);
 const backups = ref<BackupEntryResponse[]>([]);
 const logFiles = ref<LogFileResponse[]>([]);
-const selectedLogFile = ref('');
-const logLines = ref<string[]>([]);
-const logTotalMatched = ref(0);
-const logLineCount = ref(200);
-const logLevelFilter = ref('');
-const logSearch = ref('');
-const liveLogLevel = ref('info');
-const savingLogLevel = ref(false);
-const autoRefreshLogs = ref(false);
-let logRefreshTimer: ReturnType<typeof setInterval> | null = null;
-
-const uploadInput = ref<HTMLInputElement | null>(null);
-const pendingUpload = ref<{ filename: string; content: string } | null>(null);
-
-const busyKey = ref<string | null>(null);
-const confirmAction = ref<{ kind: 'restore' | 'delete' | 'upload_restore'; filename: string } | null>(null);
-const confirmError = ref<string | null>(null);
-
-function requestBackupAction(action: { kind: 'restore' | 'delete' | 'upload_restore'; filename: string }): void {
-  confirmError.value = null;
-  confirmAction.value = action;
-}
-
-function closeConfirmModal(): void {
-  confirmAction.value = null;
-  confirmError.value = null;
-  pendingUpload.value = null;
-}
-
-const filteredLogLines = computed(() => {
-  const q = logSearch.value.trim().toLowerCase();
-  if (!q) return logLines.value;
-  return logLines.value.filter((line) => line.toLowerCase().includes(q));
-});
+const initialLiveLogLevel = ref('info');
+const busyTaskKey = ref<string | null>(null);
 
 const tabs = computed(() => [
   { id: 'status', label: 'Status & Health', count: healthChecks.value.length || undefined },
@@ -214,13 +90,8 @@ async function loadTab(): Promise<void> {
       ]);
       logFiles.value = files;
       if (gen) {
-        liveLogLevel.value = gen.log_level;
-        savedLogLevel.value = gen.log_level;
+        initialLiveLogLevel.value = gen.log_level;
       }
-      if (!selectedLogFile.value && logFiles.value[0]) {
-        selectedLogFile.value = logFiles.value[0].filename;
-      }
-      await loadLogTail();
     }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load system info.';
@@ -230,7 +101,7 @@ async function loadTab(): Promise<void> {
 }
 
 async function handleRunTask(taskKey: string): Promise<void> {
-  busyKey.value = taskKey;
+  busyTaskKey.value = taskKey;
   error.value = '';
   feedback.value = '';
   try {
@@ -239,141 +110,7 @@ async function handleRunTask(taskKey: string): Promise<void> {
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : `Failed to trigger "${taskKey}".`;
   } finally {
-    busyKey.value = null;
-  }
-}
-
-async function handleCreateBackup(): Promise<void> {
-  busyKey.value = 'backup';
-  feedback.value = '';
-  try {
-    const res = await createBackup();
-    feedback.value = `Backup queued (job #${res.job_id}).`;
-    await loadTab();
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Backup failed.';
-  } finally {
-    busyKey.value = null;
-  }
-}
-
-async function onBackupFilePicked(ev: Event): Promise<void> {
-  const input = ev.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = '';
-  if (!file) return;
-  try {
-    const content = await file.text();
-    pendingUpload.value = { filename: file.name, content };
-    requestBackupAction({ kind: 'upload_restore', filename: file.name });
-  } catch {
-    error.value = 'Failed to read selected backup file.';
-  }
-}
-
-async function executeBackupAction(): Promise<void> {
-  if (!confirmAction.value) return;
-  const { kind, filename } = confirmAction.value;
-  busyKey.value = filename;
-  confirmError.value = null;
-  error.value = '';
-  feedback.value = '';
-  try {
-    if (kind === 'restore') {
-      const res = await restoreBackup(filename);
-      feedback.value = `Restored ${res.settings_restored} settings from "${filename}".`;
-    } else if (kind === 'upload_restore' && pendingUpload.value) {
-      const res = await restoreBackupUpload(pendingUpload.value);
-      pendingUpload.value = null;
-      feedback.value = `Restored ${res.settings_restored} settings from uploaded file "${filename}".`;
-    } else {
-      await deleteBackup(filename);
-      feedback.value = `Deleted backup "${filename}".`;
-    }
-    closeConfirmModal();
-    await loadTab();
-  } catch (err) {
-    confirmError.value = err instanceof ApiClientError ? err.message : 'Backup operation failed.';
-  } finally {
-    busyKey.value = null;
-  }
-}
-
-async function loadLogTail(silent = false): Promise<void> {
-  if (!silent) error.value = '';
-  try {
-    const res = await tailLogs({
-      filename: selectedLogFile.value || undefined,
-      lines: logLineCount.value,
-      level: logLevelFilter.value || undefined,
-    });
-    logLines.value = res.lines;
-    logTotalMatched.value = res.total_matched;
-  } catch (err) {
-    if (!silent) {
-      error.value = err instanceof ApiClientError ? err.message : 'Failed to load log lines.';
-    }
-  }
-}
-
-function stopLogAutoRefresh(): void {
-  if (logRefreshTimer !== null) {
-    clearInterval(logRefreshTimer);
-    logRefreshTimer = null;
-  }
-}
-
-function syncLogAutoRefresh(): void {
-  stopLogAutoRefresh();
-  if (autoRefreshLogs.value && activeTab.value === 'logs') {
-    logRefreshTimer = setInterval(() => {
-      void loadLogTail(true);
-    }, 5000);
-  }
-}
-
-const savedLogLevel = ref('info');
-const copiedLogs = ref(false);
-let copiedLogsTimer: ReturnType<typeof setTimeout> | null = null;
-
-const logDownloadFilename = computed(() => {
-  const f = selectedLogFile.value;
-  if (!f) return 'marquee.txt';
-  if (f.endsWith('.log') || f.endsWith('.json')) {
-    return `${f.replace(/\.(log|json)$/i, '')}.txt`;
-  }
-  return f.endsWith('.txt') ? f : `${f}.txt`;
-});
-
-async function copyVisibleLogs(): Promise<void> {
-  const text = filteredLogLines.value.join('\n');
-  if (!text) return;
-  const ok = await copyToClipboard(text);
-  if (ok) {
-    copiedLogs.value = true;
-    if (copiedLogsTimer !== null) clearTimeout(copiedLogsTimer);
-    copiedLogsTimer = setTimeout(() => {
-      copiedLogs.value = false;
-      copiedLogsTimer = null;
-    }, 2000);
-  }
-}
-
-async function updateLiveLogLevel(): Promise<void> {
-  savingLogLevel.value = true;
-  error.value = '';
-  feedback.value = '';
-  const previousLevel = savedLogLevel.value;
-  try {
-    const current = await getGeneralSettings();
-    await putGeneralSettings({ ...current, log_level: liveLogLevel.value });
-    savedLogLevel.value = liveLogLevel.value;
-    feedback.value = `Live log level updated to "${liveLogLevel.value}".`;
-  } catch (err) {
-    liveLogLevel.value = previousLevel;
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to update log level.';
-  } finally {
-    savingLogLevel.value = false;
+    busyTaskKey.value = null;
   }
 }
 
@@ -383,26 +120,12 @@ useSseEvent('job.completed', (ev) => {
   }
 });
 
-watch(activeTab, () => {
-  syncLogAutoRefresh();
-  void loadTab();
-});
-watch(autoRefreshLogs, syncLogAutoRefresh);
-watch([selectedLogFile, logLineCount, logLevelFilter], () => {
-  if (activeTab.value === 'logs') void loadLogTail();
-});
+watch(activeTab, () => void loadTab());
 onMounted(() => void loadTab());
-onUnmounted(() => {
-  stopLogAutoRefresh();
-  if (copiedLogsTimer !== null) {
-    clearTimeout(copiedLogsTimer);
-    copiedLogsTimer = null;
-  }
-});
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
       Inspect runtime health, storage volumes, background schedules, encrypted backups, and live log tails.
     </p>
@@ -427,6 +150,9 @@ onUnmounted(() => {
         <div class="border border-border bg-card rounded-ui p-3 space-y-1">
           <div class="micro-label">VERSION</div>
           <div class="font-mono text-sm font-semibold text-fg">{{ status.version }}</div>
+          <div v-if="status.git_sha" class="font-mono text-[11px] text-muted">
+            {{ status.git_sha.slice(0, 8) }}<span v-if="status.git_branch"> · {{ status.git_branch }}</span>
+          </div>
         </div>
         <div class="border border-border bg-card rounded-ui p-3 space-y-1">
           <div class="micro-label">DATABASE</div>
@@ -456,6 +182,8 @@ onUnmounted(() => {
         <span class="text-muted">Config Directory</span>
         <span class="text-fg break-all">{{ status.config_dir }}</span>
       </div>
+
+      <SystemUpdateCard />
 
       <!-- Health Checks -->
       <div class="border border-border bg-card rounded-ui overflow-hidden">
@@ -528,228 +256,28 @@ onUnmounted(() => {
       <DataAttributionsCard show-license />
     </section>
 
-    <!-- Tab 2: Scheduled Tasks -->
-    <section v-else-if="activeTab === 'tasks'" class="divide-y divide-border border border-border rounded-ui bg-card">
-      <div
-        v-for="task in schedules"
-        :key="task.task_key"
-        class="p-3.5 flex items-center justify-between gap-2 text-xs min-w-0"
-      >
-        <div class="min-w-0 space-y-0.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-semibold text-fg truncate">{{ taskLabel(task.task_key) }}</span>
-            <span
-              v-if="taskLabel(task.task_key) !== task.task_key"
-              class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
-            >
-              {{ task.task_key }}
-            </span>
-          </div>
-          <p v-if="taskDescription(task.task_key)" class="text-xs text-muted">
-            {{ taskDescription(task.task_key) }}
-          </p>
-          <div class="font-mono text-[11px] text-muted tabular-nums">
-            Every {{ formatDuration(task.interval_secs) }}
-            <template v-if="task.last_run_at"> · Last {{ formatRelative(task.last_run_at) }}</template>
-            <template v-if="task.last_status"> ({{ task.last_status }})</template>
-          </div>
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm shrink-0"
-          :disabled="busyKey === task.task_key"
-          @click="handleRunTask(task.task_key)"
-        >
-          <Loader2 v-if="busyKey === task.task_key" class="h-3.5 w-3.5 animate-spin" />
-          <Play v-else class="h-3.5 w-3.5" />
-          <span>Run Now</span>
-        </button>
-      </div>
-    </section>
+    <SystemTasksTab
+      v-else-if="activeTab === 'tasks'"
+      :schedules="schedules"
+      :busy-key="busyTaskKey"
+      @run-task="handleRunTask"
+    />
 
-    <!-- Tab 3: Backups -->
-    <section v-else-if="activeTab === 'backups'" class="space-y-3">
-      <div class="flex flex-wrap justify-end gap-2">
-        <input
-          ref="uploadInput"
-          type="file"
-          accept=".json,application/json"
-          class="hidden"
-          @change="onBackupFilePicked"
-        />
-        <button
-          v-if="canRestoreBackups"
-          type="button"
-          class="btn"
-          @click="uploadInput?.click()"
-        >
-          <Upload class="h-3.5 w-3.5" />
-          <span>Upload &amp; Restore</span>
-        </button>
-        <button type="button" class="btn btn-primary" :disabled="busyKey === 'backup'" @click="handleCreateBackup">
-          <Archive class="h-3.5 w-3.5" />
-          <span>Create Backup</span>
-        </button>
-      </div>
-      <div class="divide-y divide-border border border-border rounded-ui bg-card">
-        <div v-if="backups.length === 0" class="py-10 text-center text-xs font-mono text-muted">
-          No backups created yet.
-        </div>
-        <div
-          v-for="b in backups"
-          :key="b.filename"
-          class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0"
-        >
-          <div class="min-w-0 space-y-0.5 font-mono">
-            <div class="text-fg break-all">{{ b.filename }}</div>
-            <div class="text-[11px] text-muted tabular-nums">
-              {{ formatBytes(b.size_bytes) }} · {{ formatDateTime(b.created_at) }}
-            </div>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
-            <a :href="backupDownloadUrl(b.filename)" :download="b.filename" class="btn btn-sm">
-              <Download class="h-3.5 w-3.5" />
-              <span>Download</span>
-            </a>
-            <button
-              v-if="canRestoreBackups"
-              type="button"
-              class="btn btn-sm"
-              @click="requestBackupAction({ kind: 'restore', filename: b.filename })"
-            >
-              <RotateCcw class="h-3.5 w-3.5" />
-              <span>Restore</span>
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm text-err"
-              :aria-label="`Delete backup ${b.filename}`"
-              title="Delete backup"
-              @click="requestBackupAction({ kind: 'delete', filename: b.filename })"
-            >
-              <Trash2 class="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
+    <SystemBackupsTab
+      v-else-if="activeTab === 'backups'"
+      :backups="backups"
+      :can-restore-backups="canRestoreBackups"
+      @reload="loadTab()"
+      @feedback="feedback = $event"
+      @error="error = $event"
+    />
 
-    <!-- Tab 4: Logs -->
-    <section v-else class="space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <select v-model="selectedLogFile" class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm" aria-label="Log file">
-            <option v-for="lf in logFiles" :key="lf.filename" :value="lf.filename">
-              {{ lf.filename }} ({{ formatBytes(lf.size_bytes) }})
-            </option>
-          </select>
-          <select v-model.number="logLineCount" class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm" aria-label="Line count">
-            <option :value="100">100 lines</option>
-            <option :value="200">200 lines</option>
-            <option :value="500">500 lines</option>
-            <option :value="1000">1000 lines</option>
-          </select>
-          <select v-model="logLevelFilter" class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm" aria-label="Filter level">
-            <option value="">All levels</option>
-            <option value="ERROR">ERROR</option>
-            <option value="WARN">WARN</option>
-            <option value="INFO">INFO</option>
-            <option value="DEBUG">DEBUG</option>
-            <option value="TRACE">TRACE</option>
-          </select>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span class="micro-label shrink-0">LIVE LEVEL</span>
-            <select
-              v-model="liveLogLevel"
-              class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm"
-              aria-label="Live log level"
-              :disabled="savingLogLevel"
-              @change="updateLiveLogLevel"
-            >
-              <option value="error">error</option>
-              <option value="warn">warn</option>
-              <option value="info">info</option>
-              <option value="debug">debug</option>
-              <option value="trace">trace</option>
-            </select>
-          </div>
-          <label class="inline-flex items-center gap-1.5 text-xs font-mono text-muted cursor-pointer select-none">
-            <input v-model="autoRefreshLogs" type="checkbox" class="accent-accent" />
-            <span>Auto</span>
-          </label>
-          <button type="button" class="btn btn-sm" @click="loadLogTail()">
-            <RefreshCw class="h-3.5 w-3.5" />
-            <span>Refresh</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="filteredLogLines.length === 0"
-            aria-label="Copy visible logs"
-            title="Copy visible log lines to clipboard"
-            @click="copyVisibleLogs"
-          >
-            <Check v-if="copiedLogs" class="h-3.5 w-3.5 text-ok" />
-            <Copy v-else class="h-3.5 w-3.5" />
-            <span>{{ copiedLogs ? 'Copied' : 'Copy' }}</span>
-          </button>
-          <a
-            v-if="selectedLogFile"
-            :href="logFileDownloadUrl(selectedLogFile)"
-            :download="logDownloadFilename"
-            class="btn btn-sm"
-            aria-label="Download full log file as plain text"
-            title="Download full secret-redacted log file (.txt)"
-          >
-            <Download class="h-3.5 w-3.5" />
-            <span>.txt</span>
-          </a>
-        </div>
-      </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="relative max-w-sm flex-1 min-w-[200px]">
-          <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            v-model="logSearch"
-            type="search"
-            class="field pl-8 text-base sm:text-sm"
-            placeholder="Search log lines…"
-          />
-        </div>
-        <span class="text-[11px] font-mono text-muted tabular-nums">
-          Showing {{ filteredLogLines.length }} of {{ logTotalMatched }} matched line(s)
-        </span>
-      </div>
-
-      <pre
-        class="border border-border bg-bg rounded-ui p-3.5 font-mono text-[11px] text-fg overflow-x-auto max-h-[55dvh] leading-relaxed"
-      >{{ filteredLogLines.length ? filteredLogLines.join('\n') : 'No log lines available.' }}</pre>
-    </section>
-
-    <ConfirmModal
-      :open="Boolean(confirmAction)"
-      :title="
-        confirmAction?.kind === 'delete'
-          ? 'Delete Backup'
-          : 'Restore Backup'
-      "
-      :message="
-        confirmAction
-          ? confirmAction.kind === 'delete'
-            ? `Delete backup '${confirmAction.filename}'?`
-            : `Restore settings from '${confirmAction.filename}'? This will overwrite current stored configuration.`
-          : null
-      "
-      :confirm-label="confirmAction?.kind === 'delete' ? 'Delete' : 'Restore'"
-      danger
-      :busy="Boolean(busyKey)"
-      :error="confirmError"
-      @close="closeConfirmModal"
-      @confirm="executeBackupAction"
+    <SystemLogsTab
+      v-else
+      :log-files="logFiles"
+      :initial-live-log-level="initialLiveLogLevel"
+      @feedback="feedback = $event"
+      @error="error = $event"
     />
   </div>
 </template>

@@ -1,3 +1,11 @@
+//! In-process domain event definitions (`DomainEvent`) and broadcast `EventBus`.
+//!
+//! Owns all typed live event payloads and wire event names (`event_name`) emitted by Core and
+//! sidecar services. Does *not* own SSE transport, per-user RBAC filtering (`marquee-server`),
+//! or durable external side effects (`outbox`).
+//! Invariants: events are published strictly after DB commit; wire names stay in test-verified
+//! parity with `ui/src/api/events.ts`.
+
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -111,5 +119,97 @@ impl EventBus {
 impl Default for EventBus {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    /// Canonical list of all `DomainEvent::event_name()` wire strings.
+    fn all_domain_event_names() -> BTreeSet<&'static str> {
+        let samples = [
+            DomainEvent::JobStarted {
+                job_id: JobId::new(1),
+                kind: "k".into(),
+                library_id: None,
+            },
+            DomainEvent::JobProgress {
+                job_id: JobId::new(1),
+                kind: "k".into(),
+                current: 1,
+                total: 2,
+                message: None,
+            },
+            DomainEvent::JobCompleted {
+                job_id: JobId::new(1),
+                kind: "k".into(),
+            },
+            DomainEvent::JobFailed {
+                job_id: JobId::new(1),
+                kind: "k".into(),
+                error: "e".into(),
+            },
+            DomainEvent::MediaUpdated {
+                media_item_id: MediaItemId::new(1),
+                reason: "r".into(),
+            },
+            DomainEvent::QueueUpdated,
+            DomainEvent::DownloadImported {
+                tracked_download_id: TrackedDownloadId::new(1),
+                media_item_id: None,
+                title: "t".into(),
+                is_upgrade: false,
+            },
+            DomainEvent::DownloadFailed {
+                tracked_download_id: TrackedDownloadId::new(1),
+                media_item_id: None,
+                title: "t".into(),
+                reason: "r".into(),
+            },
+            DomainEvent::HealthUpdated,
+            DomainEvent::RequestCreated {
+                request_id: MediaRequestId::new(1),
+                user_id: UserId::new_v7(),
+            },
+            DomainEvent::RequestUpdated {
+                request_id: MediaRequestId::new(1),
+                user_id: UserId::new_v7(),
+                status: RequestStatus::Pending,
+            },
+            DomainEvent::WatchlistUpdated {
+                user_id: UserId::new_v7(),
+            },
+            DomainEvent::ImportListSynced {
+                import_list_id: ImportListId::new(1),
+                item_count: 1,
+            },
+        ];
+        samples.iter().map(DomainEvent::event_name).collect()
+    }
+
+    /// Automated contract guard ensuring every `DomainEvent` emitted by Rust is subscribed
+    /// to in `ui/src/api/events.ts` (`SseEventMap` + `SSE_EVENT_NAMES`).
+    #[test]
+    fn domain_events_stay_in_parity_with_frontend_sse_contract() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ts_path = manifest_dir.join("../../ui/src/api/events.ts");
+        let ts_src = std::fs::read_to_string(&ts_path)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", ts_path.display()));
+
+        for event_name in all_domain_event_names() {
+            let map_needle = format!("'{event_name}':");
+            assert!(
+                ts_src.contains(&map_needle),
+                "ui/src/api/events.ts SseEventMap is missing DomainEvent '{event_name}'"
+            );
+            let list_needle = format!("'{event_name}',");
+            assert!(
+                ts_src.contains(&list_needle),
+                "ui/src/api/events.ts SSE_EVENT_NAMES is missing DomainEvent '{event_name}'"
+            );
+        }
     }
 }

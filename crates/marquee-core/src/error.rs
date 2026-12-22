@@ -1,3 +1,11 @@
+//! Shared core error taxonomy (`CoreError`) and cross-engine SQL constraint helpers.
+//!
+//! Owns typed application error variants (`Validation`, `Unauthorized`, `Forbidden`, `NotFound`,
+//! `Conflict`, `External`, `Internal`) and dual SQLite/PostgreSQL violation classifiers
+//! (`is_unique_violation`, `is_foreign_key_violation`). Does *not* own HTTP status mapping
+//! (`marquee-server`) or domain-only errors (`marquee_domain::DomainError`).
+//! Invariants: internal database/anyhow errors stay opaque in `Display` to avoid leaking internals.
+
 use marquee_domain::{DomainError, ParseEnumError};
 use thiserror::Error;
 

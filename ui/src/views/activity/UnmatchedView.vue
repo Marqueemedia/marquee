@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Unmatched titles, unlinked episode files, and disk manual-import workbench (`/unmatched`).
+ *
+ * Uses `useAuthStore` and `useShellStore` to coordinate rematching, episode assignment,
+ * tracked queue imports, and ad-hoc folder imports.
+ * Route requires `library.manage`; queue import tabs check `queue.view` / `queue.manage`.
+ */
 import { computed, onMounted, ref, watch } from 'vue';
 import { CheckCircle2, FolderInput, Loader2, RefreshCw } from 'lucide-vue-next';
 import ManualImportModal from '@/components/activity/ManualImportModal.vue';

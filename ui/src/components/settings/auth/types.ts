@@ -51,7 +51,7 @@ export interface AuthFormState {
   forward_group_rows: GroupRoleRow[];
 }
 
-export const DEFAULT_ROLE_NAMES = ['Viewer', 'User', 'Moderator', 'Admin'] as const;
+export const DEFAULT_ROLE_NAMES = ['Viewer', 'Requester', 'User', 'Moderator', 'Admin'] as const;
 
 export type OidcProviderPresetId =
   | 'custom'

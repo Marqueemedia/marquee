@@ -1,3 +1,10 @@
+//! Import-time single-hop movie relocation planning driven by `RoutingService`.
+//!
+//! Owns `ImportService::plan_import_relocation` and `ImportRelocationPlan` for `routing_mode = 'auto'`
+//! movies, enforcing conflict policies (`warn_keep_current`, `keep_both_disambiguate`, `replace_existing`).
+//! Does *not* execute transfers (`importer::transfer`) or own routing rule CRUD (`routing/`).
+//! Invariants: read-only planning outside write TXs; skips `replace_existing` if a sibling has active downloads.
+
 use std::path::{Path, PathBuf};
 
 use marquee_db::entities::{

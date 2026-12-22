@@ -1,3 +1,10 @@
+//! Background job handlers for RSS sync, target search, missing/upgrade sweep, CDH, delayed grabs, and Prowlarr sync.
+//!
+//! Owns `RssSyncJobHandler`, `TargetSearchJobHandler`, `MissingUpgradeSweepJobHandler`,
+//! `CdhJobHandler`, `ProcessDelayedGrabsJobHandler`, and `ProwlarrSyncJobHandler`.
+//! Does *not* own underlying search, grab, or CDH logic (`acquisition::search`, `grab`, `cdh::cycle`).
+//! Invariants: respects `ctx.cancel` across every step and reports incremental job progress.
+
 use std::collections::HashSet;
 
 use async_trait::async_trait;

@@ -10,8 +10,6 @@ pub struct Model {
     pub movie_window_days: Option<i32>,
     pub tv_limit: Option<i32>,
     pub tv_window_days: Option<i32>,
-    pub plex_auto_request_movies: bool,
-    pub plex_auto_request_tv: bool,
     pub updated_at: DateTimeWithTimeZone,
 }
 

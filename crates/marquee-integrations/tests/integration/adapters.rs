@@ -177,14 +177,18 @@ async fn media_server_plex_and_jellyfin_adapters() {
     let full = plex.refresh_all().await.expect("plex full refresh succeeds");
     assert!(full.contains("full Plex"));
 
-    // Jellyfin
+    // Jellyfin (must send standard Jellyfin 10.11/12+ Authorization: MediaBrowser header)
     let jf_server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/System/Info"))
-        .and(header("X-Emby-Token", "jf-token"))
+        .and(wiremock::matchers::header_regex(
+            "Authorization",
+            r#"^MediaBrowser .*Token="jf-token""#,
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "ServerName": "Homelab Jellyfin",
-            "Version": "10.10.3"
+            "Version": "10.10.3",
+            "Id": "jf-server-id-1"
         })))
         .mount(&jf_server)
         .await;

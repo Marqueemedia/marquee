@@ -1,3 +1,11 @@
+//! Typed settings schemas, encrypted secret structs, and update inputs for `settings`.
+//!
+//! Owns `GeneralSettings`, `AuthSettings`/`AuthSecrets`, `AutomationSettings`/`AutomationSecrets`,
+//! `MetadataSettings`/`MetadataSecrets`, and provider configs (`OidcPublicConfig`, `PlexAuthConfig`,
+//! `JellyfinAuthConfig`, `ForwardAuthConfig`). Does *not* own persistence (`settings::mod` / `ConfigStore`).
+//! Invariants: secret structs derive `Zeroize` + `#[zeroize(drop)]`; view types expose only
+//! `has_*` booleans and never return plaintext secrets.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +29,8 @@ pub struct GeneralSettings {
     pub log_level: String,
     #[serde(default)]
     pub analytics_enabled: bool,
+    #[serde(default = "default_update_branch")]
+    pub update_branch: String,
 }
 
 fn default_instance_name() -> String {
@@ -38,6 +48,12 @@ fn default_language() -> String {
 fn default_log_level() -> String {
     "info".to_string()
 }
+fn default_update_branch() -> String {
+    option_env!("MARQUEE_BUILD_GIT_BRANCH")
+        .filter(|b| !b.is_empty())
+        .unwrap_or("main")
+        .to_string()
+}
 
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -50,6 +66,7 @@ impl Default for GeneralSettings {
             language: default_language(),
             log_level: default_log_level(),
             analytics_enabled: false,
+            update_branch: default_update_branch(),
         }
     }
 }
@@ -301,12 +318,24 @@ pub struct AuthSettingsView {
     pub has_oidc_client_secret: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UpdateAuthSettingsInput {
     #[serde(flatten)]
     pub settings: AuthSettings,
     /// `None` preserves existing secret; `Some("")` clears it.
     pub oidc_client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateAuthSettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAuthSettingsInput")
+            .field("settings", &self.settings)
+            .field(
+                "oidc_client_secret",
+                &self.oidc_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -463,6 +492,8 @@ pub struct UpdateAutomationSettingsInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MetadataSettings {
+    #[serde(default = "default_true")]
+    pub use_marquee_relay: bool,
     #[serde(default = "default_meta_lang")]
     pub language: String,
     #[serde(default = "default_meta_region")]
@@ -491,6 +522,10 @@ pub struct MetadataSettings {
     pub mdblist_daily_request_budget: i32,
     #[serde(default = "default_mdblist_ratings_ttl_days")]
     pub mdblist_ratings_ttl_days: i32,
+    #[serde(default)]
+    pub trakt_base_url: String,
+    #[serde(default)]
+    pub trakt_client_id: String,
 }
 
 fn default_meta_lang() -> String {
@@ -512,6 +547,7 @@ fn default_mdblist_ratings_ttl_days() -> i32 {
 impl Default for MetadataSettings {
     fn default() -> Self {
         Self {
+            use_marquee_relay: true,
             language: default_meta_lang(),
             region: default_meta_region(),
             include_adult: false,
@@ -526,6 +562,8 @@ impl Default for MetadataSettings {
             mdblist_ratings_sync_enabled: false,
             mdblist_daily_request_budget: default_mdblist_daily_budget(),
             mdblist_ratings_ttl_days: default_mdblist_ratings_ttl_days(),
+            trakt_base_url: String::new(),
+            trakt_client_id: String::new(),
         }
     }
 }
@@ -541,6 +579,8 @@ pub struct MetadataSecrets {
     pub tvdb_pin: Option<String>,
     #[serde(default)]
     pub mdblist_api_key: Option<String>,
+    #[serde(default)]
+    pub trakt_client_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,9 +591,16 @@ pub struct MetadataSettingsView {
     pub has_tvdb_api_key: bool,
     pub has_tvdb_pin: bool,
     pub has_mdblist_api_key: bool,
+    pub has_trakt_client_secret: bool,
+    #[serde(default)]
+    pub relay_available: bool,
+    #[serde(default)]
+    pub tmdb_mode: String,
+    #[serde(default)]
+    pub tvdb_mode: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct UpdateMetadataSettingsInput {
     #[serde(flatten)]
     pub settings: MetadataSettings,
@@ -562,6 +609,27 @@ pub struct UpdateMetadataSettingsInput {
     pub tvdb_api_key: Option<String>,
     pub tvdb_pin: Option<String>,
     pub mdblist_api_key: Option<String>,
+    #[serde(default)]
+    pub trakt_client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateMetadataSettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateMetadataSettingsInput")
+            .field("settings", &self.settings)
+            .field("tmdb_api_key", &self.tmdb_api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("tvdb_api_key", &self.tvdb_api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("tvdb_pin", &self.tvdb_pin.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "mdblist_api_key",
+                &self.mdblist_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "trakt_client_secret",
+                &self.trakt_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

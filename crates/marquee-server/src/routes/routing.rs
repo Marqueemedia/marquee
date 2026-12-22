@@ -1,3 +1,9 @@
+//! Multi-library routing settings, rules, evaluation, and reconciliation HTTP routes (`/routing/*`).
+//!
+//! Delegates version definitions, routing rule CRUD/reordering, dry-run evaluation, and reconcile
+//! preview/apply jobs to `marquee-core::routing` and `marquee-core::jobs`.
+//! Invariants: settings and rules require `system.settings`; evaluate/reconcile require `library.manage` (and `library.delete` for destructive reconcile actions).
+
 use std::path::{Component, Path as FsPath};
 use std::sync::Arc;
 
@@ -21,12 +27,13 @@ use marquee_core::{
 use marquee_domain::{
     CollisionAssessment, CollisionLevel, GenreId, ImportConflictPolicy, JobId, LibraryId,
     MediaItemId, MediaType, QualityProfileId, QueueClass, RootFolderId, RoutingConditions,
-    RoutingEvaluationResult, RoutingRuleId, RoutingStage, SiblingTargetInfo, TagId,
+    RoutingEvaluationResult, RoutingMode, RoutingRuleId, RoutingStage, SiblingTargetInfo, TagId,
     VersionFolderLayout, VersionTargetId,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, RequireLibraryManageOrSystemSettings, ServerState};
+use crate::middleware::{RequireLibraryManage, RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -294,6 +301,8 @@ impl From<RoutingSuggestion> for RoutingSuggestionResponse {
 pub struct ReconcilePreviewQuery {
     pub library_id: Option<LibraryId>,
     pub media_type: Option<MediaType>,
+    #[serde(default)]
+    pub include_pinned: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -303,6 +312,7 @@ pub struct ReconcileItemPreviewResponse {
     pub title: String,
     pub year: Option<i32>,
     pub media_type: MediaType,
+    pub routing_mode: RoutingMode,
     pub current_library_id: LibraryId,
     pub current_library_name: String,
     pub current_root_folder_id: RootFolderId,
@@ -333,6 +343,7 @@ impl From<ReconcileItemPreview> for ReconcileItemPreviewResponse {
             title: v.title,
             year: v.year,
             media_type: v.media_type,
+            routing_mode: v.routing_mode,
             current_library_id: v.current_library_id,
             current_library_name: v.current_library_name,
             current_root_folder_id: v.current_root_folder_id,
@@ -415,7 +426,7 @@ async fn get_routing_settings(
 async fn update_routing_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateVersionsSettingsBody>,
 ) -> Result<Json<VersionsSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -478,7 +489,7 @@ async fn list_routing_rules(
 async fn create_routing_rule(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CreateRoutingRuleBody>,
 ) -> Result<(StatusCode, Json<RoutingRuleResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -529,7 +540,7 @@ async fn create_routing_rule(
 async fn update_routing_rule(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<UpdateRoutingRuleBody>,
 ) -> Result<Json<RoutingRuleResponse>, ApiError> {
@@ -619,7 +630,7 @@ async fn delete_routing_rule(
 async fn reorder_routing_rules(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<ReorderRoutingRulesBody>,
 ) -> Result<Json<Vec<RoutingRuleResponse>>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -656,12 +667,9 @@ async fn reorder_routing_rules(
 )]
 async fn evaluate_routing(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManageOrSystemSettings(_principal): RequireLibraryManageOrSystemSettings,
     Json(body): Json<EvaluateRoutingBody>,
 ) -> Result<Json<EvaluateRoutingResponse>, ApiError> {
-    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
-        principal.require_permission("library.manage")?;
-    }
     if body.tag_ids.len() > MAX_ROUTING_VEC {
         return Err(ApiError::validation(
             "tag_ids",
@@ -721,6 +729,7 @@ async fn preview_reconcile(
         .preview_reconcile(ReconcilePreviewFilter {
             library_id: q.library_id,
             media_type: q.media_type,
+            include_pinned: q.include_pinned,
         })
         .await?;
     Ok(Json(items.into_iter().map(Into::into).collect()))
@@ -741,7 +750,7 @@ async fn preview_reconcile(
 async fn apply_reconcile(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<ReconcileApplyBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("library.manage")?;

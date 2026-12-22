@@ -1,3 +1,9 @@
+//! Download queue, release grabbing, delayed grabs, and CDH HTTP routes (`/downloads/queue/*`, `/downloads/grab`, `/downloads/delayed/*`).
+//!
+//! Delegates live queue polling, grab execution, manual import, mark-failed, and delayed grab
+//! management to `marquee-core::acquisition` and `marquee-core::jobs`.
+//! Invariants: queue reads require `queue.view`; mutations enforce `queue.manage`, `library.manage`, or `library.delete` when deleting files.
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +37,7 @@ use marquee_integrations::http::redact_url_secrets;
 use super::{MAX_EPISODE_IDS, MAX_EXTERNAL_ID_LEN, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireManualImportPerms, RequireQueueManage};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 use crate::routes::media_management::ImportFileResultResponse;
@@ -312,7 +319,7 @@ async fn remove_queue_item(
 )]
 async fn grab_release(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireQueueManage(principal): RequireQueueManage,
     Json(body): Json<GrabReleaseBody>,
 ) -> Result<Json<GrabOutcomeResponse>, ApiError> {
     principal.require_permission("queue.manage")?;
@@ -360,7 +367,7 @@ async fn grab_release(
 async fn manual_import_download(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireManualImportPerms(principal): RequireManualImportPerms,
     Path(id): Path<i64>,
     Json(body): Json<ManualImportBody>,
 ) -> Result<Json<ImportFileResultResponse>, ApiError> {
@@ -612,7 +619,7 @@ async fn queue_status(
 async fn bulk_remove_queue_items(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireQueueManage(principal): RequireQueueManage,
     Json(body): Json<BulkRemoveQueueBody>,
 ) -> Result<Json<BulkRemoveQueueResponse>, ApiError> {
     principal.require_permission("queue.manage")?;
@@ -670,7 +677,7 @@ async fn bulk_remove_queue_items(
 async fn mark_tracked_download_failed(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireQueueManage(principal): RequireQueueManage,
     Path(id): Path<i64>,
     Json(body): Json<MarkFailedBody>,
 ) -> Result<Json<MarkFailedResponse>, ApiError> {

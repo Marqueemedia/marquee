@@ -1,3 +1,10 @@
+//! Arr v3 `/qualityprofile` and `/qualityprofile/schema` CRUD compatibility handlers.
+//!
+//! Owns translating between Marquee's highest-first `QualityTierConfig` + `format_scores` model
+//! and Arr's lowest-first grouped `items[]` + `formatItems[]` wire format. Does *not* own profile
+//! scoring/upgrades (`marquee-domain::quality`) or persistence (`marquee-core::quality`).
+//! Invariant: requires `library.view` for reads, `system.settings` for writes, and infers scope media type safely.
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 

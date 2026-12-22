@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Search result list for `AddMediaModal.vue`.
+ *
+ * Renders clickable TheTVDB/TMDB lookup hits with poster thumbnail, year, type badge, and
+ * overview snippet, emitting `select` when the user chooses a catalog match.
+ */
 import { Check, Film, Tv } from 'lucide-vue-next';
 import type { MediaLookupResult } from '@/api/media';
 
@@ -15,7 +21,7 @@ const emit = defineEmits<{
   <div class="max-h-80 divide-y divide-border overflow-y-auto border border-border rounded-ui">
     <button
       v-for="hit in results"
-      :key="`${hit.media_type}:${hit.tmdb_id ?? hit.title}`"
+      :key="`${hit.media_type}:${hit.tvdb_id ?? ''}:${hit.tmdb_id ?? ''}:${hit.title}`"
       type="button"
       class="flex w-full items-start gap-3 bg-card p-3 text-left hover:bg-obi cursor-pointer"
       @click="emit('select', hit)"
@@ -38,6 +44,18 @@ const emit = defineEmits<{
           <span class="truncate text-xs font-semibold text-fg">{{ hit.title }}</span>
           <span v-if="hit.year" class="font-mono text-[11px] text-muted tabular-nums">
             {{ hit.year }}
+          </span>
+          <span
+            v-if="hit.tvdb_id"
+            class="border border-border bg-obi px-1.5 py-0.5 font-mono text-[10px] text-muted rounded-chip tabular-nums"
+          >
+            TVDB #{{ hit.tvdb_id }}
+          </span>
+          <span
+            v-if="hit.tmdb_id"
+            class="border border-border bg-obi px-1.5 py-0.5 font-mono text-[10px] text-muted rounded-chip tabular-nums"
+          >
+            TMDB #{{ hit.tmdb_id }}
           </span>
           <span
             v-if="hit.local_media_item_id"

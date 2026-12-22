@@ -16,6 +16,11 @@ mod m20261226_000013_scan_custom_label;
 mod m20261227_000014_requests_and_watchlist;
 mod m20261228_000015_user_invites;
 mod m20261229_000016_import_lists_and_mdblist;
+mod m20261230_000017_library_default;
+mod m20261231_000018_iam_and_identity_hardening;
+mod m20270101_000019_sidecar_boundaries;
+mod m20270101_000020_media_server_silo;
+mod m20270101_000021_trakt_support;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -40,6 +45,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261227_000014_requests_and_watchlist::Migration),
             Box::new(m20261228_000015_user_invites::Migration),
             Box::new(m20261229_000016_import_lists_and_mdblist::Migration),
+            Box::new(m20261230_000017_library_default::Migration),
+            Box::new(m20261231_000018_iam_and_identity_hardening::Migration),
+            Box::new(m20270101_000019_sidecar_boundaries::Migration),
+            Box::new(m20270101_000020_media_server_silo::Migration),
+            Box::new(m20270101_000021_trakt_support::Migration),
         ]
     }
 }

@@ -10,6 +10,7 @@ export type WantedListResponse = Schema<'WantedListResponse'>;
 export type WantedItemResponse = Schema<'WantedItemResponse'>;
 export type CalendarEntryResponse = Schema<'CalendarEntryResponse'>;
 export type CalendarFeedTokenResponse = Schema<'CalendarFeedTokenResponse'>;
+export type CalendarFeedTokenStatusResponse = Schema<'CalendarFeedTokenStatusResponse'>;
 export type DiscoverEntryResponse = Schema<'DiscoverEntryResponse'>;
 export type DiscoverShelfCatalogEntryResponse = Schema<'DiscoverShelfCatalogEntryResponse'>;
 export type DiscoverDetailResponse = Schema<'DiscoverDetailResponse'>;
@@ -38,7 +39,9 @@ export function getCalendar(query?: CalendarQuery, signal?: AbortSignal): Promis
   return api.get('/api/v1/calendar', { query, signal });
 }
 
-export function getCalendarFeedToken(signal?: AbortSignal): Promise<CalendarFeedTokenResponse> {
+export function getCalendarFeedToken(
+  signal?: AbortSignal,
+): Promise<CalendarFeedTokenStatusResponse> {
   return api.get('/api/v1/calendar/feed-token', { signal });
 }
 

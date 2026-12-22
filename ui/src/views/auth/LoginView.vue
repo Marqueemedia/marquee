@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Public sign-in view supporting local credentials, OIDC, Plex PIN, and Jellyfin auth (`/login`).
+ *
+ * Uses `useAuthStore` and `useShellStore` to authenticate users and redirect to sanitized
+ * internal targets after login. Public route (`meta.public`, no AppShell chrome).
+ */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
@@ -158,6 +164,16 @@ async function beginOidcLogin(): Promise<void> {
   errorMsg.value = '';
   oidcStarting.value = true;
   try {
+    const redirectTarget = sanitizeRedirectPath(route.query.redirect);
+    try {
+      if (redirectTarget && redirectTarget !== '/') {
+        sessionStorage.setItem('marquee_oidc_redirect', redirectTarget);
+      } else {
+        sessionStorage.removeItem('marquee_oidc_redirect');
+      }
+    } catch {
+      // Ignore storage quota / privacy mode failures
+    }
     const callbackUrl = new URL(apiUrl('/auth/oidc/callback'), window.location.origin).toString();
     const res = await startOidcLogin(callbackUrl);
     if (!isSafeHttpUrl(res.authorize_url)) {

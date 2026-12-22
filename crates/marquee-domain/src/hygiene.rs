@@ -1,3 +1,10 @@
+//! Pure download-content hygiene policy and file-list safety inspection engine.
+//!
+//! Owns `HygienePolicy`, `CompiledHygienePolicy`, `HygieneVerdict`, `inspect_file_paths`,
+//! `glob_match_ci`, and default blocked extensions/patterns for screening suspicious downloads.
+//! Does *not* own filesystem I/O, blocklisting, or unpacker orchestration (`marquee-core`).
+//! Invariant: `allowed_patterns` can exempt extension/pattern rules but never bypasses NUL/BiDi/traversal/ADS checks.
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

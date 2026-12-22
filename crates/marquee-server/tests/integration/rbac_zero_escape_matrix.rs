@@ -1,0 +1,1017 @@
+//! Exhaustive CI Zero-Escape RBAC & Session-Isolation Matrix Test.
+//!
+//! Dynamically enumerates every `(method, path)` registered in `marquee_server::openapi_document()`
+//! so any newly added `/api/v1/*` route must be explicitly classified and verified against:
+//! 1. Unauthenticated callers (`401 Unauthorized` on every non-public route),
+//! 2. Zero-permission authenticated sessions (`403 Forbidden` on every protected `GET`/`DELETE`),
+//! 3. Unscoped Admin API keys (`403 Forbidden` on every `SessionUser`/`AdminSessionUser` route +
+//!    proxy/CSP mutations in `PUT /settings/general`),
+//! 4. `Viewer` sessions & narrow scoped API keys across tightened `/api/v1/*` and Arr v3 routes,
+//! 5. Continuous Forward-Auth header re-validation (`FED-04`),
+//! 6. Live SSE stream termination on revocation (`F-05` / `IAM-06`), and
+//! 7. Arr v3 `403` security audit logging (`F-08`).
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use marquee_core::{
+    AuditContext, AuditLogFilter, CreateUserInput, SaveRoleInput, UpdateAuthSettingsInput,
+};
+use marquee_server::ProxyConfig;
+
+use crate::common::{boot_admin_env, send, send_json};
+
+/// Exact allowlist of intentionally unauthenticated `/api/v1/*` routes.
+/// Adding a route here requires deliberate security review.
+const PUBLIC_V1_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/api/v1/health"),
+    ("GET", "/api/v1/auth/status"),
+    ("GET", "/api/v1/auth/providers"),
+    ("POST", "/api/v1/auth/setup"),
+    ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/auth/logout"),
+    ("POST", "/api/v1/auth/forward"),
+    ("POST", "/api/v1/auth/oidc/start"),
+    ("POST", "/api/v1/auth/oidc/callback"),
+    ("POST", "/api/v1/auth/plex/start"),
+    ("POST", "/api/v1/auth/plex/poll"),
+    ("POST", "/api/v1/auth/jellyfin/login"),
+    ("GET", "/api/v1/auth/invites/{code}"),
+    ("POST", "/api/v1/auth/invites/{code}/accept-local"),
+    ("POST", "/api/v1/auth/invites/{code}/plex/start"),
+    ("POST", "/api/v1/auth/invites/{code}/plex/poll"),
+];
+
+/// Exact allowlist of authenticated self-service `/api/v1/*` routes that intentionally require
+/// authentication without an additional RBAC permission.
+const SELF_SERVICE_V1_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/api/v1/auth/me"),
+    ("GET", "/api/v1/auth/me/preferences"),
+    ("PUT", "/api/v1/auth/me/preferences"),
+    ("POST", "/api/v1/auth/change-password"),
+    ("GET", "/api/v1/account/plex"),
+    ("POST", "/api/v1/account/plex/start"),
+    ("POST", "/api/v1/account/plex/poll"),
+    ("DELETE", "/api/v1/account/plex"),
+    ("GET", "/api/v1/account/request-preferences"),
+    ("PUT", "/api/v1/account/request-preferences"),
+    ("GET", "/api/v1/security/api-keys"),
+    ("POST", "/api/v1/security/api-keys"),
+    ("PATCH", "/api/v1/security/api-keys/{id}"),
+    ("DELETE", "/api/v1/security/api-keys/{id}"),
+    ("GET", "/api/v1/security/sessions"),
+    ("POST", "/api/v1/security/sessions/revoke-others"),
+    ("DELETE", "/api/v1/security/sessions/{id}"),
+    ("GET", "/api/v1/system/changelog"),
+    ("GET", "/api/v1/events"),
+];
+
+/// Every `/api/v1/*` route enforced via `SessionUser` or `AdminSessionUser` (must reject even an
+/// unscoped Admin API key with `403 Forbidden`).
+const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/api/v1/auth/change-password"),
+    ("GET", "/api/v1/account/plex"),
+    ("POST", "/api/v1/account/plex/start"),
+    ("POST", "/api/v1/account/plex/poll"),
+    ("DELETE", "/api/v1/account/plex"),
+    ("GET", "/api/v1/account/mdblist"),
+    ("PUT", "/api/v1/account/mdblist"),
+    ("DELETE", "/api/v1/account/mdblist"),
+    ("POST", "/api/v1/account/mdblist/sync"),
+    ("GET", "/api/v1/account/trakt"),
+    ("POST", "/api/v1/account/trakt/start"),
+    ("POST", "/api/v1/account/trakt/poll"),
+    ("PUT", "/api/v1/account/trakt"),
+    ("DELETE", "/api/v1/account/trakt"),
+    ("POST", "/api/v1/account/trakt/sync"),
+    ("POST", "/api/v1/import-lists/providers/trakt/oauth/start"),
+    ("POST", "/api/v1/import-lists/providers/trakt/oauth/poll"),
+    ("GET", "/api/v1/calendar/feed-token"),
+    ("POST", "/api/v1/calendar/feed-token/rotate"),
+    ("POST", "/api/v1/iam/roles"),
+    ("PATCH", "/api/v1/iam/roles/{id}"),
+    ("DELETE", "/api/v1/iam/roles/{id}"),
+    ("PUT", "/api/v1/iam/roles/{id}/request-policy"),
+    ("POST", "/api/v1/iam/users"),
+    ("PATCH", "/api/v1/iam/users/{id}"),
+    ("DELETE", "/api/v1/iam/users/{id}"),
+    ("PUT", "/api/v1/iam/users/{id}/overrides"),
+    ("PUT", "/api/v1/iam/users/{id}/request-policy"),
+    ("GET", "/api/v1/iam/users/{id}/sessions"),
+    ("DELETE", "/api/v1/iam/users/{id}/identities/{identity_id}"),
+    ("GET", "/api/v1/invites"),
+    ("POST", "/api/v1/invites"),
+    ("DELETE", "/api/v1/invites/{id}"),
+    ("POST", "/api/v1/media-servers/plex/pin"),
+    ("GET", "/api/v1/media-servers/plex/pin/{pin_id}"),
+    ("GET", "/api/v1/security/api-keys"),
+    ("POST", "/api/v1/security/api-keys"),
+    ("PATCH", "/api/v1/security/api-keys/{id}"),
+    ("DELETE", "/api/v1/security/api-keys/{id}"),
+    ("GET", "/api/v1/security/sessions"),
+    ("POST", "/api/v1/security/sessions/revoke-others"),
+    ("DELETE", "/api/v1/security/sessions/{id}"),
+    ("PUT", "/api/v1/settings/auth"),
+    ("POST", "/api/v1/settings/auth/oidc/test"),
+    ("POST", "/api/v1/settings/auth/jellyfin/test"),
+    ("POST", "/api/v1/settings/auth/plex/users"),
+    ("POST", "/api/v1/settings/auth/providers/{provider}/users/grant"),
+    ("DELETE", "/api/v1/settings/auth/providers/{provider}/users/{external_id}"),
+    ("POST", "/api/v1/system/backups/{filename}/restore"),
+    ("POST", "/api/v1/system/backups/restore-upload"),
+];
+
+fn materialize_path(template: &str) -> String {
+    let dummy_uuid = Uuid::nil().to_string();
+    let uuid_id_path = template.starts_with("/api/v1/iam/users/")
+        || template.starts_with("/api/v1/security/sessions/")
+        || template.starts_with("/api/v1/security/api-keys/");
+
+    let mut out = template.to_string();
+    if uuid_id_path {
+        out = out.replace("{id}", &dummy_uuid);
+    } else {
+        out = out.replace("{id}", "999999");
+    }
+    out = out
+        .replace("{identity_id}", "999999")
+        .replace("{code}", "nonexistentcode")
+        .replace("{media_type}", "movie")
+        .replace("{tmdb_id}", "550")
+        .replace("{filename}", "nonexistent.log")
+        .replace("{task_key}", "session_cleanup")
+        .replace("{provider}", "plex")
+        .replace("{external_id}", "ext-1")
+        .replace("{pin_id}", "999999")
+        .replace("{client_id}", "1")
+        .replace("{target_id}", "999999")
+        .replace("{season_number}", "1");
+    assert!(
+        !out.contains('{'),
+        "unhandled OpenAPI path template parameter in '{template}' -> '{out}'"
+    );
+    match template {
+        "/api/v1/people/search" => format!("{out}?q=test"),
+        "/api/v1/requests/options" => format!("{out}?media_type=movie&tmdb_id=550"),
+        _ => out,
+    }
+}
+
+fn collect_openapi_routes() -> BTreeSet<(String, String)> {
+    let doc = marquee_server::openapi_document();
+    let mut routes = BTreeSet::new();
+    for (path, item) in &doc.paths.paths {
+        for (method, present) in [
+            ("GET", item.get.is_some()),
+            ("POST", item.post.is_some()),
+            ("PUT", item.put.is_some()),
+            ("PATCH", item.patch.is_some()),
+            ("DELETE", item.delete.is_some()),
+        ] {
+            if present {
+                routes.insert((method.to_string(), path.clone()));
+            }
+        }
+    }
+    routes
+}
+
+#[tokio::test]
+async fn exhaustive_v1_route_auth_matrix_and_session_isolation() {
+    let (_dir, runtime, app, admin, admin_key) =
+        boot_admin_env("rbac_matrix_v1.sqlite", ProxyConfig::default()).await;
+
+    let all_routes = collect_openapi_routes();
+    assert!(
+        all_routes.len() >= 300,
+        "expected >= 300 OpenAPI routes, got {}",
+        all_routes.len()
+    );
+
+    let public_set: BTreeSet<(String, String)> = PUBLIC_V1_ROUTES
+        .iter()
+        .map(|(m, p)| ((*m).to_string(), (*p).to_string()))
+        .collect();
+    let self_service_set: BTreeSet<(String, String)> = SELF_SERVICE_V1_ROUTES
+        .iter()
+        .map(|(m, p)| ((*m).to_string(), (*p).to_string()))
+        .collect();
+    let session_only_set: BTreeSet<(String, String)> = SESSION_ONLY_V1_ROUTES
+        .iter()
+        .map(|(m, p)| ((*m).to_string(), (*p).to_string()))
+        .collect();
+
+    // Every allowlisted route must actually exist in OpenAPI (no stale entries).
+    for pair in public_set
+        .iter()
+        .chain(self_service_set.iter())
+        .chain(session_only_set.iter())
+    {
+        assert!(
+            all_routes.contains(pair),
+            "route allowlist contains route missing from OpenAPI: {} {}",
+            pair.0,
+            pair.1
+        );
+    }
+
+    // Create a zero-permission user and interactive session.
+    let empty_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "ZeroPerms".to_string(),
+                description: Some("No permissions".to_string()),
+                permissions: Vec::new(),
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _zero_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "zero_user".to_string(),
+                email: None,
+                password: Some("ZeroPass123!".to_string()),
+                role_ids: vec![empty_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, zero_session) = runtime
+        .auth
+        .login_local("zero_user", "ZeroPass123!", None, None)
+        .await
+        .unwrap();
+    let zero_cookie = format!("marquee_v2_session={zero_session}");
+
+    // 1. EVERY non-public route in OpenAPI must reject unauthenticated callers with 401.
+    for (method_str, template) in &all_routes {
+        if public_set.contains(&(method_str.clone(), template.clone())) {
+            continue;
+        }
+        let method = Method::from_bytes(method_str.as_bytes()).unwrap();
+        let uri = materialize_path(template);
+        let body = if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+            Some(json!({}))
+        } else {
+            None
+        };
+        let (st, _, _) = send(&app, method, &uri, &[("X-Requested-With", "Marquee")], body).await;
+        assert_eq!(
+            st, StatusCode::UNAUTHORIZED,
+            "unauthenticated caller MUST receive 401 on {method_str} {template} (uri={uri})"
+        );
+    }
+
+    // 2. EVERY protected GET and DELETE route must reject a zero-permission session with 403.
+    for (method_str, template) in &all_routes {
+        if public_set.contains(&(method_str.clone(), template.clone()))
+            || self_service_set.contains(&(method_str.clone(), template.clone()))
+        {
+            continue;
+        }
+        if method_str != "GET" && method_str != "DELETE" {
+            continue;
+        }
+        let method = Method::from_bytes(method_str.as_bytes()).unwrap();
+        let uri = materialize_path(template);
+        let body = if template == "/api/v1/downloads/queue/bulk" {
+            Some(json!({ "items": [] }))
+        } else {
+            None
+        };
+        let (st, _, resp) = send(
+            &app,
+            method,
+            &uri,
+            &[("Cookie", &zero_cookie), ("X-Requested-With", "Marquee")],
+            body,
+        )
+        .await;
+        assert_eq!(
+            st, StatusCode::FORBIDDEN,
+            "zero-permission session MUST receive 403 on {method_str} {template} (uri={uri}, body={resp})"
+        );
+    }
+
+    // 3. EVERY SessionUser / AdminSessionUser route MUST reject even an unscoped Admin API key with 403.
+    for (method_str, template) in &session_only_set {
+        let method = Method::from_bytes(method_str.as_bytes()).unwrap();
+        let uri = materialize_path(template);
+        let body = if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+            Some(json!({}))
+        } else {
+            None
+        };
+        let (st, resp) = send_json(&app, method, &uri, Some(&admin_key), body).await;
+        assert_eq!(
+            st, StatusCode::FORBIDDEN,
+            "Admin API key MUST receive 403 on session-only route {method_str} {template} (uri={uri}, body={resp})"
+        );
+    }
+
+    // 4. PUT /api/v1/settings/general blocks proxy/CSP/public_url mutations via API key (`F-10`),
+    //    while allowing non-security general fields like instance_name.
+    let current_general = runtime.settings.get_general().await.unwrap();
+    for (label, mut_fn) in [
+        (
+            "public_url",
+            Box::new(|g: &mut marquee_core::GeneralSettings| {
+                g.public_url = "https://hijack.example.com".to_string();
+            }) as Box<dyn Fn(&mut marquee_core::GeneralSettings)>,
+        ),
+        (
+            "trusted_proxies",
+            Box::new(|g: &mut marquee_core::GeneralSettings| {
+                g.trusted_proxies = vec!["10.0.0.0/8".to_string()];
+            }),
+        ),
+        (
+            "frame_ancestors",
+            Box::new(|g: &mut marquee_core::GeneralSettings| {
+                g.frame_ancestors = "'self' https://evil.example.com".to_string();
+            }),
+        ),
+    ] {
+        let mut next = current_general.clone();
+        mut_fn(&mut next);
+        let (st, resp) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/settings/general",
+            Some(&admin_key),
+            Some(serde_json::to_value(&next).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            st, StatusCode::FORBIDDEN,
+            "Admin API key must be rejected when mutating {label} in general settings: {resp}"
+        );
+    }
+    let mut harmless = current_general.clone();
+    harmless.instance_name = "Marquee Matrix".to_string();
+    let (st, resp) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        Some(&admin_key),
+        Some(serde_json::to_value(&harmless).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "harmless general update failed: {resp}");
+}
+
+#[tokio::test]
+async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs() {
+    let (_dir, runtime, app, admin, _admin_key) =
+        boot_admin_env("rbac_matrix_tiers.sqlite", ProxyConfig::default()).await;
+
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let viewer_role = roles.iter().find(|r| r.name == "Viewer").unwrap();
+    let viewer = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "matrix_viewer".to_string(),
+                email: None,
+                password: Some("ViewerPass123!".to_string()),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, viewer_session) = runtime
+        .auth
+        .login_local("matrix_viewer", "ViewerPass123!", None, None)
+        .await
+        .unwrap();
+    let viewer_cookie = format!("marquee_v2_session={viewer_session}");
+    let viewer_headers = [
+        ("Cookie", viewer_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 1. Narrow scoped API keys cannot escape Arr v3 tightened endpoints (`F-07`) and emit audit logs (`F-08`).
+    //    Run before the Viewer burst so the per-IP security audit rate limiter records Arr v3 denials.
+    let (_, lib_view_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "LibViewOnly",
+            Some(vec!["library.view".to_string()]),
+        )
+        .await
+        .unwrap();
+    let (_, queue_view_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "QueueViewOnly",
+            Some(vec!["queue.view".to_string()]),
+        )
+        .await
+        .unwrap();
+
+    for (key_label, key, method, uri, body) in [
+        ("queue.view", &queue_view_key, Method::GET, "/radarr/api/v3/release", None),
+        ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/delayprofile", None),
+        ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/releaseprofile", None),
+        ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/exclusions", None),
+        ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/rename", None),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/radarr/api/v3/rootfolder",
+            Some(json!({ "path": "/tmp/nope" })),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/api/v1/import-lists/providers/trakt/browse",
+            Some(json!({ "scope": "trending" })),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/api/v1/settings/metadata/trakt/test",
+            Some(json!({})),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/api/v1/settings/metadata/tvdb/test",
+            Some(json!({})),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::PUT,
+            "/api/v1/settings/metadata",
+            Some(json!({
+                "use_marquee_relay": false,
+                "language": "en-US",
+                "region": "US",
+                "include_adult": false,
+                "prefer_english_titles": true,
+                "default_episode_ordering": "tvdb_aired",
+                "anime_mapping_sync_enabled": true
+            })),
+        ),
+    ] {
+        let (st, resp) = send_json(&app, method.clone(), uri, Some(key), body).await;
+        assert_eq!(
+            st, StatusCode::FORBIDDEN,
+            "narrow {key_label} key must be denied on Arr v3 {method} {uri}: {resp}"
+        );
+    }
+
+    // Wait briefly for the background security audit logger to flush Arr v3 permission_denied rows.
+    let mut found_arr_audit = false;
+    for _ in 0..20 {
+        let logs = runtime
+            .iam
+            .list_audit_logs(AuditLogFilter {
+                event_type: Some("security.permission_denied".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if logs.items.iter().any(|l| {
+            l.details
+                .as_ref()
+                .and_then(|d| d.get("path"))
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.contains("/api/v3/"))
+        }) {
+            found_arr_audit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        found_arr_audit,
+        "Arr v3 403 denials must record security.permission_denied in audit_logs (F-08)"
+    );
+
+    // 2. Viewer session cannot mutate watchlists (`F-12`), link MDBList (`F-01`), or access import lists (`F-02`).
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/v1/watchlist",
+            Some(json!({ "media_type": "movie", "tmdb_id": 550, "title": "Fight Club" })),
+        ),
+        (Method::DELETE, "/api/v1/watchlist/movie/550", None),
+        (Method::POST, "/api/v1/watchlist/sync", None),
+        (Method::GET, "/api/v1/account/mdblist", None),
+        (
+            Method::PUT,
+            "/api/v1/account/mdblist",
+            Some(json!({ "api_key": "secret-key" })),
+        ),
+        (Method::DELETE, "/api/v1/account/mdblist", None),
+        (Method::POST, "/api/v1/account/mdblist/sync", None),
+        (Method::GET, "/api/v1/account/trakt", None),
+        (Method::POST, "/api/v1/account/trakt/start", None),
+        (
+            Method::POST,
+            "/api/v1/account/trakt/poll",
+            Some(json!({ "poll_id": "nonexistent" })),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/account/trakt",
+            Some(json!({ "auto_request_enabled": true })),
+        ),
+        (Method::DELETE, "/api/v1/account/trakt", None),
+        (Method::POST, "/api/v1/account/trakt/sync", None),
+        (Method::GET, "/api/v1/import-lists", None),
+        (Method::GET, "/api/v1/import-lists/providers/mdblist/browse", None),
+        (
+            Method::POST,
+            "/api/v1/import-lists/providers/trakt/browse",
+            Some(json!({ "scope": "trending" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/settings/metadata/trakt/test",
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/settings/metadata/tvdb/test",
+            Some(json!({})),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/settings/metadata",
+            Some(json!({
+                "use_marquee_relay": false,
+                "language": "en-US",
+                "region": "US",
+                "include_adult": false,
+                "prefer_english_titles": true,
+                "default_episode_ordering": "tvdb_aired",
+                "anime_mapping_sync_enabled": true
+            })),
+        ),
+        (Method::POST, "/api/v1/import-lists/providers/trakt/oauth/start", None),
+        (
+            Method::POST,
+            "/api/v1/import-lists/providers/trakt/oauth/poll",
+            Some(json!({ "poll_id": "nonexistent" })),
+        ),
+        (Method::POST, "/api/v1/import-lists/sync-all", None),
+    ] {
+        let (st, _, resp) = send(&app, method.clone(), uri, &viewer_headers, body).await;
+        assert_eq!(
+            st, StatusCode::FORBIDDEN,
+            "Viewer must be denied on {method} {uri}: {resp}"
+        );
+    }
+    assert!(!viewer.id.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn forward_auth_continuous_header_revalidation_and_live_sse_revocation() {
+    let mut proxy = ProxyConfig::default();
+    proxy.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    let (_dir, runtime, app, admin, _admin_key) =
+        boot_admin_env("rbac_matrix_fa_sse.sqlite", proxy).await;
+
+    // Enable Forward-Auth with auto-provisioning.
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.forward_auth.user_header = "Remote-User".to_string();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let trusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 42001);
+    let untrusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 42002);
+
+    let login_fa = || async {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/forward")
+            .header("X-Requested-With", "Marquee")
+            .header("Remote-User", "fa_alice")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(trusted_peer));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. Valid Forward-Auth session succeeds when trusted proxy sends matching Remote-User.
+    let cookie1 = login_fa().await;
+    let mut ok_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &cookie1)
+        .header("Remote-User", "fa_alice")
+        .body(Body::empty())
+        .unwrap();
+    ok_req.extensions_mut().insert(ConnectInfo(trusted_peer));
+    let ok_res = app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+
+    // 2. Missing Remote-User immediately fails 401 and revokes cookie1 (`FED-04`).
+    let mut missing_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &cookie1)
+        .body(Body::empty())
+        .unwrap();
+    missing_req.extensions_mut().insert(ConnectInfo(trusted_peer));
+    let missing_res = app.clone().oneshot(missing_req).await.unwrap();
+    assert_eq!(missing_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Replaying cookie1 EVEN WITH Remote-User restored must still fail 401 because it was revoked.
+    let mut replay_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &cookie1)
+        .header("Remote-User", "fa_alice")
+        .body(Body::empty())
+        .unwrap();
+    replay_req.extensions_mut().insert(ConnectInfo(trusted_peer));
+    let replay_res = app.clone().oneshot(replay_req).await.unwrap();
+    assert_eq!(replay_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Mismatched Remote-User immediately fails 401 and revokes cookie2.
+    let cookie2 = login_fa().await;
+    let mut mismatch_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &cookie2)
+        .header("Remote-User", "fa_bob")
+        .body(Body::empty())
+        .unwrap();
+    mismatch_req
+        .extensions_mut()
+        .insert(ConnectInfo(trusted_peer));
+    assert_eq!(
+        app.clone().oneshot(mismatch_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. Forward-Auth session arriving from untrusted peer IP immediately fails 401 and revokes cookie3.
+    let cookie3 = login_fa().await;
+    let mut untrusted_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &cookie3)
+        .header("Remote-User", "fa_alice")
+        .body(Body::empty())
+        .unwrap();
+    untrusted_req
+        .extensions_mut()
+        .insert(ConnectInfo(untrusted_peer));
+    assert_eq!(
+        app.clone().oneshot(untrusted_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 5. Live SSE stream terminates immediately when its API key is revoked (`F-05` / `IAM-06`).
+    let (key_summary, sse_api_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "SSE Revoke Test",
+            Some(vec!["library.view".to_string()]),
+        )
+        .await
+        .unwrap();
+    let sse_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("X-Api-Key", &sse_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status(), StatusCode::OK);
+    let mut sse_body = sse_res.into_body();
+    // Publish a library event to verify the stream is actively subscribed and delivering frames.
+    runtime.events.publish(marquee_core::DomainEvent::MediaUpdated {
+        media_item_id: marquee_domain::MediaItemId::new(1),
+        reason: "matrix-sse-probe".to_string(),
+    });
+    let first_frame = tokio::time::timeout(Duration::from_secs(2), sse_body.frame())
+        .await
+        .expect("expected live SSE event frame");
+    assert!(first_frame.is_some());
+
+    // Revoke the API key; SSE stream must terminate promptly (returning None / EOF).
+    runtime
+        .auth
+        .delete_api_key(admin.user_id, key_summary.id)
+        .await
+        .unwrap();
+    let drain = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = sse_body.frame().await {
+            assert!(frame.is_ok());
+        }
+    })
+    .await;
+    assert!(
+        drain.is_ok(),
+        "active SSE stream must close promptly after API key revocation"
+    );
+}
+
+#[tokio::test]
+async fn step1_hardening_regressions_subpath_csrf_fa_groups_idp_roles_import_lists_unicode_audit() {
+    // 1. Subpath CSRF guard: under PUBLIC_URL subpath `/sub`, a spoofed `X-Api-Key` header without
+    //    `X-Requested-With: Marquee` must STILL fail CSRF on session-only routes like `/sub/api/v1/auth/logout`.
+    let mut sub_proxy = ProxyConfig::default();
+    sub_proxy.base_path = "/sub".to_string();
+    sub_proxy.mounted_base_path = "/sub".to_string();
+    let (_sub_dir, sub_runtime, sub_app, _sub_admin, _sub_key) =
+        boot_admin_env("rbac_subpath_csrf.sqlite", sub_proxy).await;
+    let (_, sub_session) = sub_runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let sub_cookie = format!("marquee_v2_session={sub_session}");
+    let (st_sub_csrf, _, _) = send(
+        &sub_app,
+        Method::POST,
+        "/sub/api/v1/auth/logout",
+        &[("Cookie", &sub_cookie), ("X-Api-Key", "spoofed-bypass-attempt")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_sub_csrf,
+        StatusCode::FORBIDDEN,
+        "subpath session-only mutation must reject spoofed X-Api-Key without X-Requested-With"
+    );
+
+    // 2. Forward-Auth live group demotion (`FED-04`) + IdP role non-cloning on IAM user edit.
+    let mut proxy = ProxyConfig::default();
+    proxy.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    let (_dir, runtime, app, admin, _admin_key) =
+        boot_admin_env("rbac_step1_regressions.sqlite", proxy).await;
+
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.forward_auth.user_header = "Remote-User".to_string();
+    auth_cfg.forward_auth.groups_header = "Remote-Groups".to_string();
+    auth_cfg
+        .forward_auth
+        .group_role_map
+        .insert("admins".to_string(), "Admin".to_string());
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let trusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 42100);
+    let mut fa_login_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/forward")
+        .header("X-Requested-With", "Marquee")
+        .header("Remote-User", "fa_mod")
+        .header("Remote-Groups", "admins")
+        .body(Body::empty())
+        .unwrap();
+    fa_login_req
+        .extensions_mut()
+        .insert(ConnectInfo(trusted_peer));
+    let fa_login_res = app.clone().oneshot(fa_login_req).await.unwrap();
+    assert_eq!(fa_login_res.status(), StatusCode::OK);
+    let fa_cookie = fa_login_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap()
+        .to_string();
+
+    // Matching group header succeeds.
+    let mut fa_ok_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &fa_cookie)
+        .header("Remote-User", "fa_mod")
+        .header("Remote-Groups", "admins")
+        .body(Body::empty())
+        .unwrap();
+    fa_ok_req.extensions_mut().insert(ConnectInfo(trusted_peer));
+    let fa_ok_res = app.clone().oneshot(fa_ok_req).await.unwrap();
+    assert_eq!(fa_ok_res.status(), StatusCode::OK);
+
+    // IdP role non-cloning: editing fa_mod and passing their IdP-synced Admin role ID must NOT
+    // duplicate it as `source = "manual"`.
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+    let users = runtime.iam.list_users().await.unwrap();
+    let fa_user = users.iter().find(|u| u.username == "fa_mod").unwrap();
+    let admin_role_id = fa_user
+        .role_assignments
+        .iter()
+        .find(|ra| ra.source == "forward_auth" && ra.role_name == "Admin")
+        .expect("fa_mod must hold forward_auth-synced Admin role")
+        .role_id;
+    let (st_patch, _, patch_body) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/iam/users/{}", fa_user.id),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        Some(json!({ "role_ids": [admin_role_id] })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK, "patching fa_mod failed: {patch_body}");
+    let assignments = patch_body["role_assignments"]
+        .as_array()
+        .expect("role_assignments array");
+    assert_eq!(
+        assignments
+            .iter()
+            .filter(|a| a["role_id"] == json!(admin_role_id))
+            .count(),
+        1,
+        "IdP-synced role must NOT be cloned into manual assignment: {patch_body}"
+    );
+    assert_eq!(assignments[0]["source"].as_str(), Some("forward_auth"));
+
+    // Demoting Remote-Groups on the proxy immediately invalidates the live Forward-Auth session (`FED-04`).
+    let mut fa_demoted_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/me")
+        .header(header::COOKIE, &fa_cookie)
+        .header("Remote-User", "fa_mod")
+        .header("Remote-Groups", "viewers")
+        .body(Body::empty())
+        .unwrap();
+    fa_demoted_req
+        .extensions_mut()
+        .insert(ConnectInfo(trusted_peer));
+    assert_eq!(
+        app.clone().oneshot(fa_demoted_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "Forward-Auth session must be rejected immediately when proxy drops synced group"
+    );
+
+    // 3. Import-list scoped API key self-escalation & `library.manage` guard (`F-02`).
+    let (_, settings_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "SettingsOnlyAdminKey",
+            Some(vec!["system.settings".to_string()]),
+        )
+        .await
+        .unwrap();
+    let (st_add_lib, resp_add_lib) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists",
+        Some(&settings_only_key),
+        Some(json!({
+            "name": "Scoped Escalation AddToLibrary",
+            "provider": "mdblist",
+            "action": "add_to_library",
+            "config": { "list_id": 12345 }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_add_lib,
+        StatusCode::FORBIDDEN,
+        "system.settings-only API key must not create AddToLibrary import list without library.manage: {resp_add_lib}"
+    );
+
+    let (st_self_req, resp_self_req) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists",
+        Some(&settings_only_key),
+        Some(json!({
+            "name": "Scoped Self Escalation CreateRequest",
+            "provider": "mdblist",
+            "action": "create_request",
+            "config": { "list_id": 12345 },
+            "request_user_id": admin.user_id
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_self_req,
+        StatusCode::FORBIDDEN,
+        "system.settings-only Admin API key must not self-escalate via request_user_id=admin: {resp_self_req}"
+    );
+
+    // 4. Unicode username case-insensitive local login (`Élodie`) on SQLite.
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let viewer_role = roles.iter().find(|r| r.name == "Viewer").unwrap();
+    runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "Élodie".to_string(),
+                email: None,
+                password: Some("UnicodePass123!".to_string()),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    for attempt in ["Élodie", "élodie", "ÉLODIE"] {
+        let (st_uni, _, body_uni) = send(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            &[("X-Requested-With", "Marquee")],
+            Some(json!({ "username": attempt, "password": "UnicodePass123!" })),
+        )
+        .await;
+        assert_eq!(
+            st_uni,
+            StatusCode::OK,
+            "Unicode username login failed for '{attempt}': {body_uni}"
+        );
+    }
+
+    // 5. Collation-safe audit event_type prefix filter (`security.` returns `security.*` rows).
+    runtime
+        .auth
+        .record_audit(
+            Some(admin.user_id),
+            "security.permission_denied",
+            Some("http"),
+            AuditContext::default(),
+            Some(json!({ "path": "/api/v1/probe" })),
+        )
+        .await
+        .unwrap();
+    let (st_audit, _, audit_body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/security/audit-logs?event_type=security.",
+        &[("Cookie", &admin_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st_audit, StatusCode::OK, "audit prefix filter failed: {audit_body}");
+    let items = audit_body["items"].as_array().expect("audit items array");
+    assert!(
+        items
+            .iter()
+            .any(|it| it["event_type"].as_str() == Some("security.permission_denied")),
+        "expected security. prefix filter to match security.permission_denied: {audit_body}"
+    );
+}

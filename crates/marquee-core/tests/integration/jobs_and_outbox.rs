@@ -564,6 +564,7 @@ async fn library_service_validates_paths_and_tags_list() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/movies/../etc".to_string()],
             default_tag_ids: vec![],
         })
@@ -586,6 +587,7 @@ async fn library_service_validates_paths_and_tags_list() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/movies".to_string()],
             default_tag_ids: vec![tag.id],
         })
@@ -719,6 +721,7 @@ async fn jobs_and_outbox_hardening_regressions() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/root0".to_string()],
             default_tag_ids: vec![],
         })

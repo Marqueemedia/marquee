@@ -1,3 +1,10 @@
+//! Strictly read-only (`ReadDb`) people search, local library cast/crew listings, and person detail views.
+//!
+//! Owns `ReadModelService::search_people`, person credit/filmography hydration, and local-plus-TMDB
+//! cross-referencing. Does *not* own syncing `people` / `media_item_credits` rows (`catalog`).
+//! Invariants: zero DB writes; remote TMDB person lookups are cached in instance-owned Moka caches
+//! and redact URLs in warning logs.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -656,7 +663,6 @@ fn sort_person_credits(credits: &mut [PersonCreditItemView]) {
 mod tests {
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_domain::{
         ExternalIdProvider, MediaType, MinimumAvailability, MonitorPreset, ScanProfileMode,
         SourceKind,
@@ -750,7 +756,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let config = ConfigStore::new(db.clone(), key);
         let http = HttpClientFactory::new_default();
@@ -765,6 +771,7 @@ mod tests {
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,
+                trakt_client_secret: None,
             })
             .await
             .unwrap();
@@ -785,6 +792,7 @@ mod tests {
                 default_use_season_folders: false,
                 monitor_on_scan: true,
                 enabled: true,
+                is_default: false,
                 root_folders: vec!["/movies".to_string()],
                 default_tag_ids: vec![],
             })
@@ -880,7 +888,7 @@ mod tests {
         assert_eq!(dv.credit_type, "crew");
         assert_eq!(dv.job.as_deref(), Some("Director · Screenplay"));
 
-        let rm = ReadModelService::new(db, settings, http);
+        let rm = ReadModelService::new(db, settings);
 
         // 2. list_library_people returns credited people with count = 1
         let lib_people = rm.list_library_people(Some(lib.id), None, 20).await.unwrap();

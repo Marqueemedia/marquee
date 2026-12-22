@@ -1,3 +1,10 @@
+//! Fast, zero-dependency release and media filename parser orchestrating structural analysis.
+//!
+//! Owns `parse_release_name`, `metadata_start_offset`, and structural layout detection,
+//! re-exporting `episodes`, `metadata`, `target_match`, and `types`. Does *not* own quality-profile
+//! scoring (`quality/`) or external catalog matching (`marquee-core::scanner`).
+//! Invariant: confines ambiguous metadata/year/edition parsing after title boundaries to prevent title-word false positives.
+
 mod episodes;
 mod metadata;
 mod release_group;

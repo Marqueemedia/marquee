@@ -1,6 +1,17 @@
+//! Core media catalog service (`CatalogService`) for movies, series, anime, and collections.
+//!
+//! Owns `CatalogService`, batch chunking constants, job names, and submodule wiring for media
+//! CRUD/queries, episodes, collections, anime mappings, ratings sync, merge, refresh, and unmatched items.
+//! Does *not* own version targets (`targets/`), file imports (`importer/`), or sidecars (`requests/`).
+//! Invariant: stays strictly one-way from Core to sidecars via `TargetLifecycleHook`.
+
+use std::sync::Arc;
+
 use marquee_db::DbPools;
 
 use crate::events::EventBus;
+use crate::hooks::TargetLifecycleHook;
+use crate::jobs::JobEngine;
 
 mod anime_mappings;
 mod collections;
@@ -8,8 +19,10 @@ mod episodes;
 mod jobs;
 mod mdblist_ratings;
 mod media_items;
+mod media_queries;
 mod merge;
 mod refresh;
+mod sync_jobs;
 mod types;
 mod unmatched;
 mod validation;
@@ -22,6 +35,11 @@ pub(super) const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
 
 pub use jobs::{CollectionSyncJobHandler, MetadataRefreshJobHandler};
 pub use mdblist_ratings::{JOB_MDBLIST_RATINGS_SYNC, MdbListRatingsSyncJobHandler};
+pub use sync_jobs::{
+    AnimeMappingSyncJobHandler, ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC,
+    JOB_IMDB_RATINGS_SYNC,
+};
+pub(crate) use media_queries::load_known_catalog_posters;
 pub(crate) use refresh::detect_daily_series;
 pub(crate) use types::evaluate_monitor_preset;
 pub use types::{
@@ -39,10 +57,27 @@ pub use types::{
 pub struct CatalogService {
     pub(super) db: DbPools,
     pub(super) events: EventBus,
+    pub(super) jobs: Option<JobEngine>,
+    pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
 impl CatalogService {
     pub fn new(db: DbPools, events: EventBus) -> Self {
-        Self { db, events }
+        Self {
+            db,
+            events,
+            jobs: None,
+            target_hooks: Vec::new(),
+        }
+    }
+
+    pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
+        self.target_hooks.push(hook);
+        self
     }
 }

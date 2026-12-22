@@ -9,7 +9,7 @@
   Built in Rust (<code>axum</code>, <code>sea-orm</code>, <code>tokio</code>, 100% <code>rustls</code>) with an embedded Vue 3 UI — supporting both <strong>SQLite</strong> and <strong>PostgreSQL</strong>.
 </p>
 
-> **Status: Public Beta (`v2.0.0-beta.1`)** — Feature-complete and actively tested. Mount your media read-only (`:ro`) or enable **Read-Only Safe Mode** (`MARQUEE_READ_ONLY=true`) to try scanning and browsing with zero disk writes.
+> **Status: Release Candidate (`v2.0.0-rc.1`)** — Feature-complete and actively tested. Mount your media read-only (`:ro`) or enable **Read-Only Safe Mode** (`MARQUEE_READ_ONLY=true`) to try scanning and browsing with zero disk writes.
 
 ---
 
@@ -41,9 +41,11 @@ Marquee brings Movies, TV, Anime, and native Multi-Version management (such as k
   - Manage physical Movies, TV, and Anime libraries alongside dynamic **Virtual Libraries** and **Automatic Routing Rules**.
   - Track multiple independent versions per title (different quality profiles, root folders, editions, and monitoring rules) without duplicating apps or libraries.
   - Built-in **Discover** shelves, TMDB **Collections** tracking, **Unmatched Media** triage queue, **Release Calendar** (with `.ics` feed), **Mass Edit**, and a **Read-Only Safe Mode** for risk-free library scanning.
-- **Quality Control & Anime Intelligence**
+  - Built-in **Requests & Quotas**, personal **Watchlists** (local, Plex, MDBList, Trakt), automated **Import Lists** (MDBList, Trakt), and **User Invites**.
+- **Zero-Config Metadata Relay, Quality Control & Anime Intelligence**
+  - Works out of the box via the built-in **Marquee Metadata Relay** for **TheTVDB v4** (TV & Anime) and **TMDB** (Movies & Discover), with optional personal API keys or self-hosted relay override.
   - Choose between approachable **Simple Lifecycle Mode** (with curated presets and file size controls) or full **TRaSH Guides / Profilarr** Custom Formats, scoring, community sync, and a **Live Release Simulator**.
-  - First-class anime support: fansub/batch filename parsing, **AniList**, **Fribb**, **TheXEM** scene ordering, and **SeaDex** release badges & scoring, alongside **TMDB**, **IMDb**, **TheTVDB**, and **TVMaze** metadata.
+  - First-class anime support: fansub/batch filename parsing, **AniList**, **Fribb**, **TheXEM** scene ordering, and **SeaDex** release badges & scoring, alongside **TheTVDB**, **TMDB**, **IMDb**, **MDBList**, and **TVMaze** metadata.
 - **Indexers, Download Clients & Autonomous Imports**
   - Native **Newznab / Torznab / Torrent RSS** indexers plus **Prowlarr** sync, rate limiting, freeleech preferences, and **Release Profiles**.
   - Supports **qBittorrent**, **Transmission**, **Deluge**, **rTorrent / ruTorrent**, **SABnzbd**, **NZBGet**, and **Torrent / Usenet Blackhole** with remote path mappings.
@@ -150,7 +152,7 @@ Then open the Unraid WebUI → **Docker** → **Add Container** → **Select a t
 ### Quick Install Tips
 
 - **Use one unified `/data` mount:** Following the [TRaSH Guides folder structure](https://trash-guides.info/File-and-Folder-Structure/How-to-set-up/Docker/) (e.g. `/data/torrents`, `/data/usenet`, `/data/media`) ensures Marquee and your download clients share a single filesystem for instant **hardlinks** and **atomic moves**.
-- **Keep `/config` on local SSD/NVMe:** Avoid placing SQLite `/config/marquee.db` on NFS/SMB network shares; on Unraid, prefer a cache pool path like `/mnt/cache/appdata/marquee`.
+- **Keep `/config` on local SSD/NVMe:** Avoid placing SQLite `/config/marquee.sqlite` on NFS/SMB network shares; on Unraid, prefer a cache pool path like `/mnt/cache/appdata/marquee`.
 - **Platform `PUID` / `PGID` defaults:**
   - Standard Linux / Docker Desktop: `1000` / `1000`
   - Unraid: `99` (`nobody`) / `100` (`users`) — see [`docker-compose.unraid.yml`](./docker-compose.unraid.yml)
@@ -165,16 +167,20 @@ Then open the Unraid WebUI → **Docker** → **Add Container** → **Select a t
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `CONFIG_DIR` | `/config` (if present) else `./config` | Stores SQLite DB (`marquee.db`), auto-generated `secret.key`, `backups/`, `certs/`, and logs |
+| `CONFIG_DIR` | `/config` (if present) else `./config` | Stores SQLite DB (`marquee.sqlite`), auto-generated `secret.key`, `backups/`, `certs/`, and logs |
 | `DATABASE_URL` | *(empty → SQLite)* | Optional `postgres://...` or `postgresql://...` connection string |
 | `MARQUEE_BIND` | `0.0.0.0:9898` | TCP bind address and port (use `[::]:9898` for dual-stack IPv6 + IPv4) |
 | `PUBLIC_URL` | *(optional)* | Canonical external URL (e.g. `https://marquee.example.com` or `https://example.com/marquee`) |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs/CIDRs permitted to supply `X-Forwarded-*` and Forward-Auth headers |
+| `TRUST_CF_CONNECTING_IP` | `false` | Trust `CF-Connecting-IP` from peers matching `TRUSTED_PROXIES` (Cloudflare Tunnel / proxy) |
 | `MARQUEE_SECRET_KEY` | *(auto-generated)* | 32-byte key (base64 or 64-char hex) for ChaCha20-Poly1305 DB secret encryption; falls back to `$CONFIG_DIR/secret.key` |
+| `MARQUEE_PREVIOUS_SECRET_KEY` | *(optional)* | Fallback 32-byte key used during zero-downtime `marquee rotate-key` secret re-encryption |
 | `MARQUEE_READ_ONLY` | `false` | Hard-locks Read-Only Safe Mode on (blocks all disk writes, imports, renames, and file deletions) |
-| `TMDB_API_KEY` | *(optional)* | Fallback TMDB v3 API key or v4 Read Access Token if not configured in the UI |
-| `FRAME_ANCESTORS` | `'none'` | CSP `frame-ancestors` directive (e.g. allow iframe embedding in Homepage/Homarr) |
+| `MARQUEE_METADATA_RELAY_URL` | *(built-in relay)* | Override with a self-hosted relay URL, or set to `disabled` / `none` to turn off the built-in relay |
+| `MARQUEE_METADATA_RELAY_TOKEN` | *(optional)* | Optional Bearer token sent only to `MARQUEE_METADATA_RELAY_URL` for private self-hosted relays |
+| `FRAME_ANCESTORS` | `'self'` | CSP `frame-ancestors` directive (e.g. allow iframe embedding in Homepage/Homarr) |
 | `RUST_LOG` | `marquee=info,tower_http=info` | Tracing log filter |
+| `LOG_FORMAT` | `pretty` | Log output format (`pretty` or `json`) |
 | `PUID` / `PGID` / `UMASK` / `TZ` | `1000` / `1000` / `002` / `UTC` | Docker runtime UID/GID, file creation mask, and container timezone |
 
 ---
@@ -184,7 +190,7 @@ Then open the Unraid WebUI → **Docker** → **Add Container** → **Select a t
 ### Prerequisites
 
 - **Rust** (stable toolchain, edition 2024)
-- **Node.js** 22+ and **npm**
+- **Node.js** 22+ (`24 LTS` recommended) and **npm**
 - Optional: `ffprobe` on `PATH` for media file inspection
 
 ### 1. Build the Embedded Frontend
@@ -199,7 +205,7 @@ npm --prefix ui run build
 ### 2. Run Backend & Frontend Dev Servers
 
 ```bash
-# Terminal 1 — Rust API server on http://127.0.0.1:9898 (SQLite in ./config/marquee.db)
+# Terminal 1 — Rust API server on http://127.0.0.1:9898 (SQLite in ./config/marquee.sqlite)
 cargo run -p marquee-server
 
 # Terminal 2 — Vite dev server on http://localhost:5173 (proxies /api to 127.0.0.1:9898)

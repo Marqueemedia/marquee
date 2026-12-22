@@ -1,3 +1,12 @@
+//! Pure domain types, typed IDs, parsers, quality engine, naming templates, and RBAC models.
+//!
+//! Owns `download_state`, `enums`, `error`, `hygiene`, `ids`, `naming`, `parser`, `permissions`,
+//! `quality`, `requests`, and `routing`. Does *not* own database schemas (`marquee-db`),
+//! external HTTP adapters (`marquee-integrations`), or application services (`marquee-core`).
+//! Invariant: zero `sqlx`/`sea-orm`, zero `axum`, zero `tokio`, and zero HTTP clients.
+
+#![forbid(unsafe_code)]
+
 pub mod download_state;
 pub mod enums;
 pub mod error;
@@ -18,6 +27,9 @@ pub use hygiene::{
     default_blocked_filename_patterns, glob_match_ci, inspect_file_paths, is_archive_extension,
 };
 pub use ids::*;
+pub use permissions::{
+    AuthPolicy, LOGIN_IDENTITY_PROVIDERS, Permission, is_login_identity_provider,
+};
 pub use requests::{
     DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,
     MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,

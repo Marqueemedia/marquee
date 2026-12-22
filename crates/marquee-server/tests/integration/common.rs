@@ -9,8 +9,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use marquee_core::{AppRuntime, AuthPrincipal, SecretKey, SetupRequest};
-use marquee_db::DbPools;
+use marquee_core::{
+    AppRuntime, AuthPrincipal, SecretKey, SetupRequest, connect_migrate_and_bootstrap,
+};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_integrations::HttpClientFactory;
 use marquee_server::{ProxyConfig, build_router};
@@ -28,9 +29,9 @@ pub async fn boot_test_env_with_proxy(
     let dir = TempDir::new().expect("temp dir");
     let db_path = dir.path().join(db_filename);
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
+    let db = connect_migrate_and_bootstrap(&url)
         .await
-        .expect("connect and migrate");
+        .expect("connect and bootstrap");
     let key = Arc::new(SecretKey::ephemeral_for_tests());
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("create test data_dir");

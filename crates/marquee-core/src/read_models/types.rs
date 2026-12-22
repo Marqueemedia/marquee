@@ -1,3 +1,10 @@
+//! Read-only query filters and view DTOs shared across `ReadModelService` projections.
+//!
+//! Owns structs/enums for dashboard summaries, virtual library rules, library browse queries/facets,
+//! wanted pages, calendar entries, people credits, discover shelves, and media lookup results.
+//! Does *not* own query execution (`read_models::{browse,calendar,dashboard,discover,lookup,people,wanted}`).
+//! Invariants: pure serializable projection types with zero DB or write-side side effects.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, ImportListId, LibraryId, MediaItemId,
@@ -437,4 +444,17 @@ pub struct PersonDetailView {
     pub in_library_count: usize,
     pub total_credits_count: usize,
     pub credits: Vec<PersonCreditItemView>,
+}
+
+/// Enriched external TV metadata returned by [`super::ReadModelService::fetch_tv_lookup_enrichment`]
+/// so protocol bridges (e.g. `marquee-arr-v3`) never touch raw metadata clients directly.
+#[derive(Debug, Clone)]
+pub struct TvLookupEnrichment {
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub status: String,
+    pub network_name: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub genres: Vec<String>,
+    pub season_numbers: Vec<i32>,
 }

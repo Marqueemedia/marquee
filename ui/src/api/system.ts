@@ -12,6 +12,10 @@ export type HealthCheckResponse = Schema<'HealthCheckResponse'>;
 export type HealthSeverityDto = Schema<'HealthSeverityDto'>;
 export type SystemStatusResponse = Schema<'SystemStatusResponse'>;
 export type SystemDiagnosticsResponse = Schema<'SystemDiagnosticsResponse'>;
+export type ChangelogEntryDto = Schema<'ChangelogEntryDto'>;
+export type ChangelogResponse = Schema<'ChangelogResponse'>;
+export type UpdateCheckResponse = Schema<'UpdateCheckResponse'>;
+export type UpdateBranchResponse = Schema<'UpdateBranchResponse'>;
 export type DiskSpaceResponse = Schema<'DiskSpaceResponse'>;
 export type FsBrowseResponse = Schema<'FsBrowseResponse'>;
 export type FsEntryResponse = Schema<'FsEntryResponse'>;
@@ -29,6 +33,7 @@ export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 type QueueEntryResponse = Schema<'QueueEntryResponse'>;
 
 export type FsBrowseQuery = NonNullable<QueryParams<Operation<'/api/v1/system/fs/browse', 'get'>>>;
+export type UpdateCheckQuery = NonNullable<QueryParams<Operation<'/api/v1/system/update-check', 'get'>>>;
 export type LogTailQuery = NonNullable<QueryParams<Operation<'/api/v1/logs/tail', 'get'>>>;
 export type JobListQuery = NonNullable<QueryParams<Operation<'/api/v1/jobs', 'get'>>>;
 
@@ -54,6 +59,21 @@ export function getDiskSpace(): Promise<DiskSpaceResponse[]> {
 
 export function getDiagnostics(): Promise<SystemDiagnosticsResponse> {
   return api.get('/api/v1/system/diagnostics');
+}
+
+/** Embedded structured release changelog (`new`, `improved`, `fixed`). */
+export function getChangelog(signal?: AbortSignal): Promise<ChangelogResponse> {
+  return api.get('/api/v1/system/changelog', { signal });
+}
+
+/** Checks GitHub for a newer commit/version on the configured (or overridden) branch. */
+export function getUpdateCheck(query?: UpdateCheckQuery, signal?: AbortSignal): Promise<UpdateCheckResponse> {
+  return api.get('/api/v1/system/update-check', { query, signal });
+}
+
+/** Persists the GitHub branch tracked for System Health update checks. */
+export function saveUpdateBranch(branch: string): Promise<UpdateBranchResponse> {
+  return api.put('/api/v1/system/update-branch', { body: { branch } });
 }
 
 /** Server-side directory picker (root folders, import paths, backup dir…). */

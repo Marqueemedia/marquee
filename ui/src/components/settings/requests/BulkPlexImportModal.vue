@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * Modal for discovering shared Plex server friends and bulk-importing or inviting them
+ * into Marquee with snapshotted roles, profile grants, and quotas.
+ */
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   AlertCircle,

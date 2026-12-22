@@ -1,14 +1,24 @@
+//! Release grab execution (`AcquisitionService::grab_release`) and download-client submission.
+//!
+//! Owns client selection, payload resolution, `active_download_claims` / `tracked_downloads`
+//! creation, and outbox notification dispatch. Does *not* own delay-profile holding
+//! (`acquisition::grab::delayed`) or indexer searching (`acquisition::search`).
+//! Invariants: honors Read-Only Safe Mode, resolves torrent/NZB HTTP payloads outside write TXs, and guards concurrent grabs with claims.
+
 mod delayed;
 mod types;
 mod validation;
 
+use marquee_db::PgLockExt;
 pub use types::{
     DelayedProcessSummary, GrabOutcome, GrabReleaseRequest, PendingDelayedGrabView,
     TrackedDownloadView,
 };
 
 pub(crate) use types::model_to_tracked_view;
-pub(crate) use validation::{build_claim_keys, select_download_client_by_tags};
+pub(crate) use validation::{
+    build_claim_keys, select_delay_profile, select_download_client_by_tags,
+};
 
 use std::collections::HashMap;
 
@@ -30,8 +40,8 @@ use marquee_integrations::downloads::{
 };
 use marquee_integrations::http::{configured_env_proxy_url, redact_urls_in_text};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use serde_json::json;
 
@@ -250,11 +260,11 @@ impl AcquisitionService {
                 Box::pin(async move {
                     // Serialize with `delete_download_client` on PostgreSQL so the client cannot
                     // be deleted concurrently leaving this active tracked_download with client_id = NULL.
-                    let mut client_check = download_clients::Entity::find_by_id(client_row.id);
-                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
-                        client_check = client_check.lock_shared();
-                    }
-                    let Some(live_client) = client_check.one(tx).await? else {
+                    let Some(live_client) = download_clients::Entity::find_by_id(client_row.id)
+                        .lock_shared_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
                         return Err(CoreError::NotFound(format!(
                             "Download client {} not found",
                             client_row.id

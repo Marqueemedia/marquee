@@ -1,34 +1,81 @@
+//! Download client contract (`DownloadClient`), `HttpDownloadClient` dispatcher, and capability policies.
+//!
+//! Owns the `DownloadClient` trait, `HttpDownloadClient` adapter dispatch, `ClientCapabilities`,
+//! `client_external_ids_match`, and public DTOs (`ClientConnection`, `AddDownloadRequest`,
+//! `QueueItem`). Does *not* own torrent/NZB payload prefetching (`downloads::payload`), bencode/
+//! magnet infohash parsing (`downloads::infohash`), remote path mapping (`downloads::path_mapping`),
+//! or per-client API quirks (see `qbittorrent`, `sabnzbd`, `nzbget`, `transmission`, `deluge`,
+//! `rtorrent`, `blackhole`).
+//! Invariants: validates download URLs and blocks cloud-metadata SSRF on HTTP clients; secrets
+//! are redacted in `Debug` output.
+
 pub mod blackhole;
 pub mod deluge;
+mod infohash;
 pub mod nzbget;
+mod path_mapping;
+mod payload;
 pub mod qbittorrent;
 pub mod rtorrent;
 pub mod sabnzbd;
 pub mod transmission;
 
-use std::time::Duration;
-
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use reqwest::header::LOCATION;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest as _, Sha1};
-use sha2::Sha256;
-use url::Url;
 use utoipa::ToSchema;
 
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
-use crate::http::{
-    HttpClientFactory, check_proxy_target_ssrf, is_ssrf_blocked_error, redact_url_secrets,
-    reject_cloud_metadata_url,
+use crate::http::{HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url};
+
+pub use self::infohash::{extract_magnet_infohash, extract_torrent_infohash};
+pub(crate) use self::infohash::normalize_infohash;
+pub use self::path_mapping::{
+    RemotePathMappingRule, apply_remote_path_mappings, normalize_client_tags,
+    remote_path_mapping_matches_client,
 };
+pub use self::payload::{
+    ResolvedNzbPayload, ResolvedTorrentPayload, looks_like_nzb_xml, resolve_nzb_payload_with_proxy,
+    resolve_torrent_payload, resolve_torrent_payload_with_proxy,
+};
+pub(crate) use self::payload::{starts_with_ascii_ci, validate_download_url};
 
-const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_NZB_BYTES: usize = 32 * 1024 * 1024;
-const MAX_REDIRECT_HOPS: usize = 5;
-const PREFETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Declarative capability flags for a `DownloadClientType`, allowing `marquee-core` orchestrators
+/// to check policy/behavior without branching on specific client variants (such as Blackhole).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientCapabilities {
+    pub protocol: DownloadProtocol,
+    /// True for filesystem-backed clients (Blackhole) whose `base_url` is a local watch directory
+    /// rather than an HTTP endpoint.
+    pub uses_local_filesystem: bool,
+    /// True when `test()` performs a local filesystem write probe that must be blocked in
+    /// Read-Only Safe Mode.
+    pub test_writes_to_disk: bool,
+    /// True when the client supports post-import torrent relocation (`seed_relocate_path`) via API.
+    pub supports_relocate: bool,
+    /// True when external IDs may match by stem/suffix across watch and completed directories.
+    pub uses_fuzzy_external_id: bool,
+    /// Grace period (in seconds) before a tracked download missing from the client's queue is
+    /// considered removed. Filesystem-backed Blackhole clients use a longer window (7 days)
+    /// because external tools may take time to pick up watch files and produce completed output.
+    pub vanish_grace_seconds: i64,
+}
 
+/// Returns the declarative `ClientCapabilities` for `client_type`.
+pub fn client_capabilities(client_type: DownloadClientType) -> ClientCapabilities {
+    let uses_local_fs = is_blackhole(client_type);
+    ClientCapabilities {
+        protocol: client_protocol(client_type),
+        uses_local_filesystem: uses_local_fs,
+        test_writes_to_disk: uses_local_fs,
+        supports_relocate: supports_relocate(client_type),
+        uses_fuzzy_external_id: uses_local_fs,
+        vanish_grace_seconds: if uses_local_fs { 7 * 86_400 } else { 300 },
+    }
+}
+
+/// Returns the `DownloadProtocol` (`Torrent` or `Usenet`) handled by `client_type`.
 pub fn client_protocol(client_type: DownloadClientType) -> DownloadProtocol {
     match client_type {
         DownloadClientType::Qbittorrent
@@ -42,11 +89,38 @@ pub fn client_protocol(client_type: DownloadClientType) -> DownloadProtocol {
     }
 }
 
+/// Returns `true` if `client_type` is a filesystem-backed Blackhole client.
 pub fn is_blackhole(client_type: DownloadClientType) -> bool {
     matches!(
         client_type,
         DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole
     )
+}
+
+fn is_hex_of_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` if `a` and `b` refer to the same download on `client_type`.
+///
+/// Uses case-insensitive exact matching for all clients, stem/video-extension fuzzy matching
+/// when `uses_fuzzy_external_id` is enabled (Blackhole), and BitTorrent v2 SHA-256 (64-char hex)
+/// <-> 40-char truncated infohash matching for API clients.
+pub fn client_external_ids_match(client_type: DownloadClientType, a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if client_capabilities(client_type).uses_fuzzy_external_id {
+        return blackhole::matches_external_id(a, b);
+    }
+    // BitTorrent v2 SHA-256 (64-char hex) <-> 40-char truncated torrent ID matching.
+    (is_hex_of_len(a, 64) && is_hex_of_len(b, 40) && a[..40].eq_ignore_ascii_case(b))
+        || (is_hex_of_len(a, 40) && is_hex_of_len(b, 64) && b[..40].eq_ignore_ascii_case(a))
 }
 
 /// Returns true if the download client supports pre-import torrent relocation
@@ -215,13 +289,7 @@ pub struct QueueItem {
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
-pub struct RemotePathMappingRule {
-    pub host: String,
-    pub remote_path: String,
-    pub local_path: String,
-}
-
+/// Async integration contract implemented by all download client adapters via `HttpDownloadClient`.
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
     async fn test(&self) -> Result<ClientTestResult>;
@@ -272,7 +340,7 @@ impl HttpDownloadClient {
     }
 
     fn client(&self) -> Result<reqwest::Client> {
-        if !is_blackhole(self.conn.client_type) {
+        if !client_capabilities(self.conn.client_type).uses_local_filesystem {
             reject_cloud_metadata_url(&self.conn.base_url)?;
         }
         self.http_factory
@@ -373,12 +441,7 @@ impl DownloadClient for HttpDownloadClient {
 
     async fn add(&self, req: &AddDownloadRequest) -> Result<AddDownloadResult> {
         if req.torrent_bytes.is_none() && req.nzb_bytes.is_none() {
-            let allow_magnet = !matches!(
-                self.conn.client_type,
-                DownloadClientType::Sabnzbd
-                    | DownloadClientType::Nzbget
-                    | DownloadClientType::UsenetBlackhole
-            );
+            let allow_magnet = client_protocol(self.conn.client_type) == DownloadProtocol::Torrent;
             validate_download_url(&req.download_url, allow_magnet)?;
         }
         let http = if is_blackhole(self.conn.client_type) {
@@ -647,702 +710,6 @@ impl DownloadClient for HttpDownloadClient {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum ResolvedTorrentPayload {
-    /// Final URL to hand to the download client (typically a `magnet:` URI or fallback HTTP URL).
-    Url(String),
-    /// Raw bencoded `.torrent` file bytes fetched directly by Marquee.
-    TorrentBytes(Vec<u8>),
-}
-
-#[derive(Debug, Clone)]
-pub enum ResolvedNzbPayload {
-    /// Fallback HTTP/HTTPS URL to hand to SABnzbd/NZBGet when pre-fetch did not yield valid NZB XML.
-    Url(String),
-    /// Raw `.nzb` XML bytes fetched directly by Marquee.
-    NzbBytes(Vec<u8>),
-}
-
-/// Returns `true` if `bytes` looks like a valid NZB XML document (starts with optional UTF-8 BOM +
-/// whitespace followed by `<nzb` or `<?xml` containing `<nzb` in the leading 4 KiB).
-pub fn looks_like_nzb_xml(bytes: &[u8]) -> bool {
-    let trimmed = bytes
-        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-        .unwrap_or(bytes);
-    let head_len = trimmed.len().min(4096);
-    let head = match std::str::from_utf8(&trimmed[..head_len]) {
-        Ok(s) => s,
-        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => {
-            match std::str::from_utf8(&trimmed[..e.valid_up_to()]) {
-                Ok(s) => s,
-                Err(_) => return false,
-            }
-        }
-        Err(_) => return false,
-    };
-    let head_trim = head.trim_start();
-    if !(starts_with_ascii_ci(head_trim, b"<?xml")
-        || starts_with_ascii_ci(head_trim, b"<nzb")
-        || starts_with_ascii_ci(head_trim, b"<!doctype nzb"))
-    {
-        return false;
-    }
-    head_trim.to_ascii_lowercase().contains("<nzb")
-}
-
-#[inline]
-pub(crate) fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
-    s.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-/// Validates an untrusted download URL before prefetching or forwarding to a download client:
-/// rejects control characters (blocking multi-URL `\n` injection in qBittorrent), rejects
-/// unsupported schemes (`file://`, local paths, etc.), enforces `allow_magnet`, and blocks
-/// cloud metadata endpoints.
-pub(crate) fn validate_download_url(raw: &str, allow_magnet: bool) -> Result<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("Download URL cannot be empty");
-    }
-    if trimmed.chars().any(char::is_control) {
-        bail!("Download URL contains disallowed control characters");
-    }
-    if starts_with_ascii_ci(trimmed, b"magnet:") {
-        if !allow_magnet {
-            bail!("Magnet links are not supported by this download client");
-        }
-        if extract_magnet_infohash(trimmed).is_none() {
-            bail!("Magnet link must contain a valid xt=urn:btih or xt=urn:btmh infohash");
-        }
-        return Ok(trimmed);
-    }
-    reject_cloud_metadata_url(trimmed)?;
-    Ok(trimmed)
-}
-
-/// Resolves an HTTP/HTTPS torrent download URL (such as a Prowlarr proxy download link) on the
-/// Marquee server before handing it to a torrent client:
-/// - Rejects unsupported schemes, control characters, and cloud-metadata SSRF on every hop AND resolved DNS.
-/// - Follows HTTP redirects up to 5 hops; if any redirect targets a `magnet:` URI, returns it directly.
-/// - Streams up to 16 MiB; if the response is a valid bencoded `.torrent` file, returns the raw bytes.
-/// - Fails closed on SSRF blocks, invalid schemes, missing `Location`, or redirect-limit exhaustion.
-pub async fn resolve_torrent_payload(
-    http_factory: &HttpClientFactory,
-    download_url: &str,
-    allow_insecure_tls: bool,
-) -> Result<ResolvedTorrentPayload> {
-    resolve_torrent_payload_with_proxy(http_factory, download_url, allow_insecure_tls, None).await
-}
-
-/// Proxy-aware variant of [`resolve_torrent_payload`], routing through `proxy_url` (with explicit
-/// pre-dial SSRF validation on every hop) when the originating indexer has `use_proxy = true`.
-pub async fn resolve_torrent_payload_with_proxy(
-    http_factory: &HttpClientFactory,
-    download_url: &str,
-    allow_insecure_tls: bool,
-    proxy_url: Option<&str>,
-) -> Result<ResolvedTorrentPayload> {
-    let trimmed = validate_download_url(download_url, true)?;
-    if starts_with_ascii_ci(trimmed, b"magnet:") {
-        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-    }
-
-    let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-    let client = http_factory.build_no_redirects(allow_insecure_tls, clean_proxy)?;
-
-    let mut current_url = trimmed.to_string();
-    for _ in 0..=MAX_REDIRECT_HOPS {
-        validate_download_url(&current_url, false)?;
-        if clean_proxy.is_some() {
-            check_proxy_target_ssrf(&current_url).await?;
-        }
-        let mut res = match client
-            .get(&current_url)
-            .header("User-Agent", format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(PREFETCH_TIMEOUT)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                if is_ssrf_blocked_error(&err) {
-                    bail!(
-                        "Blocked torrent URL targeting restricted cloud metadata/link-local address"
-                    );
-                }
-                let err_detail = format!("{:#}", anyhow::Error::from(err.without_url()));
-                tracing::warn!(
-                    url = %redact_url_secrets(&current_url),
-                    error = %err_detail,
-                    "failed to pre-fetch torrent payload from indexer; falling back to passing URL to client"
-                );
-                return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-            }
-        };
-
-        if matches!(
-            res.status(),
-            reqwest::StatusCode::MOVED_PERMANENTLY
-                | reqwest::StatusCode::FOUND
-                | reqwest::StatusCode::SEE_OTHER
-                | reqwest::StatusCode::TEMPORARY_REDIRECT
-                | reqwest::StatusCode::PERMANENT_REDIRECT
-        ) {
-            let Some(loc_raw) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
-                bail!("Torrent download redirect response omitted Location header");
-            };
-            let loc = loc_raw.trim();
-            if loc.chars().any(char::is_control) {
-                bail!("Torrent redirect Location contains disallowed control characters");
-            }
-            if starts_with_ascii_ci(loc, b"magnet:") {
-                validate_download_url(loc, true)?;
-                return Ok(ResolvedTorrentPayload::Url(loc.to_string()));
-            }
-            let next_url = if let Ok(base) = Url::parse(&current_url) {
-                base.join(loc)
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|_| loc.to_string())
-            } else {
-                loc.to_string()
-            };
-            validate_download_url(&next_url, false)?;
-            current_url = next_url;
-            continue;
-        }
-
-        if !res.status().is_success() {
-            tracing::warn!(
-                url = %redact_url_secrets(&current_url),
-                status = %res.status(),
-                "indexer torrent download URL returned non-success status; falling back to passing URL to client"
-            );
-            return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-        }
-
-        if let Some(len) = res.content_length()
-            && len > MAX_TORRENT_BYTES as u64
-        {
-            tracing::warn!(
-                url = %redact_url_secrets(&current_url),
-                len,
-                "pre-fetched torrent payload exceeds 16 MiB limit; falling back to passing URL to client"
-            );
-            return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-        }
-
-        let mut buf: Vec<u8> = Vec::new();
-        loop {
-            match res.chunk().await {
-                Ok(Some(chunk)) => {
-                    if buf.len().saturating_add(chunk.len()) > MAX_TORRENT_BYTES {
-                        tracing::warn!(
-                            url = %redact_url_secrets(&current_url),
-                            "pre-fetched torrent payload exceeded 16 MiB streaming limit; falling back to passing URL to client"
-                        );
-                        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::warn!(
-                        url = %redact_url_secrets(&current_url),
-                        error = %err.without_url(),
-                        "failed reading torrent payload bytes; falling back to passing URL to client"
-                    );
-                    return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-                }
-            }
-        }
-
-        if extract_torrent_infohash(&buf).is_some() {
-            return Ok(ResolvedTorrentPayload::TorrentBytes(buf));
-        }
-        tracing::warn!(
-            url = %redact_url_secrets(&current_url),
-            len = buf.len(),
-            "pre-fetched payload was not a valid bencoded .torrent file; falling back to passing URL to client"
-        );
-        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-    }
-
-    bail!("Torrent download URL exceeded {MAX_REDIRECT_HOPS} redirect hops without resolving")
-}
-
-/// Pre-fetches an HTTP/HTTPS `.nzb` download URL on the Marquee server (optionally via `proxy_url`)
-/// so SABnzbd/NZBGet behind VPNs or separate networks do not need direct access to Prowlarr or the
-/// indexer. Falls back to [`ResolvedNzbPayload::Url`] on transient network or non-NZB responses,
-/// while failing closed on SSRF blocks, disallowed schemes, or redirect exhaustion.
-pub async fn resolve_nzb_payload_with_proxy(
-    http_factory: &HttpClientFactory,
-    download_url: &str,
-    allow_insecure_tls: bool,
-    proxy_url: Option<&str>,
-) -> Result<ResolvedNzbPayload> {
-    let trimmed = validate_download_url(download_url, false)?;
-    let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-    let client = http_factory.build_no_redirects(allow_insecure_tls, clean_proxy)?;
-
-    let mut current_url = trimmed.to_string();
-    for _ in 0..=MAX_REDIRECT_HOPS {
-        validate_download_url(&current_url, false)?;
-        if clean_proxy.is_some() {
-            check_proxy_target_ssrf(&current_url).await?;
-        }
-        let mut res = match client
-            .get(&current_url)
-            .header("User-Agent", format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(PREFETCH_TIMEOUT)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                if is_ssrf_blocked_error(&err) {
-                    bail!(
-                        "Blocked NZB URL targeting restricted cloud metadata/link-local address"
-                    );
-                }
-                let err_detail = format!("{:#}", anyhow::Error::from(err.without_url()));
-                tracing::warn!(
-                    url = %redact_url_secrets(&current_url),
-                    error = %err_detail,
-                    "failed to pre-fetch NZB payload from indexer; falling back to passing URL to client"
-                );
-                return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
-            }
-        };
-
-        if matches!(
-            res.status(),
-            reqwest::StatusCode::MOVED_PERMANENTLY
-                | reqwest::StatusCode::FOUND
-                | reqwest::StatusCode::SEE_OTHER
-                | reqwest::StatusCode::TEMPORARY_REDIRECT
-                | reqwest::StatusCode::PERMANENT_REDIRECT
-        ) {
-            let Some(loc_raw) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
-                bail!("NZB download redirect response omitted Location header");
-            };
-            let loc = loc_raw.trim();
-            if loc.chars().any(char::is_control) {
-                bail!("NZB redirect Location contains disallowed control characters");
-            }
-            let next_url = if let Ok(base) = Url::parse(&current_url) {
-                base.join(loc)
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|_| loc.to_string())
-            } else {
-                loc.to_string()
-            };
-            validate_download_url(&next_url, false)?;
-            current_url = next_url;
-            continue;
-        }
-
-        if !res.status().is_success() {
-            tracing::warn!(
-                url = %redact_url_secrets(&current_url),
-                status = %res.status(),
-                "indexer NZB download URL returned non-success status; falling back to passing URL to client"
-            );
-            return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
-        }
-
-        if let Some(len) = res.content_length()
-            && len > MAX_NZB_BYTES as u64
-        {
-            tracing::warn!(
-                url = %redact_url_secrets(&current_url),
-                len,
-                "pre-fetched NZB payload exceeds 32 MiB limit; falling back to passing URL to client"
-            );
-            return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
-        }
-
-        let mut buf: Vec<u8> = Vec::new();
-        loop {
-            match res.chunk().await {
-                Ok(Some(chunk)) => {
-                    if buf.len().saturating_add(chunk.len()) > MAX_NZB_BYTES {
-                        tracing::warn!(
-                            url = %redact_url_secrets(&current_url),
-                            "pre-fetched NZB payload exceeded 32 MiB streaming limit; falling back to passing URL to client"
-                        );
-                        return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::warn!(
-                        url = %redact_url_secrets(&current_url),
-                        error = %err.without_url(),
-                        "failed reading NZB payload bytes; falling back to passing URL to client"
-                    );
-                    return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
-                }
-            }
-        }
-
-        if looks_like_nzb_xml(&buf) {
-            return Ok(ResolvedNzbPayload::NzbBytes(buf));
-        }
-        tracing::warn!(
-            url = %redact_url_secrets(&current_url),
-            len = buf.len(),
-            "pre-fetched payload was not valid NZB XML; falling back to passing URL to client"
-        );
-        return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
-    }
-
-    bail!("NZB download URL exceeded {MAX_REDIRECT_HOPS} redirect hops without resolving")
-}
-
-/// Extract lowercase hex BitTorrent infohash from raw bencoded `.torrent` bytes (`info` dict).
-/// Returns v1 SHA-1 hex (40 chars) for standard/hybrid torrents, or v2 SHA-256 hex (64 chars)
-/// for v2-only torrents without `pieces`. Returns `None` if the bencode structure is invalid.
-pub fn extract_torrent_infohash(bytes: &[u8]) -> Option<String> {
-    let info_slice = find_top_level_info_slice(bytes)?;
-    // If the `info` dict contains `6:pieces`, compute v1 SHA-1; otherwise check for v2 `file tree`.
-    let has_v1_pieces = info_dict_has_key(info_slice, b"pieces");
-    if has_v1_pieces || !info_dict_has_key(info_slice, b"file tree") {
-        let mut h = Sha1::new();
-        h.update(info_slice);
-        Some(hex::encode(h.finalize()))
-    } else {
-        let mut h = Sha256::new();
-        h.update(info_slice);
-        Some(hex::encode(h.finalize()))
-    }
-}
-
-fn find_top_level_info_slice(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.first() != Some(&b'd') || bytes.len() < 4 {
-        return None;
-    }
-    let mut pos = 1usize;
-    let mut found: Option<&[u8]> = None;
-    while pos < bytes.len() {
-        if bytes[pos] == b'e' {
-            return found;
-        }
-        let key = parse_bencode_byte_string(bytes, &mut pos)?;
-        let val_start = pos;
-        skip_bencode_value(bytes, &mut pos, 0)?;
-        if key == b"info" && bytes.get(val_start) == Some(&b'd') {
-            found = Some(&bytes[val_start..pos]);
-        }
-    }
-    None
-}
-
-fn info_dict_has_key(dict_bytes: &[u8], target: &[u8]) -> bool {
-    if dict_bytes.first() != Some(&b'd') {
-        return false;
-    }
-    let mut pos = 1usize;
-    while pos < dict_bytes.len() {
-        if dict_bytes[pos] == b'e' {
-            return false;
-        }
-        let Some(key) = parse_bencode_byte_string(dict_bytes, &mut pos) else {
-            return false;
-        };
-        if key == target {
-            return true;
-        }
-        if skip_bencode_value(dict_bytes, &mut pos, 0).is_none() {
-            return false;
-        }
-    }
-    false
-}
-
-fn parse_bencode_byte_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    let colon_rel = bytes[*pos..].iter().position(|&b| b == b':')?;
-    let len_str = std::str::from_utf8(&bytes[*pos..*pos + colon_rel]).ok()?;
-    if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let len: usize = len_str.parse().ok()?;
-    let start = (*pos).checked_add(colon_rel + 1)?;
-    let end = start.checked_add(len)?;
-    if end > bytes.len() {
-        return None;
-    }
-    *pos = end;
-    Some(&bytes[start..end])
-}
-
-fn skip_bencode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
-    if depth >= 32 || *pos >= bytes.len() {
-        return None;
-    }
-    match bytes[*pos] {
-        b'i' => {
-            *pos += 1;
-            let end_rel = bytes[*pos..].iter().position(|&b| b == b'e')?;
-            if end_rel == 0 {
-                return None;
-            }
-            let num = &bytes[*pos..*pos + end_rel];
-            let digits = if num[0] == b'-' {
-                if num.len() < 2 || num[1] == b'0' {
-                    return None;
-                }
-                &num[1..]
-            } else {
-                if num.len() > 1 && num[0] == b'0' {
-                    return None;
-                }
-                num
-            };
-            if !digits.iter().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            *pos += end_rel + 1;
-            Some(())
-        }
-        b'l' => {
-            *pos += 1;
-            while *pos < bytes.len() {
-                if bytes[*pos] == b'e' {
-                    *pos += 1;
-                    return Some(());
-                }
-                skip_bencode_value(bytes, pos, depth + 1)?;
-            }
-            None
-        }
-        b'd' => {
-            *pos += 1;
-            while *pos < bytes.len() {
-                if bytes[*pos] == b'e' {
-                    *pos += 1;
-                    return Some(());
-                }
-                parse_bencode_byte_string(bytes, pos)?;
-                skip_bencode_value(bytes, pos, depth + 1)?;
-            }
-            None
-        }
-        b'0'..=b'9' => {
-            parse_bencode_byte_string(bytes, pos)?;
-            Some(())
-        }
-        _ => None,
-    }
-}
-
-/// Extract a lowercase hex BitTorrent infohash from a `magnet:` URI when present.
-/// Supports 40-char SHA1 hex, 32-char SHA1 base32 (`xt=urn:btih:...`), and 64-char SHA256 hex (`xt=urn:btmh:1220...`).
-/// Prefers `urn:btih:` over `urn:btmh:` on hybrid v1/v2 magnets so 40-char client hashes match.
-pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
-    let trimmed = raw_url.trim();
-    if !starts_with_ascii_ci(trimmed, b"magnet:") {
-        return None;
-    }
-    let query = trimmed.split_once('?')?.1;
-    let mut v2_fallback: Option<String> = None;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if !k.eq_ignore_ascii_case("xt") {
-            continue;
-        }
-        let decoded = url::form_urlencoded::parse(format!("v={v}").as_bytes())
-            .next()
-            .map(|(_, val)| val.into_owned())
-            .unwrap_or_else(|| v.to_string());
-        let lower = decoded.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("urn:btih:") {
-            let hash = rest.trim();
-            if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(hash.to_string());
-            }
-            if hash.len() == 32
-                && let Some(bytes) = decode_base32(hash)
-                && bytes.len() == 20
-            {
-                return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
-            }
-        } else if let Some(rest) = lower.strip_prefix("urn:btmh:1220") {
-            let hash = rest.trim();
-            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && v2_fallback.is_none() {
-                v2_fallback = Some(hash.to_string());
-            }
-        }
-    }
-    v2_fallback
-}
-
-/// Normalize a standalone torrent infohash (`40`-char hex SHA1, `64`-char hex SHA256,
-/// or `32`-char RFC 4648 base32 SHA1 decoded to lowercase 40-char hex).
-pub(crate) fn normalize_infohash(raw: &str) -> Option<String> {
-    let hash = raw.trim();
-    if (hash.len() == 40 || hash.len() == 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(hash.to_ascii_lowercase());
-    }
-    if hash.len() == 32
-        && let Some(bytes) = decode_base32(hash)
-        && bytes.len() == 20
-    {
-        return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
-    }
-    None
-}
-
-fn decode_base32(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() * 5) / 8);
-    let mut buffer: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in input.bytes() {
-        let val = match b {
-            b'a'..=b'z' => b - b'a',
-            b'A'..=b'Z' => b - b'A',
-            b'2'..=b'7' => b - b'2' + 26,
-            _ => return None,
-        };
-        buffer = (buffer << 5) | u32::from(val);
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-            buffer &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
-/// Returns `true` when a Remote Path Mapping `host` rule matches the given download client.
-/// Supports wildcard `"*"`, hostname (case-insensitive), `host:port`, numeric/string `client_id`,
-/// and full `client_base_url` matches.
-pub fn remote_path_mapping_matches_client(
-    mapping_host: &str,
-    client_base_url: &str,
-    client_id: &str,
-) -> bool {
-    let host_rule = mapping_host.trim();
-    if host_rule.is_empty() {
-        return false;
-    }
-    if host_rule == "*"
-        || host_rule == client_id
-        || host_rule.eq_ignore_ascii_case(client_base_url.trim())
-    {
-        return true;
-    }
-    let Some(parsed_url) = Url::parse(client_base_url.trim()).ok() else {
-        return false;
-    };
-    let Some(client_host) = parsed_url.host_str() else {
-        return false;
-    };
-    if host_rule.eq_ignore_ascii_case(client_host) {
-        return true;
-    }
-    parsed_url
-        .port()
-        .is_some_and(|p| host_rule.eq_ignore_ascii_case(&format!("{client_host}:{p}")))
-}
-
-/// Apply the most specific matching Remote Path Mapping for a client URL/host.
-pub fn apply_remote_path_mappings(
-    client_base_url: &str,
-    client_id: &str,
-    remote_path: &str,
-    mappings: &[RemotePathMappingRule],
-) -> String {
-    let norm_remote = normalize_slashes(remote_path);
-    let is_windows_remote = is_windows_drive_path(&norm_remote);
-
-    let mut best: Option<(&RemotePathMappingRule, usize, bool)> = None;
-    for m in mappings {
-        if !remote_path_mapping_matches_client(&m.host, client_base_url, client_id) {
-            continue;
-        }
-
-        let prefix = normalize_slashes(&m.remote_path);
-        if prefix.is_empty() {
-            continue;
-        }
-        let prefix_trimmed = if prefix == "/" {
-            "/"
-        } else {
-            prefix.trim_end_matches('/')
-        };
-
-        let matches_prefix = if prefix_trimmed == "/" {
-            norm_remote.starts_with('/')
-        } else if is_windows_remote && is_windows_drive_path(prefix_trimmed) {
-            norm_remote.eq_ignore_ascii_case(prefix_trimmed)
-                || (norm_remote.len() > prefix_trimmed.len()
-                    && norm_remote.is_char_boundary(prefix_trimmed.len())
-                    && norm_remote[..prefix_trimmed.len()].eq_ignore_ascii_case(prefix_trimmed)
-                    && norm_remote[prefix_trimmed.len()..].starts_with('/'))
-        } else {
-            norm_remote == prefix_trimmed
-                || norm_remote
-                    .strip_prefix(prefix_trimmed)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        };
-
-        if matches_prefix {
-            let len = prefix_trimmed.len();
-            let is_specific = m.host != "*";
-            if best.is_none_or(|(_, best_len, best_specific)| {
-                len > best_len || (len == best_len && is_specific && !best_specific)
-            }) {
-                best = Some((m, len, is_specific));
-            }
-        }
-    }
-
-    if let Some((mapping, prefix_len, _)) = best {
-        let local_prefix = normalize_slashes(&mapping.local_path);
-        let local_trimmed = local_prefix.trim_end_matches('/');
-        let remainder = if prefix_len == 1 && normalize_slashes(&mapping.remote_path) == "/" {
-            norm_remote.as_str()
-        } else {
-            &norm_remote[prefix_len..]
-        };
-        if local_trimmed.is_empty() && remainder.is_empty() {
-            return "/".to_string();
-        }
-        return format!("{local_trimmed}{remainder}");
-    }
-
-    remote_path.to_string()
-}
-
-fn is_windows_drive_path(p: &str) -> bool {
-    let bytes = p.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn normalize_slashes(p: &str) -> String {
-    p.trim().replace('\\', "/")
-}
-
-/// Trim, drop empty entries, and deduplicate download client tags case-insensitively.
-pub fn normalize_client_tags(tags: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in tags {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
-        {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,10 +783,26 @@ mod tests {
 
     #[test]
     fn remote_path_mapping_matches_client_supports_wildcard_host_hostport_id_and_url() {
-        assert!(remote_path_mapping_matches_client("*", "http://qbit.local:8080", "1"));
-        assert!(remote_path_mapping_matches_client("QBIT.LOCAL", "http://qbit.local:8080", "1"));
-        assert!(remote_path_mapping_matches_client("qbit.local:8080", "http://qbit.local:8080", "1"));
-        assert!(remote_path_mapping_matches_client("1", "http://qbit.local:8080", "1"));
+        assert!(remote_path_mapping_matches_client(
+            "*",
+            "http://qbit.local:8080",
+            "1"
+        ));
+        assert!(remote_path_mapping_matches_client(
+            "QBIT.LOCAL",
+            "http://qbit.local:8080",
+            "1"
+        ));
+        assert!(remote_path_mapping_matches_client(
+            "qbit.local:8080",
+            "http://qbit.local:8080",
+            "1"
+        ));
+        assert!(remote_path_mapping_matches_client(
+            "1",
+            "http://qbit.local:8080",
+            "1"
+        ));
         assert!(remote_path_mapping_matches_client(
             "http://qbit.local:8080",
             "http://qbit.local:8080",

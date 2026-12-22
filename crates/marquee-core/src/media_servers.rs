@@ -1,3 +1,13 @@
+//! Media server integration orchestration, encrypted token storage, and outbox refresh fan-out.
+//!
+//! Owns CRUD over `media_servers`, per-row AEAD encryption of API tokens, Plex PIN discovery
+//! coordination, connection tests, and bounded-concurrency refresh dispatch (via `outbox_events`).
+//! Does *not* own provider-specific HTTP protocol details (`marquee-integrations::media_servers`)
+//! or external user federation (`external_auth/`).
+//! Invariants: all outbound media server HTTP calls run outside DB write transactions; all targets
+//! are constructed via `build_media_server_client(...)` using the instance's persistent
+//! `auth.plex_client_id` from `ConfigStore`; `machine_id` is persisted on create/update/test.
+
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -10,7 +20,6 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use marquee_db::{DbPools, entities::media_servers};
 use marquee_domain::{MediaServerId, MediaServerType};
@@ -19,15 +28,17 @@ use marquee_integrations::http::{
     validate_base_url,
 };
 use marquee_integrations::media_servers::{
-    HttpMediaServerClient, MediaServerClient, MediaServerEvent, MediaServerTestResult, PathMapping,
-    PlexDiscoveryStore, apply_path_mappings,
-    client::{PlexSectionCache, refresh_library_with_cache},
+    MediaServerClient, MediaServerConfig, MediaServerContext, MediaServerEvent,
+    MediaServerSectionCache, MediaServerTestResult, PathMapping, PlexDiscoveryStore,
+    build_media_server_client, media_server_capabilities,
     plex_discovery::{
-        PlexDiscoveryPollResponse, PlexPinResponse, create_discovery_pin, poll_discovery_pin,
+        PlexDiscoveryPinError, PlexDiscoveryPollResponse, PlexPinResponse, create_discovery_pin,
+        poll_discovery_pin,
     },
 };
 use marquee_integrations::resilience::ClassifiedHttpError;
 
+use crate::config_store::ConfigStore;
 use crate::error::{CoreError, is_unique_violation};
 use crate::media_fs::OUTBOX_TOPIC_MEDIA_SERVER_REFRESH;
 use crate::outbox::{OutboxDispatchError, OutboxHandler};
@@ -44,7 +55,7 @@ pub(crate) fn media_server_row_aad(id: i64) -> Vec<u8> {
 
 /// Decrypt a persisted `media_servers.api_token_enc` ciphertext using per-row AAD, falling back
 /// to the legacy static AAD for rows encrypted prior to per-row AAD hardening.
-pub(crate) fn decrypt_media_server_token(
+fn decrypt_media_server_token(
     secret_key: &crate::crypto::SecretKey,
     id: i64,
     enc: Option<&str>,
@@ -60,6 +71,32 @@ pub(crate) fn decrypt_media_server_token(
         return Ok(dec);
     }
     Ok(secret_key.decrypt_with_aad(cipher, MEDIA_SERVER_TOKEN_AAD)?)
+}
+
+/// Decrypted read-only connection details for an existing media server row, exposed to
+/// Core federation services (e.g. Jellyfin user directory discovery) so they never query
+/// `media_servers` or decrypt its API tokens directly.
+#[derive(Clone)]
+pub(crate) struct MediaServerConnectionInfo {
+    pub id: MediaServerId,
+    pub name: String,
+    pub server_type: MediaServerType,
+    pub base_url: String,
+    pub allow_insecure_tls: bool,
+    pub api_token: SecretString,
+}
+
+impl std::fmt::Debug for MediaServerConnectionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaServerConnectionInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("server_type", &self.server_type)
+            .field("base_url", &self.base_url)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("api_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +115,7 @@ pub struct MediaServerView {
     pub path_mappings: Vec<PathMapping>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
+    pub machine_id: Option<String>,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
@@ -146,9 +184,9 @@ pub struct MediaServerService {
     db: DbPools,
     secret_key: Arc<crate::crypto::SecretKey>,
     http: HttpClientFactory,
+    config_store: Option<ConfigStore>,
     plex_discovery: PlexDiscoveryStore,
-    plex_cache: PlexSectionCache,
-    plex_client_id: String,
+    section_cache: MediaServerSectionCache,
     plex_api_base: String,
 }
 
@@ -162,11 +200,16 @@ impl MediaServerService {
             db,
             secret_key,
             http,
+            config_store: None,
             plex_discovery: PlexDiscoveryStore::new(),
-            plex_cache: PlexSectionCache::new(),
-            plex_client_id: format!("marquee-{}", Uuid::new_v4()),
+            section_cache: MediaServerSectionCache::new(),
             plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
         }
+    }
+
+    pub fn with_config_store(mut self, config_store: ConfigStore) -> Self {
+        self.config_store = Some(config_store);
+        self
     }
 
     pub fn with_plex_api_base(mut self, base: impl Into<String>) -> Self {
@@ -176,6 +219,41 @@ impl MediaServerService {
 
     pub fn plex_discovery(&self) -> &PlexDiscoveryStore {
         &self.plex_discovery
+    }
+
+    async fn instance_client_id(&self) -> Result<String, CoreError> {
+        crate::config_store::get_or_create_instance_client_id_db(
+            &self.db,
+            self.config_store.as_ref(),
+        )
+        .await
+    }
+
+    /// Loads decrypted read-only connection metadata for a configured media server.
+    pub(crate) async fn get_connection_info(
+        &self,
+        id: MediaServerId,
+    ) -> Result<MediaServerConnectionInfo, CoreError> {
+        let row = media_servers::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
+        let server_type = MediaServerType::from_str(&row.server_type).map_err(|_| {
+            CoreError::validation(
+                format!("Unsupported media server type '{}'", row.server_type),
+                Some("server_type"),
+            )
+        })?;
+        let api_token =
+            decrypt_media_server_token(&self.secret_key, row.id, row.api_token_enc.as_deref())?;
+        Ok(MediaServerConnectionInfo {
+            id: MediaServerId::new(row.id),
+            name: row.name,
+            server_type,
+            base_url: row.base_url,
+            allow_insecure_tls: row.allow_insecure_tls,
+            api_token,
+        })
     }
 
     fn model_to_view(row: media_servers::Model) -> MediaServerView {
@@ -201,6 +279,7 @@ impl MediaServerService {
             path_mappings,
             server_name: row.server_name,
             server_version: row.server_version,
+            machine_id: row.machine_id,
             last_status: row.last_status,
             last_error: row.last_error,
             last_synced_at: row.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
@@ -259,9 +338,9 @@ impl MediaServerService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if input.server_type != MediaServerType::Plex {
+            if !media_server_capabilities(input.server_type).supports_pin_discovery {
                 return Err(CoreError::validation(
-                    "plex_discovery_token can only be used with Plex media servers",
+                    "plex_discovery_token can only be used with media servers that support PIN discovery",
                     Some("plex_discovery_token"),
                 ));
             }
@@ -329,20 +408,26 @@ impl MediaServerService {
         decrypt_media_server_token(&self.secret_key, id, enc)
     }
 
-    fn build_client(&self, row: &media_servers::Model) -> Result<HttpMediaServerClient, CoreError> {
+    fn build_client(
+        &self,
+        row: &media_servers::Model,
+        instance_client_id: String,
+    ) -> Result<Box<dyn MediaServerClient>, CoreError> {
         let server_type = MediaServerType::from_str(&row.server_type)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
         let api_token = self.decrypt_token_for_id(row.id, row.api_token_enc.as_deref())?;
         let path_mappings: Vec<PathMapping> =
             serde_json::from_str(&row.path_mappings_json).unwrap_or_default();
-        Ok(HttpMediaServerClient {
-            http: self.http.clone(),
+        let config = MediaServerConfig {
             server_type,
             base_url: row.base_url.clone(),
             api_token,
             allow_insecure_tls: row.allow_insecure_tls,
             path_mappings,
-        })
+        };
+        let ctx = MediaServerContext::new(self.http.clone(), instance_client_id)
+            .with_section_cache(self.section_cache.clone());
+        Ok(build_media_server_client(config, ctx))
     }
 
     pub async fn list(&self) -> Result<Vec<MediaServerView>, CoreError> {
@@ -368,6 +453,7 @@ impl MediaServerService {
     ) -> Result<MediaServerView, CoreError> {
         let (name, base_url) = Self::validate_input(&input)?;
         let token_opt = self.resolve_incoming_token(actor_user_id, &input).await?;
+        let machine_id = normalize_machine_id(input.plex_machine_id.as_deref())?;
         let mappings_json = serde_json::to_string(&input.path_mappings)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing path_mappings: {e}")))?;
         let now = Utc::now().fixed_offset();
@@ -379,6 +465,7 @@ impl MediaServerService {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let token_opt = token_opt.clone();
+                let machine_id = machine_id.clone();
                 let mappings_json = mappings_json.clone();
                 let svc = svc.clone();
                 Box::pin(async move {
@@ -394,6 +481,7 @@ impl MediaServerService {
                         notify_on_rename: Set(input.notify_on_rename),
                         notify_on_delete: Set(input.notify_on_delete),
                         path_mappings_json: Set(mappings_json),
+                        machine_id: Set(machine_id),
                         created_at: Set(now),
                         updated_at: Set(now),
                         ..Default::default()
@@ -435,6 +523,7 @@ impl MediaServerService {
             Some(tok) => Some(self.encrypt_token_for_id(id.as_i64(), &tok)?),
             None => None,
         };
+        let incoming_machine_id = normalize_machine_id(input.plex_machine_id.as_deref())?;
         let mappings_json = serde_json::to_string(&input.path_mappings)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing path_mappings: {e}")))?;
         let now = Utc::now().fixed_offset();
@@ -445,12 +534,15 @@ impl MediaServerService {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let new_token_enc = new_token_enc.clone();
+                let incoming_machine_id = incoming_machine_id.clone();
                 let mappings_json = mappings_json.clone();
                 Box::pin(async move {
                     let existing = media_servers::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
+                    let origin_or_type_changed = !same_url_origin(&existing.base_url, &base_url)
+                        || existing.server_type != input.server_type.as_str();
                     let reusing_stored_token = new_token_enc.is_none()
                         && existing
                             .api_token_enc
@@ -484,6 +576,11 @@ impl MediaServerService {
                     if let Some(enc_opt) = new_token_enc {
                         am.api_token_enc = Set(enc_opt);
                     }
+                    if let Some(mid) = incoming_machine_id {
+                        am.machine_id = Set(Some(mid));
+                    } else if origin_or_type_changed {
+                        am.machine_id = Set(None);
+                    }
                     am.allow_insecure_tls = Set(input.allow_insecure_tls);
                     am.enabled = Set(input.enabled);
                     am.notify_on_import = Set(input.notify_on_import);
@@ -504,7 +601,7 @@ impl MediaServerService {
             })
             .await?;
 
-        self.plex_cache.invalidate(&saved.base_url).await;
+        self.section_cache.invalidate(&saved.base_url).await;
         Ok(Self::model_to_view(saved))
     }
 
@@ -530,7 +627,7 @@ impl MediaServerService {
         let Some(url) = deleted_url else {
             return Err(CoreError::NotFound(format!("Media server {id} not found")));
         };
-        self.plex_cache.invalidate(&url).await;
+        self.section_cache.invalidate(&url).await;
         Ok(())
     }
 
@@ -539,7 +636,8 @@ impl MediaServerService {
             .one(self.db.read().conn())
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
-        let client = self.build_client(&row)?;
+        let client_id = self.instance_client_id().await?;
+        let client = self.build_client(&row, client_id)?;
         let res = client.test().await;
         let now = Utc::now().fixed_offset();
 
@@ -547,16 +645,26 @@ impl MediaServerService {
             Ok(info) => {
                 let sname = info.server_name.clone();
                 let sver = info.server_version.clone();
+                let machine_id = info
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+                    .map(str::to_string);
                 if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         let sname = sname.clone();
                         let sver = sver.clone();
+                        let machine_id = machine_id.clone();
                         Box::pin(async move {
                             if let Some(m) = media_servers::Entity::find_by_id(id.as_i64()).one(tx).await? {
                                 let mut am: media_servers::ActiveModel = m.into();
                                 am.server_name = Set(Some(sname));
                                 am.server_version = Set(Some(sver));
+                                if let Some(mid) = machine_id {
+                                    am.machine_id = Set(Some(mid));
+                                }
                                 am.last_status = Set(Some("ok".to_string()));
                                 am.last_error = Set(None);
                                 am.last_synced_at = Set(Some(now));
@@ -664,14 +772,17 @@ impl MediaServerService {
             }
         };
 
-        let client = HttpMediaServerClient {
-            http: self.http.clone(),
-            server_type: input.server_type,
-            base_url,
-            api_token: token,
-            allow_insecure_tls: input.allow_insecure_tls,
-            path_mappings: input.path_mappings,
-        };
+        let client_id = self.instance_client_id().await?;
+        let client = build_media_server_client(
+            MediaServerConfig {
+                server_type: input.server_type,
+                base_url,
+                api_token: token,
+                allow_insecure_tls: input.allow_insecure_tls,
+                path_mappings: input.path_mappings,
+            },
+            MediaServerContext::new(self.http.clone(), client_id),
+        );
         client
             .test()
             .await
@@ -782,7 +893,23 @@ impl MediaServerService {
                 retry_after: None,
             };
         }
-        let client = match self.build_client(row) {
+        let client_id = match self.instance_client_id().await {
+            Ok(id) => id,
+            Err(err) => {
+                return DetailedRefreshOutcome {
+                    outcome: MediaServerRefreshOutcome {
+                        server_id,
+                        server_name: row.name.clone(),
+                        ok: false,
+                        message: redact_urls_in_text(&err.to_string()),
+                    },
+                    persist_status: false,
+                    permanent: false,
+                    retry_after: None,
+                };
+            }
+        };
+        let client = match self.build_client(row, client_id) {
             Ok(c) => c,
             Err(err) => {
                 let safe_err = redact_urls_in_text(&err.to_string());
@@ -800,20 +927,14 @@ impl MediaServerService {
             }
         };
 
-        let mapped_opt = path
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|p| apply_path_mappings(p, &client.path_mappings));
-        let req_fut = refresh_library_with_cache(
-            &client.http,
-            client.server_type,
-            &client.base_url,
-            client.api_token.expose_secret(),
-            client.allow_insecure_tls,
-            mapped_opt.as_deref(),
-            event,
-            Some(&self.plex_cache),
-        );
+        let raw_path = path.map(str::trim).filter(|s| !s.is_empty());
+        let req_fut = async {
+            if let Some(p) = raw_path {
+                client.refresh_path(p, event).await
+            } else {
+                client.refresh_all().await
+            }
+        };
         let res = if let Some(tok) = cancel {
             tokio::select! {
                 _ = tok.cancelled() => {
@@ -908,12 +1029,13 @@ impl MediaServerService {
     }
 
     pub async fn create_plex_pin(&self, user_id: &str) -> Result<PlexPinResponse, CoreError> {
+        let client_id = self.instance_client_id().await?;
         create_discovery_pin(
             &self.http,
             &self.plex_discovery,
             user_id,
             &self.plex_api_base,
-            &self.plex_client_id,
+            &client_id,
         )
         .await
         .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
@@ -926,7 +1048,20 @@ impl MediaServerService {
     ) -> Result<PlexDiscoveryPollResponse, CoreError> {
         poll_discovery_pin(&self.http, &self.plex_discovery, user_id, pin_id)
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+            .map_err(|e| {
+                if let Some(pin_err) = e.downcast_ref::<PlexDiscoveryPinError>() {
+                    return match pin_err {
+                        PlexDiscoveryPinError::UnknownOrExpired
+                        | PlexDiscoveryPinError::AlreadyConsumed => {
+                            CoreError::NotFound(pin_err.to_string())
+                        }
+                        PlexDiscoveryPinError::WrongUser => {
+                            CoreError::Forbidden(pin_err.to_string())
+                        }
+                    };
+                }
+                CoreError::External(redact_urls_in_text(&e.to_string()))
+            })
     }
 }
 
@@ -1109,6 +1244,19 @@ impl OutboxHandler for MediaServerOutboxHandler {
     }
 }
 
+fn normalize_machine_id(raw: Option<&str>) -> Result<Option<String>, CoreError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "machine_id must be 1..128 non-control characters",
+            Some("plex_machine_id"),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn validate_path_mappings(mappings: &[PathMapping]) -> Result<(), CoreError> {
     if mappings.len() > MAX_PATH_MAPPINGS {
         return Err(CoreError::validation(
@@ -1168,7 +1316,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("ms_batch.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
         let svc = MediaServerService::new(pools.clone(), key, HttpClientFactory::new_default());
 

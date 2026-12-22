@@ -1,3 +1,10 @@
+//! Primary release scoring engine evaluating quality tiers, MB/min limits, and custom/simple rules.
+//!
+//! Owns `ScoreContext`, `MatchedFormat`, `ReleaseEvaluation`, `score_release`,
+//! `score_release_with_bad_groups`, and `score_release_with_context`, re-exporting condition and
+//! upgrade helpers. Does *not* own condition internals (`conditions.rs`), upgrade decisions
+//! (`upgrade.rs`), or Simple Mode rules (`simple.rs`). Invariant: lower `quality_rank` means higher priority.
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

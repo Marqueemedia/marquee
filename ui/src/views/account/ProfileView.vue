@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Signed-in user profile and self-service security view (`/account/profile`).
+ *
+ * Uses `useAuthStore` and `/api/v1/security/*` APIs to orchestrate password changes, active
+ * session management, personal API keys, and Plex/MDBList/Trakt watchlist account links.
+ * Accessible to any authenticated user; session/API-key/watchlist mutations require a cookie session.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { CheckCircle2, Palette } from 'lucide-vue-next';
@@ -7,6 +14,7 @@ import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
 import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
 import MdbListWatchlistAccountCard from '@/components/account/MdbListWatchlistAccountCard.vue';
+import TraktWatchlistAccountCard from '@/components/account/TraktWatchlistAccountCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   deleteApiKey,
@@ -36,6 +44,10 @@ const modalError = ref<string | null>(null);
 const busyAction = ref(false);
 
 const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
+const showLocalPasswordCard = computed(() => auth.providers?.local_enabled === true);
+const canManageWatchlistLinks = computed(() =>
+  auth.hasAnyPermission(['requests.create', 'requests.manage', 'library.manage']),
+);
 
 async function loadProfileSecurity(): Promise<void> {
   loading.value = true;
@@ -129,12 +141,15 @@ async function onPasswordUpdated(message: string): Promise<void> {
 }
 
 onMounted(() => {
+  if (!auth.providers) {
+    void auth.loadProviders();
+  }
   void loadProfileSecurity();
 });
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-6">
+  <div class="space-y-6 min-w-0">
     <div
       v-if="feedbackMsg"
       role="status"
@@ -217,11 +232,19 @@ onMounted(() => {
     />
 
     <MdbListWatchlistAccountCard
+      v-if="canManageWatchlistLinks"
+      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
+      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
+    />
+
+    <TraktWatchlistAccountCard
+      v-if="canManageWatchlistLinks"
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
       @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
     />
 
     <ChangePasswordCard
+      v-if="showLocalPasswordCard"
       @updated="onPasswordUpdated"
       @error="(msg) => (errorMsg = msg)"
     />
@@ -230,6 +253,7 @@ onMounted(() => {
       :api-keys="apiKeys"
       :loading="loading"
       @created="(key) => (apiKeys = [key, ...apiKeys])"
+      @updated="(updated) => (apiKeys = apiKeys.map((k) => (String(k.id) === String(updated.id) ? updated : k)))"
       @revoke="(k) => { modalError = null; pendingDeleteKey = k; }"
       @error="(msg) => (errorMsg = msg)"
     />

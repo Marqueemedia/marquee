@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Initial instance onboarding and guided setup wizard view (`/setup`).
+ *
+ * Uses `useAuthStore`, `useShellStore`, and `useMetadataSettingsForm` to create the first
+ * Admin account and optionally configure metadata providers, libraries, download clients,
+ * indexers, and media servers. Public before initialization; re-entry requires `system.settings`.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, Loader2 } from 'lucide-vue-next';
@@ -145,8 +152,8 @@ async function saveMetadataAndContinue(): Promise<void> {
   if (ok) nextStep();
 }
 
-function openLibraryPreset(name: string, media_type: MediaType, root_folder: string): void {
-  libPreset.value = { name, media_type, root_folder };
+function openLibraryPreset(name: string, media_type: MediaType, root_folder?: string): void {
+  libPreset.value = { name, media_type, ...(root_folder ? { root_folder } : {}) };
   libModalOpen.value = true;
 }
 
@@ -298,6 +305,8 @@ onMounted(() => {
             v-else
             :step="currentStep"
             :has-tmdb-key="metadata.hasTmdbKey.value"
+            :tmdb-mode="metadata.tmdbMode.value"
+            :tvdb-mode="metadata.tvdbMode.value"
             :libraries="libraries"
             :clients="clients"
             :indexers="indexers"

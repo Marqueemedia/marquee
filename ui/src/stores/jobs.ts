@@ -1,3 +1,10 @@
+/**
+ * Pinia store for live background job telemetry and toast notifications.
+ *
+ * Subscribes to SSE `job.*` events from `useShellStore`, hydrates active jobs via `listJobs`,
+ * and tracks bounded job progress for scan strips and async `202 Accepted` operations while
+ * suppressing completion toasts for frequent scheduled housekeeping jobs.
+ */
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import type { SseEventMap } from '@/api/events';
@@ -41,6 +48,10 @@ const JOB_KIND_LABELS: Record<string, string> = {
   backup_create: 'Database Backup',
   watchlist_sync: 'Watchlist Sync',
   plex_watchlist_sync: 'Plex Watchlist Sync',
+  mdblist_watchlist_sync: 'MDBList Watchlist Sync',
+  trakt_watchlist_sync: 'Trakt Watchlist Sync',
+  import_list_sync: 'Import List Sync',
+  import_list_sync_all: 'Import Lists Sweep',
 };
 
 export function formatJobKind(kind: string): string {
@@ -52,16 +63,23 @@ export function formatJobKind(kind: string): string {
 }
 
 /**
- * Frequent scheduled background jobs that should not raise a "completed" toast every cycle.
- * Failure toasts are still shown for these kinds.
+ * Interactive/manual job kinds that should raise a "completed" toast when they finish.
+ * All other scheduled background/housekeeping jobs (RSS sync, CDH, delayed grabs, health checks,
+ * metadata/watchlist/import-list/ratings sweeps, pruning, etc.) stay quiet on completion and
+ * remain visible in the Topbar Jobs menu and System → Jobs.
  */
-const QUIET_COMPLETION_JOB_KINDS = new Set<string>([
-  'completed_download_handling',
-  'process_delayed_grabs',
+const INTERACTIVE_COMPLETION_JOB_KINDS = new Set<string>([
+  'library_scan',
+  'library_scan_all',
+  'media_rescan',
+  'organize_apply',
+  'target_move',
+  'backup_create',
+  'bulk_search',
 ]);
 
 export function isQuietCompletionJobKind(kind: string): boolean {
-  return QUIET_COMPLETION_JOB_KINDS.has(kind);
+  return !INTERACTIVE_COMPLETION_JOB_KINDS.has(kind);
 }
 
 /**
@@ -150,7 +168,13 @@ export const useJobsStore = defineStore('jobs', () => {
       upsert(e.job_id, { kind: e.kind, state: 'failed', error: e.error });
       prune();
       if (wasRunning) {
-        useToastStore().error(`${formatJobKind(e.kind)} failed`, e.error || undefined);
+        const auth = useAuthStore();
+        const isInteractive = !isQuietCompletionJobKind(e.kind);
+        const canSeeBackgroundFailures =
+          !auth.isRequesterMode && (!auth.principal || auth.hasPermission('system.settings'));
+        if (isInteractive || canSeeBackgroundFailures) {
+          useToastStore().error(`${formatJobKind(e.kind)} failed`, e.error || undefined);
+        }
       }
     });
     shell.onEvent('system.resync', () => {

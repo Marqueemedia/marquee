@@ -1,3 +1,10 @@
+//! SeaDex (`releases.moe`) PocketBase API client and anime release matcher.
+//!
+//! Owns `SeaDexClient`, `SeaDexEntry`, `SeaDexRelease`, and `match_release_to_seadex` for fetching
+//! curated anime release recommendations by AniList ID. Does *not* own AniList/Fribb ID mapping
+//! (`metadata/anime.rs`) or quality-profile scoring (`marquee-domain::quality`).
+//! Invariants: instance-owned 6h Moka cache via `try_get_with` (never caches 429/5xx/transport errors) and SSRF-checked base URL.
+
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};

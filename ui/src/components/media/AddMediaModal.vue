@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Add Media modal for searching TheTVDB/TMDB/IMDb and adding a movie, series, or anime to a library.
+ *
+ * Orchestrates lookup queries, target quality/monitoring/tag configuration, folder preview,
+ * and optional immediate acquisition search. Requires `library.manage`.
+ */
 import { computed, onBeforeUnmount, ref, toRef, watch } from 'vue';
 import { Check, Film, Loader2, Search, Sparkles, Tv } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -224,7 +230,6 @@ async function submitAdd(): Promise<void> {
           overview: hit.overview ?? undefined,
           poster_url: hit.poster_url ?? undefined,
           series_type: activeType.value === 'anime' ? 'anime' : 'standard',
-          episode_ordering: 'tmdb_aired',
           external_ids: externalIds,
           aliases: [],
           genres: [],
@@ -235,7 +240,7 @@ async function submitAdd(): Promise<void> {
       selected.value = { ...hit, local_media_item_id: mediaItemId };
     }
 
-    if (isNewCatalogItem && hit.tmdb_id) {
+    if (isNewCatalogItem && (hit.tmdb_id || hit.tvdb_id)) {
       await refreshMediaMetadata(mediaItemId).catch(() => undefined);
     }
 
@@ -474,7 +479,11 @@ onBeforeUnmount(() => {
           <input
             v-model="searchTerm"
             type="text"
-            placeholder="Search by title, tmdb:12345, or imdb:tt..."
+            :placeholder="
+              activeType === 'movie'
+                ? 'Search by title, tmdb:12345, or imdb:tt...'
+                : 'Search by title, tvdb:81189, tmdb:12345, or imdb:tt...'
+            "
             class="h-10 sm:h-9 w-full border border-border bg-bg pl-9 pr-9 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
           />
           <Loader2

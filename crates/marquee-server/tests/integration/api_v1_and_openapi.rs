@@ -16,9 +16,9 @@ async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
 async fn openapi_spec_covers_all_v1_route_groups() {
     let (_dir, _rt, app) = test_env().await;
 
-    let (status, _, _, spec) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let paths = spec["paths"].as_object().expect("paths object");
+    // Full internal OpenAPI spec (used by `marquee openapi` CLI & UI codegen) covers all v1 route groups.
+    let full_spec = serde_json::to_value(marquee_server::openapi_document()).unwrap();
+    let paths = full_spec["paths"].as_object().expect("paths object");
 
     let expected_paths = [
         "/api/v1/health",
@@ -135,9 +135,24 @@ async fn openapi_spec_covers_all_v1_route_groups() {
     for p in expected_paths {
         assert!(
             paths.contains_key(p),
-            "OpenAPI spec is missing expected path '{p}'"
+            "Full OpenAPI spec is missing expected path '{p}'"
         );
     }
+
+    // Public runtime GET /api/v1/openapi.json serves the curated external integration spec
+    // and excludes internal auth/IAM/security/settings/cookie-only routes.
+    let (status, _, _, public_spec) =
+        send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let public_paths = public_spec["paths"].as_object().expect("public paths object");
+    assert!(public_paths.contains_key("/api/v1/health"));
+    assert!(public_paths.contains_key("/api/v1/media"));
+    assert!(public_paths.contains_key("/api/v1/requests"));
+    assert!(public_paths.contains_key("/api/v1/events"));
+    assert!(!public_paths.contains_key("/api/v1/auth/login"));
+    assert!(!public_paths.contains_key("/api/v1/iam/users"));
+    assert!(!public_paths.contains_key("/api/v1/security/api-keys"));
+    assert!(!public_paths.contains_key("/api/v1/settings/auth"));
 }
 
 #[tokio::test]
@@ -917,4 +932,584 @@ async fn routing_api_crud_simulation_reconcile_and_rbac_enforcement() {
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn tvdb_only_rematch_and_sonarr_v3_lookup_add() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tvdb_relay = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {
+                "id": 81189,
+                "name": "Breaking Bad",
+                "firstAired": "2008-01-20",
+                "year": "2008",
+                "averageRuntime": 47,
+                "status": { "name": "Ended" },
+                "originalNetwork": { "name": "AMC" },
+                "genres": [{ "name": "Drama" }],
+                "remoteIds": [
+                    { "id": "tt0903747", "sourceName": "IMDB" },
+                    { "id": "1396", "sourceName": "TheMovieDB.com" }
+                ],
+                "seasons": [
+                    { "number": 1, "name": "Season 1", "type": { "type": "official" } }
+                ]
+            }
+        })))
+        .mount(&tvdb_relay)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/episodes/default"))
+        .and(query_param("page", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {
+                "episodes": [{
+                    "id": 349232,
+                    "name": "Pilot",
+                    "aired": "2008-01-20",
+                    "runtime": 58,
+                    "seasonNumber": 1,
+                    "number": 1,
+                    "absoluteNumber": 1
+                }]
+            },
+            "links": { "next": null }
+        })))
+        .mount(&tvdb_relay)
+        .await;
+
+    let (dir, _rt, app) = boot_test_env("tvdb_only_http.sqlite").await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Configure ONLY a custom keyless TVDB relay mirror (no TMDB key/relay).
+    let (st, _, _, meta_json) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/metadata",
+        &admin_hdrs,
+        Some(json!({
+            "use_marquee_relay": false,
+            "language": "en-US",
+            "region": "US",
+            "include_adult": false,
+            "prefer_english_titles": true,
+            "default_episode_ordering": "tvdb_aired",
+            "anime_mapping_sync_enabled": false,
+            "imdb_ratings_sync_enabled": false,
+            "tvmaze_enabled": false,
+            "tmdb_base_url": "",
+            "tvdb_base_url": format!("{}/v4", tvdb_relay.uri()),
+            "mdblist_base_url": "",
+            "mdblist_ratings_sync_enabled": false,
+            "mdblist_daily_request_budget": 500,
+            "mdblist_ratings_ttl_days": 14
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta_json["tmdb_mode"], "disabled");
+    assert_eq!(meta_json["tvdb_mode"], "custom_relay");
+
+    // 1. Rematch a movie with tvdb_id-only must be rejected (422).
+    let (st, _, _, movie_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/movies",
+        &admin_hdrs,
+        Some(json!({
+            "title": "Unknown Film",
+            "external_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{movie_id}/rematch"),
+        &admin_hdrs,
+        Some(json!({ "tvdb_id": 81189 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Rematch an unmatched series with tvdb_id-only succeeds and refreshes via TVDB.
+    let (st, _, _, series_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/series",
+        &admin_hdrs,
+        Some(json!({
+            "media_type": "series",
+            "title": "Unmatched Show",
+            "external_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let series_id = series_json["id"].as_str().unwrap().to_string();
+    assert_eq!(series_json["series_details"]["episode_ordering"], "tvdb_aired");
+
+    let (st, _, _, rematched_json) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{series_id}/rematch"),
+        &admin_hdrs,
+        Some(json!({ "tvdb_id": 81189 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rematched_json["title"], "Breaking Bad");
+    assert_eq!(rematched_json["seasons"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rematched_json["seasons"][0]["episodes"].as_array().unwrap().len(),
+        1
+    );
+
+    // 3. Create API key + TV library and verify Sonarr v3 lookup + add works TVDB-only.
+    let (st, _, _, key_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &admin_hdrs,
+        Some(json!({
+            "name": "sonarr-test",
+            "scope": "arr_v3"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let api_key = key_json["raw_key"].as_str().unwrap().to_string();
+
+    let tv_root = dir.path().join("sonarr_tv");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &admin_hdrs,
+        Some(json!({
+            "name": "TV",
+            "media_type": "series",
+            "is_default": true,
+            "root_folders": [tv_root.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let arr_hdrs = [("X-Api-Key", api_key.as_str())];
+    let (st, _, _, lookup_json) = send(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/series/lookup?term=tvdb:81189",
+        &arr_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hits = lookup_json.as_array().expect("sonarr lookup array");
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0]["tvdbId"], 81189);
+    assert_eq!(hits[0]["title"], "Breaking Bad");
+
+    let (st, _, _, added_json) = send(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        &arr_hdrs,
+        Some(json!({
+            "title": "Breaking Bad",
+            "tvdbId": 81189,
+            "year": 2008,
+            "monitored": true,
+            "seasonFolder": true,
+            "rootFolderPath": tv_root.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(added_json["tvdbId"], 81189);
+    assert_eq!(added_json["title"], "Breaking Bad");
+}
+
+#[tokio::test]
+async fn schemathesis_regression_guards() {
+    let (_dir, _rt, app) = test_env().await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin cookie");
+    let hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 1. POST /api/v1/downloads/blocklist with nonexistent media_item_id returns 404 (not 500 FK error)
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "usenet",
+            "reason": "corrupt archive",
+            "release_title": "Test.Release.2026.1080p",
+            "media_item_id": "999999"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+    assert_eq!(body["code"], "not_found");
+
+    // Without media_item_id still succeeds with 201 Created
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "usenet",
+            "reason": "corrupt archive",
+            "release_title": "Test.Release.2026.1080p"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body={body}");
+
+    // 2. Quality catalog endpoints reject invalid kind / repo_url / branch / media_type with 400 (not 503)
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/quality/catalog",
+        &hdrs,
+        Some(json!({
+            "kind": "",
+            "repo_url": "",
+            "branch": "",
+            "media_type": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/quality/catalog/import",
+        &hdrs,
+        Some(json!({
+            "kind": "invalid_kind",
+            "repo_url": "https://github.com/TRaSH-Guides/Guides",
+            "branch": "master",
+            "media_type": "movie",
+            "selected_urls": ["https://example.invalid/profile.json"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    // 3. Notification test endpoints reject missing required delivery config with 400 (not 503)
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications/test",
+        &hdrs,
+        Some(json!({
+            "name": "Incomplete ntfy",
+            "channel_type": "ntfy"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    let (st, _, _, created_notif) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        &hdrs,
+        Some(json!({
+            "name": "Draft Discord",
+            "channel_type": "discord"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body={created_notif}");
+    let notif_id = created_notif["id"].as_str().unwrap();
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/notifications/{notif_id}/test"),
+        &hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    // 4. PUT /media-management/hygiene and PUT /quality/sync-settings reject JSON arrays ([]) with 400
+    let (st, _, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/media-management/hygiene",
+        &hdrs,
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "bad_request");
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/quality/sync-settings",
+        &hdrs,
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "bad_request");
+
+    // Valid JSON objects still succeed with 200 OK
+    let (st, _, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/quality/sync-settings",
+        &hdrs,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Full OpenAPI schema for backup download is not a JSON string (accepts the streamed JSON object)
+    let full_spec = serde_json::to_value(marquee_server::openapi_document()).unwrap();
+    let dl_schema = &full_spec["paths"]["/api/v1/system/backups/{filename}/download"]["get"]
+        ["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_ne!(
+        dl_schema.get("type").and_then(|v| v.as_str()),
+        Some("string"),
+        "backup download response schema should not declare string: {dl_schema}"
+    );
+
+    // 6. Unknown Plex discovery PIN returns 404 Not Found (not 503)
+    let (st, _, _, body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-servers/plex/pin/99999999",
+        &hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+    assert_eq!(body["code"], "not_found");
+
+    // 7. PUT /api/v1/account/mdblist maps MDBList 401/403 key rejection to 400 validation_error (not 503)
+    {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mdblist_mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("Invalid API key"))
+            .mount(&mdblist_mock)
+            .await;
+
+        let (st, _, _, mut meta) =
+            send(&app, Method::GET, "/api/v1/settings/metadata", &hdrs, None).await;
+        assert_eq!(st, StatusCode::OK);
+        meta["mdblist_base_url"] = json!(mdblist_mock.uri());
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/settings/metadata",
+            &hdrs,
+            Some(meta),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/account/mdblist",
+            &hdrs,
+            Some(json!({ "api_key": "bad-mdblist-key" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        assert_eq!(body["code"], "validation_error");
+    }
+
+    // 8. Pass 3 RBAC-before-body: Viewer sending `{}` to protected admin routes gets 403 (never 422)
+    let (st, _, _, roles) = send(&app, Method::GET, "/api/v1/iam/roles", &hdrs, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_role_id = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Viewer")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &hdrs,
+        Some(json!({
+            "username": "viewer_probe",
+            "password": "ViewerPassword123!",
+            "role_ids": [viewer_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, viewer_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "viewer_probe",
+            "password": "ViewerPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_cookie = viewer_cookie.expect("viewer cookie");
+    let viewer_hdrs = [
+        ("Cookie", viewer_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let nil_uuid = uuid::Uuid::nil().to_string();
+    for (method, uri) in [
+        (Method::POST, "/api/v1/iam/roles".to_string()),
+        (Method::POST, "/api/v1/iam/users".to_string()),
+        (Method::PUT, format!("/api/v1/iam/users/{nil_uuid}/overrides")),
+        (Method::PUT, "/api/v1/settings/general".to_string()),
+        (Method::PUT, "/api/v1/settings/auth".to_string()),
+        (Method::PUT, "/api/v1/settings/automation".to_string()),
+        (Method::PUT, "/api/v1/settings/metadata".to_string()),
+        (Method::POST, "/api/v1/settings/auth/jellyfin/test".to_string()),
+        (Method::POST, "/api/v1/settings/auth/oidc/test".to_string()),
+        (
+            Method::POST,
+            "/api/v1/settings/auth/providers/plex/users/grant".to_string(),
+        ),
+    ] {
+        let (st, _, _, body) = send(&app, method.clone(), &uri, &viewer_hdrs, Some(json!({}))).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Viewer sending {{}} to {method} {uri} must get 403 before JSON deserialization, got {st}: {body}"
+        );
+        assert_eq!(body["code"], "forbidden");
+    }
+
+    // 9. Axum Path/Query/Json rejections on /api/v1/* return structured JSON ErrorEnvelope (never text/plain)
+    {
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/people/-2147483649")
+            .header("Cookie", admin_cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(env["code"], "bad_request");
+        assert!(!env["error"].as_str().unwrap_or("").contains("i32"));
+        assert!(env["request_id"].is_string());
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/tags")
+            .header("Cookie", admin_cookie.as_str())
+            .header("X-Requested-With", "Marquee")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{invalid json"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(env["code"], "bad_request");
+        assert!(env["request_id"].is_string());
+    }
+
+    // 10. ST201: out-of-range uint64 (> i64::MAX) query params return 400 validation_error
+    for uri in [
+        "/api/v1/downloads/blocklist?page=9223372036854777856",
+        "/api/v1/wanted/cutoff?page_size=9223372036854777856",
+    ] {
+        let (st, _, _, body) = send(&app, Method::GET, uri, &hdrs, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri} body={body}");
+        assert_eq!(body["code"], "validation_error");
+    }
 }

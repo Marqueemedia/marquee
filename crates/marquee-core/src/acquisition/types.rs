@@ -1,3 +1,10 @@
+//! Data transfer views and input structs for download clients, indexers, Prowlarr, blocklist, and history.
+//!
+//! Owns `AcquisitionService` DTOs (`DownloadClientView`, `IndexerView`, `BlocklistEntryView`,
+//! `ActivityHistoryView`, `QueueStatusView`, `ProwlarrConfigView`, and corresponding inputs).
+//! Does *not* own grab DTOs (`acquisition::grab::types`) or search/CDH result types (`search/`, `cdh/`).
+//! Invariant: view structs expose boolean `has_secret` / `has_api_key` flags rather than raw secrets.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientType,

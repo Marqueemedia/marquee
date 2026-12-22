@@ -1,3 +1,10 @@
+//! Sample-fixture live preview generator for naming templates in Settings UI and API responses.
+//!
+//! Owns `generate_previews`, rendering movie, series, season, specials, standard, multi-episode,
+//! daily, and anime sample outputs via `naming` renderers. Does *not* own template syntax parsing
+//! (`template.rs`) or configuration storage (`marquee-core`).
+//! Invariant: pure deterministic fixture evaluation with zero filesystem or DB access.
+
 use super::config::{MediaManagementConfig, NamingContext, NamingPreviewSet};
 use super::{
     EpisodeFormatKind, render_episode_filename, render_movie_filename, render_movie_folder,

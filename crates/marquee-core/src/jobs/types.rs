@@ -1,3 +1,11 @@
+//! Job queue contracts, DTOs, and progress reporting context for `jobs`.
+//!
+//! Owns `JobHandler`, `JobContext`, `EnqueueJobRequest`, `EnqueueJobResult`, `JobView`, and
+//! `JobScheduleView`. Does *not* own job claiming/execution (`jobs::worker`), scheduling, or
+//! handler registration (`jobs::mod` / `runtime`).
+//! Invariants: `report_progress` throttles DB writes (250 ms) and guards updates by `state = running`
+//! and `attempts` before emitting `DomainEvent::JobProgress`.
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 

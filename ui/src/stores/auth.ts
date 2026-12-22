@@ -1,3 +1,10 @@
+/**
+ * Pinia store for authentication session state, RBAC permission helpers, and runtime safety flags.
+ *
+ * Owns principal bootstrap, local login/setup/logout, external auth adoption, Read-Only Safe Mode,
+ * and recycle-bin state. Resets dependent stores (`shell`, `jobs`, `preferences`, `dashboard`)
+ * across session transitions via a monotonic `sessionEpoch` guard.
+ */
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import {

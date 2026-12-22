@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * TMDB discover title detail view (`/discover/:mediaType/:tmdbId`).
+ *
+ * Uses `useAuthStore`, `useSseEvent`, and `useToastStore` to display metadata, credits,
+ * local library availability, watchlist toggling, and Add/Request modals.
+ * Route requires `library.view` or `requests.create`; adding requires `library.manage`.
+ */
 import { computed, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {

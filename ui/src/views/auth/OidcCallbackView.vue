@@ -1,9 +1,17 @@
 <script setup lang="ts">
+/**
+ * Public OpenID Connect callback handler view (`/auth/oidc/callback`).
+ *
+ * Exchanges OIDC authorization code/state parameters with `/api/v1/auth/oidc/callback`,
+ * adopts the authenticated principal via `useAuthStore`, and redirects into the app.
+ * Public route (`meta.public`, no AppShell chrome).
+ */
 import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';
 import { completeOidcCallback } from '@/api/auth';
 import { ApiClientError } from '@/lib/api';
+import { sanitizeRedirectPath } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -40,7 +48,14 @@ onMounted(async () => {
     const principal = await completeOidcCallback(state, code);
     auth.adoptPrincipal(principal);
     await shell.initShellTelemetry();
-    await router.replace('/');
+    let storedRedirect: string | null = null;
+    try {
+      storedRedirect = sessionStorage.getItem('marquee_oidc_redirect');
+      sessionStorage.removeItem('marquee_oidc_redirect');
+    } catch {
+      storedRedirect = null;
+    }
+    await router.replace(sanitizeRedirectPath(storedRedirect));
   } catch (err) {
     status.value = 'error';
     errorMessage.value =

@@ -1,3 +1,10 @@
+//! Blocking disk transfer, sidecar handling, collision resolution, and rollback for imports.
+//!
+//! Owns `prepare_and_transfer_import`, destination de-collision, sidecar/extra-file copying, and
+//! rollback on DB commit failure. Does *not* own DB commits (`importer::import_flow`) or primitive
+//! atomic moves (`media_fs::transfer`).
+//! Invariants: runs inside `spawn_blocking` outside DB write TXs; checks free space and root confinement before moving files.
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -522,7 +529,7 @@ fn transfer_primary_and_sidecars(
         && let Some(parent) = dest_abs.parent()
     {
         let bak = parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
-        std::fs::rename(dest_abs, &bak).map_err(|e| {
+        crate::media_fs::rename_noreplace(dest_abs, &bak).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
                 "Failed staging backup of superseded file '{}': {e}",
                 dest_abs.display()
@@ -630,7 +637,7 @@ fn transfer_primary_and_sidecars(
                     if !same_sidecar {
                         let bak = dest_dir_canon
                             .join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
-                        if std::fs::rename(&dest_extra, &bak).is_err() {
+                        if crate::media_fs::rename_noreplace(&dest_extra, &bak).is_err() {
                             continue;
                         }
                         overwritten_backup = Some((bak, dest_extra.clone()));

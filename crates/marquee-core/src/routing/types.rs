@@ -1,9 +1,16 @@
+//! DTOs, inputs, and settings types for library routing rules and reconciliation.
+//!
+//! Owns `VersionsSettings`, `RoutingRuleView`, `CreateRoutingRuleInput`, `UpdateRoutingRuleInput`,
+//! `EvaluateRoutingInput`/`EvaluateRoutingOutput`, and reconcile preview/apply payloads. Does *not*
+//! own pure condition evaluation types (`marquee_domain`) or DB queries (`routing::{rules,evaluate}`).
+//! Invariants: `RoutingRuleView::to_spec` provides a lossless projection into domain rule matching.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     CollisionAssessment, CollisionLevel, GenreId, HdrMatchMode, ImportConflictPolicy, LibraryId,
     MediaItemId, MediaType, QualityProfileId, RootFolderId, RoutingConditions,
-    RoutingEvaluationResult, RoutingRuleId, RoutingRuleSpec, RoutingStage, SiblingTargetInfo,
-    TagId, VersionFolderLayout, VersionTargetId,
+    RoutingEvaluationResult, RoutingMode, RoutingRuleId, RoutingRuleSpec, RoutingStage,
+    SiblingTargetInfo, TagId, VersionFolderLayout, VersionTargetId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +168,7 @@ pub struct EvaluateRoutingOutput {
 pub struct ReconcilePreviewFilter {
     pub library_id: Option<LibraryId>,
     pub media_type: Option<MediaType>,
+    pub include_pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +178,7 @@ pub struct ReconcileItemPreview {
     pub title: String,
     pub year: Option<i32>,
     pub media_type: MediaType,
+    pub routing_mode: RoutingMode,
     pub current_library_id: LibraryId,
     pub current_library_name: String,
     pub current_root_folder_id: RootFolderId,

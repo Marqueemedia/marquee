@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Mass Edit modal for bulk-updating version targets, queuing auto-search/organize, or removing targets.
+ *
+ * Owns bulk-edit form state, chunked target mutations, and bulk action confirmations.
+ * Delegates post-edit routing-rule reconciliation to `useMassEditRouting.ts` and
+ * `MassEditRoutingPreview.vue`. Respects `canDelete`, `canGrab`, and `readOnlyMode` props.
+ */
 import { computed, ref, watch } from 'vue';
 import { FolderSync, Loader2, Trash2, Zap } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -8,9 +15,11 @@ import { applyOrganizeBulk } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { listTags, type TagResponse } from '@/api/tags';
 import { bulkEditTargets, deleteTarget, type MinimumAvailability } from '@/api/targets';
+import { useMassEditRouting } from '@/composables/useMassEditRouting';
 import { ApiClientError, errorMessage } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 import { useJobsStore } from '@/stores/jobs';
+import MassEditRoutingPreview from './MassEditRoutingPreview.vue';
 
 const BULK_EDIT_CHUNK_SIZE = 100;
 
@@ -111,12 +120,36 @@ const addExclusionsOnDelete = ref(false);
 const errorMsg = ref('');
 const statusMsg = ref('');
 
+const {
+  routingMatches,
+  movingRouted,
+  moveRoutedFiles,
+  resetRoutingState,
+  checkPostEditRouting,
+  runMoveRouted,
+} = useMassEditRouting({
+  mediaType: () => props.mediaType,
+  readOnlyMode: () => props.readOnlyMode,
+  onError: (msg) => {
+    errorMsg.value = msg;
+  },
+  onCompleted: (count) => {
+    emit('saved', { count, searched: false });
+    emit('close');
+  },
+});
+
 const activeTargetIds = computed(() =>
   workingTargetIds.value.length > 0 ? workingTargetIds.value : props.targetIds,
 );
 
 const isBusy = computed(
-  () => saving.value || searchingBulk.value || organizingBulk.value || deletingBulk.value,
+  () =>
+    saving.value ||
+    searchingBulk.value ||
+    organizingBulk.value ||
+    deletingBulk.value ||
+    movingRouted.value,
 );
 const tagConflict = computed(() => addTagId.value !== '' && addTagId.value === removeTagId.value);
 
@@ -186,12 +219,26 @@ async function applyBulk(andSearch = false): Promise<void> {
       saveProgress.value = { current: savedTargetIds.value.size, total: ids.length };
     }
     savedAllEdits = true;
+    const routingFieldsChanged =
+      !rootFolderId.value &&
+      (addTagId.value !== '' ||
+        removeTagId.value !== '' ||
+        profileId.value !== '' ||
+        versionLabel.value.trim() !== '');
     if (andSearch) {
       const job = await bulkAutoSearch({ target_ids: ids });
       jobsStore.track(String(job.job_id), job.kind || 'target_search');
       emit('searchQueued', { jobId: String(job.job_id), count: ids.length });
     }
     emit('saved', { count: ids.length, searched: andSearch });
+
+    if (!andSearch && routingFieldsChanged) {
+      const hasMatches = await checkPostEditRouting(ids);
+      if (hasMatches) {
+        statusMsg.value = '';
+        return;
+      }
+    }
     emit('close');
   } catch (err) {
     const msg = errorMessage(err, 'Bulk update failed.');
@@ -317,6 +364,7 @@ watch(
     confirmBulkDelete.value = false;
     deleteFilesOnRemove.value = false;
     addExclusionsOnDelete.value = false;
+    resetRoutingState();
     versionLabel.value = '';
     monitoredChoice.value = 'unchanged';
     profileId.value = '';
@@ -339,10 +387,6 @@ watch(
     @close="emit('close')"
   >
     <div class="space-y-4">
-      <p class="text-xs text-muted">
-        Only fields you change below will be updated across the selected targets.
-      </p>
-
       <div
         v-if="errorMsg"
         role="alert"
@@ -350,6 +394,19 @@ watch(
       >
         {{ errorMsg }}
       </div>
+
+      <MassEditRoutingPreview
+        v-if="routingMatches.length > 0"
+        v-model:move-files="moveRoutedFiles"
+        :matches="routingMatches"
+        :busy="isBusy"
+        :read-only-mode="readOnlyMode"
+      />
+
+      <template v-else>
+      <p class="text-xs text-muted">
+        Only fields you change below will be updated across the selected targets.
+      </p>
 
       <div
         v-if="tagConflict"
@@ -674,10 +731,31 @@ watch(
           </div>
         </div>
       </div>
+      </template>
     </div>
 
     <template #footer>
-      <div class="flex flex-wrap items-center justify-end gap-2">
+      <div v-if="routingMatches.length > 0" class="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          :disabled="isBusy"
+          class="h-9 border border-border bg-bg px-3.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          @click="emit('close')"
+        >
+          Keep Here
+        </button>
+        <button
+          type="button"
+          :disabled="isBusy"
+          class="inline-flex h-9 items-center gap-1.5 bg-accent px-4 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          @click="runMoveRouted(isBusy)"
+        >
+          <Loader2 v-if="movingRouted" class="h-3.5 w-3.5 animate-spin" />
+          <FolderSync v-else class="h-3.5 w-3.5" />
+          <span>Move Now ({{ routingMatches.length }})</span>
+        </button>
+      </div>
+      <div v-else class="flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
           :disabled="isBusy"

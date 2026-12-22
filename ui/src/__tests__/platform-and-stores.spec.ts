@@ -211,6 +211,8 @@ describe('formUtils helpers', () => {
   it('parses tmdb:, imdb:, tt-IDs, and plain search terms', () => {
     expect(parseLookupInput('tmdb:438631')).toEqual({ tmdb_id: 438631 });
     expect(parseLookupInput('TMDB: 530915 ')).toEqual({ tmdb_id: 530915 });
+    expect(parseLookupInput('tvdb:81189')).toEqual({ tvdb_id: 81189 });
+    expect(parseLookupInput('TVDB: 273181 ')).toEqual({ tvdb_id: 273181 });
     expect(parseLookupInput('imdb:tt1160419')).toEqual({ imdb_id: 'tt1160419' });
     expect(parseLookupInput('tt1160419')).toEqual({ imdb_id: 'tt1160419' });
     expect(parseLookupInput('1917')).toEqual({ term: '1917' });
@@ -232,10 +234,16 @@ describe('jobs store completion toasts', () => {
     setActivePinia(createPinia());
   });
 
-  it('suppresses success toasts for frequent scheduled jobs but keeps failure toasts', () => {
+  it('suppresses success toasts for scheduled background jobs but keeps interactive completion and admin failure toasts', () => {
     expect(isQuietCompletionJobKind('completed_download_handling')).toBe(true);
     expect(isQuietCompletionJobKind('process_delayed_grabs')).toBe(true);
+    expect(isQuietCompletionJobKind('rss_sync')).toBe(true);
+    expect(isQuietCompletionJobKind('missing_upgrade_sweep')).toBe(true);
+    expect(isQuietCompletionJobKind('health_check')).toBe(true);
+    expect(isQuietCompletionJobKind('metadata_refresh')).toBe(true);
+    expect(isQuietCompletionJobKind('plex_watchlist_sync')).toBe(true);
     expect(isQuietCompletionJobKind('library_scan')).toBe(false);
+    expect(isQuietCompletionJobKind('organize_apply')).toBe(false);
 
     const shell = useShellStore();
     const handlers: Record<string, (e: never) => void> = {};

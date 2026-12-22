@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Settings view managing configured media server targets (Plex, Jellyfin, Emby, Silo).
+ * Owns list loading, connection testing, refresh triggers, and delete confirmation;
+ * delegates create/edit forms to `MediaServerFormModal.vue`.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
@@ -13,6 +18,7 @@ import {
 } from '@/api/integrations';
 import { ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
+import { MEDIA_SERVER_PROVIDERS } from '@/lib/integrationDescriptors';
 import { useAuthStore } from '@/stores/auth';
 
 const auth = useAuthStore();
@@ -137,10 +143,10 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
-        Connect Plex, Jellyfin, or Emby servers to trigger targeted library refreshes on import, upgrade, rename, or delete.
+        Connect Plex, Jellyfin, Emby, or Silo servers to trigger targeted library refreshes on import, upgrade, rename, or delete.
       </p>
       <div class="flex items-center gap-2 shrink-0">
         <button
@@ -209,9 +215,16 @@ onMounted(() => void load());
                 {{ serverStatus(s).label }}
               </span>
               <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip">
-                {{ s.server_type }}
+                {{ MEDIA_SERVER_PROVIDERS[s.server_type]?.shortLabel ?? s.server_type }}
               </span>
               <span v-if="s.server_version" class="font-mono text-[11px] text-muted">v{{ s.server_version }}</span>
+              <span
+                v-if="s.machine_id"
+                class="font-mono text-[10px] text-muted truncate max-w-[14rem]"
+                :title="`Machine ID: ${s.machine_id}`"
+              >
+                ID {{ s.machine_id }}
+              </span>
             </div>
             <div class="font-mono text-xs text-muted break-all">{{ s.base_url }}</div>
             <div v-if="s.last_synced_at" class="font-mono text-[11px] text-muted">

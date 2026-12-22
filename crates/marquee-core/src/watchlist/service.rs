@@ -1,3 +1,11 @@
+//! Local user watchlist CRUD, multi-source deduplication, and library/request status hydration.
+//!
+//! Owns `WatchlistService` local bookmark operations (`list_watchlist`, `add_local`, `remove_local`,
+//! status lookup) over `user_watchlist_items`. Does *not* own Plex/MDBList/Trakt sync adapters
+//! (`watchlist::{plex_sync,mdblist_sync,trakt_sync}`) or auto-request fulfillment (`watchlist::auto_request`).
+//! Invariants: reads use `ReadDb`; optional TMDB metadata enrichment runs outside `write_tx`;
+//! sidecar never queries Core IAM/identity tables directly.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
@@ -22,33 +30,9 @@ use crate::events::DomainEvent;
 
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_IMDB_CHARS: usize = 32;
-const MAX_POSTER_URL_CHARS: usize = 1024;
 const MAX_LOCAL_WATCHLIST_ITEMS: u64 = 2_000;
 
-fn sanitize_poster_url(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_POSTER_URL_CHARS
-        || trimmed.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return None;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn tmdb_provider_for(media_type: MediaType) -> ExternalIdProvider {
-    match media_type {
-        MediaType::Movie => ExternalIdProvider::TmdbMovie,
-        MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-    }
-}
+use crate::sanitize_poster_url;
 
 fn status_display_rank(status: RequestStatus) -> u8 {
     match status {
@@ -183,7 +167,7 @@ impl WatchlistService {
         // Fall back to local catalog if item is already in library and title wasn't supplied.
         if title.is_none() {
             let conn = self.db.read().conn();
-            let provider = tmdb_provider_for(input.media_type);
+            let provider = ExternalIdProvider::tmdb_for(input.media_type);
             if let Some(ext) = media_external_ids::Entity::find()
                 .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
                 .filter(media_external_ids::Column::ExternalId.eq(input.tmdb_id.to_string()))
@@ -439,12 +423,13 @@ fn merge_watchlist_rows(rows: Vec<user_watchlist_items::Model>) -> Vec<MergedWat
         }
     }
 
-    // Keep consistent source ordering (`local`, then `plex`, then `mdblist`).
+    // Keep consistent source ordering (`local`, then `plex`, then `mdblist`, then `trakt`).
     for entry in &mut merged {
         entry.sources.sort_by_key(|s| match s {
             WatchlistSource::Local => 0,
             WatchlistSource::Plex => 1,
             WatchlistSource::MdbList => 2,
+            WatchlistSource::Trakt => 3,
         });
     }
     merged
@@ -544,7 +529,7 @@ async fn hydrate_watchlist_items<C: ConnectionTrait>(
     Ok(items
         .into_iter()
         .map(|item| {
-            let provider = tmdb_provider_for(item.media_type);
+            let provider = ExternalIdProvider::tmdb_for(item.media_type);
             let media_item_id = media_item_by_ext
                 .get(&(provider.as_str().to_string(), item.tmdb_id.to_string()))
                 .copied();

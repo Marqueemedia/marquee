@@ -1,3 +1,11 @@
+//! Global tag registry (`TagService`), name normalization, and cross-resource usage accounting.
+//!
+//! Owns tag CRUD (`tags`), usage aggregation across libraries, targets, indexers, clients,
+//! profiles, routing rules, and import lists, and `TagSummary::has_admin_usages`. Does *not* own
+//! per-resource tag assignment (owned by each resource's service).
+//! Invariants: `rename_for_actor` and `delete_for_actor` enforce `system.settings` inside
+//! `write_tx` (zero TOCTOU), guard sole-tag enabled release profiles, and disable emptied rules.
+
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
@@ -11,9 +19,9 @@ use serde::Serialize;
 use marquee_db::{
     DbPools,
     entities::{
-        delay_profile_tags, download_client_tags, indexer_tags, library_default_tags,
-        library_routing_rule_tags, release_profile_tags, release_profiles, tags,
-        version_target_tags,
+        delay_profile_tags, download_client_tags, import_list_tags, indexer_tags,
+        library_default_tags, library_routing_rule_tags, release_profile_tags, release_profiles,
+        tags, version_target_tags,
     },
 };
 use marquee_domain::TagId;
@@ -32,8 +40,22 @@ pub struct TagSummary {
     pub delay_profiles: u64,
     pub release_profiles: u64,
     pub routing_rules: u64,
+    pub import_lists: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
+}
+
+impl TagSummary {
+    /// Returns `true` if this tag is attached to any admin-managed configuration resource
+    /// (requiring `system.settings` to rename or delete, F-13).
+    pub fn has_admin_usages(&self) -> bool {
+        self.indexers > 0
+            || self.download_clients > 0
+            || self.delay_profiles > 0
+            || self.release_profiles > 0
+            || self.routing_rules > 0
+            || self.import_lists > 0
+    }
 }
 
 pub fn normalize_tag_name(raw: &str) -> Result<String, CoreError> {
@@ -159,6 +181,16 @@ impl TagService {
                 .all(conn)
                 .await?,
         );
+        let il_counts = group_counts(
+            import_list_tags::Entity::find()
+                .select_only()
+                .column(import_list_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(import_list_tags::Column::ImportListId)), "cnt")
+                .group_by(import_list_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
 
         Ok(rows
             .into_iter()
@@ -170,13 +202,15 @@ impl TagService {
                 let delay_profiles = dp_counts.get(&r.id).copied().unwrap_or(0);
                 let release_profiles = rp_counts.get(&r.id).copied().unwrap_or(0);
                 let routing_rules = rr_counts.get(&r.id).copied().unwrap_or(0);
+                let import_lists = il_counts.get(&r.id).copied().unwrap_or(0);
                 let total_usages = libraries
                     + version_targets
                     + indexers
                     + download_clients
                     + delay_profiles
                     + release_profiles
-                    + routing_rules;
+                    + routing_rules
+                    + import_lists;
                 TagSummary {
                     id: TagId::new(r.id),
                     name: r.name,
@@ -187,6 +221,7 @@ impl TagService {
                     delay_profiles,
                     release_profiles,
                     routing_rules,
+                    import_lists,
                     total_usages,
                     created_at: r.created_at.with_timezone(&Utc),
                 }
@@ -231,6 +266,7 @@ impl TagService {
             delay_profiles: 0,
             release_profiles: 0,
             routing_rules: 0,
+            import_lists: 0,
             total_usages: 0,
             created_at: inserted.created_at.with_timezone(&Utc),
         })
@@ -238,6 +274,17 @@ impl TagService {
 
     /// Renames a tag in a single UPDATE statement; all join tables reference `tags.id`.
     pub async fn rename(&self, id: TagId, raw_name: &str) -> Result<TagSummary, CoreError> {
+        self.rename_for_actor(id, raw_name, true).await
+    }
+
+    /// Renames a tag, enforcing inside `write_tx` that tags attached to admin-managed resources
+    /// cannot be modified without `system.settings` (zero TOCTOU, F-13).
+    pub async fn rename_for_actor(
+        &self,
+        id: TagId,
+        raw_name: &str,
+        can_manage_system: bool,
+    ) -> Result<TagSummary, CoreError> {
         let clean = normalize_tag_name(raw_name)?;
 
         let updated = self
@@ -249,6 +296,12 @@ impl TagService {
                     else {
                         return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
                     };
+                    if !can_manage_system && tag_has_admin_usages_conn(tx, id.as_i64()).await? {
+                        return Err(CoreError::Forbidden(
+                            "Renaming a tag attached to indexers, download clients, delay/release profiles, routing rules, or import lists requires 'system.settings' permission"
+                                .to_string(),
+                        ));
+                    }
                     if existing.name == name {
                         return Ok(existing);
                     }
@@ -270,9 +323,25 @@ impl TagService {
     }
 
     pub async fn delete(&self, id: TagId) -> Result<(), CoreError> {
+        self.delete_for_actor(id, true).await
+    }
+
+    /// Deletes a tag, enforcing inside `write_tx` that tags attached to admin-managed resources
+    /// cannot be deleted without `system.settings` (zero TOCTOU, F-13).
+    pub async fn delete_for_actor(
+        &self,
+        id: TagId,
+        can_manage_system: bool,
+    ) -> Result<(), CoreError> {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    if !can_manage_system && tag_has_admin_usages_conn(tx, id.as_i64()).await? {
+                        return Err(CoreError::Forbidden(
+                            "Deleting a tag attached to indexers, download clients, delay/release profiles, routing rules, or import lists requires 'system.settings' permission"
+                                .to_string(),
+                        ));
+                    }
                     let rp_links = release_profile_tags::Entity::find()
                         .filter(release_profile_tags::Column::TagId.eq(id.as_i64()))
                         .all(tx)
@@ -332,6 +401,42 @@ fn group_counts(rows: Vec<(i64, i64)>) -> HashMap<i64, u64> {
         .collect()
 }
 
+async fn tag_has_admin_usages_conn<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    raw_id: i64,
+) -> Result<bool, CoreError> {
+    Ok(indexer_tags::Entity::find()
+        .filter(indexer_tags::Column::TagId.eq(raw_id))
+        .one(conn)
+        .await?
+        .is_some()
+        || download_client_tags::Entity::find()
+            .filter(download_client_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
+            .is_some()
+        || delay_profile_tags::Entity::find()
+            .filter(delay_profile_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
+            .is_some()
+        || release_profile_tags::Entity::find()
+            .filter(release_profile_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
+            .is_some()
+        || library_routing_rule_tags::Entity::find()
+            .filter(library_routing_rule_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
+            .is_some()
+        || import_list_tags::Entity::find()
+            .filter(import_list_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
+            .is_some())
+}
+
 async fn single_tag_usage(
     conn: &DatabaseConnection,
     id: TagId,
@@ -367,13 +472,18 @@ async fn single_tag_usage(
         .filter(library_routing_rule_tags::Column::TagId.eq(raw_id))
         .count(conn)
         .await?;
+    let import_lists = import_list_tags::Entity::find()
+        .filter(import_list_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
     let total_usages = libraries
         + version_targets
         + indexers
         + download_clients
         + delay_profiles
         + release_profiles
-        + routing_rules;
+        + routing_rules
+        + import_lists;
     Ok(TagSummary {
         id,
         name: tag_row.name,
@@ -384,6 +494,7 @@ async fn single_tag_usage(
         delay_profiles,
         release_profiles,
         routing_rules,
+        import_lists,
         total_usages,
         created_at: tag_row.created_at.with_timezone(&Utc),
     })

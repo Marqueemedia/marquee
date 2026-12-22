@@ -1,3 +1,8 @@
+//! Quality tier catalog, anime presets, and size-limit definition HTTP routes (`/quality/tiers`, `/quality/definitions/*`).
+//!
+//! Delegates tier metadata, size-limit updates, and preset resets to `marquee-core::quality`.
+//! Invariants: read endpoints require `library.view`; definition updates and preset resets require `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -14,6 +19,7 @@ use marquee_domain::QualityDefinitionId;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 
 const MAX_MB_PER_MIN: f64 = 10_000.0;
 
@@ -119,7 +125,7 @@ async fn list_definitions(
 )]
 async fn update_definition(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<UpdateQualityDefinitionBody>,
 ) -> Result<Json<QualityDefinitionResponse>, ApiError> {
@@ -157,7 +163,7 @@ async fn update_definition(
 )]
 async fn apply_definition_preset(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<ApplySizePresetBody>,
 ) -> Result<Json<Vec<QualityDefinitionResponse>>, ApiError> {
     principal.require_permission("system.settings")?;

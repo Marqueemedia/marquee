@@ -1,3 +1,11 @@
+//! Interactive and automatic indexer search orchestration for `version_targets`.
+//!
+//! Owns `search_target_with_query`, delay-profile/season-pack coordination, and automatic grab
+//! selection. Does *not* own query text sanitization, fallback search execution, or candidate
+//! quality/custom-format ranking (`acquisition::search::query_and_rank`).
+//! Invariant: all indexer HTTP calls run outside DB write transactions; grabbed releases record
+//! active download claims atomically before client submission.
+
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -18,7 +26,7 @@ use marquee_domain::quality::{
     effective_profile_for_target_language, score_release_with_context,
 };
 use marquee_domain::{
-    DownloadProtocol, FreeleechMode, IndexerId, MediaType, QualityProfileId, TagId, VersionTargetId,
+    DownloadProtocol, FreeleechMode, IndexerId, QualityProfileId, TagId, VersionTargetId,
 };
 use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
 use marquee_integrations::indexers::{
@@ -26,9 +34,10 @@ use marquee_integrations::indexers::{
 };
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::acquisition::grab::select_download_client_by_tags;
+use crate::acquisition::grab::{select_delay_profile, select_download_client_by_tags};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
+use crate::quality::PreferredProtocol;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::matching::{
@@ -36,6 +45,9 @@ use super::matching::{
     evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
     normalize_candidate_size_bytes, release_external_id_matches,
     release_title_and_year_matches_item,
+};
+use super::query_and_rank::{
+    ProtocolRanking, build_search_query_params, sort_evaluated_releases,
 };
 use super::{
     EvaluatedReleaseView, IndexerSearchTelemetry, TargetSearchResult, indexer_download_protocol,
@@ -89,6 +101,9 @@ impl AcquisitionService {
             .await
     }
 
+    /// Queries enabled indexers for `target_id` (optionally scoped to a season, episode, or
+    /// custom query string), ranks candidates against the target's quality profile and custom
+    /// formats, and returns scored release candidates without mutating DB state.
     pub async fn search_target_with_query(
         &self,
         target_id: VersionTargetId,
@@ -203,7 +218,24 @@ impl AcquisitionService {
             .flatten()
             .map(|(_, v)| v)
             .unwrap_or_default();
-        let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let global_protocol_override = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let protocol_ranking = match global_protocol_override {
+            Some(pref) => ProtocolRanking::Override(pref),
+            None => {
+                let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
+                match select_delay_profile(&delay_profiles, &ctx.tag_ids)
+                    .map(|dp| dp.preferred_protocol)
+                {
+                    Some(PreferredProtocol::Usenet) => {
+                        ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet)
+                    }
+                    Some(PreferredProtocol::Torrent) => {
+                        ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent)
+                    }
+                    _ => ProtocolRanking::None,
+                }
+            }
+        };
         let seadex_entry = if auto_cfg.seadex_enabled {
             self.resolve_seadex_entry_for_item(&ctx.item, Some(&ctx.ext_ids))
                 .await
@@ -263,18 +295,17 @@ impl AcquisitionService {
                 text_params.season = None;
                 text_params.episode = None;
             }
-            let (extra_hits, extra_errors, _extra_telemetry) = self
-                .query_eligible_indexers(&ctx.eligible_indexers, &text_params)
-                .await;
-            indexer_errors.extend(extra_errors);
-            let mut added_any = false;
-            for (idx_row, rel) in extra_hits {
-                if seen_hits.insert((idx_row.id, rel.guid.clone())) {
-                    added_any = true;
-                    evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
-                }
-            }
-            if added_any {
+            if self
+                .run_fallback_text_search(
+                    &ctx.eligible_indexers,
+                    &text_params,
+                    &eval_env,
+                    &mut seen_hits,
+                    &mut evaluated,
+                    &mut indexer_errors,
+                )
+                .await
+            {
                 query_used = sanitize_indexer_search_query(text_q);
             }
         }
@@ -307,18 +338,17 @@ impl AcquisitionService {
                 alias_params.imdb_id = None;
                 alias_params.tmdb_id = None;
                 alias_params.tvdb_id = None;
-                let (extra_hits, extra_errors, _extra_telemetry) = self
-                    .query_eligible_indexers(&ctx.eligible_indexers, &alias_params)
-                    .await;
-                indexer_errors.extend(extra_errors);
-                let mut added_any = false;
-                for (idx_row, rel) in extra_hits {
-                    if seen_hits.insert((idx_row.id, rel.guid.clone())) {
-                        added_any = true;
-                        evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
-                    }
-                }
-                if added_any {
+                if self
+                    .run_fallback_text_search(
+                        &ctx.eligible_indexers,
+                        &alias_params,
+                        &eval_env,
+                        &mut seen_hits,
+                        &mut evaluated,
+                        &mut indexer_errors,
+                    )
+                    .await
+                {
                     query_used = alias_title;
                 }
                 if evaluated.iter().any(|r| r.accepted) {
@@ -332,7 +362,7 @@ impl AcquisitionService {
             &prefer_freeleech_map,
             season,
             episode,
-            preferred_protocol,
+            protocol_ranking,
         );
 
         Ok(TargetSearchResult {
@@ -939,327 +969,29 @@ impl AcquisitionService {
             is_season_pack,
         }
     }
-}
 
-fn build_search_query_params(
-    item: &media_items::Model,
-    ext_ids: &[media_external_ids::Model],
-    series_type: Option<&str>,
-    item_episodes: &[episodes::Model],
-    season: Option<i32>,
-    episode: Option<i32>,
-    interactive: bool,
-) -> SearchQueryParams {
-    let is_daily = series_type.is_some_and(|st| st.eq_ignore_ascii_case("daily"));
-    let is_anime = item.media_type.eq_ignore_ascii_case("anime")
-        || series_type.is_some_and(|st| st.eq_ignore_ascii_case("anime"));
-
-    let mut eff_season = season;
-    let mut eff_episode = episode;
-    let mut air_date: Option<String> = None;
-    let mut absolute_episode: Option<i32> = None;
-
-    if item.media_type != "movie" {
-        if let (Some(s), Some(e)) = (season, episode)
-            && let Some(ep_row) = item_episodes
-                .iter()
-                .find(|ep| ep.season_number == s && ep.episode_number == e)
-        {
-            if is_daily {
-                air_date = ep_row
-                    .air_date
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| d.len() == 10)
-                    .map(str::to_string);
-            }
-            if let (Some(scene_s), Some(scene_e)) =
-                (ep_row.scene_season_number, ep_row.scene_episode_number)
-            {
-                eff_season = Some(scene_s);
-                eff_episode = Some(scene_e);
-            }
-            if is_anime {
-                absolute_episode = ep_row.scene_absolute_number.or(ep_row.absolute_number);
-            }
-        } else if let (Some(s), None) = (season, episode) {
-            let scene_seasons: HashSet<i32> = item_episodes
-                .iter()
-                .filter(|ep| ep.season_number == s)
-                .filter_map(|ep| ep.scene_season_number)
-                .collect();
-            if scene_seasons.len() == 1
-                && let Some(&only_scene_s) = scene_seasons.iter().next()
-            {
-                eff_season = Some(only_scene_s);
+    /// Executes a secondary text-only search (language/edition or alias fallback),
+    /// deduplicating against `seen_hits` and appending newly evaluated releases.
+    /// Returns `true` if at least one new unique hit was added.
+    async fn run_fallback_text_search(
+        &self,
+        eligible_indexers: &[indexers::Model],
+        params: &SearchQueryParams,
+        eval_env: &TargetEvalEnv<'_>,
+        seen_hits: &mut HashSet<(i64, String)>,
+        evaluated: &mut Vec<EvaluatedReleaseView>,
+        indexer_errors: &mut Vec<String>,
+    ) -> bool {
+        let (extra_hits, extra_errors, _extra_telemetry) =
+            self.query_eligible_indexers(eligible_indexers, params).await;
+        indexer_errors.extend(extra_errors);
+        let mut added_any = false;
+        for (idx_row, rel) in extra_hits {
+            if seen_hits.insert((idx_row.id, rel.guid.clone())) {
+                added_any = true;
+                evaluated.push(self.evaluate_target_release(idx_row, rel, eval_env).await);
             }
         }
-    }
-
-    let mut query_params = SearchQueryParams {
-        query: Some(item.title.clone()),
-        supplement_low_yield: interactive,
-        media_type: item.media_type.parse::<MediaType>().ok(),
-        year: item.year,
-        season: eff_season,
-        episode: eff_episode,
-        air_date,
-        absolute_episode,
-        ..Default::default()
-    };
-    for ext in ext_ids {
-        match ext.provider.as_str() {
-            "tmdb_movie" | "tmdb_tv" => {
-                if let Ok(v) = ext.external_id.parse::<i32>() {
-                    query_params.tmdb_id = Some(v);
-                }
-            }
-            "tvdb" => {
-                if let Ok(v) = ext.external_id.parse::<i32>() {
-                    query_params.tvdb_id = Some(v);
-                }
-            }
-            "imdb" => {
-                query_params.imdb_id = Some(ext.external_id.clone());
-            }
-            _ => {}
-        }
-    }
-    query_params
-}
-
-fn sort_evaluated_releases(
-    evaluated: &mut [EvaluatedReleaseView],
-    prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
-    _season: Option<i32>,
-    episode: Option<i32>,
-    preferred_protocol: Option<DownloadProtocol>,
-) {
-    evaluated.sort_by(|a, b| {
-        let pack_cmp = if episode.is_none() {
-            b.is_season_pack.cmp(&a.is_season_pack)
-        } else {
-            std::cmp::Ordering::Equal
-        };
-        b.accepted
-            .cmp(&a.accepted)
-            .then(pack_cmp)
-            .then_with(|| {
-                a.quality_rank
-                    .unwrap_or(usize::MAX)
-                    .cmp(&b.quality_rank.unwrap_or(usize::MAX))
-            })
-            .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
-            .then_with(|| match preferred_protocol {
-                Some(pref) => {
-                    let a_pref = a.protocol == pref;
-                    let b_pref = b.protocol == pref;
-                    b_pref.cmp(&a_pref)
-                }
-                None => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| {
-                let a_fl = prefer_freeleech_map
-                    .get(&a.indexer_id.as_i64())
-                    .copied()
-                    .unwrap_or(FreeleechMode::None)
-                    == FreeleechMode::Prefer
-                    && a.is_freeleech;
-                let b_fl = prefer_freeleech_map
-                    .get(&b.indexer_id.as_i64())
-                    .copied()
-                    .unwrap_or(FreeleechMode::None)
-                    == FreeleechMode::Prefer
-                    && b.is_freeleech;
-                b_fl.cmp(&a_fl)
-            })
-            .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_release(title: &str, protocol: DownloadProtocol, seeders: Option<i32>) -> EvaluatedReleaseView {
-        EvaluatedReleaseView {
-            indexer_id: IndexerId::new(1),
-            indexer_name: "Test".to_string(),
-            guid: title.to_string(),
-            title: title.to_string(),
-            download_url: "https://idx.example/dl".to_string(),
-            download_url_redacted: "https://idx.example/dl".to_string(),
-            info_url: None,
-            protocol,
-            size_bytes: Some(1_000_000),
-            seeders,
-            leechers: None,
-            peers: None,
-            grabs: None,
-            info_hash: None,
-            published_at: None,
-            age_hours: None,
-            is_freeleech: false,
-            flags: Vec::new(),
-            quality: "Bluray-1080p".to_string(),
-            quality_rank: Some(1),
-            matched_formats: Vec::new(),
-            custom_format_score: 100,
-            accepted: true,
-            rejection_reasons: Vec::new(),
-            is_blocklisted: false,
-            is_upgrade: false,
-            matched_episode_ids: Vec::new(),
-            is_season_pack: false,
-        }
-    }
-
-    #[test]
-    fn sort_evaluated_releases_honors_protocol_preference_on_equal_score() {
-        let fl_map = HashMap::new();
-        let mut usenet_first = vec![
-            sample_release("Movie.Torrent", DownloadProtocol::Torrent, Some(500)),
-            sample_release("Movie.Usenet", DownloadProtocol::Usenet, None),
-        ];
-        sort_evaluated_releases(
-            &mut usenet_first,
-            &fl_map,
-            None,
-            None,
-            Some(DownloadProtocol::Usenet),
-        );
-        assert_eq!(usenet_first[0].protocol, DownloadProtocol::Usenet);
-
-        let mut torrent_first = vec![
-            sample_release("Movie.Usenet", DownloadProtocol::Usenet, None),
-            sample_release("Movie.Torrent", DownloadProtocol::Torrent, Some(1)),
-        ];
-        sort_evaluated_releases(
-            &mut torrent_first,
-            &fl_map,
-            None,
-            None,
-            Some(DownloadProtocol::Torrent),
-        );
-        assert_eq!(torrent_first[0].protocol, DownloadProtocol::Torrent);
-
-        // Higher quality rank still wins over protocol preference
-        let mut quality_wins = vec![
-            sample_release("Movie.Usenet.720p", DownloadProtocol::Usenet, None),
-            sample_release("Movie.Torrent.1080p", DownloadProtocol::Torrent, Some(50)),
-        ];
-        quality_wins[0].quality_rank = Some(3);
-        quality_wins[1].quality_rank = Some(1);
-        sort_evaluated_releases(
-            &mut quality_wins,
-            &fl_map,
-            None,
-            None,
-            Some(DownloadProtocol::Usenet),
-        );
-        assert_eq!(quality_wins[0].title, "Movie.Torrent.1080p");
-    }
-
-    #[test]
-    fn build_search_query_params_handles_daily_scene_and_anime_episodes() {
-        let now = Utc::now().fixed_offset();
-        let make_item = |title: &str, media_type: &str| media_items::Model {
-            id: 1,
-            media_type: media_type.to_string(),
-            title: title.to_string(),
-            sort_title: title.to_string(),
-            year: Some(2024),
-            overview: None,
-            status: "continuing".to_string(),
-            poster_url: None,
-            backdrop_url: None,
-            runtime_mins: None,
-            content_rating: None,
-            tmdb_rating: None,
-            tmdb_votes: None,
-            imdb_rating: None,
-            imdb_votes: None,
-            original_language: Some("en".to_string()),
-            collection_id: None,
-            last_metadata_sync_at: None,
-            metadata_refresh_failed_at: None,
-            created_at: now,
-            updated_at: now,
-        };
-        let ep = episodes::Model {
-            id: 10,
-            media_item_id: 1,
-            season_id: 1,
-            season_number: 1,
-            episode_number: 13,
-            absolute_number: Some(13),
-            scene_season_number: Some(2),
-            scene_episode_number: Some(1),
-            scene_absolute_number: Some(14),
-            title: None,
-            overview: None,
-            air_date: Some("2026-03-15".to_string()),
-            air_timestamp: None,
-            runtime_mins: None,
-        };
-
-        // Daily show sets `air_date`
-        let daily_q = build_search_query_params(
-            &make_item("The Daily Show", "series"),
-            &[],
-            Some("daily"),
-            std::slice::from_ref(&ep),
-            Some(1),
-            Some(13),
-            true,
-        );
-        assert_eq!(daily_q.air_date.as_deref(), Some("2026-03-15"));
-        assert!(daily_q.supplement_low_yield);
-
-        // Anime uses scene S/E and prefers `scene_absolute_number`
-        let anime_q = build_search_query_params(
-            &make_item("Offset Anime", "anime"),
-            &[],
-            Some("anime"),
-            std::slice::from_ref(&ep),
-            Some(1),
-            Some(13),
-            false,
-        );
-        assert_eq!(anime_q.season, Some(2));
-        assert_eq!(anime_q.episode, Some(1));
-        assert_eq!(anime_q.absolute_episode, Some(14));
-        assert_eq!(anime_q.air_date, None);
-        assert!(!anime_q.supplement_low_yield);
-    }
-
-    #[test]
-    fn sort_evaluated_releases_prefers_season_packs_for_full_series_and_full_season_only() {
-        let fl_map = HashMap::new();
-        let make_pair = || {
-            let mut single = sample_release("Show.S01E01.1080p", DownloadProtocol::Torrent, Some(200));
-            single.custom_format_score = 250;
-            single.is_season_pack = false;
-
-            let mut pack = sample_release("Show.S01.1080p", DownloadProtocol::Torrent, Some(20));
-            pack.custom_format_score = 100;
-            pack.is_season_pack = true;
-            vec![single, pack]
-        };
-
-        // Whole-series search (season: None, episode: None) prefers season packs first
-        let mut series_search = make_pair();
-        sort_evaluated_releases(&mut series_search, &fl_map, None, None, None);
-        assert!(series_search[0].is_season_pack);
-
-        // Full-season search (season: Some(1), episode: None) prefers season packs first
-        let mut season_search = make_pair();
-        sort_evaluated_releases(&mut season_search, &fl_map, Some(1), None, None);
-        assert!(season_search[0].is_season_pack);
-
-        // Single-episode search (season: Some(1), episode: Some(1)) does not force season pack ahead
-        let mut episode_search = make_pair();
-        sort_evaluated_releases(&mut episode_search, &fl_map, Some(1), Some(1), None);
-        assert!(!episode_search[0].is_season_pack);
+        added_any
     }
 }

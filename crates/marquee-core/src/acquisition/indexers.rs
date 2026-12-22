@@ -1,3 +1,10 @@
+//! Indexer CRUD, encrypted credential/URL storage, connection testing, and capability caching.
+//!
+//! Owns `indexers` and `indexer_tags` management, telemetry updates, and `HttpIndexerClient`
+//! construction on `AcquisitionService`. Does *not* own Prowlarr sync (`acquisition::prowlarr`)
+//! or release querying/ranking (`acquisition::search`).
+//! Invariants: encrypts API keys, `TorrentRss` URLs, and `additional_params` with per-row AAD; rejects `enc:` prefix spoofing.
+
 use std::collections::HashMap;
 use std::time::Instant;
 

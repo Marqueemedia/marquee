@@ -62,6 +62,11 @@ let pollInFlight = false;
 const canUseWatchlist = computed(
   () => auth.hasPermission('library.view') || auth.canCreateRequests || auth.canManageRequests,
 );
+const canWriteWatchlist = computed(
+  () =>
+    auth.hasAnyPermission(['requests.create', 'requests.manage', 'library.manage']) &&
+    auth.canWrite,
+);
 const canCreateRequests = computed(() => auth.canCreateRequests);
 
 const formattedLastSync = computed(() => {
@@ -322,7 +327,7 @@ useSseEvent('watchlist.updated', () => {
 
           <div class="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              v-if="plexStatus?.has_token && !plexStatus.token_stale"
+              v-if="plexStatus?.has_token && !plexStatus.token_stale && canWriteWatchlist"
               type="button"
               class="btn btn-sm"
               :disabled="syncing"

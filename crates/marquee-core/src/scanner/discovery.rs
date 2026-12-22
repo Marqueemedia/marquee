@@ -1,13 +1,22 @@
+//! Filesystem video discovery, candidate grouping, and episode-to-file matching for `scanner`.
+//!
+//! Owns bounded directory walking (`discover_video_files_in_dir`), multi-part/multi-version movie
+//! and show folder grouping (`group_discovered_candidates`), and filename-to-episode matching.
+//! Does *not* own DB indexing (`scanner::scan_indexing`) or TMDB lookups (`scanner::tmdb_match`).
+//! Invariants: directory walks run on `spawn_blocking`, enforce root confinement (`ensure_within_root`),
+//! skip ignored/recycle-bin directories, and bound traversal depth to `MAX_SCAN_DEPTH`.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use jwalk::WalkDir;
 use marquee_db::entities::episodes;
 use marquee_domain::parser::{
     ParsedRelease, extract_bare_episode_number, extract_season_from_folder,
     is_anime_extra_filename, is_video_file, parse_release_name,
 };
 use marquee_domain::{EpisodeId, MediaType, RootFolderId};
-use walkdir::WalkDir;
 
 use crate::error::CoreError;
 use crate::media_fs::{
@@ -154,13 +163,13 @@ pub(super) fn group_discovered_candidates(
         // are indexed cleanly as distinct items or distinct version targets.
         let mut title_counts: HashMap<(String, Option<i32>), usize> = HashMap::new();
         for f in &files {
-            let key = super::library_scan::normalize_match_title(&f.parsed_title);
+            let key = super::tmdb_match::normalize_match_title(&f.parsed_title);
             if !key.is_empty() {
                 *title_counts.entry((key, f.parsed_year)).or_insert(0) += 1;
             }
         }
         for uf in files {
-            let title_key = super::library_scan::normalize_match_title(&uf.parsed_title);
+            let title_key = super::tmdb_match::normalize_match_title(&uf.parsed_title);
             let is_sibling = title_counts
                 .get(&(title_key, uf.parsed_year))
                 .copied()
@@ -250,27 +259,31 @@ pub(super) async fn discover_video_files_in_dir(
 
         let mut files = Vec::new();
         let mut walk_errors = Vec::new();
+        let recycle_bin_filter = Arc::new(recycle_bin);
         let walker = WalkDir::new(&target_canon)
             .follow_links(false)
+            .skip_hidden(false)
+            .sort(true)
             .max_depth(MAX_SCAN_DEPTH)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_symlink() {
-                    return false;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_str().unwrap_or("");
-                    if is_ignored_dir_name(name) {
+            .process_read_dir(move |_depth, _path, _state, children| {
+                children.retain(|child_res| {
+                    let Ok(entry) = child_res else {
+                        return true;
+                    };
+                    if entry.file_type().is_symlink() {
                         return false;
                     }
-                    if is_within_recycle_bin(entry.path(), recycle_bin.as_deref()) {
-                        return false;
+                    if entry.file_type().is_dir() {
+                        let name = entry.file_name().to_str().unwrap_or("");
+                        if is_ignored_dir_name(name) {
+                            return false;
+                        }
+                        if is_within_recycle_bin(&entry.path(), recycle_bin_filter.as_deref()) {
+                            return false;
+                        }
                     }
-                }
-                true
+                    true
+                });
             });
 
         for entry_res in walker {
@@ -281,14 +294,22 @@ pub(super) async fn discover_video_files_in_dir(
                     continue;
                 }
             };
-            if !entry.file_type().is_file() {
+            if let Some(err) = entry
+                .read_children
+                .as_ref()
+                .and_then(|rc| rc.error())
+            {
+                walk_errors.push(err.to_string());
+                continue;
+            }
+            if entry.depth() == 0 || !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            if ensure_within_root(&root_canon, path).is_err() {
+            if ensure_within_root(&root_canon, &path).is_err() {
                 continue;
             }
-            if !is_video_file(path) {
+            if !is_video_file(&path) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -320,10 +341,11 @@ pub(super) async fn discover_video_files_in_dir(
                 .map(str::to_string)
                 .filter(|name| target_base_name.as_deref() != Some(name.as_str()));
 
+            let file_name_owned = file_name.to_string();
             files.push(DiscoveredVideoFile {
-                abs_path: path.to_path_buf(),
+                abs_path: path,
                 relative_path,
-                file_name: file_name.to_string(),
+                file_name: file_name_owned,
                 parent_dir_name,
                 size_bytes,
             });
@@ -353,41 +375,48 @@ pub(super) async fn discover_unmatched_files(
 
         let mut out = Vec::new();
         let mut hit_cap = false;
+        let recycle_bin_filter = Arc::new(recycle_bin);
+        let owned_dirs_arc = Arc::new(owned_dirs);
+        let owned_dirs_filter = owned_dirs_arc.clone();
         let walker = WalkDir::new(&rf_canon)
             .follow_links(false)
+            .skip_hidden(false)
+            .sort(true)
             .max_depth(MAX_SCAN_DEPTH)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_symlink() {
-                    return false;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_str().unwrap_or("");
-                    if is_ignored_dir_name(name) {
+            .process_read_dir(move |_depth, _path, _state, children| {
+                children.retain(|child_res| {
+                    let Ok(entry) = child_res else {
+                        return false;
+                    };
+                    if entry.file_type().is_symlink() {
                         return false;
                     }
-                    if is_within_recycle_bin(entry.path(), recycle_bin.as_deref()) {
-                        return false;
+                    if entry.file_type().is_dir() {
+                        let name = entry.file_name().to_str().unwrap_or("");
+                        if is_ignored_dir_name(name) {
+                            return false;
+                        }
+                        let entry_path = entry.path();
+                        if is_within_recycle_bin(&entry_path, recycle_bin_filter.as_deref()) {
+                            return false;
+                        }
+                        if owned_dirs_filter.contains(&entry_path) {
+                            return false;
+                        }
                     }
-                    if owned_dirs.contains(entry.path()) {
-                        return false;
-                    }
-                }
-                true
+                    true
+                });
             });
 
-        for entry in walker.filter_map(Result::ok) {
-            if !entry.file_type().is_file() {
+        for entry in walker.into_iter().filter_map(Result::ok) {
+            if entry.depth() == 0 || !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            if owned_dirs.contains(path) {
+            if owned_dirs_arc.contains(&path) {
                 continue;
             }
-            if ensure_within_root(&rf_canon, path).is_err() || !is_video_file(path) {
+            if ensure_within_root(&rf_canon, &path).is_err() || !is_video_file(&path) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -535,8 +564,40 @@ pub(super) fn clean_opt_len_str(raw: Option<String>, max_len: usize) -> Option<S
 /// Extracts an embedded TMDB numeric ID from folder or file names such as
 /// `{tmdb-438631}`, `[tmdbid-438631]`, or `{tmdb=438631}`.
 pub(super) fn extract_embedded_tmdb_id(text: &str) -> Option<i32> {
+    extract_embedded_numeric_id(
+        text,
+        &[
+            "{tmdb-",
+            "[tmdb-",
+            "{tmdbid-",
+            "[tmdbid-",
+            "{tmdb=",
+            "[tmdb=",
+            "tmdbid-",
+        ],
+    )
+}
+
+/// Extracts an embedded TVDB numeric ID from folder or file names such as
+/// `{tvdb-81189}`, `[tvdbid-81189]`, or `{tvdb=81189}`.
+pub(super) fn extract_embedded_tvdb_id(text: &str) -> Option<i32> {
+    extract_embedded_numeric_id(
+        text,
+        &[
+            "{tvdb-",
+            "[tvdb-",
+            "{tvdbid-",
+            "[tvdbid-",
+            "{tvdb=",
+            "[tvdb=",
+            "tvdbid-",
+        ],
+    )
+}
+
+fn extract_embedded_numeric_id(text: &str, markers: &[&str]) -> Option<i32> {
     let lower = text.to_ascii_lowercase();
-    for marker in ["{tmdb-", "[tmdb-", "{tmdbid-", "[tmdbid-", "{tmdb=", "[tmdb=", "tmdbid-"] {
+    for marker in markers {
         if let Some(pos) = lower.find(marker) {
             let rest = &lower[pos + marker.len()..];
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();

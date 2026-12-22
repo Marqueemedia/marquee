@@ -1,3 +1,9 @@
+//! Metadata provider settings, connectivity tests, and rating/anime sync HTTP routes (`/settings/metadata/*`).
+//!
+//! Delegates TMDB/TVDB/TVmaze/MDBList/Trakt config persistence, provider tests, and sync triggers to
+//! `marquee-core::settings` and `marquee-core::jobs`.
+//! Invariants: all endpoints require `AuthUser` with `system.settings` and redact API keys in logs and responses.
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,16 +22,21 @@ use marquee_core::{
     MetadataSettings, MetadataSettingsView, TvMazeTestOutcome, UpdateMetadataSettingsInput,
 };
 use marquee_domain::QueueClass;
-use marquee_integrations::{MdbListTestOutcome, TmdbTestOutcome, TvdbTestOutcome};
+use marquee_integrations::{MdbListTestOutcome, TmdbTestOutcome, TraktTestOutcome, TvdbTestOutcome};
 
 use super::default_true_dto;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MetadataSettingsResponse {
+    pub use_marquee_relay: bool,
+    pub relay_available: bool,
+    pub tmdb_mode: String,
+    pub tvdb_mode: String,
     pub language: String,
     pub region: String,
     pub include_adult: bool,
@@ -40,15 +51,22 @@ pub struct MetadataSettingsResponse {
     pub mdblist_ratings_sync_enabled: bool,
     pub mdblist_daily_request_budget: i32,
     pub mdblist_ratings_ttl_days: i32,
+    pub trakt_base_url: String,
+    pub trakt_client_id: String,
     pub has_tmdb_api_key: bool,
     pub has_tvdb_api_key: bool,
     pub has_tvdb_pin: bool,
     pub has_mdblist_api_key: bool,
+    pub has_trakt_client_secret: bool,
 }
 
 impl From<MetadataSettingsView> for MetadataSettingsResponse {
     fn from(v: MetadataSettingsView) -> Self {
         Self {
+            use_marquee_relay: v.settings.use_marquee_relay,
+            relay_available: v.relay_available,
+            tmdb_mode: v.tmdb_mode,
+            tvdb_mode: v.tvdb_mode,
             language: v.settings.language,
             region: v.settings.region,
             include_adult: v.settings.include_adult,
@@ -63,10 +81,13 @@ impl From<MetadataSettingsView> for MetadataSettingsResponse {
             mdblist_ratings_sync_enabled: v.settings.mdblist_ratings_sync_enabled,
             mdblist_daily_request_budget: v.settings.mdblist_daily_request_budget,
             mdblist_ratings_ttl_days: v.settings.mdblist_ratings_ttl_days,
+            trakt_base_url: v.settings.trakt_base_url,
+            trakt_client_id: v.settings.trakt_client_id,
             has_tmdb_api_key: v.has_tmdb_api_key,
             has_tvdb_api_key: v.has_tvdb_api_key,
             has_tvdb_pin: v.has_tvdb_pin,
             has_mdblist_api_key: v.has_mdblist_api_key,
+            has_trakt_client_secret: v.has_trakt_client_secret,
         }
     }
 }
@@ -81,6 +102,8 @@ fn default_mdblist_ttl_dto() -> i32 {
 
 #[derive(Deserialize, ToSchema)]
 pub struct UpdateMetadataSettingsBody {
+    #[serde(default = "default_true_dto")]
+    pub use_marquee_relay: bool,
     pub language: String,
     pub region: String,
     pub include_adult: bool,
@@ -103,6 +126,10 @@ pub struct UpdateMetadataSettingsBody {
     pub mdblist_daily_request_budget: i32,
     #[serde(default = "default_mdblist_ttl_dto")]
     pub mdblist_ratings_ttl_days: i32,
+    #[serde(default)]
+    pub trakt_base_url: String,
+    #[serde(default)]
+    pub trakt_client_id: String,
     #[schema(value_type = Option<String>)]
     pub tmdb_api_key: Option<SecretString>,
     #[schema(value_type = Option<String>)]
@@ -111,6 +138,8 @@ pub struct UpdateMetadataSettingsBody {
     pub tvdb_pin: Option<SecretString>,
     #[schema(value_type = Option<String>)]
     pub mdblist_api_key: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub trakt_client_secret: Option<SecretString>,
 }
 
 impl fmt::Debug for UpdateMetadataSettingsBody {
@@ -134,7 +163,34 @@ impl fmt::Debug for UpdateMetadataSettingsBody {
                 "mdblist_api_key",
                 &self.mdblist_api_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("trakt_base_url", &self.trakt_base_url)
+            .field("trakt_client_id", &self.trakt_client_id)
+            .field(
+                "trakt_client_secret",
+                &self.trakt_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default, Deserialize, ToSchema)]
+pub struct TestTraktBody {
+    pub client_id: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub client_secret: Option<SecretString>,
+    pub base_url: Option<String>,
+}
+
+impl fmt::Debug for TestTraktBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestTraktBody")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("base_url", &self.base_url)
+            .finish()
     }
 }
 
@@ -215,7 +271,7 @@ async fn get_metadata(
 async fn update_metadata(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateMetadataSettingsBody>,
 ) -> Result<Json<MetadataSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -223,11 +279,13 @@ async fn update_metadata(
     let tvdb_key_updated = body.tvdb_api_key.is_some();
     let tvdb_pin_updated = body.tvdb_pin.is_some();
     let mdblist_key_updated = body.mdblist_api_key.is_some();
+    let trakt_secret_updated = body.trakt_client_secret.is_some();
     let updated = state
         .runtime
         .settings
         .update_metadata(UpdateMetadataSettingsInput {
             settings: MetadataSettings {
+                use_marquee_relay: body.use_marquee_relay,
                 language: body.language,
                 region: body.region,
                 include_adult: body.include_adult,
@@ -242,11 +300,16 @@ async fn update_metadata(
                 mdblist_ratings_sync_enabled: body.mdblist_ratings_sync_enabled,
                 mdblist_daily_request_budget: body.mdblist_daily_request_budget,
                 mdblist_ratings_ttl_days: body.mdblist_ratings_ttl_days,
+                trakt_base_url: body.trakt_base_url,
+                trakt_client_id: body.trakt_client_id,
             },
             tmdb_api_key: body.tmdb_api_key.map(|s| s.expose_secret().to_string()),
             tvdb_api_key: body.tvdb_api_key.map(|s| s.expose_secret().to_string()),
             tvdb_pin: body.tvdb_pin.map(|s| s.expose_secret().to_string()),
             mdblist_api_key: body.mdblist_api_key.map(|s| s.expose_secret().to_string()),
+            trakt_client_secret: body
+                .trakt_client_secret
+                .map(|s| s.expose_secret().to_string()),
         })
         .await?;
     state
@@ -256,13 +319,17 @@ async fn update_metadata(
             None,
             &ctx,
             json!({
+                "use_marquee_relay": updated.settings.use_marquee_relay,
+                "default_episode_ordering": updated.settings.default_episode_ordering.as_str(),
                 "tmdb_base_url": updated.settings.tmdb_base_url,
                 "tvdb_base_url": updated.settings.tvdb_base_url,
                 "mdblist_base_url": updated.settings.mdblist_base_url,
+                "trakt_base_url": updated.settings.trakt_base_url,
                 "tmdb_key_updated": tmdb_key_updated,
                 "tvdb_key_updated": tvdb_key_updated,
                 "tvdb_pin_updated": tvdb_pin_updated,
                 "mdblist_key_updated": mdblist_key_updated,
+                "trakt_secret_updated": trakt_secret_updated,
                 "tvmaze_enabled": updated.settings.tvmaze_enabled,
                 "mdblist_ratings_sync_enabled": updated.settings.mdblist_ratings_sync_enabled,
             }),
@@ -284,7 +351,7 @@ async fn update_metadata(
 )]
 async fn test_tmdb(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTmdbBody>>>,
 ) -> Result<Json<TmdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -316,7 +383,7 @@ async fn test_tmdb(
 )]
 async fn test_tvdb(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTvdbBody>>>,
 ) -> Result<Json<TvdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -421,7 +488,7 @@ async fn trigger_imdb_ratings_sync(
 )]
 async fn test_mdblist(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTmdbBody>>>,
 ) -> Result<Json<MdbListTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -468,6 +535,43 @@ async fn trigger_mdblist_ratings_sync(
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/trakt/test",
+    tag = "Settings",
+    request_body = Option<TestTraktBody>,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Trakt connection test succeeded", body = TraktTestOutcome),
+        (status = 503, description = "Trakt unreachable or invalid Client ID", body = ErrorEnvelope)
+    )
+)]
+async fn test_trakt(
+    State(state): State<Arc<ServerState>>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+    body: Option<Json<Option<TestTraktBody>>>,
+) -> Result<Json<TraktTestOutcome>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let (client_id, client_secret, base_url) = match body {
+        Some(Json(Some(b))) => (
+            b.client_id,
+            b.client_secret.map(|s| s.expose_secret().to_string()),
+            b.base_url,
+        ),
+        _ => (None, None, None),
+    };
+    let res = state
+        .runtime
+        .settings
+        .test_trakt_with_overrides(
+            client_id.as_deref(),
+            client_secret.as_deref(),
+            base_url.as_deref(),
+        )
+        .await?;
+    Ok(Json(res))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_metadata, update_metadata))
@@ -475,6 +579,7 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(test_tvdb))
         .routes(routes!(test_tvmaze))
         .routes(routes!(test_mdblist))
+        .routes(routes!(test_trakt))
         .routes(routes!(trigger_anime_mapping_sync))
         .routes(routes!(trigger_imdb_ratings_sync))
         .routes(routes!(trigger_mdblist_ratings_sync))

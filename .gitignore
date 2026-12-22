@@ -16,15 +16,25 @@ ui/.vite/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite-journal
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 secret.key
+.secret.key*
 /data/
 /config/
 /docker/auth-test/
 
+# Local QA / fuzzing artifacts
+docs/schemathesis-report.txt
+schema-coverage.html
+
 # OS & Editors
 .DS_Store
 Thumbs.db
+*:Zone.Identifier
 .vscode/
 .idea/
 *.swp

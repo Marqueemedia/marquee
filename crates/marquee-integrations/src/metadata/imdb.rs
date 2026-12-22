@@ -1,17 +1,27 @@
+//! IMDb public ratings dataset (`title.ratings.tsv.gz`) streaming downloader and parser.
+//!
+//! Owns ETag-conditioned fetching with SSRF-safe manual redirects and bounded gzip TSV parsing
+//! matched against a target `imdb_id` set. Does *not* own DB persistence (`marquee-core`).
+//! Invariant: uses `get_or_build_no_redirects` and validates every redirect hop against
+//! cloud-metadata SSRF and public→private host transitions.
+
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
-use reqwest::header::{ETAG, IF_NONE_MATCH};
+use reqwest::StatusCode;
+use reqwest::header::{ETAG, IF_NONE_MATCH, LOCATION};
 use url::Url;
 
-use crate::http::HttpClientFactory;
+use crate::http::{HttpClientFactory, is_blocked_metadata_ip, reject_cloud_metadata_url};
 use crate::resilience::HttpResilience;
 
 pub const DEFAULT_IMDB_RATINGS_URL: &str = "https://datasets.imdbws.com/title.ratings.tsv.gz";
 const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024; // 64 MiB safety cap (~8 MiB typical)
+const MAX_IMDB_REDIRECTS: usize = 5;
 
 pub type ImdbRatingsMap = HashMap<String, (f64, i32)>;
 
@@ -26,9 +36,35 @@ pub enum ImdbRatingsSyncResult {
     },
 }
 
+fn is_private_or_loopback_host(url: &Url) -> bool {
+    let Some(host) = url.host_str().map(str::trim) else {
+        return true;
+    };
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") || clean.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_blocked_metadata_ip(ip)
+            || match ip.to_canonical() {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+                IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            };
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct ImdbRatingsClient {
-    http: reqwest::Client,
+    factory: HttpClientFactory,
     dataset_url: String,
     resilience: Option<HttpResilience>,
 }
@@ -44,10 +80,9 @@ impl ImdbRatingsClient {
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("IMDb ratings dataset URL must use http or https");
         }
-        crate::http::reject_cloud_metadata_url(url_str)?;
-        let http = factory.build(false, None)?;
+        reject_cloud_metadata_url(url_str)?;
         Ok(Self {
-            http,
+            factory,
             dataset_url: url_str.to_string(),
             resilience: None,
         })
@@ -58,8 +93,8 @@ impl ImdbRatingsClient {
         self
     }
 
-    /// Downloads `title.ratings.tsv.gz` (with optional `If-None-Match` ETag) and extracts only
-    /// ratings matching `target_imdb_ids` (normalized lowercase `tt...`).
+    /// Downloads `title.ratings.tsv.gz` (with optional `If-None-Match` ETag and manual SSRF-safe
+    /// redirects) and extracts only ratings matching `target_imdb_ids` (normalized lowercase `tt...`).
     pub async fn sync_ratings(
         &self,
         target_imdb_ids: &HashSet<String>,
@@ -73,32 +108,83 @@ impl ImdbRatingsClient {
             });
         }
 
+        let client = self.factory.get_or_build_no_redirects(false, None).await?;
+        let initial_url = Url::parse(&self.dataset_url).context("Invalid IMDb dataset URL")?;
+        let initial_is_private = is_private_or_loopback_host(&initial_url);
+        let mut current_url = initial_url;
         let etag_hdr = cached_etag
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let make_req = || {
-            let mut req = self
-                .http
-                .get(&self.dataset_url)
-                .timeout(Duration::from_secs(120));
-            if let Some(ref etag) = etag_hdr {
-                req = req.header(IF_NONE_MATCH, etag);
+
+        let resp = 'redir: {
+            for hop in 0..=MAX_IMDB_REDIRECTS {
+                reject_cloud_metadata_url(current_url.as_str())?;
+                let req_url = current_url.to_string();
+                let make_req = || {
+                    let mut req = client.get(&req_url).timeout(Duration::from_secs(120));
+                    if let Some(ref etag) = etag_hdr {
+                        req = req.header(IF_NONE_MATCH, etag);
+                    }
+                    req
+                };
+                let resp = if let Some(ref resilience) = self.resilience {
+                    resilience
+                        .send_with_retry("imdb_ratings", make_req)
+                        .await
+                        .context("IMDb ratings dataset request failed")?
+                } else {
+                    make_req()
+                        .send()
+                        .await
+                        .context("IMDb ratings dataset request failed")?
+                };
+
+                if matches!(
+                    resp.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                ) {
+                    if hop == MAX_IMDB_REDIRECTS {
+                        bail!(
+                            "IMDb ratings dataset exceeded maximum safe redirect hops ({MAX_IMDB_REDIRECTS})"
+                        );
+                    }
+                    let location = resp
+                        .headers()
+                        .get(LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .context("IMDb ratings redirect missing Location header")?;
+                    if location.chars().any(char::is_control) {
+                        bail!("IMDb ratings redirect Location contains disallowed control characters");
+                    }
+                    let next_url = current_url
+                        .join(location)
+                        .context("Invalid IMDb ratings redirect Location URL")?;
+                    if !matches!(next_url.scheme(), "http" | "https") {
+                        bail!("Blocked IMDb redirect to non-HTTP scheme");
+                    }
+                    reject_cloud_metadata_url(next_url.as_str())?;
+                    if !initial_is_private && is_private_or_loopback_host(&next_url) {
+                        bail!(
+                            "Blocked IMDb redirect from public origin to private/loopback address"
+                        );
+                    }
+                    current_url = next_url;
+                    continue;
+                }
+
+                break 'redir resp;
             }
-            req
+            unreachable!("IMDb redirect loop always breaks or returns Err")
         };
-        let resp = if let Some(ref resilience) = self.resilience {
-            resilience
-                .send_with_retry("imdb_ratings", make_req)
-                .await
-                .context("IMDb ratings dataset request failed")?
-        } else {
-            make_req()
-                .send()
-                .await
-                .context("IMDb ratings dataset request failed")?
-        };
-        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+
+        if resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(ImdbRatingsSyncResult::NotModified);
         }
         if !resp.status().is_success() {
@@ -139,37 +225,66 @@ impl ImdbRatingsClient {
     }
 }
 
+/// Maximum uncompressed TSV bytes accepted when streaming a gzipped IMDb dataset (guards against gzip bombs).
+const MAX_DECOMPRESSED_DATASET_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum single TSV line length (a valid IMDb ratings row is < 64 bytes).
+const MAX_TSV_LINE_BYTES: usize = 16 * 1024;
+
 /// Decompresses gzipped (or plain TSV fallback) IMDb `title.ratings.tsv` and extracts rows matching `targets`.
 pub fn parse_ratings_tsv_gz(
     bytes: &[u8],
     targets: &HashSet<String>,
 ) -> Result<(usize, ImdbRatingsMap)> {
+    parse_ratings_tsv_gz_with_limit(bytes, targets, MAX_DECOMPRESSED_DATASET_BYTES)
+}
+
+fn parse_ratings_tsv_gz_with_limit(
+    bytes: &[u8],
+    targets: &HashSet<String>,
+    max_decompressed_bytes: u64,
+) -> Result<(usize, ImdbRatingsMap)> {
     let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
     if is_gzip {
-        let decoder = GzDecoder::new(bytes);
-        parse_ratings_reader(BufReader::new(decoder), targets)
+        let decoder = GzDecoder::new(bytes).take(max_decompressed_bytes.saturating_add(1));
+        parse_ratings_reader(BufReader::new(decoder), targets, max_decompressed_bytes)
     } else {
-        parse_ratings_reader(BufReader::new(bytes), targets)
+        let limited = bytes.take(max_decompressed_bytes.saturating_add(1));
+        parse_ratings_reader(BufReader::new(limited), targets, max_decompressed_bytes)
     }
 }
 
 fn parse_ratings_reader<R: BufRead>(
     mut reader: R,
     targets: &HashSet<String>,
+    max_decompressed_bytes: u64,
 ) -> Result<(usize, ImdbRatingsMap)> {
     let mut matched = HashMap::with_capacity(targets.len().min(4096));
-    let mut line = String::new();
+    let mut line_buf: Vec<u8> = Vec::with_capacity(128);
     let mut total_rows = 0usize;
+    let mut total_bytes: u64 = 0;
     let mut is_header = true;
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
+        line_buf.clear();
+        let n = (&mut reader)
+            .take((MAX_TSV_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
             .context("Failed reading IMDb ratings TSV stream")?;
         if n == 0 {
             break;
         }
+        if line_buf.len() > MAX_TSV_LINE_BYTES {
+            bail!(
+                "IMDb ratings TSV line exceeded maximum allowed length ({MAX_TSV_LINE_BYTES} bytes)"
+            );
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_decompressed_bytes {
+            bail!(
+                "IMDb ratings dataset exceeded maximum decompressed size ({max_decompressed_bytes} bytes)"
+            );
+        }
+        let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             continue;
@@ -234,5 +349,91 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched.get("tt1375666"), Some(&(8.8, 2_550_000)));
         assert!(!matched.contains_key("tt0111161"));
+    }
+
+    #[tokio::test]
+    async fn sync_ratings_follows_safe_redirect_and_blocks_metadata_ssrf() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/safe-start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/final.tsv", srv.uri())),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/final.tsv"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"imdb-v1\"")
+                    .set_body_string("tconst\taverageRating\tnumVotes\ntt0111161\t9.3\t2900000\n"),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ssrf-redirect"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "http://169.254.169.254/latest/meta-data/"),
+            )
+            .mount(&srv)
+            .await;
+
+        let targets: HashSet<String> = ["tt0111161".to_string()].into_iter().collect();
+        let client = ImdbRatingsClient::new(
+            HttpClientFactory::new_default(),
+            &format!("{}/safe-start", srv.uri()),
+        )
+        .unwrap();
+        let ImdbRatingsSyncResult::Updated { etag, matched, .. } =
+            client.sync_ratings(&targets, None).await.unwrap()
+        else {
+            panic!("expected Updated");
+        };
+        assert_eq!(etag.as_deref(), Some("\"imdb-v1\""));
+        assert_eq!(matched.get("tt0111161"), Some(&(9.3, 2_900_000)));
+
+        let ssrf_client = ImdbRatingsClient::new(
+            HttpClientFactory::new_default(),
+            &format!("{}/ssrf-redirect", srv.uri()),
+        )
+        .unwrap();
+        assert!(
+            ssrf_client.sync_ratings(&targets, None).await.is_err(),
+            "redirect to cloud metadata endpoint must be blocked"
+        );
+    }
+
+    #[test]
+    fn rejects_gzip_bomb_and_overlong_lines() {
+        let targets: HashSet<String> = ["tt0111161".to_string()].into_iter().collect();
+
+        // 1. Repetitive newline-delimited gzip stream exceeding total decompressed cap
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        for _ in 0..200 {
+            enc.write_all(b"tt9999999\t5.0\t10\n").unwrap();
+        }
+        let bomb_gz = enc.finish().unwrap();
+        let err = parse_ratings_tsv_gz_with_limit(&bomb_gz, &targets, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded maximum decompressed size"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Single line without newlines exceeding MAX_TSV_LINE_BYTES
+        let mut enc_line = GzEncoder::new(Vec::new(), Compression::best());
+        enc_line
+            .write_all(&vec![b'A'; MAX_TSV_LINE_BYTES + 64])
+            .unwrap();
+        let overlong_gz = enc_line.finish().unwrap();
+        let err = parse_ratings_tsv_gz(&overlong_gz, &targets).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded maximum allowed length"),
+            "unexpected error: {err}"
+        );
     }
 }

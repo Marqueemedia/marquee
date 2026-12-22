@@ -1,3 +1,11 @@
+//! Path confinement, input validation, and model-to-view hydration helpers for `targets`.
+//!
+//! Owns label/folder/relative-path validators (`ensure_folder_within_root`,
+//! `validate_relative_file_path`) and SeaORM row-to-DTO builders for targets, files, episodes,
+//! and import exclusions. Does *not* own filesystem I/O (`media_fs`, `targets::relocation_disk`).
+//! Invariants: rejects control characters, `..` traversal, drive-relative paths, and paths escaping
+//! the selected root folder lexically before any DB write.
+
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;

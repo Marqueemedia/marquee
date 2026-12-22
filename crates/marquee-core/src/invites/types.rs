@@ -1,3 +1,12 @@
+//! DTOs, inputs, and status enums for the user invitations sidecar (`invites`).
+//!
+//! Owns `InviteStatus`, `UserInviteView`, `PublicInvitePreview`, `CreateInviteInput`, and
+//! `AcceptLocalInviteInput`. Does *not* own invite persistence (`invites::service`), redemption
+//! workflows (`invites::redeem`), or Core IAM user/role DTOs (`iam`).
+//! Invariants: custom `Debug` impls redact plaintext invite codes and passwords.
+
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     QuotaOverrideSpec, RoleId, UserId, UserInviteId, UserProfileGrantOverrideSpec,
@@ -13,7 +22,7 @@ pub enum InviteStatus {
     Revoked,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct UserInviteView {
     pub id: UserInviteId,
     /// Raw invite code (decrypted from DB) — populated only while the invite is `Active`.
@@ -41,6 +50,19 @@ pub struct UserInviteView {
     pub target_plex_username: Option<String>,
     #[serde(default)]
     pub target_plex_email: Option<String>,
+}
+
+impl fmt::Debug for UserInviteView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserInviteView")
+            .field("id", &self.id)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("label", &self.label)
+            .field("role_id", &self.role_id)
+            .field("role_name", &self.role_name)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,9 +121,19 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcceptLocalInviteInput {
     pub username: String,
     pub email: Option<String>,
     pub password: String,
+}
+
+impl fmt::Debug for AcceptLocalInviteInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptLocalInviteInput")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }

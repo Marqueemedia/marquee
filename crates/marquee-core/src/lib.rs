@@ -1,11 +1,24 @@
+//! Core application services, business rules, and transaction boundaries for Marquee v2.
+//!
+//! Owns the crate module tree, public service/DTO re-exports, and shared input sanitizers
+//! (`non_empty_trimmed`, `sanitize_poster_url`). Does *not* own HTTP routing (`marquee-server`),
+//! *arr v3 DTO translation (`marquee-arr-v3`), or raw SQL migrations/entities (`marquee-db`).
+//! Invariants: Core Kernel modules never import sidecars (`requests`, `invites`, `watchlist`,
+//! `import_lists`); sidecars plug into Core via `hooks` and scoped service contracts.
+
+#![forbid(unsafe_code)]
+
 pub mod acquisition;
 pub mod auth;
+pub mod bootstrap;
 pub mod catalog;
 pub mod config_store;
 pub mod crypto;
 pub mod error;
 pub mod events;
 pub mod external_auth;
+pub mod hooks;
+pub mod http_cache;
 pub mod iam;
 pub mod import_lists;
 pub mod importer;
@@ -47,14 +60,20 @@ pub use acquisition::{
     TrackedDownloadView,
 };
 pub use auth::{
-    ALL_PERMISSIONS, ApiKeySummary, AuditContext, AuthMethod, AuthPrincipal, AuthService,
-    ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER, SetupRequest,
+    ALL_PERMISSIONS, ActorContext, ApiKeySummary, AuditContext, AuthInvalidation, AuthMethod,
+    AuthPolicy, AuthPrincipal, AuthService, CONFIG_KEY_CALENDAR_FEED_TOKEN,
+    LOGIN_IDENTITY_PROVIDERS, Permission, ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER,
+    ROLE_VIEWER, SetupRequest, is_login_identity_provider,
+};
+pub use bootstrap::{
+    bootstrap_defaults, connect_migrate_and_bootstrap, seed_anime_profiles_if_needed,
 };
 pub use catalog::{
-    AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
-    CollectionSummary, EpisodeDetailView, EpisodeListFilter, EpisodeSyncSummary, EpisodeView,
-    ExternalIdView, GenreView,
-    JOB_COLLECTION_SYNC, JOB_MDBLIST_RATINGS_SYNC, JOB_METADATA_REFRESH, MediaAliasView,
+    AnimeMappingQuery, AnimeMappingSyncJobHandler, AnimeMappingView, CatalogService,
+    CollectionDetail, CollectionPartView, CollectionSummary, EpisodeDetailView, EpisodeListFilter,
+    EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, ImdbRatingsSyncJobHandler,
+    JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC, JOB_MDBLIST_RATINGS_SYNC,
+    JOB_METADATA_REFRESH, MediaAliasView,
     MediaCatalogFilter, MediaCreditView, MediaItemDetail, MediaItemSummary, MediaRatingView,
     MovieDetailsView,
     SeasonWithEpisodesView, SeriesDetailsView, UnmatchedCountView, UnmatchedFileView,
@@ -73,21 +92,23 @@ pub use external_auth::{
     MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
+pub use hooks::{IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook};
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
     JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, MAX_PREFERENCES_JSON_BYTES,
     PermissionOverrideInput, RoleView, SaveRoleInput, SessionView, UpdateUserInput,
-    UserIdentityView, UserView,
+    UserIdentityView, UserRoleAssignmentView, UserView,
 };
 pub use import_lists::{
-    CreateImportExclusionInput, CreateImportListInput, ImportListService, ImportListSyncOutcome,
-    ImportListTestOutcome, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
-    UpdateImportListInput,
+    CreateImportListInput, ImportListService, ImportListSyncOutcome, ImportListTestOutcome,
+    ImportListTraktOAuthPoll, ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC,
+    JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
 };
 pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
     BulkOrganizePreviewResponse, BulkOrganizeTargetFailure, BulkOrganizeTargetPreview,
-    ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_ORGANIZE_APPLY,
+    CrossSeedOutboxHandler, ImportFileRequest, ImportFileResult, ImportMode, ImportService,
+    JOB_ORGANIZE_APPLY,
     JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, ManualImportCandidateView,
     OrganizeApplyBulkJobHandler,
     OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
@@ -105,9 +126,8 @@ pub use libraries::{
     UpdateLibraryInput,
 };
 pub use media_fs::{
-    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    RecycleBinCleanupSummary, TransferMode, TransferOutcome, is_read_only_env_locked,
+    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, RecycleBinCleanupSummary, TransferMode,
+    TransferOutcome, is_read_only_env_locked,
 };
 pub use media_servers::{
     MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,
@@ -118,14 +138,15 @@ pub use notifications::{
     NotificationService, SaveNotificationChannelInput,
 };
 pub use outbox::{
-    LoggingOutboxHandler, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput, OutboxHandler,
-    RoutingOutboxHandler,
+    LoggingOutboxHandler, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput,
+    OutboxHandler, RoutingOutboxHandler,
 };
 pub use quality::{
-    CustomFormatView, DelayProfileView, JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS,
-    PreferredProtocol,
-    ProfileSyncSourceView, QualityDefinitionView, QualityProfileView, QualityService,
-    ReleaseProfileView, SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
+    CatalogImportSummary, CatalogProfileEntryView, CustomFormatView, DelayProfileView,
+    JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, PreferredProtocol, ProfileSyncSourceView,
+    QualityDefinitionView, QualityProfileView, QualityService, ReleaseProfileView,
+    SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
     SaveQualityProfileInput, SaveReleaseProfileInput, SyncApplySummary,
     UpdateQualityDefinitionInput,
 };
@@ -136,8 +157,8 @@ pub use read_models::{
     LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket,
-    SortDirection, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,
-    WantedPageResponse,
+    SortDirection, TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView, WantedFilter,
+    WantedItemView, WantedPageResponse,
 };
 pub use requests::{
     ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateRequestInput, DeclineRequestInput,
@@ -164,27 +185,60 @@ pub use settings::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,
     AutomationSettingsView, CONFIG_KEY_AUTH, CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION,
     CONFIG_KEY_AUTOMATION_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
-    CONFIG_KEY_METADATA_SECRETS, ForwardAuthConfig, GeneralSettings, JOB_ANIME_MAPPING_SYNC,
-    JOB_IMDB_RATINGS_SYNC, JellyfinAuthConfig, MetadataSecrets, MetadataSettings, MetadataSettingsView, OidcPublicConfig,
-    PlexAuthConfig, SettingsService, TvMazeTestOutcome, UpdateAuthSettingsInput,
-    UpdateAutomationSettingsInput, UpdateMetadataSettingsInput,
+    CONFIG_KEY_METADATA_SECRETS, ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig,
+    MetadataSecrets, MetadataSettings, MetadataSettingsView, OidcPublicConfig, PlexAuthConfig,
+    SettingsService, TvMazeTestOutcome, UpdateAuthSettingsInput, UpdateAutomationSettingsInput,
+    UpdateMetadataSettingsInput,
 };
 pub use system::{
-    BackupEntryView, BackupRestoreSummary, DiskSpaceView, FsBrowseResult, FsEntryView,
-    HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView, LogTailView,
-    SystemDiagnosticsView, SystemService, SystemStatusView,
+    BackupEntryView, BackupPolicy, BackupRestoreSummary, ChangelogEntry, DiskSpaceView,
+    FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP,
+    KeyRotationSummary, LogFileView, LogTailView, SettingDescriptor, SystemDiagnosticsView,
+    SystemService, SystemStatusView, UpdateCheckView, embedded_changelog, find_setting_descriptor,
+    rotate_database_secret_key, setting_descriptors,
 };
 pub use tags::{TagService, TagSummary};
 pub use targets::{
     AddImportExclusionInput, BulkUpdateTargetsInput, CreateVersionTargetInput, ImportExclusionView,
     JOB_TARGET_MOVE, MediaFileListFilter, MediaFileView, MoveCollisionAction, MoveTargetRequest,
-    MoveTargetResult, TargetEpisodeView, TargetListFilter, TargetMoveJobHandler, TargetService,
-    UpdateMediaFileInput, UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail,
-    VersionTargetSummary,
+    MoveTargetResult, QuickAddMediaInput, QuickAddMediaResult, TargetEpisodeView, TargetListFilter,
+    TargetMoveJobHandler, TargetService, UpdateMediaFileInput, UpdateVersionTargetInput,
+    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
 };
 pub use watchlist::{
-    AddWatchlistItemInput, JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC,
-    MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult, MdbListWatchlistSyncJobHandler,
+    AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,
+    JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC, MdbListAccountLinkStatus,
+    MdbListWatchlistSyncBatchResult, MdbListWatchlistSyncJobHandler,
     MdbListWatchlistSyncUserResult, PlexWatchlistSyncBatchResult, PlexWatchlistSyncJobHandler,
-    PlexWatchlistSyncUserResult, WatchlistItemView, WatchlistService,
+    PlexWatchlistSyncUserResult, TraktAccountLinkStatus, TraktDeviceLinkPollOutcome,
+    TraktDeviceLinkStart, TraktWatchlistSyncBatchResult, TraktWatchlistSyncJobHandler,
+    TraktWatchlistSyncUserResult, UpdateWatchlistSettingsInput, WatchlistItemView,
+    WatchlistService, WatchlistSettings,
 };
+
+const MAX_POSTER_URL_CHARS: usize = 1024;
+
+/// Trims an optional string and returns `None` if it is blank.
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Validates and sanitizes an optional poster URL (`http(s)://` only, no control chars,
+/// no embedded credentials, up to 1024 chars).
+pub(crate) fn sanitize_poster_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_POSTER_URL_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}

@@ -1,3 +1,8 @@
+//! Acquisition route composition (`/indexers/*`, `/downloads/*`) and shared validation helpers.
+//!
+//! Merges `indexers`, `prowlarr`, `clients`, `queue`, and `history` OpenAPI routers and defines
+//! shared payload size bounds. Delegates all acquisition logic to `marquee-core::acquisition`.
+
 use std::sync::Arc;
 
 use utoipa_axum::router::OpenApiRouter;

@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "2.0.0-rc.1"
+version = "2.0.0-rc.5"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
@@ -33,7 +33,7 @@ time = "0.3"
 futures = "0.3"
 async-trait = "0.1"
 tower = { version = "0.5", features = ["util", "limit"] }
-tower-http = { version = "0.7", features = ["trace", "timeout", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["trace", "timeout", "compression-gzip", "catch-panic"] }
 utoipa = { version = "6.0", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-axum = "0.3"
 rust-embed = { version = "8", features = ["compression"] }
@@ -57,6 +57,7 @@ sea-orm-migration = { version = "2.0", features = [
 # Outbound HTTP & Resilience (100% rustls)
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
+    "gzip",
     "json",
     "form",
     "query",
@@ -72,6 +73,7 @@ url = "2.5"
 # Security & Auth
 argon2 = "0.6"
 chacha20poly1305 = "0.11"
+hmac = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"
 rand = "0.10.5"
@@ -79,6 +81,7 @@ base64 = "0.23"
 hex = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 secrecy = { version = "0.10", features = ["serde"] }
+subtle = "2.6"
 zeroize = { version = "1", features = ["derive"] }
 
 # Domain, Serialization & Utilities
@@ -90,6 +93,9 @@ quick-xml = "0.42"
 regex = "1"
 fancy-regex = "0.17"
 walkdir = "2.5"
+jwalk = "0.9"
+cap-std = "3.4"
+mimalloc = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -98,13 +104,32 @@ anyhow = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
-libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
+tempfile = "3"
 
 # Dev / Test Dependencies
-tempfile = "3"
 http-body-util = "0.1"
+proptest = "1"
 wiremock = "0.6"
+
+# Optimize pure cryptographic/hashing crates in dev & test profiles so Argon2/AEAD
+# run at native speed without weakening test security parameters or changing prod code.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"
 strip = true
+overflow-checks = true

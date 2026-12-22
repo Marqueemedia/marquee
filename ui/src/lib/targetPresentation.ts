@@ -1,3 +1,9 @@
+/**
+ * Pure presentation helpers for multi-version target cards and file specifications.
+ *
+ * Computes display paths, lifecycle tones, status labels, codec/HDR spec chips, release groups,
+ * and custom-format cutoff badges from `VersionTargetDetailResponse` records.
+ */
 import type { LifecycleTone } from '@/components/primitives/types';
 import type { MediaType } from '@/api/media';
 import type { VersionTargetDetailResponse } from '@/api/targets';
@@ -21,6 +27,25 @@ export function targetCfCutoff(
   return pid && pid in profileCutoffMap ? profileCutoffMap[pid]! : null;
 }
 
+export function targetHasUpgradeableEpisode(target: VersionTargetDetailResponse): boolean {
+  return target.episodes.some((ep) => ep.monitored && ep.has_file && !ep.cutoff_met);
+}
+
+export function isTargetUnaired(
+  target: VersionTargetDetailResponse,
+  mediaType: MediaType,
+): boolean {
+  const s = target.summary;
+  return (
+    mediaType !== 'movie' &&
+    s.monitored &&
+    !s.cutoff_met &&
+    s.file_count === 0 &&
+    (s.missing_monitored_count ?? 0) === 0 &&
+    (s.monitored_episode_count ?? 0) > 0
+  );
+}
+
 export function targetTone(
   target: VersionTargetDetailResponse,
   mediaType: MediaType,
@@ -29,7 +54,13 @@ export function targetTone(
   if (!s.monitored) return 'muted';
   if (s.cutoff_met) return 'ok';
   if (mediaType !== 'movie' && (s.missing_monitored_count ?? 0) > 0) return 'err';
-  if (s.file_count > 0) return 'warn';
+  if (isTargetUnaired(target, mediaType)) return 'muted';
+  if (s.file_count > 0) {
+    if (mediaType !== 'movie' && target.episodes.length > 0 && !targetHasUpgradeableEpisode(target)) {
+      return 'ok';
+    }
+    return 'warn';
+  }
   return 'err';
 }
 
@@ -43,7 +74,13 @@ export function targetStatusLabel(
   if (mediaType !== 'movie' && (s.missing_monitored_count ?? 0) > 0) {
     return `Missing (${s.missing_monitored_count})`;
   }
-  if (s.file_count > 0) return 'Upgrade Wanted';
+  if (isTargetUnaired(target, mediaType)) return 'Unaired';
+  if (s.file_count > 0) {
+    if (mediaType !== 'movie' && target.episodes.length > 0 && !targetHasUpgradeableEpisode(target)) {
+      return 'Cutoff Met';
+    }
+    return 'Upgrade Wanted';
+  }
   return 'Missing';
 }
 

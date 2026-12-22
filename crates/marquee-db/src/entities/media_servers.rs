@@ -20,6 +20,7 @@ pub struct Model {
     pub path_mappings_json: String,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
+    pub machine_id: Option<String>,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     pub last_synced_at: Option<DateTimeWithTimeZone>,

@@ -1,3 +1,10 @@
+//! Persistent job handlers for recycle-bin cleanup and single/bulk file organization.
+//!
+//! Owns `RecycleBinCleanupJobHandler`, `OrganizeApplyJobHandler`, and
+//! `OrganizeApplyBulkJobHandler` wired to `ImportService`. Does *not* own rename planning
+//! (`importer::organize`) or recycle-bin I/O (`media_fs::transfer`).
+//! Invariant: checks `ctx.cancel` before and during long-running disk operations.
+
 use async_trait::async_trait;
 use marquee_domain::VersionTargetId;
 use serde_json::{Value, json};

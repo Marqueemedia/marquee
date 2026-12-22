@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Activity downloads queue, delayed grabs, history, and blocklist view (`/queue`).
+ *
+ * Uses `useAuthStore` and `useSseEvent` for live queue updates and manual-import/removal modals.
+ * Route requires `queue.view`; queue actions require `queue.manage`, manual imports require
+ * `library.manage`, and deleting files requires `library.delete` (all gated by `auth.canWrite`).
+ */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core';
 import { AlertTriangle, Loader2, Pause, Play, RefreshCw } from 'lucide-vue-next';

@@ -1,3 +1,10 @@
+//! Transactional media item merge (`merge_media_items_in_tx`) used during TMDB rematch/dedup.
+//!
+//! Owns moving `version_targets`, disambiguating target labels, re-pointing acquisition/history/alias
+//! rows, recomputing rollups, and invoking `TargetLifecycleHook` when merging duplicate items.
+//! Does *not* own external metadata fetching (`catalog::refresh`) or standalone target CRUD (`targets/`).
+//! Invariants: executes atomically inside caller's write TX and rejects cross-media-type merges.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -21,6 +28,7 @@ use sea_orm::{
 
 use super::{CATALOG_BATCH_CHUNK_SIZE, evaluate_monitor_preset};
 use crate::error::CoreError;
+use crate::hooks::TargetLifecycleHook;
 use crate::quality::load_compiled_ruleset_from_db;
 
 const MAX_TARGET_LABEL_CHARS: usize = 64;
@@ -104,6 +112,7 @@ pub(super) async fn merge_media_items_in_tx(
     dest_id: MediaItemId,
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
+    target_hooks: &[Arc<dyn TargetLifecycleHook>],
 ) -> Result<Vec<VersionTargetId>, CoreError> {
     if source_id == dest_id {
         return Ok(Vec::new());
@@ -319,16 +328,9 @@ pub(super) async fn merge_media_items_in_tx(
         }
     }
 
-    marquee_db::entities::media_requests::Entity::update_many()
-        .col_expr(
-            marquee_db::entities::media_requests::Column::MediaItemId,
-            Expr::value(Some(dest_id.as_i64())),
-        )
-        .filter(
-            marquee_db::entities::media_requests::Column::MediaItemId.eq(source_id.as_i64()),
-        )
-        .exec(tx)
-        .await?;
+    for hook in target_hooks {
+        let _ = hook.on_media_merged_tx(tx, source_id, dest_id).await?;
+    }
 
     // Remove the now-empty source media item (cascades remaining child metadata rows).
     media_items::Entity::delete_by_id(source_id.as_i64())

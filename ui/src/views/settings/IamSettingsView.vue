@@ -1,35 +1,53 @@
 <script setup lang="ts">
+/**
+ * Identity & Access Management settings view (`/settings/iam`).
+ * Owns user/role CRUD modals, anti-escalation filtering against the signed-in actor's
+ * capabilities, per-user active session inspection/revocation, and external login identity
+ * unlinking. Requires `system.users` (and an interactive session for all mutations).
+ */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
+  AlertTriangle,
   CheckCircle2,
   Copy,
   Eye,
   EyeOff,
   Inbox,
+  Laptop,
+  Link2Off,
   Pencil,
   Plus,
+  Search,
   Shield,
   Trash2,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import { getCurrentUser } from '@/api/auth';
 import {
   createRole,
   createUser,
   deleteRole,
   deleteUser,
   listRoles,
+  listUserSessionsAdmin,
   listUsers,
+  revokeUserIdentityAdmin,
   setUserOverrides,
   updateRole,
   updateUser,
   type PermissionEffect,
   type RoleResponse,
+  type UserIdentityResponse,
   type UserResponse,
+  type UserSessionResponse,
 } from '@/api/iam';
+import { revokeSession } from '@/api/security';
 import { ApiClientError } from '@/lib/api';
+import { formatDateTime } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 
 interface PermMeta {
   key: string;
@@ -37,6 +55,9 @@ interface PermMeta {
   description: string;
   group: 'Library' | 'Queue & Downloads' | 'Requests' | 'System & Security';
 }
+
+const BUILT_IN_ROLE_NAMES = new Set(['Admin', 'Moderator', 'User', 'Requester', 'Viewer']);
+const MANUAL_ROLE_SOURCES = new Set(['manual', 'local', 'invite']);
 
 const PERMISSION_META: PermMeta[] = [
   { key: 'library.view', label: 'View Library', description: 'Browse movies, series, anime, and details.', group: 'Library' },
@@ -56,12 +77,66 @@ const PERMISSION_META: PermMeta[] = [
 
 const PERM_GROUPS = ['Library', 'Queue & Downloads', 'Requests', 'System & Security'] as const;
 
+const auth = useAuthStore();
 const activeTab = ref<'users' | 'roles'>('users');
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 const users = ref<UserResponse[]>([]);
 const roles = ref<RoleResponse[]>([]);
+const userSearch = ref('');
+
+// Actor anti-escalation capability helpers
+const isActorAdmin = computed(() => {
+  if (!auth.principal) return true;
+  return auth.principal.roles.includes('Admin');
+});
+const actorPermissions = computed(() => new Set(auth.principal?.permissions ?? []));
+
+function canGrantPermission(perm: string): boolean {
+  if (!auth.principal) return true;
+  return isActorAdmin.value || actorPermissions.value.has(perm);
+}
+
+function canAssignRole(r: RoleResponse): boolean {
+  if (!auth.principal) return true;
+  if (r.is_system) return isActorAdmin.value;
+  return r.permissions.every((p) => actorPermissions.value.has(p));
+}
+
+function isBuiltInRole(r: RoleResponse): boolean {
+  return Boolean(r.is_system) || BUILT_IN_ROLE_NAMES.has(r.name);
+}
+
+function isSelfUser(userId: string): boolean {
+  return Boolean(auth.principal?.user_id && auth.principal.user_id === userId);
+}
+
+function loginIdentities(u: UserResponse): UserIdentityResponse[] {
+  return (u.identities ?? []).filter((ident) => ident.provider !== 'mdblist');
+}
+
+function roleSourceBadge(u: UserResponse, roleName: string): string | null {
+  const assignments = u.role_assignments ?? [];
+  const match = assignments.find((a) => a.role_name === roleName && a.source !== 'manual');
+  return match ? match.source : null;
+}
+
+const filteredUsers = computed(() => {
+  const q = userSearch.value.trim().toLowerCase();
+  if (!q) return users.value;
+  return users.value.filter((u) => {
+    const hay = [
+      u.username,
+      u.email ?? '',
+      ...u.roles,
+      ...loginIdentities(u).map((i) => `${i.provider} ${i.provider_subject}`),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+});
 
 // User modal
 const userModalOpen = ref(false);
@@ -69,6 +144,10 @@ const userEditId = ref<string | null>(null);
 const savingUser = ref(false);
 const userModalError = ref('');
 const showUserPassword = ref(false);
+const userSessions = ref<UserSessionResponse[]>([]);
+const loadingUserSessions = ref(false);
+const busySessionId = ref<string | null>(null);
+const busyIdentityId = ref<string | null>(null);
 const userForm = reactive({
   username: '',
   email: '',
@@ -77,6 +156,21 @@ const userForm = reactive({
   role_ids: [] as string[],
   overrides: {} as Record<string, PermissionEffect | 'default'>,
 });
+const initialUserRoleIds = ref<string[]>([]);
+const initialUserOverrides = ref<Record<string, PermissionEffect | 'default'>>({});
+
+const editingUser = computed(() =>
+  userEditId.value ? users.value.find((u) => String(u.id) === userEditId.value) ?? null : null,
+);
+const editingUserIdpRoles = computed(() =>
+  (editingUser.value?.role_assignments ?? []).filter((a) => !MANUAL_ROLE_SOURCES.has(a.source)),
+);
+const editingUserIsAdmin = computed(() => {
+  const adminRole = roles.value.find((r) => r.name === 'Admin');
+  if (adminRole && userForm.role_ids.includes(String(adminRole.id))) return true;
+  return editingUserIdpRoles.value.some((a) => a.role_name === 'Admin');
+});
+const isEditingSelf = computed(() => Boolean(userEditId.value && isSelfUser(userEditId.value)));
 
 // Role modal
 const roleModalOpen = ref(false);
@@ -126,6 +220,17 @@ async function loadAll(): Promise<void> {
   }
 }
 
+async function loadEditingUserSessions(userId: string): Promise<void> {
+  loadingUserSessions.value = true;
+  try {
+    userSessions.value = await listUserSessionsAdmin(userId);
+  } catch {
+    userSessions.value = [];
+  } finally {
+    loadingUserSessions.value = false;
+  }
+}
+
 function resetOverridesMap(u?: UserResponse): void {
   const map: Record<string, PermissionEffect | 'default'> = {};
   for (const p of PERMISSION_META) {
@@ -139,16 +244,29 @@ function resetOverridesMap(u?: UserResponse): void {
   userForm.overrides = map;
 }
 
+function pickDefaultNewUserRoleId(): string[] {
+  const preferredOrder = ['Viewer', 'Requester', 'User'];
+  for (const name of preferredOrder) {
+    const found = roles.value.find((r) => r.name === name && canAssignRole(r));
+    if (found) return [String(found.id)];
+  }
+  const nonAdmin = roles.value.find((r) => r.name !== 'Admin' && canAssignRole(r));
+  return nonAdmin ? [String(nonAdmin.id)] : [];
+}
+
 function openCreateUser(): void {
   userEditId.value = null;
   userModalError.value = '';
   showUserPassword.value = false;
+  userSessions.value = [];
   userForm.username = '';
   userForm.email = '';
   userForm.password = '';
   userForm.disabled = false;
-  userForm.role_ids = roles.value[0] ? [String(roles.value[0].id)] : [];
+  userForm.role_ids = pickDefaultNewUserRoleId();
+  initialUserRoleIds.value = [];
   resetOverridesMap();
+  initialUserOverrides.value = { ...userForm.overrides };
   userModalOpen.value = true;
 }
 
@@ -156,21 +274,72 @@ function openEditUser(u: UserResponse): void {
   userEditId.value = String(u.id);
   userModalError.value = '';
   showUserPassword.value = false;
+  userSessions.value = [];
   userForm.username = u.username;
   userForm.email = u.email ?? '';
   userForm.password = '';
   userForm.disabled = u.disabled;
-  userForm.role_ids = roles.value
-    .filter((r) => u.roles.includes(r.name))
-    .map((r) => String(r.id));
+  const assignments = u.role_assignments ?? [];
+  if (assignments.length > 0) {
+    userForm.role_ids = Array.from(
+      new Set(
+        assignments
+          .filter((a) => MANUAL_ROLE_SOURCES.has(a.source))
+          .map((a) => String(a.role_id)),
+      ),
+    );
+  } else {
+    userForm.role_ids = roles.value
+      .filter((r) => u.roles.includes(r.name))
+      .map((r) => String(r.id));
+  }
+  initialUserRoleIds.value = [...userForm.role_ids];
   resetOverridesMap(u);
+  initialUserOverrides.value = { ...userForm.overrides };
   userModalOpen.value = true;
+  void loadEditingUserSessions(String(u.id));
 }
 
-function toggleRoleId(id: string): void {
+function toggleRoleId(r: RoleResponse): void {
+  const id = String(r.id);
   const idx = userForm.role_ids.indexOf(id);
-  if (idx >= 0) userForm.role_ids.splice(idx, 1);
-  else userForm.role_ids.push(id);
+  if (idx >= 0) {
+    if (!canAssignRole(r)) return;
+    userForm.role_ids.splice(idx, 1);
+  } else {
+    if (!canAssignRole(r)) return;
+    userForm.role_ids.push(id);
+  }
+}
+
+async function handleRevokeUserSession(sessionId: string): Promise<void> {
+  if (!userEditId.value) return;
+  busySessionId.value = sessionId;
+  userModalError.value = '';
+  try {
+    await revokeSession(sessionId);
+    userSessions.value = userSessions.value.filter((s) => s.id !== sessionId);
+  } catch (err) {
+    userModalError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to revoke session.';
+  } finally {
+    busySessionId.value = null;
+  }
+}
+
+async function handleUnlinkIdentity(ident: UserIdentityResponse): Promise<void> {
+  if (!userEditId.value) return;
+  busyIdentityId.value = String(ident.id);
+  userModalError.value = '';
+  try {
+    await revokeUserIdentityAdmin(userEditId.value, String(ident.id));
+    await loadAll();
+  } catch (err) {
+    userModalError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to unlink external identity.';
+  } finally {
+    busyIdentityId.value = null;
+  }
 }
 
 async function saveUser(): Promise<void> {
@@ -182,16 +351,30 @@ async function saveUser(): Promise<void> {
   userModalError.value = '';
   error.value = '';
   feedback.value = '';
+  const editedSelf = isEditingSelf.value;
+  let userPersisted = false;
   try {
     let targetUserId = userEditId.value;
     if (targetUserId) {
+      const currentRolesSorted = [...userForm.role_ids].sort().join(',');
+      const initialRolesSorted = [...initialUserRoleIds.value].sort().join(',');
+      const rolesChanged = currentRolesSorted !== initialRolesSorted;
       await updateUser(targetUserId, {
         username: userForm.username.trim(),
         email: userForm.email.trim() || null,
         password: userForm.password.trim() || undefined,
-        disabled: userForm.disabled,
-        role_ids: userForm.role_ids,
+        disabled: editedSelf ? false : userForm.disabled,
+        role_ids: rolesChanged ? userForm.role_ids : undefined,
       });
+      userPersisted = true;
+      if (editedSelf) {
+        try {
+          const refreshed = await getCurrentUser();
+          auth.adoptPrincipal(refreshed);
+        } catch {
+          // Keep current principal if refresh fails
+        }
+      }
     } else {
       const created = await createUser({
         username: userForm.username.trim(),
@@ -202,20 +385,35 @@ async function saveUser(): Promise<void> {
       });
       targetUserId = String(created.id);
       userEditId.value = targetUserId;
+      userPersisted = true;
     }
 
-    const overrideList = Object.entries(userForm.overrides)
-      .filter(([, eff]) => eff === 'grant' || eff === 'deny')
-      .map(([permission, effect]) => ({ permission, effect: effect as PermissionEffect }));
-
-    await setUserOverrides(targetUserId, { overrides: overrideList });
+    const overridesChanged = PERMISSION_META.some(
+      (p) => userForm.overrides[p.key] !== initialUserOverrides.value[p.key],
+    );
+    if (overridesChanged) {
+      const overrideList = Object.entries(userForm.overrides)
+        .filter(([, eff]) => eff === 'grant' || eff === 'deny')
+        .map(([permission, effect]) => ({ permission, effect: effect as PermissionEffect }));
+      await setUserOverrides(targetUserId, { overrides: overrideList });
+      if (editedSelf) {
+        try {
+          const refreshed = await getCurrentUser();
+          auth.adoptPrincipal(refreshed);
+        } catch {
+          // Keep current principal if refresh fails
+        }
+      }
+    }
 
     userModalOpen.value = false;
     feedback.value = `Saved user "${userForm.username.trim()}".`;
-    await loadAll();
   } catch (err) {
     userModalError.value = err instanceof ApiClientError ? err.message : 'Failed to save user.';
   } finally {
+    if (userPersisted) {
+      await loadAll();
+    }
     savingUser.value = false;
   }
 }
@@ -225,7 +423,7 @@ function openCreateRole(): void {
   roleModalError.value = '';
   roleForm.name = '';
   roleForm.description = '';
-  roleForm.permissions = ['library.view'];
+  roleForm.permissions = canGrantPermission('library.view') ? ['library.view'] : [];
   roleModalOpen.value = true;
 }
 
@@ -234,11 +432,12 @@ function openCloneRole(r: RoleResponse): void {
   roleModalError.value = '';
   roleForm.name = `${r.name} (Copy)`;
   roleForm.description = r.description ?? '';
-  roleForm.permissions = [...r.permissions];
+  roleForm.permissions = r.permissions.filter((p) => canGrantPermission(p));
   roleModalOpen.value = true;
 }
 
 function openEditRole(r: RoleResponse): void {
+  if (isBuiltInRole(r)) return;
   roleEditId.value = String(r.id);
   roleModalError.value = '';
   roleForm.name = r.name;
@@ -248,6 +447,7 @@ function openEditRole(r: RoleResponse): void {
 }
 
 function togglePerm(p: string): void {
+  if (!canGrantPermission(p)) return;
   const idx = roleForm.permissions.indexOf(p);
   if (idx >= 0) roleForm.permissions.splice(idx, 1);
   else roleForm.permissions.push(p);
@@ -300,7 +500,7 @@ onMounted(() => void loadAll());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
         Manage user accounts, role assignments, per-user permission overrides, and custom RBAC roles. Last-Admin lockout protection is enforced server-side.
@@ -329,15 +529,28 @@ onMounted(() => void loadAll());
 
     <!-- Users -->
     <section v-else-if="activeTab === 'users'" class="space-y-3">
-      <div class="flex justify-end">
-        <button type="button" class="btn btn-primary" @click="openCreateUser">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="relative flex-1 min-w-0 max-w-xs">
+          <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            v-model="userSearch"
+            type="search"
+            aria-label="Search users"
+            placeholder="Filter users, email, role…"
+            class="field pl-8 text-base sm:text-sm"
+          />
+        </div>
+        <button type="button" class="btn btn-primary shrink-0" @click="openCreateUser">
           <Plus class="h-3.5 w-3.5" />
           <span>Add User</span>
         </button>
       </div>
       <div class="divide-y divide-border border border-border rounded-ui bg-card">
+        <div v-if="filteredUsers.length === 0" class="py-8 text-center text-xs font-mono text-muted">
+          No users match "{{ userSearch }}".
+        </div>
         <div
-          v-for="u in users"
+          v-for="u in filteredUsers"
           :key="u.id"
           class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
         >
@@ -345,16 +558,30 @@ onMounted(() => void loadAll());
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-sm font-semibold text-fg">{{ u.username }}</span>
               <span
-                v-for="role in u.roles"
-                :key="role"
-                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-fg rounded-chip"
+                v-if="isSelfUser(u.id)"
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-ok/40 bg-ok-soft text-ok rounded-chip"
               >
-                {{ role }}
+                You
               </span>
               <span
-                v-for="ident in u.identities"
+                v-for="role in u.roles"
+                :key="role"
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-fg rounded-chip"
+                :title="roleSourceBadge(u, role) ? `Synced via ${roleSourceBadge(u, role)}` : 'Assigned manually'"
+              >
+                <span>{{ role }}</span>
+                <span
+                  v-if="roleSourceBadge(u, role)"
+                  class="text-[9px] uppercase text-accent"
+                >
+                  ({{ roleSourceBadge(u, role) }})
+                </span>
+              </span>
+              <span
+                v-for="ident in loginIdentities(u)"
                 :key="String(ident.id)"
                 class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 bg-bg text-accent rounded-chip"
+                :title="ident.provider_issuer ? `${ident.provider} (${ident.provider_issuer})` : ident.provider"
               >
                 {{ ident.provider }}
               </span>
@@ -368,7 +595,7 @@ onMounted(() => void loadAll());
                 Disabled
               </span>
             </div>
-            <div v-if="u.email" class="font-mono text-xs text-muted">{{ u.email }}</div>
+            <div v-if="u.email" class="font-mono text-xs text-muted truncate">{{ u.email }}</div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
             <button type="button" class="btn btn-sm" @click="openEditUser(u)">
@@ -378,6 +605,8 @@ onMounted(() => void loadAll());
             <button
               type="button"
               class="btn btn-sm text-err"
+              :disabled="isSelfUser(u.id)"
+              :title="isSelfUser(u.id) ? 'You cannot delete your own active account' : `Delete user ${u.username}`"
               :aria-label="`Delete user ${u.username}`"
               @click="requestDelete({ kind: 'user', id: u.id, label: u.username })"
             >
@@ -406,7 +635,7 @@ onMounted(() => void loadAll());
             <div class="flex flex-wrap items-center gap-2">
               <Shield class="h-3.5 w-3.5 text-accent" />
               <span class="text-sm font-semibold text-fg">{{ r.name }}</span>
-              <span v-if="r.is_system" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-obi border border-border text-muted rounded-chip">
+              <span v-if="isBuiltInRole(r)" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-obi border border-border text-muted rounded-chip">
                 System
               </span>
             </div>
@@ -427,7 +656,7 @@ onMounted(() => void loadAll());
               <Copy class="h-3.5 w-3.5" />
               <span>Clone</span>
             </button>
-            <template v-if="!r.is_system">
+            <template v-if="!isBuiltInRole(r)">
               <button
                 type="button"
                 class="btn btn-sm"
@@ -460,6 +689,15 @@ onMounted(() => void loadAll());
     >
       <form id="iam-user-form" class="space-y-4" @submit.prevent="saveUser">
         <p v-if="userModalError" class="alert alert-err text-xs" role="alert">{{ userModalError }}</p>
+        <div
+          v-if="isEditingSelf"
+          class="flex items-start gap-2 rounded-ui border border-warn/40 bg-warn-soft p-3 text-xs text-warn"
+          role="status"
+        >
+          <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
+          <span>You are editing your own account. Disabling yourself is blocked to prevent self-lockout.</span>
+        </div>
+
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">Username</span>
@@ -494,18 +732,31 @@ onMounted(() => void loadAll());
         </label>
 
         <div class="space-y-1.5">
-          <span class="micro-label">Assigned Roles</span>
+          <span class="micro-label">Manual Roles</span>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="r in roles"
               :key="String(r.id)"
               type="button"
-              class="px-2.5 py-1 text-xs font-mono border rounded-chip cursor-pointer"
+              class="px-2.5 py-1 text-xs font-mono border rounded-chip cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               :class="userForm.role_ids.includes(String(r.id)) ? 'border-accent bg-accent text-accent-fg' : 'border-border bg-bg text-muted'"
-              @click="toggleRoleId(String(r.id))"
+              :disabled="!canAssignRole(r)"
+              :title="!canAssignRole(r) ? 'Requires holding all permissions in this role (or Admin for system roles)' : r.name"
+              @click="toggleRoleId(r)"
             >
               {{ r.name }}
             </button>
+          </div>
+          <div v-if="editingUserIdpRoles.length > 0" class="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-muted">
+            <span class="font-mono uppercase text-[10px]">Synced via IdP:</span>
+            <span
+              v-for="a in editingUserIdpRoles"
+              :key="`${a.role_id}-${a.source}`"
+              class="px-2 py-0.5 font-mono text-[10px] border border-accent/40 bg-obi text-fg rounded-chip"
+              title="Managed automatically by your identity provider group mappings"
+            >
+              {{ a.role_name }} ({{ a.source }})
+            </span>
           </div>
         </div>
 
@@ -527,18 +778,104 @@ onMounted(() => void loadAll());
               <select
                 v-model="userForm.overrides[p.key]"
                 class="field w-auto max-w-full text-base sm:text-xs py-1"
+                :disabled="!canGrantPermission(p.key)"
                 :aria-label="`Override for ${p.label}`"
               >
                 <option value="default">Inherit Role</option>
                 <option value="grant">Allow</option>
-                <option value="deny">Deny</option>
+                <option value="deny" :disabled="editingUserIsAdmin">Deny</option>
               </select>
             </div>
           </div>
         </div>
 
+        <!-- External Login Identities (Edit Mode) -->
+        <div
+          v-if="editingUser && loginIdentities(editingUser).length > 0"
+          class="space-y-2 border-t border-border pt-3"
+        >
+          <div class="micro-label">LINKED EXTERNAL IDENTITIES</div>
+          <div class="divide-y divide-border border border-border rounded-ui bg-bg">
+            <div
+              v-for="ident in loginIdentities(editingUser)"
+              :key="String(ident.id)"
+              class="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex items-center gap-2">
+                  <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 text-accent rounded-chip">
+                    {{ ident.provider }}
+                  </span>
+                  <span class="font-mono text-fg truncate">{{ ident.provider_subject }}</span>
+                </div>
+                <div v-if="ident.provider_issuer" class="font-mono text-[10px] text-muted truncate">
+                  Issuer: {{ ident.provider_issuer }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm text-err shrink-0"
+                :disabled="busyIdentityId === String(ident.id)"
+                @click="handleUnlinkIdentity(ident)"
+              >
+                <Link2Off class="h-3.5 w-3.5" />
+                <span>Unlink</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Active Sessions (Edit Mode) -->
+        <div v-if="userEditId" class="space-y-2 border-t border-border pt-3">
+          <div class="flex items-center gap-1.5 micro-label">
+            <Laptop class="h-3.5 w-3.5 text-muted" />
+            <span>ACTIVE SESSIONS ({{ userSessions.length }})</span>
+          </div>
+          <div v-if="loadingUserSessions" class="text-xs font-mono text-muted">
+            Loading sessions…
+          </div>
+          <div v-else-if="userSessions.length === 0" class="text-xs text-muted">
+            No active sessions for this user.
+          </div>
+          <div v-else class="divide-y divide-border border border-border rounded-ui bg-bg max-h-48 overflow-y-auto">
+            <div
+              v-for="s in userSessions"
+              :key="s.id"
+              class="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div class="min-w-0 space-y-0.5 font-mono">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-fg truncate">{{ s.user_agent || 'Browser session' }}</span>
+                  <span
+                    v-if="s.auth_provider"
+                    class="px-1.5 py-0.5 text-[10px] uppercase border border-border bg-obi text-muted rounded-chip"
+                  >
+                    {{ s.auth_provider }}
+                  </span>
+                </div>
+                <div class="text-[10px] text-muted">
+                  IP {{ s.ip_address || 'unknown' }} · Expires {{ formatDateTime(s.expires_at) }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm text-err shrink-0"
+                :disabled="busySessionId === s.id"
+                @click="handleRevokeUserSession(s.id)"
+              >
+                Revoke
+              </button>
+            </div>
+          </div>
+        </div>
+
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-          <input v-model="userForm.disabled" type="checkbox" class="accent-[var(--accent)]" />
+          <input
+            v-model="userForm.disabled"
+            type="checkbox"
+            :disabled="isEditingSelf"
+            class="accent-[var(--accent)]"
+          />
           <span>Disable account</span>
         </label>
       </form>
@@ -576,12 +913,14 @@ onMounted(() => void loadAll());
               <label
                 v-for="p in PERMISSION_META.filter((m) => m.group === group)"
                 :key="p.key"
-                class="flex items-start gap-2 border border-border bg-bg rounded-ui p-2.5 cursor-pointer"
+                class="flex items-start gap-2 border border-border bg-bg rounded-ui p-2.5"
+                :class="canGrantPermission(p.key) ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'"
               >
                 <input
                   type="checkbox"
                   class="accent-[var(--accent)] mt-0.5"
                   :checked="roleForm.permissions.includes(p.key)"
+                  :disabled="!canGrantPermission(p.key)"
                   @change="togglePerm(p.key)"
                 />
                 <span class="min-w-0">

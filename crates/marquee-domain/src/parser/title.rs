@@ -1,3 +1,10 @@
+//! Clean media-title extraction by truncating release stems at structural and technical boundaries.
+//!
+//! Owns `extract_clean_title_fast`, stripping leading `[Group]` tags, season/air-date/year
+//! markers, anime episode separators, and parenthesized technical metadata. Does *not* own
+//! marker detection (`episodes.rs`, `metadata.rs`) or sort-title normalization (`types.rs`).
+//! Invariant: preserves year-prefixed titles (`2001 A Space Odyssey`) and hyphenated movie titles unless an anime episode matched.
+
 use super::episodes::{find_season_marker, parse_ep_or_range_prefix};
 use super::metadata::find_first_technical_token;
 

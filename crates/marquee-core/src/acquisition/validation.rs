@@ -1,3 +1,10 @@
+//! Validation, URL/SSRF guards, path-mapping checks, secret redaction, and view mappers for acquisition.
+//!
+//! Owns indexer/client URL and parameter validation, error classification (`classify_indexer_error`),
+//! display URL redaction, and entity-to-view conversions. Does *not* own DB writes (`acquisition::clients`,
+//! `acquisition::indexers`) or release scoring (`acquisition::search`).
+//! Invariants: rejects embedded URL credentials, cloud metadata SSRF targets, control bytes, and `..` path traversal.
+
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -10,7 +17,7 @@ use marquee_domain::{
     DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, MediaItemId,
     RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{client_protocol, is_blackhole, supports_relocate};
+use marquee_integrations::downloads::{client_capabilities, client_protocol};
 use marquee_integrations::http::{
     redact_additional_params, redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
 };
@@ -328,7 +335,7 @@ pub(crate) fn validate_client_url(
     data_dir: Option<&Path>,
 ) -> Result<String, CoreError> {
     let trimmed = raw.trim();
-    if is_blackhole(client_type) {
+    if client_capabilities(client_type).uses_local_filesystem {
         return validate_safe_local_dir(trimmed, "base_url", data_dir);
     }
     validate_http_url_no_creds(trimmed, "base_url")
@@ -385,11 +392,12 @@ pub(crate) fn validate_seed_relocate_path(
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if is_blackhole(client_type) {
-        // Blackhole clients store their local completed-downloads folder in `seed_relocate_path`.
+    let caps = client_capabilities(client_type);
+    if caps.uses_local_filesystem {
+        // Filesystem-backed clients store their local completed-downloads folder in `seed_relocate_path`.
         return validate_safe_local_dir(s, "seed_relocate_path", data_dir).map(Some);
     }
-    if !supports_relocate(client_type) {
+    if !caps.supports_relocate {
         let detail = match client_type {
             DownloadClientType::Rtorrent => {
                 "seed_relocate_path is not supported for rTorrent clients (XML-RPC relocation is unavailable); configure your client's completed downloads folder instead"

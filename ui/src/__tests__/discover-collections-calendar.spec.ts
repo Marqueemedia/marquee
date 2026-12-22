@@ -264,6 +264,30 @@ describe('Discover, Collections & Calendar views', () => {
     wrapper.unmount();
   });
 
+  it('loads DiscoverView shelves when using the Marquee Metadata Relay without a personal TMDB key', async () => {
+    const settingsApi = await import('@/api/settings');
+    vi.mocked(settingsApi.getMetadataSettings).mockResolvedValueOnce({
+      has_tmdb_api_key: false,
+      tmdb_mode: 'relay',
+    } as never);
+
+    const router = makeRouter();
+    await router.push('/discover');
+    await router.isReady();
+    seedAdmin();
+
+    const wrapper = mount(DiscoverView, {
+      attachTo: document.body,
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Trending');
+    expect(wrapper.text()).toContain('Blade Runner 2049');
+    expect(wrapper.text()).not.toContain('TMDB metadata is disabled');
+    wrapper.unmount();
+  });
+
   it('renders CollectionsView with always-visible poster strip, progress, and Sync Collections trigger', async () => {
     const mediaApi = await import('@/api/media');
     vi.mocked(mediaApi.syncCollections).mockClear();
@@ -376,7 +400,7 @@ describe('Discover, Collections & Calendar views', () => {
     wrapper.unmount();
   });
 
-  it('renders CalendarView agenda events and switches to Month grid', async () => {
+  it('defaults CalendarView to Month grid with integrated navigation and switches to Week and Agenda', async () => {
     const router = makeRouter();
     await router.push('/calendar');
     await router.isReady();
@@ -385,14 +409,61 @@ describe('Discover, Collections & Calendar views', () => {
     const wrapper = mount(CalendarView, { global: { plugins: [i18n, router] } });
     await flushPromises();
 
+    // Defaults to Month view with weekday headers and Today/nav controls built into the calendar header
+    expect(wrapper.text()).toContain('Sun');
+    expect(wrapper.text()).toContain('Sat');
+    expect(wrapper.text()).toContain('Today');
     expect(wrapper.text()).toContain('Andor');
     expect(wrapper.text()).toContain('S02E03');
 
-    const monthBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'month');
-    await monthBtn!.trigger('click');
+    const weekBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'week');
+    expect(weekBtn).toBeDefined();
+    await weekBtn!.trigger('click');
     await flushPromises();
-
+    expect(wrapper.text()).toContain('TODAY');
     expect(wrapper.text()).toContain('Sun');
     expect(wrapper.text()).toContain('Sat');
+
+    const agendaBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'agenda');
+    expect(agendaBtn).toBeDefined();
+    await agendaBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Andor');
+    expect(wrapper.text()).toContain('S02E03');
+  });
+
+  it('CalendarView mints a personal feed token when GET /calendar/feed-token returns null', async () => {
+    const dashApi = await import('@/api/dashboard');
+    vi.mocked(dashApi.getCalendarFeedToken).mockResolvedValueOnce({ token: null });
+    vi.mocked(dashApi.rotateCalendarFeedToken).mockClear();
+
+    const router = makeRouter();
+    await router.push('/calendar');
+    await router.isReady();
+
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-viewer',
+      username: 'viewer',
+      email: null,
+      roles: ['Viewer'],
+      permissions: ['library.view', 'calendar.view'],
+      read_only_mode: false,
+    };
+
+    const wrapper = mount(CalendarView, { global: { plugins: [i18n, router] } });
+    await flushPromises();
+
+    // Viewer with calendar.view can both copy (auto-minting personal token) and rotate their own token.
+    const copyBtn = wrapper.findAll('button').find((b) => b.text().includes('iCal'));
+    expect(copyBtn).toBeDefined();
+    await copyBtn!.trigger('click');
+    await flushPromises();
+
+    expect(dashApi.getCalendarFeedToken).toHaveBeenCalled();
+    expect(dashApi.rotateCalendarFeedToken).toHaveBeenCalledTimes(1);
+    expect(dashApi.calendarFeedUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'cal-feed-tok-456' }),
+    );
   });
 });

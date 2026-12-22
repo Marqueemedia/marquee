@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Setup wizard resources & summary step (`SetupView.vue`).
+ *
+ * Displays configured libraries, download clients, indexers, media servers, and active
+ * metadata provider status during initial onboarding.
+ */
 import { FlaskConical, Plus, Rocket } from 'lucide-vue-next';
 import type {
   DownloadClientResponse,
@@ -12,6 +18,8 @@ import type { MediaType } from '@/api/media';
 defineProps<{
   step: 'libraries' | 'downloads' | 'indexers' | 'media_servers' | 'finish';
   hasTmdbKey: boolean;
+  tmdbMode?: string;
+  tvdbMode?: string;
   libraries: LibraryResponse[];
   clients: DownloadClientResponse[];
   indexers: IndexerResponse[];
@@ -20,7 +28,7 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  openLibraryPreset: [name: string, mediaType: MediaType, rootFolder: string];
+  openLibraryPreset: [name: string, mediaType: MediaType];
   openClientPreset: [type: DownloadClientType];
   openIndexerModal: [];
   openServerPreset: [type: MediaServerType];
@@ -39,15 +47,15 @@ const emit = defineEmits<{
     </div>
 
     <div class="flex flex-wrap gap-2">
-      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Movies', 'movie', '/media/movies')">
+      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Movies', 'movie')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Movies</span>
       </button>
-      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'TV Shows', 'series', '/media/tv')">
+      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'TV Shows', 'series')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add TV Shows</span>
       </button>
-      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Anime', 'anime', '/media/anime')">
+      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Anime', 'anime')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Anime</span>
       </button>
@@ -134,7 +142,7 @@ const emit = defineEmits<{
   <div v-else-if="step === 'media_servers'" class="space-y-4">
     <div>
       <h2 class="text-base font-semibold text-fg">Media Servers</h2>
-      <p class="text-xs text-muted mt-0.5">Notify Plex, Jellyfin, or Emby automatically on new imports.</p>
+      <p class="text-xs text-muted mt-0.5">Notify Plex, Jellyfin, Emby, or Silo automatically on new imports.</p>
     </div>
 
     <div class="flex flex-wrap gap-2">
@@ -149,6 +157,10 @@ const emit = defineEmits<{
       <button type="button" class="btn btn-sm" @click="emit('openServerPreset', 'emby')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Emby</span>
+      </button>
+      <button type="button" class="btn btn-sm" @click="emit('openServerPreset', 'silo')">
+        <Plus class="h-3.5 w-3.5" />
+        <span>Add Silo</span>
       </button>
     </div>
 
@@ -175,9 +187,31 @@ const emit = defineEmits<{
 
     <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 font-mono text-xs">
       <div class="border border-border bg-bg rounded-ui p-3">
-        <div class="text-muted text-[10px]">TMDB METADATA</div>
-        <div :class="hasTmdbKey ? 'text-ok' : 'text-muted'">
-          {{ hasTmdbKey ? 'Configured' : 'Skipped' }}
+        <div class="text-muted text-[10px]">TVDB (TV &amp; ANIME)</div>
+        <div :class="tvdbMode && tvdbMode !== 'disabled' ? 'text-ok' : 'text-muted'">
+          {{
+            tvdbMode === 'api_key'
+              ? 'Personal Key'
+              : tvdbMode === 'custom_relay'
+                ? 'Custom Relay'
+                : tvdbMode === 'relay'
+                  ? 'Marquee Relay'
+                  : 'Skipped'
+          }}
+        </div>
+      </div>
+      <div class="border border-border bg-bg rounded-ui p-3">
+        <div class="text-muted text-[10px]">TMDB (MOVIES)</div>
+        <div :class="(tmdbMode && tmdbMode !== 'disabled') || hasTmdbKey ? 'text-ok' : 'text-muted'">
+          {{
+            tmdbMode === 'api_key' || (!tmdbMode && hasTmdbKey)
+              ? 'Personal Key'
+              : tmdbMode === 'custom_relay'
+                ? 'Custom Relay'
+                : tmdbMode === 'relay'
+                  ? 'Marquee Relay'
+                  : 'Skipped'
+          }}
         </div>
       </div>
       <div class="border border-border bg-bg rounded-ui p-3">

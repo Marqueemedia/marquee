@@ -1,3 +1,13 @@
+//! HTTP authentication, RBAC extractors, CSRF guard, rate limiting, and security audit middleware.
+//!
+//! Owns `ServerState`, `AuthUser` / `SessionUser` / `AdminSessionUser` extractors, continuous
+//! Forward-Auth session validation (FED-04), CSRF enforcement, failed-credential rate limiting,
+//! and security rejection audit logging.
+//! Does *not* own business rules or session storage (`marquee-core::auth`).
+//! Invariants: cookie-only / session-only endpoints always enforce CSRF headers even if a caller
+//! injects `X-Api-Key`; `forward_auth` sessions fail closed if the live proxy header disappears or
+//! changes; disabled-user API keys count toward the failed-credential rate limiter.
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -267,37 +277,64 @@ pub async fn security_audit_middleware(
     next: Next,
 ) -> Response {
     let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|u| u.0.path().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
     let req_ctx = req.extensions().get::<RequestContext>().cloned();
     let slot = AuditActorSlot::default();
     req.extensions_mut().insert(slot.clone());
 
     let res = next.run(req).await;
 
-    if res.status() == StatusCode::FORBIDDEN
-        && let Some(actor) = slot.get()
-    {
-        let auth_method = match actor.auth_method {
-            AuthMethod::Session => "session",
-            AuthMethod::ApiKey { scoped: true } => "api_key_scoped",
-            AuthMethod::ApiKey { scoped: false } => "api_key",
-        };
+    if res.status() == StatusCode::FORBIDDEN {
+        let actor = slot.get().or_else(|| {
+            res.extensions()
+                .get::<AuthPrincipal>()
+                .map(|p| AuditActor {
+                    user_id: p.user_id,
+                    username: p.username.clone(),
+                    auth_method: p.auth_method,
+                })
+        });
         let ip_str = req_ctx.as_ref().and_then(RequestContext::client_ip_string);
         let ua = req_ctx.and_then(|c| c.user_agent);
-        state
-            .record_security_audit(
-                Some(actor.user_id),
-                "security.permission_denied",
-                ip_str,
-                ua,
-                json!({
-                    "method": method,
-                    "path": path,
-                    "username": actor.username,
-                    "auth_method": auth_method,
-                }),
-            )
-            .await;
+        if let Some(actor) = actor {
+            let auth_method = match actor.auth_method {
+                AuthMethod::Session => "session",
+                AuthMethod::ApiKey { scoped: true } => "api_key_scoped",
+                AuthMethod::ApiKey { scoped: false } => "api_key",
+            };
+            state
+                .record_security_audit(
+                    Some(actor.user_id),
+                    "security.permission_denied",
+                    ip_str,
+                    ua,
+                    json!({
+                        "method": method,
+                        "path": path,
+                        "username": actor.username,
+                        "auth_method": auth_method,
+                    }),
+                )
+                .await;
+        } else {
+            state
+                .record_security_audit(
+                    None,
+                    "security.permission_denied",
+                    ip_str,
+                    ua,
+                    json!({
+                        "method": method,
+                        "path": path,
+                        "reason": "unauthenticated_forbidden",
+                    }),
+                )
+                .await;
+        }
     }
 
     res
@@ -464,6 +501,112 @@ fn normalize_origin_header(raw: &str) -> Result<String, (&'static str, String)> 
     Ok(origin)
 }
 
+/// Extracted Forward-Auth proxy headers (RFC 9110 multi-header safe).
+pub(crate) struct ForwardAuthHeaderValues {
+    pub user: String,
+    pub email: Option<String>,
+    pub groups: Vec<String>,
+}
+
+/// Strictly extracts `user_header`, `email_header`, and RFC 9110 merged `groups_header` values
+/// from a trusted reverse-proxy request. Rejects duplicate or empty `user_header` lines.
+pub(crate) fn extract_forward_auth_headers(
+    headers: &HeaderMap,
+    fa: &marquee_core::ForwardAuthConfig,
+) -> Result<ForwardAuthHeaderValues, &'static str> {
+    let (user_header, email_header, groups_header, group_delimiter) = fa.effective_headers();
+    let raw_user_headers: Vec<_> = headers.get_all(user_header).iter().collect();
+    if raw_user_headers.is_empty() {
+        return Err("Missing Forward-Auth user header");
+    }
+    if raw_user_headers.len() > 1 {
+        return Err("Ambiguous multiple Forward-Auth user headers rejected");
+    }
+    let user = raw_user_headers[0]
+        .to_str()
+        .map(str::trim)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing Forward-Auth user header")?
+        .to_string();
+
+    let email = if email_header.is_empty() {
+        None
+    } else {
+        headers
+            .get_all(email_header)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let groups: Vec<String> = if groups_header.is_empty() {
+        Vec::new()
+    } else {
+        headers
+            .get_all(groups_header)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|raw| raw.split(group_delimiter))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+
+    Ok(ForwardAuthHeaderValues {
+        user,
+        email,
+        groups,
+    })
+}
+
+/// Returns `true` for interactive/session-only mutation paths where an attacker must NOT be
+/// able to bypass CSRF validation by injecting an arbitrary `X-Api-Key` or `Bearer` header.
+///
+/// Accepts the inner `/api/v1`-nested URI path (already stripped of `mounted_base_path` and
+/// `/api/v1`) or an unstripped `/api/v1/...` path.
+fn is_session_only_mutation_path(raw_path: &str) -> bool {
+    let path = raw_path.strip_prefix("/api/v1").unwrap_or(raw_path);
+    matches!(
+        path,
+        "/auth/logout"
+            | "/auth/login"
+            | "/auth/setup"
+            | "/auth/change-password"
+            | "/auth/me/preferences"
+            | "/auth/jellyfin/login"
+            | "/auth/plex/start"
+            | "/auth/plex/poll"
+            | "/auth/oidc/start"
+            | "/auth/oidc/callback"
+            | "/auth/forward"
+            | "/account/plex"
+            | "/account/plex/start"
+            | "/account/plex/poll"
+            | "/account/mdblist"
+            | "/account/mdblist/sync"
+            | "/account/trakt"
+            | "/account/trakt/start"
+            | "/account/trakt/poll"
+            | "/account/trakt/sync"
+            | "/import-lists/providers/trakt/oauth/start"
+            | "/import-lists/providers/trakt/oauth/poll"
+            | "/calendar/feed-token/rotate"
+            | "/media-servers/plex/pin"
+            | "/settings/auth"
+            | "/system/backups/restore-upload"
+    ) || path.starts_with("/auth/invites/")
+        || path.starts_with("/iam/")
+        || path == "/invites"
+        || path.starts_with("/invites/")
+        || path.starts_with("/security/")
+        || path.starts_with("/settings/auth/")
+        || (path.starts_with("/system/backups/") && path.ends_with("/restore"))
+}
+
 pub async fn csrf_guard_middleware(
     State(state): State<Arc<ServerState>>,
     req: Request,
@@ -479,40 +622,16 @@ pub async fn csrf_guard_middleware(
     }
 
     let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
+    // Use the inner nested path for subpath-safe route matching (already stripped of
+    // `mounted_base_path` and `/api/v1`), while keeping `OriginalUri` for audit logs.
+    let inner_path = req.uri().path().to_string();
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|u| u.0.path().to_string())
+        .unwrap_or_else(|| inner_path.clone());
     let req_ctx = req.extensions().get::<RequestContext>().cloned();
-    let is_cookie_only_auth_endpoint = matches!(
-        path.as_str(),
-        "/auth/logout"
-            | "/api/v1/auth/logout"
-            | "/auth/login"
-            | "/api/v1/auth/login"
-            | "/auth/setup"
-            | "/api/v1/auth/setup"
-            | "/auth/change-password"
-            | "/api/v1/auth/change-password"
-            | "/auth/me/preferences"
-            | "/api/v1/auth/me/preferences"
-            | "/auth/jellyfin/login"
-            | "/api/v1/auth/jellyfin/login"
-            | "/auth/plex/start"
-            | "/api/v1/auth/plex/start"
-            | "/auth/plex/poll"
-            | "/api/v1/auth/plex/poll"
-            | "/auth/oidc/start"
-            | "/api/v1/auth/oidc/start"
-            | "/auth/oidc/callback"
-            | "/api/v1/auth/oidc/callback"
-            | "/auth/forward"
-            | "/api/v1/auth/forward"
-            | "/account/plex"
-            | "/api/v1/account/plex"
-            | "/account/plex/start"
-            | "/api/v1/account/plex/start"
-            | "/account/plex/poll"
-            | "/api/v1/account/plex/poll"
-    ) || path.starts_with("/auth/invites/")
-        || path.starts_with("/api/v1/auth/invites/");
+    let is_cookie_only_auth_endpoint = is_session_only_mutation_path(&inner_path);
 
     if !is_cookie_only_auth_endpoint
         && (extract_api_key_header(req.headers()).is_some()
@@ -681,6 +800,14 @@ pub async fn csrf_guard_middleware(
 /// and finally the `marquee_v2_session` cookie.
 pub struct AuthUser(pub AuthPrincipal);
 
+/// Authenticated principal extractor requiring an interactive `AuthMethod::Session` cookie
+/// (rejecting API keys with `403 Forbidden`).
+pub struct SessionUser(pub AuthPrincipal);
+
+/// Authenticated principal extractor requiring an interactive `AuthMethod::Session` cookie
+/// held by an active effective system `Admin` (rejecting API keys and non-Admins with `403`).
+pub struct AdminSessionUser(pub AuthPrincipal);
+
 fn finalize_auth(parts: &Parts, principal: AuthPrincipal) -> AuthUser {
     tracing::Span::current().record("user_id", tracing::field::display(&principal.user_id));
     if let Some(slot) = parts.extensions.get::<AuditActorSlot>() {
@@ -767,6 +894,17 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                     )
                     .await);
                 }
+                Err(marquee_core::CoreError::Forbidden(msg)) => {
+                    tracing::warn!(auth_source = "x-api-key", "API key authentication forbidden");
+                    return Err(check_failed_credential_rate_limit(
+                        state,
+                        req_ctx.as_ref(),
+                        "x-api-key",
+                        &req_path,
+                        ApiError::Forbidden(msg),
+                    )
+                    .await);
+                }
                 Err(err) => {
                     tracing::warn!(auth_source = "x-api-key", "API key authentication failed");
                     return Err(err.into());
@@ -799,6 +937,17 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                     )
                     .await);
                 }
+                Err(marquee_core::CoreError::Forbidden(msg)) => {
+                    tracing::warn!(auth_source = "bearer", "Bearer token authentication forbidden");
+                    return Err(check_failed_credential_rate_limit(
+                        state,
+                        req_ctx.as_ref(),
+                        "bearer",
+                        &req_path,
+                        ApiError::Forbidden(msg),
+                    )
+                    .await);
+                }
                 Err(err) => {
                     tracing::warn!(auth_source = "bearer", "Bearer token authentication failed");
                     return Err(err.into());
@@ -821,9 +970,161 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                     "session cookie authentication failed"
                 );
             })?;
+
+        // Continuous Forward-Auth re-validation (FED-04): sessions minted by Forward-Auth
+        // fail closed if the request no longer arrives from a trusted proxy, Forward-Auth was
+        // disabled, the live proxy user header is missing/duplicated/changed, or live group
+        // membership has diverged from the session's synced `forward_auth` roles.
+        if principal.session_provider.as_deref() == Some("forward_auth") {
+            let is_trusted = req_ctx.as_ref().is_some_and(|c| c.is_trusted_proxy);
+            let auth_cfg = state.runtime.settings.get_auth().await?.settings;
+            let fa = &auth_cfg.forward_auth;
+            let expected_subject = principal.session_subject.as_deref().unwrap_or("");
+            let live_matches = if is_trusted && fa.enabled && !expected_subject.is_empty() {
+                match extract_forward_auth_headers(&parts.headers, fa) {
+                    Ok(extracted) if extracted.user == expected_subject => state
+                        .runtime
+                        .external_auth
+                        .verify_forward_auth_live_groups(principal.user_id, &extracted.groups)
+                        .await
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !live_matches {
+                let _ = state.runtime.auth.logout(cookie.value()).await;
+                tracing::warn!(
+                    user_id = %principal.user_id,
+                    is_trusted,
+                    forward_auth_enabled = fa.enabled,
+                    "revoked Forward-Auth session because live proxy identity or group headers were missing, untrusted, or changed"
+                );
+                return Err(ApiError::Unauthorized(
+                    "Forward-Auth session is no longer valid for the current proxy identity"
+                        .to_string(),
+                ));
+            }
+        }
+
         Ok(finalize_auth(parts, principal))
     }
 }
+
+impl FromRequestParts<Arc<ServerState>> for SessionUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        principal.require_session()?;
+        Ok(Self(principal))
+    }
+}
+
+impl FromRequestParts<Arc<ServerState>> for AdminSessionUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        principal.require_admin_session()?;
+        Ok(Self(principal))
+    }
+}
+
+macro_rules! define_perm_extractor {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident($base:ident, [$($perm:literal),+ $(,)?]);
+    ) => {
+        $(#[$meta])*
+        pub struct $name(pub AuthPrincipal);
+
+        impl FromRequestParts<Arc<ServerState>> for $name {
+            type Rejection = ApiError;
+
+            async fn from_request_parts(
+                parts: &mut Parts,
+                state: &Arc<ServerState>,
+            ) -> Result<Self, Self::Rejection> {
+                let $base(principal) = $base::from_request_parts(parts, state).await?;
+                $(principal.require_permission($perm)?;)+
+                Ok(Self(principal))
+            }
+        }
+    };
+}
+
+define_perm_extractor!(
+    /// Authenticated principal with `system.settings`, enforced before JSON body extraction.
+    pub struct RequireSystemSettings(AuthUser, ["system.settings"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `library.manage`, enforced before JSON body extraction.
+    pub struct RequireLibraryManage(AuthUser, ["library.manage"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `queue.manage`, enforced before JSON body extraction.
+    pub struct RequireQueueManage(AuthUser, ["queue.manage"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `requests.manage`, enforced before JSON body extraction.
+    pub struct RequireRequestsManage(AuthUser, ["requests.manage"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `library.view`, enforced before JSON body extraction.
+    pub struct RequireLibraryView(AuthUser, ["library.view"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `library.manage` + `system.settings`, enforced before JSON body extraction.
+    pub struct RequireLibraryManageAndSystemSettings(AuthUser, ["library.manage", "system.settings"]);
+);
+
+/// Authenticated principal with `library.manage` OR `system.settings`, enforced before JSON body extraction.
+pub struct RequireLibraryManageOrSystemSettings(pub AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireLibraryManageOrSystemSettings {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.manage")
+            && !principal.has_permission("system.settings")
+        {
+            principal.require_permission("library.manage")?;
+        }
+        Ok(Self(principal))
+    }
+}
+define_perm_extractor!(
+    /// Authenticated principal with `queue.manage` + `library.manage` + `library.delete`, enforced before JSON body extraction.
+    pub struct RequireManualImportPerms(AuthUser, ["queue.manage", "library.manage", "library.delete"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.users`, enforced before JSON body extraction.
+    pub struct SessionSystemUsers(SessionUser, ["system.users"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.settings`, enforced before JSON body extraction.
+    pub struct SessionSystemSettings(SessionUser, ["system.settings"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
+    pub struct SessionSystemSettingsAndUsers(SessionUser, ["system.settings", "system.users"]);
+);
+define_perm_extractor!(
+    /// Interactive effective-Admin session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
+    pub struct AdminSessionSystemSettingsAndUsers(AdminSessionUser, ["system.settings", "system.users"]);
+);
 
 #[cfg(test)]
 mod tests {
@@ -879,9 +1180,8 @@ mod tests {
     #[tokio::test]
     async fn record_security_audit_offloads_to_background_and_drops_when_saturated() {
         use marquee_core::{AuditLogFilter, SecretKey};
-        use marquee_db::DbPools;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = marquee_core::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let secret = Arc::new(SecretKey::ephemeral_for_tests());
         let runtime = Arc::new(AppRuntime::new(db, secret));
         let state = ServerState {

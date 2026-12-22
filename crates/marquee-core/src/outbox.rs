@@ -1,3 +1,16 @@
+//! Transactional outbox dispatcher, topic constants, lease management, and dead-letter replay.
+//!
+//! Owns reliable post-commit delivery of external side effects (`media_server.refresh_path`,
+//! `notification.dispatch`, `cross_seed.webhook`) via `outbox_events`, including debounced
+//! coalescing, per-`(topic, dedup_key)` ordered lanes dispatched concurrently with bounded
+//! parallelism, lease renewal, secret-redacted retries, and dead-letter replay/dismissal.
+//! Does *not* own the domain logic of individual consumers (`media_servers`, `notifications`,
+//! `settings::cross_seed`); those plug in through [`OutboxHandler`].
+//! Invariants: external HTTP dispatch never holds a DB write transaction; independent keys run
+//! concurrently (`buffer_unordered(4)`) while rows sharing `(topic, dedup_key)` stay FIFO;
+//! startup recovery runs once in `marquee-server` before spawning `spawn_loop`.
+
+use marquee_db::PgLockExt;
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -6,11 +19,11 @@ use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
+    ActiveModelTrait, ColumnTrait, Condition,
     DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    sea_query::{Expr, LockBehavior, LockType},
+    sea_query::{Expr},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,14 +37,18 @@ use marquee_integrations::http::{is_ssrf_blocked_error, redact_secrets_in_text};
 use marquee_integrations::resilience::ClassifiedHttpError;
 
 use crate::error::CoreError;
-use crate::media_fs::OUTBOX_TOPIC_MEDIA_SERVER_REFRESH;
 use crate::runtime::AppRuntime;
+
+pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
+pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
+pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
 
 pub const MAX_OUTBOX_ATTEMPTS: i32 = 8;
 pub const MEDIA_SERVER_REFRESH_DEBOUNCE_SECS: i64 = 15;
 const OUTBOX_LEASE_SECS: i64 = 120;
 const OUTBOX_LEASE_RENEW_SECS: u64 = 40;
 const OUTBOX_BATCH_SIZE: u64 = 50;
+const OUTBOX_CONCURRENCY: usize = 4;
 const OUTBOX_RECOVERY_BATCH_SIZE: u64 = 500;
 const MAX_OUTBOX_BACKOFF_SECS: i64 = 1800;
 
@@ -160,7 +177,13 @@ pub trait OutboxHandler: Send + Sync {
         if cancel.is_cancelled() {
             return Err(OutboxDispatchError::transient("Outbox dispatch cancelled", None).into());
         }
-        self.dispatch(topic, payload).await
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(OutboxDispatchError::transient("Outbox dispatch cancelled", None).into())
+            }
+            res = self.dispatch(topic, payload) => res,
+        }
     }
 }
 
@@ -486,10 +509,7 @@ impl OutboxDispatcher {
                     q = q
                         .order_by_asc(outbox_events::Column::Id)
                         .limit(OUTBOX_RECOVERY_BATCH_SIZE);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
-                    }
-                    let expired = q.all(tx).await?;
+                    let expired = q.lock_update_skip_locked_pg(tx).all(tx).await?;
 
                     let mut count = 0u64;
                     for row in expired {
@@ -574,17 +594,14 @@ impl OutboxDispatcher {
 
         let (to_dispatch, coalesced_count) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
-                    let mut q = outbox_events::Entity::find()
+                    let q = outbox_events::Entity::find()
                         .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
                         .filter(outbox_events::Column::NextAttemptAt.lte(now_fixed))
                         .order_by_asc(outbox_events::Column::Id)
                         .limit(OUTBOX_BATCH_SIZE);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
-                    }
-                    let mut due = q.all(tx).await?;
+                    let mut due = q.lock_update_skip_locked_pg(tx).all(tx).await?;
 
                     // In background loop mode, hold fresh deduped media-server refresh events for
                     // MEDIA_SERVER_REFRESH_DEBOUNCE_SECS so rapid multi-episode season imports
@@ -701,15 +718,61 @@ impl OutboxDispatcher {
             ..Default::default()
         };
 
-        let mut current_lease_until = lease_until;
+        // Partition claimed rows into ordered lanes by `(topic, dedup_key)` when dedup_key is
+        // present, or an independent single-row lane when absent. Distinct lanes execute
+        // concurrently (`buffer_unordered(OUTBOX_CONCURRENCY)`) so one slow destination cannot
+        // head-of-line block unrelated topics/targets while same-key rows preserve FIFO order.
+        let mut lane_index: HashMap<(String, String), usize> = HashMap::new();
+        let mut lanes: Vec<Vec<outbox_events::Model>> = Vec::with_capacity(to_dispatch.len());
+        for row in to_dispatch {
+            if let Some(dk) = row.dedup_key.as_deref().filter(|s| !s.is_empty()) {
+                let key = (row.topic.clone(), dk.to_string());
+                if let Some(&idx) = lane_index.get(&key) {
+                    lanes[idx].push(row);
+                } else {
+                    lane_index.insert(key, lanes.len());
+                    lanes.push(vec![row]);
+                }
+            } else {
+                lanes.push(vec![row]);
+            }
+        }
 
-        for (idx, row) in to_dispatch.iter().enumerate() {
+        let lane_outcomes: Vec<(usize, usize, usize)> = futures::stream::iter(lanes)
+            .map(|lane| self.dispatch_lane(lane, lease_until, handler, shutdown))
+            .buffer_unordered(OUTBOX_CONCURRENCY)
+            .collect()
+            .await;
+
+        for (sent, retried, dead_lettered) in lane_outcomes {
+            summary.sent += sent;
+            summary.retried += retried;
+            summary.dead_lettered += dead_lettered;
+        }
+
+        Ok(summary)
+    }
+
+    async fn dispatch_lane(
+        &self,
+        lane: Vec<outbox_events::Model>,
+        initial_lease_until: chrono::DateTime<chrono::FixedOffset>,
+        handler: &dyn OutboxHandler,
+        shutdown: Option<&CancellationToken>,
+    ) -> (usize, usize, usize) {
+        let mut sent = 0usize;
+        let mut retried = 0usize;
+        let mut dead_lettered = 0usize;
+        let mut current_lease_until = initial_lease_until;
+
+        for (idx, row) in lane.iter().enumerate() {
             if shutdown.is_some_and(CancellationToken::is_cancelled) {
-                let remaining_ids: Vec<i64> = to_dispatch[idx..].iter().map(|r| r.id).collect();
+                let remaining_ids: Vec<i64> = lane[idx..].iter().map(|r| r.id).collect();
                 let lease_filter = current_lease_until;
                 if let Err(err) = self
                     .db
-                    .write_tx(|tx| {
+                    .write_tx_retry(|tx| {
+                        let remaining_ids = remaining_ids.clone();
                         Box::pin(async move {
                             outbox_events::Entity::update_many()
                                 .col_expr(
@@ -760,8 +823,7 @@ impl OutboxDispatcher {
             let renew_stop = CancellationToken::new();
             let lease_tracker = Arc::new(Mutex::new(current_lease_until));
             let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let remaining_ids_for_renew: Vec<i64> =
-                to_dispatch[idx..].iter().map(|r| r.id).collect();
+            let remaining_ids_for_renew: Vec<i64> = lane[idx..].iter().map(|r| r.id).collect();
             let renew_db = self.db.clone();
             let renew_stop_clone = renew_stop.clone();
             let renew_cancel = dispatch_cancel.clone();
@@ -778,7 +840,8 @@ impl OutboxDispatcher {
                             let old_lease = *renew_tracker.lock().unwrap_or_else(|e| e.into_inner());
                             let extended = (Utc::now() + Duration::seconds(OUTBOX_LEASE_SECS)).fixed_offset();
                             let ids = remaining_ids_for_renew.clone();
-                            match renew_db.write_tx(|tx| {
+                            match renew_db.write_tx_retry(|tx| {
+                                let ids = ids.clone();
                                 Box::pin(async move {
                                     let res = outbox_events::Entity::update_many()
                                         .col_expr(
@@ -846,7 +909,7 @@ impl OutboxDispatcher {
                 Ok(()) => {
                     let update_res = self
                         .db
-                        .write_tx(|tx| {
+                        .write_tx_retry(|tx| {
                             Box::pin(async move {
                                 let res = outbox_events::Entity::update_many()
                                     .col_expr(
@@ -881,7 +944,7 @@ impl OutboxDispatcher {
                         })
                         .await;
                     match update_res {
-                        Ok(n) if n > 0 => summary.sent += 1,
+                        Ok(n) if n > 0 => sent += 1,
                         Ok(_) => {
                             tracing::warn!(outbox_id = row_id, "outbox lease lost before marking sent");
                         }
@@ -897,7 +960,7 @@ impl OutboxDispatcher {
                         let release_now = Utc::now().fixed_offset();
                         let _ = self
                             .db
-                            .write_tx(|tx| {
+                            .write_tx_retry(|tx| {
                                 Box::pin(async move {
                                     let _ = outbox_events::Entity::update_many()
                                         .col_expr(
@@ -967,7 +1030,7 @@ impl OutboxDispatcher {
 
                     let update_res = self
                         .db
-                        .write_tx(|tx| {
+                        .write_tx_retry(|tx| {
                             let err_msg = err_str.clone();
                             Box::pin(async move {
                                 let new_state = if is_dead {
@@ -1014,9 +1077,9 @@ impl OutboxDispatcher {
                     match update_res {
                         Ok(n) if n > 0 => {
                             if is_dead {
-                                summary.dead_lettered += 1;
+                                dead_lettered += 1;
                             } else {
-                                summary.retried += 1;
+                                retried += 1;
                             }
                         }
                         Ok(_) => {
@@ -1030,15 +1093,14 @@ impl OutboxDispatcher {
             }
         }
 
-        Ok(summary)
+        (sent, retried, dead_lettered)
     }
 
     pub fn spawn_loop(runtime: Arc<AppRuntime>, handler: Arc<dyn OutboxHandler>) {
         let rt = runtime.clone();
         runtime.tasks.spawn(async move {
-            if let Err(err) = rt.outbox.recover_all_in_flight_on_startup().await {
-                tracing::warn!(error = ?err, "initial outbox startup lease recovery failed");
-            }
+            // Startup in-flight recovery runs once synchronously in `marquee-server::main` before
+            // spawning this loop; here we only run periodic stale-lease recovery.
             let mut ticker = tokio::time::interval(StdDuration::from_secs(2));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut reaper_tick = tokio::time::interval(StdDuration::from_secs(60));
@@ -1107,7 +1169,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("outbox_unit.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let dispatcher = OutboxDispatcher::new(pools.clone());
         (dir, pools, dispatcher)
     }
@@ -1274,5 +1336,57 @@ mod tests {
             .unwrap();
         assert_eq!(row.state, OutboxState::Pending.as_str());
         assert!(row.leased_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn independent_outbox_events_dispatch_concurrently_without_head_of_line_blocking() {
+        let (_dir, db, dispatcher) = temp_outbox().await;
+
+        db.write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "test.topic.a".to_string(),
+                        dedup_key: Some("dest-a".to_string()),
+                        payload: json!({ "n": 1 }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "test.topic.b".to_string(),
+                        dedup_key: Some("dest-b".to_string()),
+                        payload: json!({ "n": 2 }),
+                    },
+                )
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+        // A 2-party barrier inside dispatch only resolves if both lanes execute concurrently.
+        struct BarrierHandler(Arc<tokio::sync::Barrier>);
+        #[async_trait]
+        impl OutboxHandler for BarrierHandler {
+            async fn dispatch(&self, _topic: &str, _payload: &Value) -> Result<(), anyhow::Error> {
+                self.0.wait().await;
+                Ok(())
+            }
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let summary = tokio::time::timeout(
+            StdDuration::from_secs(3),
+            dispatcher.process_batch(&BarrierHandler(barrier)),
+        )
+        .await
+        .expect("independent outbox lanes must dispatch concurrently")
+        .unwrap();
+        assert_eq!(summary.claimed, 2);
+        assert_eq!(summary.sent, 2);
     }
 }

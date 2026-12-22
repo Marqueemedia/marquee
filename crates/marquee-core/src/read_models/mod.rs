@@ -1,9 +1,14 @@
+//! Strictly read-only (`ReadDb`) query and aggregation projections for dashboards,
+//! library browse, wanted lists, calendar feeds, people credits, discover, and lookup.
+//!
+//! Does *not* perform database writes (virtual library CRUD lives in
+//! [`crate::libraries::LibraryService`]).
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use marquee_db::DbPools;
 use marquee_db::entities::{episodes, media_items, movie_details, version_target_episodes};
-use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::metadata::{
     TmdbDiscoverEntry, TmdbPersonDetails, TmdbPersonSearchResult,
 };
@@ -16,10 +21,10 @@ use crate::settings::SettingsService;
 mod browse;
 mod calendar;
 mod dashboard;
-mod discover_lookup;
+mod discover;
+mod lookup;
 mod people;
 mod types;
-mod virtual_libraries;
 mod wanted;
 
 pub(super) const IN_CHUNK_SIZE: usize = 500;
@@ -32,7 +37,8 @@ pub use types::{
     LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, SaveVirtualLibraryInput, ScrubberBucket, SortDirection,
-    VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
+    TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,
+    WantedPageResponse,
 };
 
 #[derive(Clone)]
@@ -46,7 +52,7 @@ pub struct ReadModelService {
 }
 
 impl ReadModelService {
-    pub fn new(db: DbPools, settings: SettingsService, _http: HttpClientFactory) -> Self {
+    pub fn new(db: DbPools, settings: SettingsService) -> Self {
         let discover_cache = Cache::builder()
             .max_capacity(256)
             .time_to_live(Duration::from_secs(1800))

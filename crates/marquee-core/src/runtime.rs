@@ -1,11 +1,17 @@
+//! Instance-owned application runtime container (`AppRuntime`) and service wiring.
+//!
+//! Owns construction of all Core and sidecar services, hook/job/outbox handler registration,
+//! path-confinement checks (`ensure_path_within_configured_roots`), and cooperative shutdown.
+//! Does *not* own HTTP server startup (`marquee-server`) or initial DB seeding (`bootstrap`).
+//! Invariants: zero process-global `OnceLock` mutable state; Core services and lifecycle hooks
+//! are wired before sidecars so dependencies remain strictly one-way.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use marquee_domain::QualityProfileId;
-use serde_json::{Value, json};
+use secrecy::SecretString;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -24,8 +30,10 @@ use crate::acquisition::{
 };
 use crate::auth::AuthService;
 use crate::catalog::{
-    CatalogService, CollectionSyncJobHandler, JOB_COLLECTION_SYNC, JOB_MDBLIST_RATINGS_SYNC,
-    JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler, MetadataRefreshJobHandler,
+    AnimeMappingSyncJobHandler, CatalogService, CollectionSyncJobHandler,
+    ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC,
+    JOB_MDBLIST_RATINGS_SYNC, JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler,
+    MetadataRefreshJobHandler,
 };
 use crate::config_store::ConfigStore;
 use crate::crypto::{SecretKey, SecretKeySource};
@@ -39,66 +47,43 @@ use crate::import_lists::{
     ImportListService, ImportListSyncJobHandler, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
 };
 use crate::importer::{
-    ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
-    OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
+    CrossSeedOutboxHandler, ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
+    JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler,
+    RecycleBinCleanupJobHandler,
 };
-use crate::invites::InviteService;
-use crate::jobs::{JobContext, JobEngine, JobHandler};
+use crate::invites::{InviteRoleDeleteGuard, InviteService};
+use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
 use crate::libraries::LibraryService;
-use crate::media_fs::{
-    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
-    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-};
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
 use crate::notifications::{NotificationOutboxHandler, NotificationService};
-use crate::outbox::{OutboxDispatcher, OutboxHandler, RoutingOutboxHandler};
+use crate::outbox::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher, OutboxHandler, RoutingOutboxHandler,
+};
 use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
+    RecomputeProfileCutoffsHandler,
 };
 use crate::read_models::ReadModelService;
-use crate::requests::RequestService;
+use crate::requests::{RequestService, RequestTargetLifecycleHook};
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
 use crate::watchlist::{
-    JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, MdbListWatchlistSyncJobHandler,
-    PlexWatchlistSyncJobHandler, WatchlistService,
+    JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC,
+    MdbListWatchlistSyncJobHandler, PlexWatchlistSyncJobHandler, TraktWatchlistSyncJobHandler,
+    WatchlistIdentityLifecycleHook, WatchlistService,
 };
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
     ScannerService,
 };
-use crate::settings::{
-    AnimeMappingSyncJobHandler, CrossSeedOutboxHandler, ImdbRatingsSyncJobHandler,
-    JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, SettingsService,
-};
+use crate::settings::SettingsService;
 use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
 use crate::tags::TagService;
 use crate::targets::{
     JOB_TARGET_MOVE, TargetLockRegistry, TargetMoveJobHandler, TargetService,
 };
-
-struct RecomputeProfileCutoffsHandler;
-
-#[async_trait]
-impl JobHandler for RecomputeProfileCutoffsHandler {
-    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-        let profile_id = ctx
-            .payload
-            .get("quality_profile_id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
-            .ok_or_else(|| anyhow::anyhow!("Missing quality_profile_id in job payload"))?;
-        let recomputed = ctx
-            .runtime
-            .targets
-            .recompute_cutoffs_for_profile(QualityProfileId::new(profile_id))
-            .await?;
-        Ok(Some(json!({
-            "quality_profile_id": profile_id,
-            "targets_recomputed": recomputed,
-        })))
-    }
-}
 
 /// Instance-owned runtime container holding all pools, services, semaphores,
 /// event buses, and cooperative shutdown primitives (zero process-global `OnceLock` statics).
@@ -169,19 +154,64 @@ impl AppRuntime {
         http_factory: HttpClientFactory,
         data_dir: PathBuf,
     ) -> Self {
+        Self::with_options_and_relay(
+            db,
+            secret_key,
+            secret_key_source,
+            http_factory,
+            data_dir,
+            None,
+        )
+    }
+
+    pub fn with_options_and_relay(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+        metadata_relay_url: Option<String>,
+    ) -> Self {
+        Self::with_options_and_relay_auth(
+            db,
+            secret_key,
+            secret_key_source,
+            http_factory,
+            data_dir,
+            metadata_relay_url,
+            None,
+        )
+    }
+
+    pub fn with_options_and_relay_auth(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+        metadata_relay_url: Option<String>,
+        metadata_relay_token: Option<SecretString>,
+    ) -> Self {
         let started_at = Utc::now();
         let tasks = TaskTracker::new();
         let events = EventBus::new();
         let config_store = ConfigStore::new(db.clone(), secret_key.clone());
-        let auth = AuthService::new(db.clone()).with_task_tracker(tasks.clone());
+        let auth = AuthService::new(db.clone())
+            .with_task_tracker(tasks.clone())
+            .with_config_store(config_store.clone());
+        let http_resilience = HttpResilience::new();
         let jobs = JobEngine::new(db.clone(), events.clone());
         let quality = QualityService::new(db.clone())
             .with_jobs(jobs.clone())
-            .with_config_store(config_store.clone());
+            .with_config_store(config_store.clone())
+            .with_http(http_factory.clone(), http_resilience.clone());
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
-        let catalog = CatalogService::new(db.clone(), events.clone());
+        let request_target_hook = Arc::new(RequestTargetLifecycleHook);
+        let catalog = CatalogService::new(db.clone(), events.clone())
+            .with_jobs(jobs.clone())
+            .with_target_hook(request_target_hook.clone());
         let target_locks = Arc::new(TargetLockRegistry::new());
         let targets = TargetService::new(
             db.clone(),
@@ -191,12 +221,14 @@ impl AppRuntime {
         )
         .with_routing(routing.clone())
         .with_jobs(jobs.clone())
-        .with_target_locks(target_locks.clone());
+        .with_target_locks(target_locks.clone())
+        .with_target_hook(request_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
-        let http_resilience = HttpResilience::new();
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
-            .with_http_resilience(http_resilience.clone());
+            .with_http_resilience(http_resilience.clone())
+            .with_metadata_relay_url(metadata_relay_url)
+            .with_metadata_relay_token(metadata_relay_token);
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),
@@ -207,7 +239,8 @@ impl AppRuntime {
             events.clone(),
             ffprobe_semaphore.clone(),
         )
-        .with_target_locks(target_locks.clone());
+        .with_target_locks(target_locks.clone())
+        .with_target_hook(request_target_hook.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -217,7 +250,8 @@ impl AppRuntime {
         )
         .with_routing(routing.clone())
         .with_data_dir(data_dir.clone())
-        .with_target_locks(target_locks);
+        .with_target_locks(target_locks)
+        .with_target_hook(request_target_hook);
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -230,7 +264,8 @@ impl AppRuntime {
         )
         .with_data_dir(data_dir.clone());
         let media_servers =
-            MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone());
+            MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone())
+                .with_config_store(config_store.clone());
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone());
         let system = SystemService::new(
@@ -240,9 +275,28 @@ impl AppRuntime {
             started_at,
             secret_key_source,
             data_dir,
-        );
-        let read_models =
-            ReadModelService::new(db.clone(), settings.clone(), http_factory.clone());
+        )
+        .with_http_factory(http_factory.clone());
+        let read_models = ReadModelService::new(db.clone(), settings.clone());
+
+        // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
+        // auth/RBAC/identity operations strictly one-way onto Core contracts.
+        let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
+        let iam = IamService::new(db.clone(), auth.clone())
+            .with_config_store(config_store.clone())
+            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
+            .with_identity_hook(watchlist_identity_hook.clone());
+        let external_auth = ExternalAuthService::new(
+            db.clone(),
+            secret_key.clone(),
+            auth.clone(),
+            settings.clone(),
+            http_factory.clone(),
+        )
+        .with_config_store(config_store.clone())
+        .with_media_servers(media_servers.clone())
+        .with_identity_hook(watchlist_identity_hook);
+
         let requests = RequestService::new(
             db.clone(),
             config_store.clone(),
@@ -261,7 +315,9 @@ impl AppRuntime {
             http_factory.clone(),
             http_resilience.clone(),
             events.clone(),
-        );
+        )
+        .with_config_store(config_store.clone())
+        .with_external_auth(external_auth.clone());
         let import_lists = ImportListService::new(
             db.clone(),
             secret_key.clone(),
@@ -274,14 +330,6 @@ impl AppRuntime {
             http_factory.clone(),
             http_resilience.clone(),
             events.clone(),
-        );
-        let iam = IamService::new(db.clone(), auth.clone());
-        let external_auth = ExternalAuthService::new(
-            db.clone(),
-            secret_key.clone(),
-            auth.clone(),
-            settings.clone(),
-            http_factory.clone(),
         );
         let invites = InviteService::new(
             db.clone(),
@@ -325,6 +373,10 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_CONFIG_BACKUP, Arc::new(ConfigBackupJobHandler));
         jobs.register_handler_sync(JOB_SESSION_CLEANUP, Arc::new(SessionCleanupJobHandler));
         jobs.register_handler_sync(JOB_AUDIT_LOG_PRUNING, Arc::new(AuditLogPruningJobHandler));
+        jobs.register_handler_sync(
+            JOB_HOUSEKEEPING_PRUNING,
+            Arc::new(HousekeepingPruningJobHandler),
+        );
         jobs.register_handler_sync(JOB_TARGET_MOVE, Arc::new(TargetMoveJobHandler));
         jobs.register_handler_sync(
             JOB_ROUTING_RECONCILE_APPLY,
@@ -349,6 +401,10 @@ impl AppRuntime {
         jobs.register_handler_sync(
             JOB_MDBLIST_WATCHLIST_SYNC,
             Arc::new(MdbListWatchlistSyncJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_TRAKT_WATCHLIST_SYNC,
+            Arc::new(TraktWatchlistSyncJobHandler),
         );
 
         Self {

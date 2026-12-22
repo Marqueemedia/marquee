@@ -1,3 +1,10 @@
+//! Scan options, progress report DTOs, and internal discovery structs for `scanner`.
+//!
+//! Owns `ScanOptions`, `UnmatchedFile`, `TargetScanReport`, `LibraryScanReport`, and crate-private
+//! `DiscoveredVideoFile` / `DiscoveredCandidate`. Does *not* own scan traversal (`scanner::discovery`)
+//! or DB persistence (`scanner::{library_scan,target_scan,scan_indexing}`).
+//! Invariants: pure serializable data types with no DB or filesystem side effects.
+
 use std::path::PathBuf;
 
 use marquee_domain::{LibraryId, MediaItemId, RootFolderId, VersionTargetId};

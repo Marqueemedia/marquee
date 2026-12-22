@@ -1,7 +1,14 @@
+//! Data transfer types for import list views, mutations, provider tests, and sync reports.
+//!
+//! Owns `ImportListView`, `CreateImportListInput`, `UpdateImportListInput`,
+//! `ImportListTestOutcome`, and `ImportListSyncOutcome`. Does *not* own DB persistence
+//! (`import_lists::service`) or sync execution (`import_lists::sync`).
+//! Invariant: custom `Debug` impls redact `secret_override` so secrets never leak to logs.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
-    ImportExclusionId, ImportListAction, ImportListId, ImportListMediaFilter,
-    ImportListProviderType, LibraryId, MediaType, QualityProfileId, RootFolderId, TagId, UserId,
+    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
+    QualityProfileId, RootFolderId, TagId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +44,7 @@ pub struct ImportListView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CreateImportListInput {
     pub name: String,
     pub provider: ImportListProviderType,
@@ -46,6 +53,8 @@ pub struct CreateImportListInput {
     pub media_filter: ImportListMediaFilter,
     pub config: Value,
     pub secret_override: Option<String>,
+    #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
     pub target_library_id: Option<LibraryId>,
@@ -61,7 +70,21 @@ pub struct CreateImportListInput {
     pub tag_ids: Vec<TagId>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl std::fmt::Debug for CreateImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateImportListInput")
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("media_filter", &self.media_filter)
+            .field("secret_override", &self.secret_override.as_ref().map(|_| "[REDACTED]"))
+            .field("request_user_id", &self.request_user_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct UpdateImportListInput {
     pub name: String,
     pub enabled: bool,
@@ -70,6 +93,8 @@ pub struct UpdateImportListInput {
     pub config: Value,
     /// `None` preserves existing secret; `Some("")` clears it.
     pub secret_override: Option<String>,
+    #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
     pub target_library_id: Option<LibraryId>,
@@ -83,6 +108,19 @@ pub struct UpdateImportListInput {
     pub sync_interval_minutes: i32,
     pub request_user_id: Option<UserId>,
     pub tag_ids: Vec<TagId>,
+}
+
+impl std::fmt::Debug for UpdateImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateImportListInput")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("media_filter", &self.media_filter)
+            .field("secret_override", &self.secret_override.as_ref().map(|_| "[REDACTED]"))
+            .field("request_user_id", &self.request_user_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,22 +141,4 @@ pub struct ImportListSyncOutcome {
     pub skipped_excluded: usize,
     pub skipped_filtered: usize,
     pub errors: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ImportExclusionView {
-    pub id: ImportExclusionId,
-    pub media_type: MediaType,
-    pub tmdb_id: i32,
-    pub title: String,
-    pub year: Option<i32>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreateImportExclusionInput {
-    pub media_type: MediaType,
-    pub tmdb_id: i32,
-    pub title: String,
-    pub year: Option<i32>,
 }

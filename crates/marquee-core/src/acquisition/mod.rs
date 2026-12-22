@@ -1,3 +1,10 @@
+//! Media acquisition subsystem (`AcquisitionService`): indexers, download clients, search, grab, and CDH.
+//!
+//! Owns `AcquisitionService`, per-table ChaCha20-Poly1305 AAD builders, instance-scoped moka caches,
+//! SeaDex lookup, and submodule wiring for `clients`, `indexers`, `prowlarr`, `search`, `grab`, `cdh`, and `history`.
+//! Does *not* own HTTP adapters (`marquee-integrations`) or file imports (`importer/`).
+//! Invariants: zero global mutable state (caches live on `AcquisitionService`); all secrets encrypted with table/row AAD.
+
 pub mod cdh;
 mod clients;
 pub mod grab;

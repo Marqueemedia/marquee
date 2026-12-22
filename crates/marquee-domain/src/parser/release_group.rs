@@ -1,3 +1,10 @@
+//! Scene, P2P, and anime fansub release-group extraction from normalized release stems.
+//!
+//! Owns `extract_release_group`, handling leading `[Group]` anime tags, trailing `-GROUP` tags,
+//! `KNOWN_HYPHENATED_GROUPS`, and tracker/revision suffix stripping. Does *not* own bad-group
+//! scoring (`quality/simple.rs`) or technical token extraction (`metadata.rs`).
+//! Invariant: never splits `COMPOUND_TECH_SUFFIXES` (e.g. `WEB-DL`, `DTS-HD`, `VC-1`) or CRC32 brackets as groups.
+
 use super::metadata::find_first_technical_token;
 use super::types::TokenSpan;
 

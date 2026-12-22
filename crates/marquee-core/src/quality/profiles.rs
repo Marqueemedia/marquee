@@ -1,3 +1,11 @@
+//! Quality profile CRUD, domain conversion, and effective global size-limit merging.
+//!
+//! Owns `QualityService` profile queries/mutations (`list_profiles`, `get_profile`, `create_profile`,
+//! `update_profile`, `delete_profile`, `get_effective_domain_profile`) and `profile_view_to_domain`.
+//! Does *not* own custom formats (`quality::custom_formats`) or profile sync (`quality::sync`).
+//! Invariants: reads use `ReadDb`; writes atomically replace tier/score children in `write_tx`,
+//! invalidate the compiled ruleset cache, and enqueue cutoff recomputation.
+
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
@@ -770,12 +778,11 @@ pub(super) async fn replace_profile_children(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marquee_db::DbPools;
     use marquee_domain::quality::{ScoreContext, default_all_tiers};
 
     #[tokio::test]
     async fn clone_simple_to_advanced_translates_rules_without_modifying_original() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let quality = QualityService::new(db);
 
         let mut tiers = default_all_tiers(false);

@@ -1,3 +1,10 @@
+//! Strictly read-only (`ReadDb`) dashboard summary aggregation.
+//!
+//! Owns `ReadModelService::dashboard`, aggregating library/media/target/file counts, missing and
+//! cutoff-unmet rollups, active downloads, recent activity, and 7-day upcoming calendar entries.
+//! Does *not* own rollup recomputation (`marquee_db::rollups`) or calendar date queries (`read_models::calendar`).
+//! Invariants: raw aggregate SQL uses `CAST(... AS BIGINT)` for dual SQLite/PostgreSQL parity.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 

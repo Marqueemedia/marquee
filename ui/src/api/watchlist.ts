@@ -1,6 +1,6 @@
 /**
- * Per-user media watchlist bookmarks (local + Plex Discover Watchlist sync)
- * and self-service Plex account linking for watchlist sync.
+ * Per-user media watchlist bookmarks (local + Plex Discover, MDBList & Trakt Watchlist sync)
+ * and self-service account linking for watchlist sync.
  */
 import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
@@ -15,6 +15,10 @@ export type PlexLinkPinResponse = Schema<'PlexLinkPinResponse'>;
 export type PlexAccountLinkPollResponseDto = Schema<'PlexAccountLinkPollResponseDto'>;
 export type MdbListAccountLinkStatusResponse = Schema<'MdbListAccountLinkStatusResponse'>;
 export type UpdateAccountMdbListBody = Schema<'UpdateAccountMdbListBody'>;
+export type TraktAccountLinkStatusResponse = Schema<'TraktAccountLinkStatusResponse'>;
+export type TraktDeviceLinkStartResponse = Schema<'TraktDeviceLinkStartResponse'>;
+export type TraktDeviceLinkPollResponse = Schema<'TraktDeviceLinkPollResponse'>;
+export type UpdateAccountTraktBody = Schema<'UpdateAccountTraktBody'>;
 
 export type ListWatchlistQuery = NonNullable<QueryParams<Operation<'/api/v1/watchlist', 'get'>>>;
 
@@ -75,4 +79,32 @@ export async function unlinkAccountMdbList(): Promise<void> {
 
 export function syncMdbListWatchlist(): Promise<AsyncJobAcceptedResponse> {
   return api.post('/api/v1/account/mdblist/sync');
+}
+
+export function getAccountTraktStatus(
+  signal?: AbortSignal,
+): Promise<TraktAccountLinkStatusResponse> {
+  return api.get('/api/v1/account/trakt', { signal });
+}
+
+export function startAccountTraktLink(): Promise<TraktDeviceLinkStartResponse> {
+  return api.post('/api/v1/account/trakt/start');
+}
+
+export function pollAccountTraktLink(pollId: string): Promise<TraktDeviceLinkPollResponse> {
+  return api.post('/api/v1/account/trakt/poll', { body: { poll_id: pollId } });
+}
+
+export function putAccountTrakt(
+  body: UpdateAccountTraktBody,
+): Promise<TraktAccountLinkStatusResponse> {
+  return api.put('/api/v1/account/trakt', { body });
+}
+
+export async function unlinkAccountTrakt(): Promise<void> {
+  await api.delete('/api/v1/account/trakt');
+}
+
+export function syncTraktWatchlist(): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/account/trakt/sync');
 }

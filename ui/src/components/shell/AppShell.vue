@@ -1,25 +1,34 @@
 <script setup lang="ts">
+/**
+ * Authenticated application shell chrome (desktop rail, mobile drawer/bottom nav, topbar, release alerts, toasts).
+ *
+ * Coordinates `useShellStore`, `useAuthStore`, `useReleaseAlerts`, global Quick Add, and SSE/job status menus.
+ */
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { onClickOutside, onKeyStroke } from '@vueuse/core';
 import { TooltipProvider } from 'reka-ui';
 import {
+  ArrowUpCircle,
   ChevronDown,
   LogOut,
-  Menu,
   Moon,
   Palette,
   Search,
+  Sparkles,
   Sun,
   User,
+  X,
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import WhatsNewModal from '@/components/common/WhatsNewModal.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import UiTooltip from '@/components/primitives/UiTooltip.vue';
 import type { DiscoverSearchMatch } from '@/api/search';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { useOverlayStack } from '@/composables/useOverlayStack';
+import { useReleaseAlerts } from '@/composables/useReleaseAlerts';
 import { resolveTopbarContext } from '@/lib/navigation';
 import { useAppearanceStore } from '@/stores/appearance';
 import { useAuthStore } from '@/stores/auth';
@@ -36,6 +45,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const shell = useShellStore();
 const appearance = useAppearanceStore();
+const release = useReleaseAlerts();
 
 const userMenuOpen = ref(false);
 const userMenuRef = ref<HTMLElement | null>(null);
@@ -78,6 +88,9 @@ useOverlayStack(mobileDrawerActive, {
 });
 
 const isSettingsRoute = computed(() => route.path.startsWith('/settings'));
+const isNarrowCanvas = computed(
+  () => isSettingsRoute.value || route.path.startsWith('/account'),
+);
 
 const desktopRailWidthClass = computed(() => {
   if (isSettingsRoute.value) return 'w-60';
@@ -94,8 +107,6 @@ const topbarContext = computed(() =>
     t,
   ),
 );
-
-const hasLiveQueueDot = computed(() => shell.queueSummary.active_count > 0);
 
 watch(
   () => route.fullPath,
@@ -148,22 +159,8 @@ async function handleSignOut(): Promise<void> {
     <div class="flex min-w-0 flex-1 flex-col">
       <!-- 56px Sticky Topbar (v1 style) -->
       <header class="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-4 border-b border-border bg-bg/95 backdrop-blur-xs px-3 sm:px-5">
-        <!-- Left: Mobile Menu Button + Context Breadcrumb -->
+        <!-- Left: Context Breadcrumb (mobile navigation lives in bottom bar) -->
         <div class="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            class="relative flex h-10 w-10 shrink-0 items-center justify-center text-fg hover:bg-obi rounded-md md:hidden cursor-pointer transition-colors"
-            :aria-label="t('nav.openMenu')"
-            @click="shell.setMobileDrawer(true)"
-          >
-            <Menu class="h-5 w-5" />
-            <span
-              v-if="hasLiveQueueDot"
-              class="absolute top-2 right-2 h-2 w-2 rounded-full"
-              :class="shell.queueSummary.failed_count > 0 ? 'bg-err' : 'bg-ok live-dot'"
-            />
-          </button>
-
           <div class="flex flex-col sm:flex-row sm:items-center sm:gap-2 min-w-0">
             <span class="micro-label leading-none truncate">
               {{ topbarContext.section }}
@@ -350,13 +347,65 @@ async function handleSignOut(): Promise<void> {
         </router-link>
       </div>
 
+      <!-- Admin Update Available Banner -->
+      <div
+        v-if="release.showUpdateBanner.value && release.updateInfo.value"
+        data-update-banner
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-accent/40 bg-accent-soft px-3 sm:px-4 py-2 text-xs shrink-0"
+        role="status"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <ArrowUpCircle class="h-4 w-4 text-accent shrink-0" />
+          <span class="text-fg break-words">
+            <strong class="font-mono text-accent">Update available</strong>
+            on <code class="font-mono text-fg">{{ release.updateInfo.value.branch }}</code>
+            <template v-if="release.updateInfo.value.latest_version">
+              (v{{ release.updateInfo.value.latest_version }})
+            </template>
+            <template v-else-if="release.updateInfo.value.latest_sha">
+              ({{ release.updateInfo.value.latest_sha.slice(0, 8) }})
+            </template>
+          </span>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            @click="release.openUpdatePreview()"
+          >
+            <Sparkles class="h-3.5 w-3.5" />
+            <span>Preview Changes</span>
+          </button>
+          <router-link
+            to="/settings/system"
+            class="font-mono text-[11px] font-medium text-accent underline shrink-0"
+          >
+            System Health
+          </router-link>
+          <button
+            type="button"
+            class="p-1 text-muted hover:text-fg rounded-ui cursor-pointer"
+            aria-label="Dismiss update banner"
+            @click="release.dismissUpdateBanner()"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
       <!-- Main Workspace Canvas -->
       <main
         id="main-content"
         tabindex="-1"
         class="flex-1 min-w-0 px-4 pt-4 sm:px-6 sm:pt-6 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-6 outline-none"
       >
-        <slot />
+        <div
+          data-shell-canvas
+          class="mx-auto w-full min-w-0"
+          :class="isNarrowCanvas ? 'max-w-5xl' : 'max-w-[1600px]'"
+        >
+          <slot />
+        </div>
       </main>
     </div>
 
@@ -407,6 +456,16 @@ async function handleSignOut(): Promise<void> {
       :year="globalRequestTarget.year ?? null"
       :poster-url="globalRequestTarget.poster_url ?? null"
       @close="globalRequestOpen = false"
+    />
+
+    <WhatsNewModal
+      :open="release.modalOpen.value"
+      :title="release.modalTitle.value"
+      :subtitle="release.modalSubtitle.value"
+      :entries="release.modalEntries.value"
+      :commit-url="release.modalCommitUrl.value"
+      :is-preview="release.modalIsPreview.value"
+      @close="release.closeModal()"
     />
 
     <ToastViewport />

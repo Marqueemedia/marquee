@@ -1,11 +1,24 @@
+//! Version target service (`TargetService`) and instance-owned per-target lock registry.
+//!
+//! Owns `TargetService` wiring, `TargetLockRegistry` / `TargetLockGuard`, and submodule re-exports
+//! (`crud`, `bulk`, `delete`, `exclusions`, `files`, `monitoring`, `quick_add`, `relocation`).
+//! Does *not* own catalog metadata CRUD (`catalog`) or routing rule storage (`routing`).
+//! Invariants: `TargetLockRegistry` acquires multi-target locks in strictly ascending ID order to
+//! prevent deadlocks and drops idle weak entries without global state; Core never imports sidecars.
+
+mod bulk;
 mod crud;
+mod delete;
 mod exclusions;
 mod files;
 mod monitoring;
+mod quick_add;
 mod relocation;
+mod relocation_disk;
 mod types;
 mod validation;
 
+pub use quick_add::{QuickAddMediaInput, QuickAddMediaResult};
 pub use relocation::TargetMoveJobHandler;
 pub use types::*;
 
@@ -88,6 +101,8 @@ impl TargetLockRegistry {
     }
 }
 
+use crate::hooks::TargetLifecycleHook;
+
 #[derive(Clone)]
 pub struct TargetService {
     pub(super) db: DbPools,
@@ -97,6 +112,7 @@ pub struct TargetService {
     pub(super) routing: Option<RoutingService>,
     pub(super) jobs: Option<JobEngine>,
     pub(super) target_locks: Arc<TargetLockRegistry>,
+    pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
 impl TargetService {
@@ -114,6 +130,7 @@ impl TargetService {
             routing: None,
             jobs: None,
             target_locks: Arc::new(TargetLockRegistry::new()),
+            target_hooks: Vec::new(),
         }
     }
 
@@ -129,6 +146,11 @@ impl TargetService {
 
     pub fn with_target_locks(mut self, target_locks: Arc<TargetLockRegistry>) -> Self {
         self.target_locks = target_locks;
+        self
+    }
+
+    pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
+        self.target_hooks.push(hook);
         self
     }
 

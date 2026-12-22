@@ -1,10 +1,56 @@
+//! Pluggable Import List Provider framework (MDBList & Trakt targets; extensible to Letterboxd).
+//!
+//! Owns the [`ImportListProvider`] trait, declarative [`ImportListCapabilities`] +
+//! [`import_list_capabilities`], [`validate_provider_config`], [`build_import_list_provider`]
+//! factory, and provider-agnostic list item/summary DTOs.
+//! Concrete providers live in dedicated files (`mdblist.rs`, `trakt.rs`).
+//! Does *not* own DB persistence, list scheduling, or catalog/request mutations
+//! (`marquee-core::import_lists`).
+
+pub mod mdblist;
+pub mod trakt;
+
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
 
 use marquee_domain::{ImportListProviderType, MediaType};
 
-use crate::metadata::{MdbListClient, MdbListTarget, parse_mdblist_target};
+use crate::metadata::{MdbListClient, TraktClient};
+
+pub use mdblist::{MdbListImportConfig, MdbListImportListProvider};
+pub use trakt::{
+    TraktImportConfig, TraktImportListKind, TraktImportListProvider, TraktMediaScope,
+};
+
+/// Declarative per-provider capabilities mirroring `downloads::ClientCapabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ImportListCapabilities {
+    pub supports_browse_picker: bool,
+    pub supports_secret_override: bool,
+    pub max_items_per_sync: u32,
+}
+
+/// Returns the static declarative capabilities for an [`ImportListProviderType`].
+pub const fn import_list_capabilities(
+    provider: ImportListProviderType,
+) -> ImportListCapabilities {
+    match provider {
+        ImportListProviderType::MdbList => ImportListCapabilities {
+            supports_browse_picker: true,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::Trakt => ImportListCapabilities {
+            supports_browse_picker: true,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
+    }
+}
 
 /// Provider-agnostic media item returned by any [`ImportListProvider`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,117 +86,67 @@ pub trait ImportListProvider: Send + Sync {
     async fn test_connection(&self) -> Result<()>;
 }
 
-/// Provider-specific configuration stored in `import_lists.config_json` for MDBList.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MdbListImportConfig {
-    /// Numeric MDBList list ID (optional if `url` or `username`+`slug` is set).
-    #[serde(default)]
-    pub list_id: Option<i64>,
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub slug: Option<String>,
-    /// Optional pasted URL or `username/slug` string.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// Maximum items to pull from MDBList per sync (defaults to 200, capped at 500).
-    #[serde(default = "default_mdblist_fetch_limit")]
-    pub limit: u32,
+/// Provider-specific runtime client bundle passed into [`build_import_list_provider`].
+pub enum ImportListProviderClient {
+    MdbList(MdbListClient),
+    Trakt {
+        client: TraktClient,
+        access_token: Option<SecretString>,
+    },
 }
 
-fn default_mdblist_fetch_limit() -> u32 {
-    200
-}
-
-impl MdbListImportConfig {
-    pub fn resolve_target(&self) -> Result<MdbListTarget> {
-        if let Some(id) = self.list_id
-            && id > 0
-        {
-            return Ok(MdbListTarget::ListId(id));
+/// Validates a provider's raw `config_json` payload without performing any network calls.
+pub fn validate_provider_config(
+    provider: ImportListProviderType,
+    config: &Value,
+) -> Result<()> {
+    match provider {
+        ImportListProviderType::MdbList => {
+            let parsed: MdbListImportConfig = serde_json::from_value(config.clone())
+                .context("Invalid MDBList config")?;
+            parsed
+                .resolve_target()
+                .context("Invalid MDBList target")?;
+            Ok(())
         }
-        if let (Some(u), Some(s)) = (self.username.as_deref(), self.slug.as_deref()) {
-            let u = u.trim();
-            let s = s.trim();
-            if !u.is_empty() && !s.is_empty() {
-                return Ok(MdbListTarget::UserSlug {
-                    username: u.to_string(),
-                    slug: s.to_string(),
-                });
-            }
+        ImportListProviderType::Trakt => {
+            let parsed: TraktImportConfig = serde_json::from_value(config.clone())
+                .context("Invalid Trakt config")?;
+            parsed.validate().context("Invalid Trakt import list config")?;
+            Ok(())
         }
-        if let Some(raw) = self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return parse_mdblist_target(raw);
-        }
-        bail!("MDBList config requires list_id, username+slug, or url");
     }
 }
 
-pub struct MdbListImportListProvider {
-    client: MdbListClient,
-    config: MdbListImportConfig,
-}
-
-impl MdbListImportListProvider {
-    pub fn new(client: MdbListClient, config: MdbListImportConfig) -> Self {
-        Self { client, config }
-    }
-}
-
-#[async_trait]
-impl ImportListProvider for MdbListImportListProvider {
-    fn provider_type(&self) -> ImportListProviderType {
-        ImportListProviderType::MdbList
-    }
-
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
-        let target = self
-            .config
-            .resolve_target()
-            .context("Invalid MDBList import list target")?;
-        let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
-        let mut collected = Vec::new();
-        let mut offset: u32 = 0;
-
-        while collected.len() < effective_limit {
-            let remaining = (effective_limit - collected.len()).min(200) as u32;
-            let page = self
-                .client
-                .fetch_list_items(&target, remaining, offset)
-                .await?;
-            let page_len = page.len();
-            if page_len == 0 {
-                break;
-            }
-            for item in page {
-                collected.push(ExternalListItem {
-                    rank: item.rank,
-                    media_type: item.media_type,
-                    tmdb_id: item.tmdb_id,
-                    imdb_id: item.imdb_id,
-                    tvdb_id: item.tvdb_id,
-                    title: item.title,
-                    year: item.year,
-                    poster_url: item.poster_url,
-                    overview: item.overview,
-                    score: item.score,
-                });
-                if collected.len() >= effective_limit {
-                    break;
-                }
-            }
-            if (page_len as u32) < remaining {
-                break;
-            }
-            offset = offset.saturating_add(page_len as u32);
+/// Single factory instantiating the target [`ImportListProvider`] for `provider`.
+pub fn build_import_list_provider(
+    provider: ImportListProviderType,
+    config: &Value,
+    client: ImportListProviderClient,
+) -> Result<Box<dyn ImportListProvider>> {
+    match (provider, client) {
+        (ImportListProviderType::MdbList, ImportListProviderClient::MdbList(mdb_client)) => {
+            let parsed: MdbListImportConfig = serde_json::from_value(config.clone())
+                .context("Invalid MDBList config")?;
+            parsed.resolve_target()?;
+            Ok(Box::new(MdbListImportListProvider::new(mdb_client, parsed)))
         }
-
-        Ok(collected)
-    }
-
-    async fn test_connection(&self) -> Result<()> {
-        let target = self.config.resolve_target()?;
-        let _ = self.client.fetch_list_items(&target, 5, 0).await?;
-        Ok(())
+        (
+            ImportListProviderType::Trakt,
+            ImportListProviderClient::Trakt {
+                client: trakt_client,
+                access_token,
+            },
+        ) => {
+            let parsed: TraktImportConfig = serde_json::from_value(config.clone())
+                .context("Invalid Trakt config")?;
+            parsed.validate()?;
+            Ok(Box::new(TraktImportListProvider::new(
+                trakt_client,
+                parsed,
+                access_token,
+            )))
+        }
+        _ => bail!("Mismatched import list provider type and client bundle"),
     }
 }

@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.1"
+    "version": "2.0.0-rc.5"
   },
   "paths": {
     "/api/v1/account/mdblist": {
@@ -26,17 +26,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -75,17 +79,31 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "MDBList account is already linked to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -97,17 +115,21 @@
         "responses": {
           "204": {
             "description": "MDBList account unlinked and synced watchlist cleared"
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -128,17 +150,31 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "MDBList account not linked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -159,17 +195,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -406,6 +446,265 @@
           },
           {
             "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/trakt": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "get_account_trakt_status",
+        "responses": {
+          "200": {
+            "description": "Current user Trakt watchlist link status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraktAccountLinkStatusResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "put_account_trakt",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAccountTraktBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Trakt watchlist auto-request preference updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraktAccountLinkStatusResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trakt account not linked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "unlink_account_trakt",
+        "responses": {
+          "204": {
+            "description": "Trakt account unlinked and synced watchlist cleared"
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/trakt/poll": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "poll_account_trakt_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TraktDeviceLinkPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Trakt Device Code poll outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraktDeviceLinkPollResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session or poll_id belongs to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Trakt account already linked to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/trakt/start": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "start_account_trakt_link",
+        "responses": {
+          "200": {
+            "description": "Trakt OAuth Device Code created for account linking",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraktDeviceLinkStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Trakt app credentials not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/trakt/sync": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "trigger_account_trakt_sync",
+        "responses": {
+          "202": {
+            "description": "Personal Trakt watchlist sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Trakt account not linked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
           }
         ]
       }
@@ -1420,11 +1719,11 @@
         "operationId": "get_calendar_feed_token",
         "responses": {
           "200": {
-            "description": "Dedicated calendar iCal feed token",
+            "description": "Current user's personal calendar iCal feed token (null if not yet generated)",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CalendarFeedTokenResponse"
+                  "$ref": "#/components/schemas/CalendarFeedTokenStatusResponse"
                 }
               }
             }
@@ -1440,7 +1739,7 @@
             }
           },
           "403": {
-            "description": "Missing calendar.view permission",
+            "description": "Requires interactive session and calendar.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -1453,12 +1752,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -1471,7 +1764,7 @@
         "operationId": "rotate_calendar_feed_token",
         "responses": {
           "200": {
-            "description": "Rotated dedicated calendar iCal feed token",
+            "description": "Minted or rotated personal calendar iCal feed token",
             "content": {
               "application/json": {
                 "schema": {
@@ -1491,7 +1784,7 @@
             }
           },
           "403": {
-            "description": "Missing system.settings or library.manage permission",
+            "description": "Requires interactive session with calendar.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -1504,12 +1797,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -1890,6 +2177,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Upstream TMDB service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1995,6 +2292,16 @@
           },
           "400": {
             "description": "TMDB API key not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream TMDB service unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -2169,6 +2476,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid pagination parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2205,6 +2522,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BlocklistEntryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid blocklist entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Referenced media item not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -4148,12 +4485,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4227,12 +4558,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4277,12 +4602,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4419,12 +4738,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4488,6 +4801,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Duplicate username or email",
             "content": {
@@ -4502,12 +4825,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4627,6 +4944,16 @@
           "204": {
             "description": "User deleted"
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Cannot delete last Admin",
             "content": {
@@ -4641,12 +4968,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4687,6 +5008,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Last Admin lockout or duplicate",
             "content": {
@@ -4701,12 +5032,74 @@
         "security": [
           {
             "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/iam/users/{id}/identities/{identity_id}": {
+      "delete": {
+        "tags": [
+          "IAM"
+        ],
+        "operationId": "revoke_user_identity_admin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User UUID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserId"
+            }
           },
           {
-            "BearerAuth": []
+            "name": "identity_id",
+            "in": "path",
+            "description": "External identity ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserIdentityId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "External login identity unlinked"
           },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Identity not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot unlink sole login method for last active Admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
           {
-            "ApiKeyAuth": []
+            "CookieAuth": []
           }
         ]
       }
@@ -4753,12 +5146,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4895,12 +5282,65 @@
         "security": [
           {
             "CookieAuth": []
-          },
+          }
+        ]
+      }
+    },
+    "/api/v1/iam/users/{id}/sessions": {
+      "get": {
+        "tags": [
+          "IAM"
+        ],
+        "operationId": "list_user_sessions_admin",
+        "parameters": [
           {
-            "BearerAuth": []
+            "name": "id",
+            "in": "path",
+            "description": "User UUID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active sessions for target user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionResponse"
+                  }
+                }
+              }
+            }
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
           {
-            "ApiKeyAuth": []
+            "CookieAuth": []
           }
         ]
       }
@@ -5042,6 +5482,160 @@
           },
           {
             "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/providers/trakt/browse": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "browse_trakt_lists",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowseTraktListsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Available Trakt lists for selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TraktListSummary"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Trakt Client ID or OAuth not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/providers/trakt/oauth/poll": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "poll_trakt_import_list_oauth",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportListTraktOAuthPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Trakt OAuth Device Code poll outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListTraktOAuthPollResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid poll_id or saved_list_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/providers/trakt/oauth/start": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "start_trakt_import_list_oauth",
+        "responses": {
+          "200": {
+            "description": "Trakt OAuth Device Code created for Import List authorization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListTraktOAuthStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Trakt Client ID / Secret not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
           }
         ]
       }
@@ -6008,12 +6602,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -6067,12 +6655,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -6122,12 +6704,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -8155,6 +8731,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid hygiene policy payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8278,6 +8864,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NamingPreviewSet"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid media management config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -8647,17 +9243,31 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream Plex.tv service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -8690,17 +9300,41 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings or PIN belongs to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Plex PIN is unknown, expired, or already consumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream Plex.tv service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -9627,11 +10261,31 @@
         ],
         "responses": {
           "200": {
-            "description": "Metadata refreshed from TMDB",
+            "description": "Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series)",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MediaItemDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Media item not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream metadata provider unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -9898,6 +10552,16 @@
         "responses": {
           "204": {
             "description": "Test notification sent for unsaved configuration"
+          },
+          "400": {
+            "description": "Notification channel configuration is incomplete or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10058,6 +10722,26 @@
         "responses": {
           "204": {
             "description": "Test notification sent"
+          },
+          "400": {
+            "description": "Notification channel configuration is incomplete or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Notification channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10442,6 +11126,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid catalog query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10480,6 +11174,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CatalogImportResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid catalog import request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -11708,6 +12412,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid quality sync settings payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -12872,6 +13586,14 @@
                 }
               ]
             }
+          },
+          {
+            "name": "include_pinned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -13939,6 +14661,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Jellyfin/Emby connection failed",
             "content": {
@@ -13953,12 +14685,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14048,6 +14774,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "503": {
             "description": "OIDC discovery failed",
             "content": {
@@ -14062,12 +14798,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14109,12 +14839,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14651,6 +15375,63 @@
         ]
       }
     },
+    "/api/v1/settings/metadata/trakt/test": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "test_trakt",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TestTraktBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Trakt connection test succeeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraktTestOutcome"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Trakt unreachable or invalid Client ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/metadata/tvdb/test": {
       "post": {
         "tags": [
@@ -15030,8 +15811,16 @@
             "description": "Download backup JSON file",
             "content": {
               "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup filename",
+            "content": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -15112,6 +15901,47 @@
         "security": [
           {
             "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/changelog": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "system_changelog",
+        "responses": {
+          "200": {
+            "description": "Embedded release changelog entries (newest first)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangelogResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
           }
         ]
       }
@@ -15460,6 +16290,161 @@
           },
           {
             "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/update-branch": {
+      "put": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "save_update_branch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBranchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved update check branch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateBranchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid branch name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/update-check": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "system_update_check",
+        "parameters": [
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Optional branch override to check without saving (defaults to saved `update_branch`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "Bypass the 5-minute in-memory update check cache when true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version comparison against the configured GitHub branch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateCheckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid branch name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
           }
         ]
       }
@@ -16293,6 +17278,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WantedListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -17794,6 +18789,34 @@
           }
         }
       },
+      "BrowseTraktListsBody": {
+        "type": "object",
+        "properties": {
+          "grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved_list_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportListId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"user\"` (OAuth personal lists), `\"trending\"`, or `\"popular\"`."
+          }
+        }
+      },
       "BulkEditTargetsBody": {
         "type": "object",
         "required": [
@@ -18209,6 +19232,17 @@
           }
         }
       },
+      "CalendarFeedTokenStatusResponse": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CatalogImportBody": {
         "type": "object",
         "required": [
@@ -18340,6 +19374,66 @@
           }
         }
       },
+      "ChangelogEntryDto": {
+        "type": "object",
+        "required": [
+          "version",
+          "date",
+          "new",
+          "improved",
+          "fixed"
+        ],
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "improved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "new": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "ChangelogResponse": {
+        "type": "object",
+        "required": [
+          "current_version",
+          "entries"
+        ],
+        "properties": {
+          "current_version": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangelogEntryDto"
+            }
+          }
+        }
+      },
       "ChannelPublicConfig": {
         "type": "object",
         "description": "Non-sensitive per-channel configuration stored in `config_json`.",
@@ -18357,7 +19451,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Optional ntfy/Gotify priority (1..5 or 1..10)."
+            "description": "Optional ntfy/Gotify/Pushover priority."
           },
           "url": {
             "type": [
@@ -18371,7 +19465,7 @@
               "string",
               "null"
             ],
-            "description": "Optional Discord display username override."
+            "description": "Optional Discord display username override or ntfy Basic Auth username (when paired with `token`)."
           }
         }
       },
@@ -18855,6 +19949,12 @@
                 "type": "null"
               }
             ]
+          },
+          "trakt_oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -18911,6 +20011,24 @@
                 "type": "null"
               }
             ]
+          },
+          "target_plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -18961,6 +20079,9 @@
             "type": "boolean"
           },
           "enabled": {
+            "type": "boolean"
+          },
+          "is_default": {
             "type": "boolean"
           },
           "media_type": {
@@ -21957,7 +23078,8 @@
       "ImportListProviderType": {
         "type": "string",
         "enum": [
-          "mdblist"
+          "mdblist",
+          "trakt"
         ]
       },
       "ImportListResponse": {
@@ -22139,6 +23261,81 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ImportListTraktOAuthPollBody": {
+        "type": "object",
+        "required": [
+          "poll_id"
+        ],
+        "properties": {
+          "poll_id": {
+            "type": "string"
+          },
+          "saved_list_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportListId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ImportListTraktOAuthPollResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ImportListTraktOAuthStartResponse": {
+        "type": "object",
+        "required": [
+          "poll_id",
+          "user_code",
+          "verification_url",
+          "expires_in",
+          "interval"
+        ],
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "interval": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "poll_id": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_url": {
+            "type": "string"
           }
         }
       },
@@ -22743,6 +23940,7 @@
           "default_use_season_folders",
           "monitor_on_scan",
           "enabled",
+          "is_default",
           "root_folders",
           "default_tags",
           "created_at",
@@ -22783,6 +23981,9 @@
           },
           "id": {
             "$ref": "#/components/schemas/LibraryId"
+          },
+          "is_default": {
+            "type": "boolean"
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
@@ -24402,6 +25603,12 @@
             ],
             "format": "date-time"
           },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -24458,6 +25665,12 @@
               "$ref": "#/components/schemas/RemoteLibraryInfo"
             }
           },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "server_name": {
             "type": "string"
           },
@@ -24471,7 +25684,8 @@
         "enum": [
           "plex",
           "jellyfin",
-          "emby"
+          "emby",
+          "silo"
         ]
       },
       "MediaType": {
@@ -24485,6 +25699,10 @@
       "MetadataSettingsResponse": {
         "type": "object",
         "required": [
+          "use_marquee_relay",
+          "relay_available",
+          "tmdb_mode",
+          "tvdb_mode",
           "language",
           "region",
           "include_adult",
@@ -24499,10 +25717,13 @@
           "mdblist_ratings_sync_enabled",
           "mdblist_daily_request_budget",
           "mdblist_ratings_ttl_days",
+          "trakt_base_url",
+          "trakt_client_id",
           "has_tmdb_api_key",
           "has_tvdb_api_key",
           "has_tvdb_pin",
-          "has_mdblist_api_key"
+          "has_mdblist_api_key",
+          "has_trakt_client_secret"
         ],
         "properties": {
           "anime_mapping_sync_enabled": {
@@ -24515,6 +25736,9 @@
             "type": "boolean"
           },
           "has_tmdb_api_key": {
+            "type": "boolean"
+          },
+          "has_trakt_client_secret": {
             "type": "boolean"
           },
           "has_tvdb_api_key": {
@@ -24552,13 +25776,31 @@
           "region": {
             "type": "string"
           },
+          "relay_available": {
+            "type": "boolean"
+          },
           "tmdb_base_url": {
+            "type": "string"
+          },
+          "tmdb_mode": {
+            "type": "string"
+          },
+          "trakt_base_url": {
+            "type": "string"
+          },
+          "trakt_client_id": {
             "type": "string"
           },
           "tvdb_base_url": {
             "type": "string"
           },
+          "tvdb_mode": {
+            "type": "string"
+          },
           "tvmaze_enabled": {
+            "type": "boolean"
+          },
+          "use_marquee_relay": {
             "type": "boolean"
           }
         }
@@ -28165,7 +29407,8 @@
           "status",
           "role_name",
           "allow_local",
-          "allow_plex"
+          "allow_plex",
+          "is_plex_targeted"
         ],
         "properties": {
           "allow_local": {
@@ -28180,6 +29423,9 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "is_plex_targeted": {
+            "type": "boolean"
           },
           "label": {
             "type": [
@@ -28199,6 +29445,18 @@
           },
           "status": {
             "$ref": "#/components/schemas/PublicInviteStatusDto"
+          },
+          "target_plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "valid": {
             "type": "boolean"
@@ -28778,6 +30036,7 @@
           "media_item_id",
           "title",
           "media_type",
+          "routing_mode",
           "current_library_id",
           "current_library_name",
           "current_root_folder_id",
@@ -28862,6 +30121,9 @@
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
+          },
+          "routing_mode": {
+            "$ref": "#/components/schemas/RoutingMode"
           },
           "suggested_folder_path": {
             "type": [
@@ -29068,16 +30330,23 @@
       },
       "RematchMediaBody": {
         "type": "object",
-        "required": [
-          "tmdb_id"
-        ],
         "properties": {
           "merge_if_exists": {
             "type": "boolean",
-            "description": "When true and another library item already owns this TMDB ID, move this item's\nversion targets and files onto that existing item and remove the duplicate entry."
+            "description": "When true and another library item already owns this external ID, move this item's\nversion targets and files onto that existing item and remove the duplicate entry."
           },
           "tmdb_id": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           }
         }
@@ -29467,6 +30736,7 @@
           "manual",
           "plex_watchlist",
           "mdblist_watchlist",
+          "trakt_watchlist",
           "import_list"
         ]
       },
@@ -30962,6 +32232,12 @@
           "is_current"
         ],
         "properties": {
+          "auth_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -31629,6 +32905,18 @@
           "ffprobe_available": {
             "type": "boolean"
           },
+          "git_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "os": {
             "type": "string"
           },
@@ -31660,6 +32948,7 @@
           "libraries",
           "indexers",
           "download_clients",
+          "import_lists",
           "total_usages",
           "created_at"
         ],
@@ -31675,6 +32964,11 @@
           },
           "id": {
             "$ref": "#/components/schemas/TagId"
+          },
+          "import_lists": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "indexers": {
             "type": "integer",
@@ -31857,6 +33151,12 @@
               "string",
               "null"
             ]
+          },
+          "trakt_oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -31980,6 +33280,29 @@
             ]
           },
           "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TestTraktBody": {
+        "type": "object",
+        "properties": {
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_secret": {
             "type": [
               "string",
               "null"
@@ -32290,6 +33613,193 @@
           }
         }
       },
+      "TraktAccountLinkStatusResponse": {
+        "type": "object",
+        "required": [
+          "linked",
+          "token_stale",
+          "auto_request_enabled",
+          "app_configured",
+          "oauth_configured"
+        ],
+        "properties": {
+          "app_configured": {
+            "type": "boolean"
+          },
+          "auto_request_enabled": {
+            "type": "boolean"
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "linked": {
+            "type": "boolean"
+          },
+          "oauth_configured": {
+            "type": "boolean"
+          },
+          "token_stale": {
+            "type": "boolean"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TraktDeviceLinkPollBody": {
+        "type": "object",
+        "required": [
+          "poll_id"
+        ],
+        "properties": {
+          "poll_id": {
+            "type": "string"
+          }
+        }
+      },
+      "TraktDeviceLinkPollResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TraktAccountLinkStatusResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "TraktDeviceLinkStartResponse": {
+        "type": "object",
+        "required": [
+          "poll_id",
+          "user_code",
+          "verification_url",
+          "expires_in",
+          "interval"
+        ],
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "interval": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "poll_id": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_url": {
+            "type": "string"
+          }
+        }
+      },
+      "TraktListSummary": {
+        "type": "object",
+        "description": "Provider-agnostic summary of a Trakt list (for Browse My Lists / Trending / Popular pickers).",
+        "required": [
+          "id",
+          "name",
+          "slug",
+          "username",
+          "is_private",
+          "url"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_private": {
+            "type": "boolean"
+          },
+          "item_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "likes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "TraktTestOutcome": {
+        "type": "object",
+        "required": [
+          "ok",
+          "latency_ms",
+          "has_client_secret",
+          "vip"
+        ],
+        "properties": {
+          "has_client_secret": {
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vip": {
+            "type": "boolean"
+          }
+        }
+      },
       "TvMazeTestResponse": {
         "type": "object",
         "required": [
@@ -32329,7 +33839,7 @@
           },
           "mode": {
             "type": "string",
-            "description": "`\"user_pin\"` when authenticated with a TVDB v4 Subscriber PIN, else `\"project_key\"`."
+            "description": "`\"relay\"` when using keyless caching relay, `\"user_pin\"` with a Subscriber PIN, else `\"project_key\"`."
           },
           "ok": {
             "type": "boolean"
@@ -32546,6 +34056,17 @@
           }
         }
       },
+      "UpdateAccountTraktBody": {
+        "type": "object",
+        "required": [
+          "auto_request_enabled"
+        ],
+        "properties": {
+          "auto_request_enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "UpdateApiKeyBody": {
         "type": "object",
         "properties": {
@@ -32752,6 +34273,105 @@
           "source": {
             "type": "string",
             "description": "`\"trash\"` | `\"dictionarry\"` | `\"both\"` | `\"custom\"`"
+          }
+        }
+      },
+      "UpdateBranchRequest": {
+        "type": "object",
+        "required": [
+          "branch"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateBranchResponse": {
+        "type": "object",
+        "required": [
+          "branch"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateCheckResponse": {
+        "type": "object",
+        "required": [
+          "branch",
+          "current_version",
+          "update_available",
+          "checked_at"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "checked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "commit_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_version": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_changelog": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChangelogEntryDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latest_commit_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "latest_commit_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "update_available": {
+            "type": "boolean"
           }
         }
       },
@@ -32966,6 +34586,12 @@
                 "type": "null"
               }
             ]
+          },
+          "trakt_oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -33018,6 +34644,12 @@
             ]
           },
           "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "is_default": {
             "type": [
               "boolean",
               "null"
@@ -33326,6 +34958,18 @@
           "tmdb_base_url": {
             "type": "string"
           },
+          "trakt_base_url": {
+            "type": "string"
+          },
+          "trakt_client_id": {
+            "type": "string"
+          },
+          "trakt_client_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tvdb_api_key": {
             "type": [
               "string",
@@ -33342,6 +34986,9 @@
             ]
           },
           "tvmaze_enabled": {
+            "type": "boolean"
+          },
+          "use_marquee_relay": {
             "type": "boolean"
           }
         }
@@ -34114,7 +35761,14 @@
             ]
           },
           "episode_ordering": {
-            "$ref": "#/components/schemas/EpisodeOrdering"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeOrdering"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "external_ids": {
             "type": "array",
@@ -34219,6 +35873,12 @@
           },
           "provider": {
             "type": "string"
+          },
+          "provider_issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider_subject": {
             "type": "string"
@@ -34331,6 +35991,24 @@
           },
           "status": {
             "$ref": "#/components/schemas/InviteStatusDto"
+          },
+          "target_plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "uses_count": {
             "type": "integer",
@@ -34483,6 +36161,7 @@
           "disabled",
           "has_local_password",
           "roles",
+          "role_assignments",
           "permissions",
           "overrides",
           "identities",
@@ -34527,6 +36206,12 @@
               "type": "string"
             }
           },
+          "role_assignments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserRoleAssignmentResponse"
+            }
+          },
           "roles": {
             "type": "array",
             "items": {
@@ -34538,6 +36223,25 @@
             "format": "date-time"
           },
           "username": {
+            "type": "string"
+          }
+        }
+      },
+      "UserRoleAssignmentResponse": {
+        "type": "object",
+        "required": [
+          "role_id",
+          "role_name",
+          "source"
+        ],
+        "properties": {
+          "role_id": {
+            "$ref": "#/components/schemas/RoleId"
+          },
+          "role_name": {
+            "type": "string"
+          },
+          "source": {
             "type": "string"
           }
         }
@@ -35115,7 +36819,8 @@
         "enum": [
           "local",
           "plex",
-          "mdblist"
+          "mdblist",
+          "trakt"
         ]
       }
     },

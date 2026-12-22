@@ -1,3 +1,11 @@
+//! Transmission JSON-RPC (`/transmission/rpc`) download client adapter.
+//!
+//! Owns Transmission RPC calls for session checks, metainfo/magnet submission, queue polling,
+//! file listing, removal, and `torrent-set-location` relocation. Does *not* own torrent prefetch
+//! (`downloads::payload`) or CDH state transitions (`marquee-core`).
+//! Quirks: handles HTTP 409 `X-Transmission-Session-Id` CSRF negotiation and caches the session
+//! token per `(url, user, secret_digest)` in `HttpClientFactory` alongside optional Basic Auth.
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::StatusCode;
@@ -15,6 +23,14 @@ use crate::http::{
 };
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
+const RPC_VERSION_HEADER: &str = "X-Transmission-Rpc-Version";
+
+/// Parse the major RPC protocol version from Transmission's `X-Transmission-Rpc-Version` header
+/// (e.g. `"17"` or `"18.0.0"` in Transmission 4.1+).
+fn parse_rpc_version_header(headers: &reqwest::header::HeaderMap) -> Option<u32> {
+    let raw = headers.get(RPC_VERSION_HEADER)?.to_str().ok()?.trim();
+    raw.split('.').next()?.parse::<u32>().ok()
+}
 
 #[derive(Deserialize)]
 struct RpcResponse {
@@ -67,6 +83,12 @@ async fn rpc_call(
         .map_err(|e| e.without_url())
         .context("Transmission RPC request failed")?;
     if res.status() == StatusCode::CONFLICT {
+        if let Some(rpc_ver) = parse_rpc_version_header(res.headers()) {
+            tracing::debug!(
+                rpc_version = rpc_ver,
+                "detected Transmission RPC version during 409 session negotiation"
+            );
+        }
         let sid = res
             .headers()
             .get(SESSION_HEADER)
@@ -84,6 +106,16 @@ async fn rpc_call(
 
     if !res.status().is_success() {
         bail!("Transmission RPC returned HTTP {}", res.status());
+    }
+
+    if let Some(rpc_ver) = parse_rpc_version_header(res.headers())
+        && rpc_ver >= 18
+    {
+        tracing::debug!(
+            rpc_version = rpc_ver,
+            method,
+            "Transmission >= 4.1 RPC header observed (legacy compatibility envelope active)"
+        );
     }
 
     let parsed: RpcResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)

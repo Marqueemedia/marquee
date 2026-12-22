@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Server-side filesystem directory picker backed by `/api/v1/system/filesystem`.
+ *
+ * When mounted with an `initialPath` that does not exist on disk, gracefully walks up
+ * parent segments to the nearest readable directory (ultimately `/`) instead of leaving
+ * the picker empty on an error state.
+ */
 import { ArrowUp, Check, Folder, FolderOpen, Loader2 } from 'lucide-vue-next';
 import { onMounted, ref } from 'vue';
 import { browseFilesystem, type FsBrowseResponse } from '@/api/system';
@@ -23,20 +30,47 @@ const error = ref('');
 const loading = ref(false);
 let loadSeq = 0;
 
-async function load(path: string): Promise<void> {
+function fallbackCandidates(startPath: string): string[] {
+  const normalized = startPath.trim().replace(/\/+$/, '') || '/';
+  const candidates: string[] = [normalized];
+  let cursor = normalized;
+  while (cursor !== '/' && cursor.includes('/')) {
+    const idx = cursor.lastIndexOf('/');
+    cursor = idx <= 0 ? '/' : cursor.slice(0, idx);
+    if (!candidates.includes(cursor)) {
+      candidates.push(cursor);
+    }
+  }
+  if (!candidates.includes('/')) {
+    candidates.push('/');
+  }
+  return candidates;
+}
+
+async function load(path: string, options?: { fallbackToParent?: boolean }): Promise<void> {
   const seq = ++loadSeq;
   const target = path.trim() || '/';
+  const candidates = options?.fallbackToParent ? fallbackCandidates(target) : [target];
   loading.value = true;
   error.value = '';
+  let lastErr: unknown = null;
   try {
-    const res = await browseFilesystem({ path: target, include_files: false });
-    if (seq !== loadSeq) return;
-    data.value = res;
-    currentPath.value = res.path;
-    manualPath.value = res.path;
-  } catch (err) {
-    if (seq !== loadSeq) return;
-    error.value = err instanceof ApiClientError ? err.message : `Unable to browse "${target}".`;
+    for (const candidate of candidates) {
+      try {
+        const res = await browseFilesystem({ path: candidate, include_files: false });
+        if (seq !== loadSeq) return;
+        data.value = res;
+        currentPath.value = res.path;
+        manualPath.value = res.path;
+        error.value = '';
+        return;
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        lastErr = err;
+      }
+    }
+    error.value =
+      lastErr instanceof ApiClientError ? lastErr.message : `Unable to browse "${target}".`;
   } finally {
     if (seq === loadSeq) {
       loading.value = false;
@@ -45,7 +79,7 @@ async function load(path: string): Promise<void> {
 }
 
 onMounted(() => {
-  void load(currentPath.value);
+  void load(currentPath.value, { fallbackToParent: true });
 });
 </script>
 

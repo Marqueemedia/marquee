@@ -1,3 +1,11 @@
+//! Delay profile CRUD and tag-association hydration for acquisition grab scheduling.
+//!
+//! Owns `list_delay_profiles`, `get_delay_profile`, `create_delay_profile`, `update_delay_profile`,
+//! and `delete_delay_profile` over `delay_profiles` and `delay_profile_tags`. Does *not* own delay
+//! evaluation or delayed-grab execution (`acquisition`).
+//! Invariants: writes verify tag existence in `write_tx` and enforce exactly one default delay
+//! profile (preventing unsetting or deleting the active default).
+
 use std::collections::HashMap;
 
 use chrono::Utc;

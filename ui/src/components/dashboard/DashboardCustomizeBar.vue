@@ -1,7 +1,22 @@
 <script setup lang="ts">
+/**
+ * Dashboard customization toolbar and setup checklist strip.
+ *
+ * Reads/mutates `useDashboardStore` for preset selection, per-viewport (desktop/mobile) layout
+ * switching, widget visibility toggles, and layout reset.
+ */
 import { ref } from 'vue';
 import { RouterLink } from 'vue-router';
-import { ArrowRight, CheckCircle2, Circle, Plus, RotateCcw, X } from 'lucide-vue-next';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Circle,
+  Monitor,
+  Plus,
+  RotateCcw,
+  Smartphone,
+  X,
+} from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import { useDashboardStore, type DashboardPresetId } from '@/stores/dashboard';
 
@@ -39,23 +54,61 @@ const presets: Array<{ id: DashboardPresetId; label: string }> = [
     v-if="dashStore.customizeMode"
     class="border border-dashed border-accent bg-card rounded-ui p-3.5 space-y-3"
   >
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">
-        <span class="micro-label mr-1">PRESETS</span>
-        <button
-          v-for="p in presets"
-          :key="p.id"
-          type="button"
-          class="px-2.5 py-1 text-xs font-mono border rounded-ui cursor-pointer"
-          :class="
-            dashStore.preset === p.id
-              ? 'border-accent bg-accent text-accent-fg'
-              : 'border-border bg-bg text-muted hover:text-fg'
-          "
-          @click="dashStore.applyPreset(p.id)"
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <!-- Per-User Desktop / Mobile Layout Switcher -->
+        <div
+          class="inline-flex items-center border border-border bg-bg rounded-ui p-0.5"
+          role="group"
+          aria-label="Dashboard layout viewport"
         >
-          {{ p.label }}
-        </button>
+          <button
+            type="button"
+            data-dash-vp="desktop"
+            class="inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium rounded-[3px] transition-colors cursor-pointer"
+            :class="
+              dashStore.activeViewport === 'desktop'
+                ? 'bg-accent text-accent-fg'
+                : 'text-muted hover:text-fg'
+            "
+            @click="dashStore.setEditingViewport('desktop')"
+          >
+            <Monitor class="h-3.5 w-3.5" />
+            <span>Desktop</span>
+          </button>
+          <button
+            type="button"
+            data-dash-vp="mobile"
+            class="inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium rounded-[3px] transition-colors cursor-pointer"
+            :class="
+              dashStore.activeViewport === 'mobile'
+                ? 'bg-accent text-accent-fg'
+                : 'text-muted hover:text-fg'
+            "
+            @click="dashStore.setEditingViewport('mobile')"
+          >
+            <Smartphone class="h-3.5 w-3.5" />
+            <span>Mobile</span>
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="micro-label mr-0.5">PRESETS</span>
+          <button
+            v-for="p in presets"
+            :key="p.id"
+            type="button"
+            class="px-2.5 py-1 text-xs font-mono border rounded-ui cursor-pointer"
+            :class="
+              dashStore.preset === p.id
+                ? 'border-accent bg-accent text-accent-fg'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="dashStore.applyPreset(p.id)"
+          >
+            {{ p.label }}
+          </button>
+        </div>
       </div>
 
       <button type="button" class="btn btn-sm" @click="resetConfirmOpen = true">

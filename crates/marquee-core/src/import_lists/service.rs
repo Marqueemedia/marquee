@@ -1,28 +1,43 @@
+//! Import list CRUD, provider validation, and secret encryption.
+//!
+//! Owns `import_lists` and `import_list_tags` mutations as well as provider testing/browsing.
+//! Does *not* own `import_exclusions` (`targets::exclusions`), sync execution (`import_lists::sync`),
+//! or Core auth tables (`iam/`).
+//! Invariants: actor-scoped `create_for_actor` / `update_for_actor` enforce live-DB RBAC
+//! (`system.settings`, `library.manage`, `queue.manage` for `search_on_add`, and Core
+//! `IamService::validate_actor_delegates_to_user_tx` anti-escalation on `request_user_id`) so
+//! import lists cannot amplify privileges (F-02).
+
 use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::Utc;
-use marquee_db::entities::{import_exclusions, import_list_tags, import_lists, tags};
+use marquee_db::entities::{import_list_tags, import_lists, tags};
 use marquee_domain::{
-    ImportExclusionId, ImportListAction, ImportListId, ImportListMediaFilter,
-    ImportListProviderType, LibraryId, MediaType, QualityProfileId, RootFolderId, TagId, UserId,
+    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
+    QualityProfileId, RootFolderId, TagId, UserId,
 };
-use marquee_integrations::http::redact_urls_in_text;
-use marquee_integrations::{
-    ImportListProvider, MdbListImportConfig, MdbListImportListProvider, MdbListSummary,
+use marquee_integrations::http::redact_secrets_in_text;
+use marquee_integrations::lists::{
+    ImportListProviderClient, build_import_list_provider,
+    validate_provider_config as validate_integration_provider_config,
 };
+use marquee_integrations::{ImportListProvider, MdbListSummary, TraktApiError};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
+    sea_query::OnConflict,
 };
+use secrecy::zeroize::Zeroizing;
 use secrecy::ExposeSecret;
 use serde_json::Value;
 
 use super::ImportListService;
 use super::types::{
-    CreateImportExclusionInput, CreateImportListInput, ImportExclusionView, ImportListTestOutcome,
-    ImportListView, UpdateImportListInput,
+    CreateImportListInput, ImportListTestOutcome, ImportListView, UpdateImportListInput,
 };
+use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
+use crate::iam::{IamService, resolve_actor_context_tx};
 
 pub(super) fn import_list_secret_aad(list_id: i64) -> String {
     format!("import_list:{list_id}:secret")
@@ -32,21 +47,8 @@ fn validate_provider_config(
     provider: ImportListProviderType,
     config: &Value,
 ) -> Result<(), CoreError> {
-    match provider {
-        ImportListProviderType::MdbList => {
-            let parsed: MdbListImportConfig =
-                serde_json::from_value(config.clone()).map_err(|e| {
-                    CoreError::validation(
-                        format!("Invalid MDBList config: {e}"),
-                        Some("config"),
-                    )
-                })?;
-            parsed
-                .resolve_target()
-                .map_err(|e| CoreError::validation(e.to_string(), Some("config")))?;
-        }
-    }
-    Ok(())
+    validate_integration_provider_config(provider, config)
+        .map_err(|e| CoreError::validation(e.to_string(), Some("config")))
 }
 
 fn validate_common_fields(
@@ -174,6 +176,15 @@ impl ImportListService {
     }
 
     pub async fn create(&self, input: CreateImportListInput) -> Result<ImportListView, CoreError> {
+        self.create_for_actor(input, None).await
+    }
+
+    /// Create an import list enforcing live-DB RBAC and anti-escalation for the acting principal.
+    pub async fn create_for_actor(
+        &self,
+        input: CreateImportListInput,
+        actor: Option<&AuthPrincipal>,
+    ) -> Result<ImportListView, CoreError> {
         let name = validate_common_fields(
             &input.name,
             input.action,
@@ -186,16 +197,48 @@ impl ImportListService {
             .map_err(|e| CoreError::validation(format!("Invalid config JSON: {e}"), Some("config")))?;
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
-        let secret_plain = input
-            .secret_override
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let actor_id = actor.map(|a| a.user_id);
+        let actor_perms = actor.map(|a| a.permissions.clone());
+        let grant_id_to_consume = input
+            .trakt_oauth_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut claimed_grant = None;
+        let secret_plain: Option<Zeroizing<String>> = if let Some(ref grant_id) = grant_id_to_consume
+        {
+            if input.provider != ImportListProviderType::Trakt {
+                return Err(CoreError::validation(
+                    "trakt_oauth_grant_id is only valid for Trakt import lists",
+                    Some("trakt_oauth_grant_id"),
+                ));
+            }
+            let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
+            claimed_grant = Some((grant_id.clone(), grant));
+            Some(secret)
+        } else {
+            input
+                .secret_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new)
+        };
         let tag_ids = input.tag_ids.clone();
 
-        let created_id = self
+        let created_id = match self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    validate_import_list_actor_and_target_tx(
+                        tx,
+                        actor_id,
+                        actor_perms.as_ref(),
+                        input.action,
+                        input.search_on_add,
+                        input.request_user_id,
+                    )
+                    .await?;
                     let am = import_lists::ActiveModel {
                         name: Set(name),
                         provider: Set(input.provider.as_str().to_string()),
@@ -240,7 +283,16 @@ impl ImportListService {
                     Ok::<i64, CoreError>(inserted.id)
                 })
             })
-            .await?;
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some((grant_id, grant)) = claimed_grant {
+                    self.restore_trakt_grant(&grant_id, grant).await;
+                }
+                return Err(err);
+            }
+        };
 
         self.get(ImportListId::new(created_id)).await
     }
@@ -249,6 +301,16 @@ impl ImportListService {
         &self,
         id: ImportListId,
         input: UpdateImportListInput,
+    ) -> Result<ImportListView, CoreError> {
+        self.update_for_actor(id, input, None).await
+    }
+
+    /// Update an import list enforcing live-DB RBAC and anti-escalation for the acting principal.
+    pub async fn update_for_actor(
+        &self,
+        id: ImportListId,
+        input: UpdateImportListInput,
+        actor: Option<&AuthPrincipal>,
     ) -> Result<ImportListView, CoreError> {
         let existing = self.get(id).await?;
         let name = validate_common_fields(
@@ -263,12 +325,44 @@ impl ImportListService {
             .map_err(|e| CoreError::validation(format!("Invalid config JSON: {e}"), Some("config")))?;
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
-        let secret_override = input.secret_override;
+        let actor_id = actor.map(|a| a.user_id);
+        let actor_perms = actor.map(|a| a.permissions.clone());
+        let grant_id_to_consume = input
+            .trakt_oauth_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut claimed_grant = None;
+        let secret_override: Option<Zeroizing<String>> =
+            if let Some(ref grant_id) = grant_id_to_consume {
+                if existing.provider != ImportListProviderType::Trakt {
+                    return Err(CoreError::validation(
+                        "trakt_oauth_grant_id is only valid for Trakt import lists",
+                        Some("trakt_oauth_grant_id"),
+                    ));
+                }
+                let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
+                claimed_grant = Some((grant_id.clone(), grant));
+                Some(secret)
+            } else {
+                input.secret_override.map(Zeroizing::new)
+            };
         let tag_ids = input.tag_ids.clone();
 
-        self.db
+        if let Err(err) = self
+            .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    validate_import_list_actor_and_target_tx(
+                        tx,
+                        actor_id,
+                        actor_perms.as_ref(),
+                        input.action,
+                        input.search_on_add,
+                        input.request_user_id,
+                    )
+                    .await?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -313,7 +407,13 @@ impl ImportListService {
                     Ok::<(), CoreError>(())
                 })
             })
-            .await?;
+            .await
+        {
+            if let Some((grant_id, grant)) = claimed_grant {
+                self.restore_trakt_grant(&grant_id, grant).await;
+            }
+            return Err(err);
+        }
 
         self.get(id).await
     }
@@ -346,17 +446,100 @@ impl ImportListService {
         override_secret: Option<&str>,
         saved_list_id: Option<ImportListId>,
     ) -> Result<ImportListTestOutcome, CoreError> {
-        validate_provider_config(provider, config)?;
-        let effective_key = self
-            .resolve_list_secret(override_secret, saved_list_id)
-            .await?;
-        let provider_impl = self
-            .build_provider(provider, config, effective_key.as_deref())
-            .await?;
-        let items = provider_impl
-            .fetch_items(5)
+        self.test_list_for_actor(provider, config, override_secret, None, saved_list_id, None)
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+    }
+
+    pub async fn test_list_for_actor(
+        &self,
+        provider: ImportListProviderType,
+        config: &Value,
+        override_secret: Option<&str>,
+        trakt_oauth_grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        actor_user_id: Option<UserId>,
+    ) -> Result<ImportListTestOutcome, CoreError> {
+        validate_provider_config(provider, config)?;
+        let clean_gid = trakt_oauth_grant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_explicit_override = override_secret
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if clean_gid.is_some() && provider != ImportListProviderType::Trakt {
+            return Err(CoreError::validation(
+                "trakt_oauth_grant_id is only valid for Trakt import lists",
+                Some("trakt_oauth_grant_id"),
+            ));
+        }
+        // Only persist refreshed tokens back to `saved_list_id` when the secret actually came from
+        // `saved_list_id` (never when testing an unsaved `grant_id` or manual override).
+        let (effective_key, persist_list_id) = if let Some(gid) = clean_gid {
+            (
+                Some(self.resolve_trakt_grant_secret(gid, actor_user_id).await?),
+                None,
+            )
+        } else if has_explicit_override {
+            (
+                self.resolve_list_secret(override_secret, None)
+                    .await?
+                    .map(Zeroizing::new),
+                None,
+            )
+        } else {
+            (
+                self.resolve_list_secret(None, saved_list_id)
+                    .await?
+                    .map(Zeroizing::new),
+                saved_list_id,
+            )
+        };
+        let provider_impl = self
+            .build_provider(
+                provider,
+                config,
+                effective_key.as_deref().map(String::as_str),
+                persist_list_id,
+                clean_gid,
+                false,
+            )
+            .await?;
+        let items = match provider_impl.fetch_items(5).await {
+            Ok(items) => items,
+            Err(e)
+                if provider == ImportListProviderType::Trakt
+                    && effective_key.is_some()
+                    && e.downcast_ref::<TraktApiError>()
+                        .is_some_and(TraktApiError::is_unauthorized) =>
+            {
+                let retry_key = if let Some(gid) = clean_gid {
+                    Some(self.resolve_trakt_grant_secret(gid, actor_user_id).await?)
+                } else {
+                    self.resolve_list_secret(override_secret, persist_list_id)
+                        .await?
+                        .map(Zeroizing::new)
+                };
+                let refreshed = self
+                    .build_provider(
+                        provider,
+                        config,
+                        retry_key.as_deref().map(String::as_str),
+                        persist_list_id,
+                        clean_gid,
+                        true,
+                    )
+                    .await?;
+                refreshed
+                    .fetch_items(5)
+                    .await
+                    .map_err(|retry_err| {
+                        CoreError::External(redact_secrets_in_text(&retry_err.to_string()))
+                    })?
+            }
+            Err(e) => {
+                return Err(CoreError::External(redact_secrets_in_text(&e.to_string())));
+            }
+        };
         let sample_titles = items
             .iter()
             .take(5)
@@ -387,7 +570,7 @@ impl ImportListService {
                 ));
             }
         };
-        res.map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+        res.map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
     pub(super) async fn resolve_list_secret(
@@ -421,131 +604,102 @@ impl ImportListService {
         provider: ImportListProviderType,
         config: &Value,
         override_secret: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        grant_id: Option<&str>,
+        force_oauth_refresh: bool,
     ) -> Result<Box<dyn ImportListProvider>, CoreError> {
-        match provider {
-            ImportListProviderType::MdbList => {
-                let parsed: MdbListImportConfig =
-                    serde_json::from_value(config.clone()).map_err(|e| {
-                        CoreError::validation(format!("Invalid MDBList config: {e}"), Some("config"))
-                    })?;
-                let client = self.settings.mdblist_client_with_key(override_secret).await?;
-                Ok(Box::new(MdbListImportListProvider::new(client, parsed)))
+        let client = match provider {
+            ImportListProviderType::MdbList => ImportListProviderClient::MdbList(
+                self.settings.mdblist_client_with_key(override_secret).await?,
+            ),
+            ImportListProviderType::Trakt => {
+                let trakt_client = self.settings.trakt_client().await?;
+                let access_token = self
+                    .resolve_trakt_access_token(
+                        &trakt_client,
+                        override_secret,
+                        saved_list_id,
+                        grant_id,
+                        force_oauth_refresh,
+                    )
+                    .await?;
+                ImportListProviderClient::Trakt {
+                    client: trakt_client,
+                    access_token,
+                }
             }
-        }
+        };
+        build_import_list_provider(provider, config, client)
+            .map_err(|e| CoreError::validation(e.to_string(), Some("config")))
     }
+}
 
-    // ─── Import Exclusions ──────────────────────────────────────────────────
-
-    pub async fn list_exclusions(&self) -> Result<Vec<ImportExclusionView>, CoreError> {
-        let rows = import_exclusions::Entity::find()
-            .order_by_desc(import_exclusions::Column::CreatedAt)
-            .all(self.db.read().conn())
-            .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            if let Ok(mt) = MediaType::from_str(&r.media_type) {
-                out.push(ImportExclusionView {
-                    id: ImportExclusionId::new(r.id),
-                    media_type: mt,
-                    tmdb_id: r.tmdb_id,
-                    title: r.title,
-                    year: r.year,
-                    created_at: r.created_at.with_timezone(&Utc),
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn add_exclusion(
-        &self,
-        input: CreateImportExclusionInput,
-    ) -> Result<ImportExclusionView, CoreError> {
-        if input.tmdb_id <= 0 {
-            return Err(CoreError::validation(
-                "tmdb_id must be a positive integer",
-                Some("tmdb_id"),
+/// Validate import-list RBAC invariants inside `write_tx` (F-02):
+/// - Acting principal (when present) must hold live `system.settings` (plus `library.manage` and
+///   optional `queue.manage` for `AddToLibrary`, or `requests.create`/`requests.manage` for
+///   `CreateRequest`).
+/// - Whenever `request_user_id` is set, delegates to Core
+///   `IamService::validate_actor_delegates_to_user_tx` so disabled targets, missing target
+///   permissions, cross-user impersonation, and scoped API key self-escalation are all blocked.
+async fn validate_import_list_actor_and_target_tx(
+    tx: &DatabaseTransaction,
+    actor_id: Option<UserId>,
+    actor_perms_cap: Option<&std::collections::BTreeSet<String>>,
+    action: ImportListAction,
+    search_on_add: bool,
+    request_user_id: Option<UserId>,
+) -> Result<(), CoreError> {
+    let resolved_actor = resolve_actor_context_tx(tx, actor_id, actor_perms_cap).await?;
+    if let Some(ref actor) = resolved_actor {
+        if !actor.permissions.contains("system.settings") {
+            return Err(CoreError::Forbidden(
+                "Managing import lists requires 'system.settings' permission".to_string(),
             ));
         }
-        let title = input.title.trim().to_string();
-        if title.is_empty() {
-            return Err(CoreError::validation("title cannot be empty", Some("title")));
+        if action == ImportListAction::AddToLibrary {
+            if !actor.permissions.contains("library.manage") {
+                return Err(CoreError::Forbidden(
+                    "Import lists that add items directly to a library require 'library.manage' permission"
+                        .to_string(),
+                ));
+            }
+            if search_on_add && !actor.permissions.contains("queue.manage") {
+                return Err(CoreError::Forbidden(
+                    "Enabling search_on_add on an import list requires 'queue.manage' permission"
+                        .to_string(),
+                ));
+            }
         }
-        let now = Utc::now().fixed_offset();
-        let mt_str = input.media_type.as_str().to_string();
-        let row = self
-            .db
-            .write_tx(|tx| {
-                let mt_str = mt_str.clone();
-                let title = title.clone();
-                Box::pin(async move {
-                    let am = import_exclusions::ActiveModel {
-                        media_type: Set(mt_str.clone()),
-                        tmdb_id: Set(input.tmdb_id),
-                        title: Set(title),
-                        year: Set(input.year),
-                        created_at: Set(now),
-                        ..Default::default()
-                    };
-                    import_exclusions::Entity::insert(am)
-                        .on_conflict(
-                            OnConflict::columns([
-                                import_exclusions::Column::MediaType,
-                                import_exclusions::Column::TmdbId,
-                            ])
-                            .update_columns([
-                                import_exclusions::Column::Title,
-                                import_exclusions::Column::Year,
-                            ])
-                            .to_owned(),
-                        )
-                        .exec(tx)
-                        .await?;
-                    let found = import_exclusions::Entity::find()
-                        .filter(import_exclusions::Column::MediaType.eq(&mt_str))
-                        .filter(import_exclusions::Column::TmdbId.eq(input.tmdb_id))
-                        .one(tx)
-                        .await?
-                        .ok_or_else(|| {
-                            CoreError::Internal(anyhow::anyhow!(
-                                "Failed to reload inserted import_exclusion"
-                            ))
-                        })?;
-                    Ok::<import_exclusions::Model, CoreError>(found)
-                })
-            })
-            .await?;
-
-        Ok(ImportExclusionView {
-            id: ImportExclusionId::new(row.id),
-            media_type: input.media_type,
-            tmdb_id: row.tmdb_id,
-            title: row.title,
-            year: row.year,
-            created_at: row.created_at.with_timezone(&Utc),
-        })
+        if action == ImportListAction::CreateRequest
+            && !actor.permissions.contains("requests.create")
+            && !actor.permissions.contains("requests.manage")
+        {
+            return Err(CoreError::Forbidden(
+                "Import lists that submit media requests require 'requests.create' or 'requests.manage' permission"
+                    .to_string(),
+            ));
+        }
     }
 
-    pub async fn delete_exclusion(&self, id: ImportExclusionId) -> Result<(), CoreError> {
-        let affected = self
-            .db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let res = import_exclusions::Entity::delete_by_id(id.as_i64())
-                        .exec(tx)
-                        .await?;
-                    Ok::<u64, CoreError>(res.rows_affected)
-                })
-            })
-            .await?;
-        if affected == 0 {
-            return Err(CoreError::NotFound(format!(
-                "Import exclusion {} not found",
-                id.as_i64()
-            )));
-        }
-        Ok(())
+    if let Some(target_uid) = request_user_id {
+        let target_required: &[&str] = if action == ImportListAction::CreateRequest {
+            &["requests.create", "requests.manage"]
+        } else {
+            &[]
+        };
+        IamService::validate_actor_delegates_to_user_tx(
+            tx,
+            actor_id,
+            actor_perms_cap,
+            target_uid,
+            target_required,
+            "Configured request_user_id does not hold 'requests.create' or 'requests.manage' permission",
+            &["system.users", "requests.manage"],
+        )
+        .await?;
     }
+
+    Ok(())
 }
 
 async fn replace_list_tags_tx(

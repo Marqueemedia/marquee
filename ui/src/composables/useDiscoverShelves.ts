@@ -1,0 +1,364 @@
+/**
+ * Composable for Discover shelves, Plex Watchlist sync, and bookmark state (`DiscoverView.vue`).
+ *
+ * Owns shelf catalog loading, per-shelf pagination (`loadMoreFocused`), `loadSeq` stale-response
+ * guards, local-storage shelf visibility preferences, optimistic watchlist bookmark toggling,
+ * Plex sync status, and SSE refresh subscriptions (`watchlist.updated`, `request.created`,
+ * `request.updated`). Does *not* own modal state or router navigation (handled by `DiscoverView.vue`).
+ */
+import { computed, ref } from 'vue';
+import { useLocalStorage } from '@vueuse/core';
+import {
+  getDiscoverShelves,
+  getDiscoverShelvesCatalog,
+  type DiscoverEntryResponse,
+} from '@/api/dashboard';
+import { getMetadataSettings } from '@/api/settings';
+import {
+  addWatchlistItem,
+  getAccountPlexStatus,
+  removeWatchlistItem,
+  syncPlexWatchlist,
+  type PlexAccountLinkStatusResponse,
+} from '@/api/watchlist';
+import { useSseEvent } from '@/composables/useSseEvent';
+import { errorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
+import { useToastStore } from '@/stores/toasts';
+
+export type ShelfId = string;
+
+export interface ShelfDef {
+  id: ShelfId;
+  label: string;
+}
+
+const DEFAULT_SHELVES: ShelfDef[] = [
+  { id: 'watchlist', label: 'Your Watchlist' },
+  { id: 'trending', label: 'Trending' },
+  { id: 'digital', label: 'Digital / Streaming' },
+  { id: 'theaters', label: 'In Theaters' },
+  { id: 'physical', label: '4K Blu-ray / Physical' },
+  { id: 'upcoming', label: 'Upcoming' },
+  { id: 'tv', label: 'New TV' },
+];
+
+export function useDiscoverShelves(initialFilterQuery = '') {
+  const auth = useAuthStore();
+  const toasts = useToastStore();
+
+  const allShelves = ref<ShelfDef[]>([...DEFAULT_SHELVES]);
+  const enabledShelves = useLocalStorage<ShelfId[]>(
+    'marquee.discover.shelves.v1',
+    DEFAULT_SHELVES.map((s) => s.id),
+  );
+  const hideOwned = ref(false);
+  const filterQuery = ref(initialFilterQuery);
+  const focusedShelf = ref<ShelfId | null>(null);
+
+  const loading = ref(true);
+  const loadingMore = ref(false);
+  const tmdbConfigured = ref<boolean | null>(null);
+  const plexStatus = ref<PlexAccountLinkStatusResponse | null>(null);
+  const syncingPlex = ref(false);
+  const shelfErrors = ref<Partial<Record<ShelfId, string>>>({});
+  let loadSeq = 0;
+
+  const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
+    watchlist: [],
+    trending: [],
+    digital: [],
+    theaters: [],
+    physical: [],
+    upcoming: [],
+    tv: [],
+  });
+
+  const shelfPage = ref<Record<ShelfId, number>>({
+    watchlist: 1,
+    trending: 1,
+    digital: 1,
+    theaters: 1,
+    physical: 1,
+    upcoming: 1,
+    tv: 1,
+  });
+
+  const shelfHasMore = ref<Record<ShelfId, boolean>>({
+    watchlist: true,
+    trending: true,
+    digital: true,
+    theaters: true,
+    physical: true,
+    upcoming: true,
+    tv: true,
+  });
+
+  const visibleShelves = computed(() =>
+    allShelves.value.filter((s) => {
+      if (!enabledShelves.value.includes(s.id)) return false;
+      // Auto-hide Your Watchlist in overview mode when empty so it stays clutter-free.
+      if (
+        s.id === 'watchlist' &&
+        focusedShelf.value !== 'watchlist' &&
+        (shelfData.value.watchlist?.length ?? 0) === 0
+      ) {
+        return false;
+      }
+      return true;
+    }),
+  );
+
+  const activeFocusedShelfDef = computed<ShelfDef | null>(() =>
+    focusedShelf.value ? visibleShelves.value.find((s) => s.id === focusedShelf.value) ?? null : null,
+  );
+
+  function filteredEntries(id: ShelfId): DiscoverEntryResponse[] {
+    const q = filterQuery.value.trim().toLowerCase();
+    return (shelfData.value[id] ?? []).filter((entry) => {
+      if (hideOwned.value && entry.in_library) return false;
+      if (q && !entry.title.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  function toggleShelf(id: ShelfId): void {
+    const current = enabledShelves.value;
+    if (current.includes(id)) {
+      enabledShelves.value = current.filter((x) => x !== id);
+      if (focusedShelf.value === id) {
+        focusedShelf.value = null;
+      }
+    } else {
+      enabledShelves.value = [...current, id];
+      if ((shelfData.value[id]?.length ?? 0) === 0) {
+        void loadShelf(id, 1);
+      }
+    }
+  }
+
+  function restoreDefaultShelves(): void {
+    enabledShelves.value = allShelves.value.map((s) => s.id);
+    focusedShelf.value = null;
+    void loadAll();
+  }
+
+  async function loadShelf(id: ShelfId, page = 1, seq = loadSeq): Promise<void> {
+    const nextErrors = { ...shelfErrors.value };
+    delete nextErrors[id];
+    shelfErrors.value = nextErrors;
+    try {
+      const items = await getDiscoverShelves({ shelf: id, page });
+      if (seq !== loadSeq) return;
+      if (page === 1) {
+        shelfData.value = {
+          ...shelfData.value,
+          [id]: items,
+        };
+        shelfPage.value = { ...shelfPage.value, [id]: 1 };
+        shelfHasMore.value = { ...shelfHasMore.value, [id]: items.length >= 20 };
+      } else {
+        const existing = shelfData.value[id] ?? [];
+        const seen = new Set(existing.map((e) => `${e.media_type}:${e.tmdb_id}`));
+        const unique = items.filter((e) => !seen.has(`${e.media_type}:${e.tmdb_id}`));
+        shelfData.value = {
+          ...shelfData.value,
+          [id]: [...existing, ...unique],
+        };
+        shelfPage.value = { ...shelfPage.value, [id]: page };
+        shelfHasMore.value = {
+          ...shelfHasMore.value,
+          [id]: items.length >= 20 && unique.length > 0,
+        };
+      }
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      if (page === 1) {
+        shelfData.value = { ...shelfData.value, [id]: [] };
+      }
+      shelfErrors.value = {
+        ...shelfErrors.value,
+        [id]: errorMessage(err, 'Failed to load shelf.'),
+      };
+    }
+  }
+
+  async function loadMoreFocused(): Promise<void> {
+    const id = focusedShelf.value;
+    if (!id || loadingMore.value || !shelfHasMore.value[id]) return;
+    loadingMore.value = true;
+    try {
+      const nextPage = (shelfPage.value[id] ?? 1) + 1;
+      await loadShelf(id, nextPage, loadSeq);
+    } finally {
+      loadingMore.value = false;
+    }
+  }
+
+  async function loadAll(): Promise<void> {
+    const seq = ++loadSeq;
+    loading.value = true;
+    if (auth.hasPermission('system.settings')) {
+      try {
+        const meta = await getMetadataSettings();
+        if (seq !== loadSeq) return;
+        tmdbConfigured.value = meta.tmdb_mode ? meta.tmdb_mode !== 'disabled' : meta.has_tmdb_api_key;
+      } catch {
+        if (seq !== loadSeq) return;
+        tmdbConfigured.value = null;
+      }
+    }
+    try {
+      const catalog = await getDiscoverShelvesCatalog();
+      if (seq === loadSeq && catalog.length > 0) {
+        const prevIds = new Set(allShelves.value.map((s) => s.id));
+        allShelves.value = catalog.map((c) => ({ id: c.id, label: c.label }));
+        // Auto-enable newly configured custom Discover shelves on first discovery.
+        const newlyAddedCustom = catalog
+          .filter((c) => !c.builtin && !prevIds.has(c.id))
+          .map((c) => c.id);
+        if (newlyAddedCustom.length > 0) {
+          const merged = Array.from(new Set([...enabledShelves.value, ...newlyAddedCustom]));
+          enabledShelves.value = merged;
+        }
+      }
+    } catch {
+      // Fall back to default shelves if catalog fails.
+    }
+
+    const toLoad = allShelves.value.filter((s) => {
+      if (!enabledShelves.value.includes(s.id)) return false;
+      if (tmdbConfigured.value === false && s.id !== 'watchlist' && !s.id.startsWith('list:')) {
+        return false;
+      }
+      return true;
+    });
+    await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq)));
+    if (seq === loadSeq) {
+      // If non-admins hit TMDB-unconfigured errors on all TMDB shelves, collapse into the single notice.
+      const tmdbShelfIds = toLoad
+        .map((s) => s.id)
+        .filter((id) => id !== 'watchlist' && !id.startsWith('list:'));
+      if (
+        tmdbConfigured.value === null &&
+        tmdbShelfIds.length > 0 &&
+        tmdbShelfIds.every((id) => {
+          const msg = (shelfErrors.value[id] ?? '').toLowerCase();
+          return msg.includes('tmdb') && (msg.includes('not configured') || msg.includes('disabled'));
+        })
+      ) {
+        tmdbConfigured.value = false;
+        for (const id of tmdbShelfIds) {
+          delete shelfErrors.value[id];
+        }
+      }
+      loading.value = false;
+    }
+  }
+
+  function setShelfWatchlistFlag(mediaType: string, tmdbId: number, val: boolean): void {
+    for (const id of Object.keys(shelfData.value) as ShelfId[]) {
+      for (const item of shelfData.value[id]) {
+        if (item.media_type === mediaType && item.tmdb_id === tmdbId) {
+          item.in_watchlist = val;
+        }
+      }
+    }
+  }
+
+  async function toggleBookmark(entry: DiscoverEntryResponse): Promise<void> {
+    const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
+    const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
+    const prevVal = entry.in_watchlist;
+    const nextVal = !prevVal;
+    // Optimistically flip bookmark across all loaded shelves.
+    setShelfWatchlistFlag(entry.media_type, entry.tmdb_id, nextVal);
+    try {
+      if (nextVal) {
+        await addWatchlistItem({
+          media_type: mediaType,
+          tmdb_id: entry.tmdb_id,
+          title: entry.title,
+          year,
+          poster_url: entry.poster_url ?? null,
+        });
+        toasts.success('Added to Watchlist', entry.title);
+      } else {
+        await removeWatchlistItem(mediaType, entry.tmdb_id);
+        toasts.info('Removed from Watchlist', entry.title);
+      }
+      if (enabledShelves.value.includes('watchlist')) {
+        void loadShelf('watchlist', 1, loadSeq);
+      }
+    } catch (err) {
+      setShelfWatchlistFlag(entry.media_type, entry.tmdb_id, prevVal);
+      toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
+    }
+  }
+
+  async function loadPlexStatus(): Promise<void> {
+    try {
+      plexStatus.value = await getAccountPlexStatus();
+    } catch {
+      plexStatus.value = null;
+    }
+  }
+
+  async function handleSyncPlexWatchlist(): Promise<void> {
+    if (syncingPlex.value) return;
+    syncingPlex.value = true;
+    try {
+      await syncPlexWatchlist();
+      toasts.info('Plex Watchlist sync queued');
+      await loadShelf('watchlist', 1, loadSeq);
+    } catch (err) {
+      const msg = errorMessage(err, 'Failed to trigger Plex Watchlist sync.');
+      shelfErrors.value = {
+        ...shelfErrors.value,
+        watchlist: msg,
+      };
+      toasts.error('Plex Watchlist sync failed', msg);
+    } finally {
+      syncingPlex.value = false;
+    }
+  }
+
+  useSseEvent('watchlist.updated', () => {
+    if (enabledShelves.value.includes('watchlist')) {
+      void loadShelf('watchlist', 1, loadSeq);
+    }
+    void loadPlexStatus();
+  });
+  useSseEvent('request.created', () => {
+    void loadAll();
+  });
+  useSseEvent('request.updated', () => {
+    void loadAll();
+  });
+
+  return {
+    allShelves,
+    enabledShelves,
+    visibleShelves,
+    activeFocusedShelfDef,
+    hideOwned,
+    filterQuery,
+    focusedShelf,
+    loading,
+    loadingMore,
+    tmdbConfigured,
+    plexStatus,
+    syncingPlex,
+    shelfErrors,
+    shelfData,
+    shelfHasMore,
+    filteredEntries,
+    toggleShelf,
+    restoreDefaultShelves,
+    loadMoreFocused,
+    loadAll,
+    toggleBookmark,
+    loadPlexStatus,
+    handleSyncPlexWatchlist,
+  };
+}

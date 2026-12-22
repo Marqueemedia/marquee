@@ -1,3 +1,11 @@
+//! Background job handler for `library_scan`, `library_rescan`, and `library_scan_all`.
+//!
+//! Owns `LibraryScanJobHandler`, dispatching single-target, per-media-item, single-library, and
+//! all-enabled-library scans with bounded result previews (`compact_scan_report_json`). Does *not*
+//! own scan execution logic (`scanner::library_scan`, `scanner::target_scan`).
+//! Invariants: reads library/target rosters via `ReadDb`, honors `ctx.cancel`, and truncates job
+//! result arrays to `MAX_JOB_RESULT_PREVIEW_ITEMS`.
+
 use async_trait::async_trait;
 use marquee_db::entities::{libraries, version_targets};
 use marquee_domain::{LibraryId, VersionTargetId};

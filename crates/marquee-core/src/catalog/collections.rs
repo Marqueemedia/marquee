@@ -1,3 +1,10 @@
+//! TMDB movie collection CRUD, part reconciliation, and collection-item linking.
+//!
+//! Owns `upsert_collection`, collection queries/updates, and `collection_parts` reconciliation on
+//! `CatalogService`. Does *not* own background collection auto-add sweeps (`catalog::jobs`) or
+//! movie metadata refreshes (`catalog::refresh::movie`).
+//! Invariants: validates image URLs before TXs and updates `media_items.collection_id` in bounded batches.
+
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
@@ -288,6 +295,16 @@ impl CatalogService {
             .sync_collection_from_tmdb(tmdb, collection_tmdb_id)
             .await?;
         Ok(detail.summary.id)
+    }
+
+    /// Refreshes a single local collection by ID using the TMDB provider configured in `settings`.
+    pub async fn sync_collection(
+        &self,
+        id: CollectionId,
+        settings: &crate::settings::SettingsService,
+    ) -> Result<CollectionDetail, CoreError> {
+        let tmdb = settings.tmdb_client().await?;
+        self.sync_collection_by_id(&tmdb, id).await
     }
 
     /// Refreshes a single local collection from TMDB by its local `CollectionId`.
@@ -724,7 +741,6 @@ fn build_collection_summary(
 
 #[cfg(test)]
 mod tests {
-    use marquee_db::DbPools;
 
     use super::*;
     use crate::catalog::UpsertMovieInput;
@@ -732,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn collection_checked_at_stops_repolling_standalone_movies() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db, EventBus::new());
 
         let m1 = catalog
@@ -802,7 +818,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_collection_rejects_unsafe_image_urls() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db, EventBus::new());
 
         let err_poster = catalog

@@ -1,3 +1,8 @@
+//! First-class entity tag HTTP routes (`/tags/*`).
+//!
+//! Delegates tag listing, creation, renaming, and deletion to `marquee-core::tags` and audits deletions.
+//! Invariants: reads require `library.view`; create/update require `library.manage`; delete requires `library.delete`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -16,6 +21,7 @@ use marquee_domain::TagId;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -25,6 +31,7 @@ pub struct TagResponse {
     pub libraries: u64,
     pub indexers: u64,
     pub download_clients: u64,
+    pub import_lists: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -37,6 +44,7 @@ impl From<TagSummary> for TagResponse {
             libraries: s.libraries,
             indexers: s.indexers,
             download_clients: s.download_clients,
+            import_lists: s.import_lists,
             total_usages: s.total_usages,
             created_at: s.created_at,
         }
@@ -86,7 +94,7 @@ async fn list_tags(
 )]
 async fn create_tag(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<CreateTagBody>,
 ) -> Result<(StatusCode, Json<TagResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -109,12 +117,20 @@ async fn create_tag(
 )]
 async fn rename_tag(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<RenameTagBody>,
 ) -> Result<Json<TagResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let tag = state.runtime.tags.rename(TagId::new(id), &body.name).await?;
+    let tag = state
+        .runtime
+        .tags
+        .rename_for_actor(
+            TagId::new(id),
+            &body.name,
+            principal.has_permission("system.settings"),
+        )
+        .await?;
     Ok(Json(tag.into()))
 }
 
@@ -137,23 +153,11 @@ async fn delete_tag(
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("library.delete")?;
     let tag_id = TagId::new(id);
-    if !principal.has_permission("system.settings") {
-        let tags = state.runtime.tags.list().await?;
-        if let Some(summary) = tags.into_iter().find(|t| t.id == tag_id) {
-            let admin_usages = summary.indexers
-                + summary.download_clients
-                + summary.delay_profiles
-                + summary.release_profiles
-                + summary.routing_rules;
-            if admin_usages > 0 {
-                return Err(ApiError::Forbidden(
-                    "Deleting a tag attached to indexers, download clients, quality profiles, or routing rules requires system.settings permission"
-                        .to_string(),
-                ));
-            }
-        }
-    }
-    state.runtime.tags.delete(tag_id).await?;
+    state
+        .runtime
+        .tags
+        .delete_for_actor(tag_id, principal.has_permission("system.settings"))
+        .await?;
     state
         .record_audit(
             Some(principal.user_id),

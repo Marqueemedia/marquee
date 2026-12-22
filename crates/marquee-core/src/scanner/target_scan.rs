@@ -1,3 +1,13 @@
+//! Single-target filesystem scan, `ffprobe` metadata extraction, and DB reconciliation.
+//!
+//! Owns per-target lock acquisition, NAS/empty-root/walk-error pruning guards, sibling-target
+//! shared-folder isolation, file upsert/prune commits, rollup recomputation, and request
+//! reconciliation (`reconcile_requests_for_target_tx` + `DomainEvent::RequestUpdated`).
+//! Does *not* own library-wide folder discovery (`library_scan`) or media-item deletion.
+//! Invariants: filesystem walks and `ffprobe` run strictly outside DB write transactions;
+//! request reconciliation advances open requests forward and never regresses already-`available`
+//! requests when files are pruned.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -350,10 +360,10 @@ impl ScannerService {
         let media_item_type = ctx.media_item.media_type.clone();
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
-
-        let changed_requests = self
+        let hook_events = self
             .db
             .write_tx(|tx| {
+                let target_hooks = self.target_hooks.clone();
                 Box::pin(async move {
                     let Some(target_row) =
                         version_targets::Entity::find_by_id(target_id.as_i64())
@@ -407,10 +417,11 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
-                    let changed_requests =
-                        crate::requests::reconcile::reconcile_requests_for_target_tx(tx, target_id)
-                            .await?;
-                    Ok(changed_requests)
+                    let mut hook_events = Vec::new();
+                    for hook in &target_hooks {
+                        hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
+                    }
+                    Ok(hook_events)
                 })
             })
             .await?;
@@ -419,12 +430,8 @@ impl ScannerService {
             media_item_id: MediaItemId::new(ctx.media_item.id),
             reason: "scan.target_pruned".to_string(),
         });
-        for (request_id, user_id, status) in changed_requests {
-            self.events.publish(DomainEvent::RequestUpdated {
-                request_id,
-                user_id,
-                status,
-            });
+        for ev in hook_events {
+            self.events.publish(ev);
         }
         Ok(())
     }
@@ -590,9 +597,10 @@ impl ScannerService {
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
 
-        let changed_requests = self
+        let hook_events = self
             .db
             .write_tx(|tx| {
+                let target_hooks = self.target_hooks.clone();
                 Box::pin(async move {
                     let Some(target_row) =
                         version_targets::Entity::find_by_id(target_id.as_i64())
@@ -630,10 +638,11 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
-                    let changed_requests =
-                        crate::requests::reconcile::reconcile_requests_for_target_tx(tx, target_id)
-                            .await?;
-                    Ok::<_, CoreError>(changed_requests)
+                    let mut hook_events = Vec::new();
+                    for hook in &target_hooks {
+                        hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
+                    }
+                    Ok::<_, CoreError>(hook_events)
                 })
             })
             .await?;
@@ -642,12 +651,8 @@ impl ScannerService {
             media_item_id: MediaItemId::new(media_item.id),
             reason: "scan.target_updated".to_string(),
         });
-        for (request_id, user_id, status) in changed_requests {
-            self.events.publish(DomainEvent::RequestUpdated {
-                request_id,
-                user_id,
-                status,
-            });
+        for ev in hook_events {
+            self.events.publish(ev);
         }
         Ok(())
     }

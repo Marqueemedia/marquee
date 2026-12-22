@@ -1,3 +1,11 @@
+//! Deluge Web JSON-RPC (`/json`) download client adapter.
+//!
+//! Owns password-only `auth.login` session handling, torrent submission, Label-plugin category
+//! assignment, queue/file queries, removal, and `core.move_storage` relocation. Does *not* own
+//! torrent prefetch (`downloads::payload`) or CDH orchestration (`marquee-core`).
+//! Quirks: caches the `_session_id` cookie in `HttpClientFactory` and re-authenticates once on
+//! 401/403 or unauthenticated RPC responses.
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::StatusCode;
@@ -84,26 +92,7 @@ async fn login(
     }
 
     // Fresh or restarted Deluge Web UI instances often start disconnected from `deluged`.
-    if let Ok(Value::Bool(false)) =
-        rpc_call_raw(http, conn, cookie.as_deref(), "web.connected", json!([])).await
-        && let Ok(Value::Array(hosts)) =
-            rpc_call_raw(http, conn, cookie.as_deref(), "web.get_hosts", json!([])).await
-    {
-        let host_id = hosts
-            .iter()
-            .find(|h| {
-                h.get(1)
-                    .and_then(Value::as_str)
-                    .is_some_and(|addr| addr == "127.0.0.1" || addr == "localhost")
-            })
-            .or_else(|| hosts.first())
-            .and_then(|h| h.get(0))
-            .and_then(Value::as_str);
-
-        if let Some(id) = host_id {
-            let _ = rpc_call_raw(http, conn, cookie.as_deref(), "web.connect", json!([id])).await;
-        }
-    }
+    ensure_daemon_connected(http, conn, cookie.as_deref()).await;
 
     if let Some(ref c) = cookie {
         factory.cached_session_put(cache_key, c.clone()).await;
@@ -112,15 +101,49 @@ async fn login(
     Ok(cookie)
 }
 
+async fn ensure_daemon_connected(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    cookie: Option<&str>,
+) -> bool {
+    let Ok(Value::Bool(false)) = rpc_call_raw(http, conn, cookie, "web.connected", json!([])).await
+    else {
+        return false;
+    };
+    let Ok(Value::Array(hosts)) = rpc_call_raw(http, conn, cookie, "web.get_hosts", json!([])).await
+    else {
+        return false;
+    };
+    let host_id = hosts
+        .iter()
+        .find(|h| {
+            h.get(1)
+                .and_then(Value::as_str)
+                .is_some_and(|addr| addr == "127.0.0.1" || addr == "localhost")
+        })
+        .or_else(|| hosts.first())
+        .and_then(|h| h.get(0))
+        .and_then(Value::as_str);
+
+    if let Some(id) = host_id {
+        rpc_call_raw(http, conn, cookie, "web.connect", json!([id]))
+            .await
+            .is_ok()
+    } else {
+        false
+    }
+}
+
 enum DelugeRpcError {
     AuthExpired(anyhow::Error),
+    DaemonDisconnected(anyhow::Error),
     Other(anyhow::Error),
 }
 
 impl DelugeRpcError {
     fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Self::AuthExpired(e) | Self::Other(e) => e,
+            Self::AuthExpired(e) | Self::DaemonDisconnected(e) | Self::Other(e) => e,
         }
     }
 }
@@ -133,6 +156,21 @@ fn is_deluge_unauthenticated_json(err: &Value) -> bool {
         .and_then(Value::as_str)
         .or_else(|| err.as_str())
         .is_some_and(|msg| msg.to_ascii_lowercase().contains("not authenticated"))
+}
+
+fn is_deluge_disconnected_json(err: &Value) -> bool {
+    if err.get("code").and_then(Value::as_i64) == Some(2) {
+        return true;
+    }
+    err.get("message")
+        .and_then(Value::as_str)
+        .or_else(|| err.as_str())
+        .is_some_and(|msg| {
+            let low = msg.to_ascii_lowercase();
+            low.contains("not connected")
+                || low.contains("unknown method")
+                || low.contains("no daemon")
+        })
 }
 
 async fn rpc_call_raw(
@@ -174,6 +212,9 @@ async fn rpc_call_raw(
         if is_deluge_unauthenticated_json(&err) {
             return Err(DelugeRpcError::AuthExpired(anyhow_err));
         }
+        if is_deluge_disconnected_json(&err) {
+            return Err(DelugeRpcError::DaemonDisconnected(anyhow_err));
+        }
         return Err(DelugeRpcError::Other(anyhow_err));
     }
     Ok(parsed.result.unwrap_or(Value::Null))
@@ -210,6 +251,17 @@ async fn rpc_call(
             rpc_call_raw(http, conn, fresh.as_deref(), method, params)
                 .await
                 .map_err(DelugeRpcError::into_anyhow)
+        }
+        Err(DelugeRpcError::DaemonDisconnected(err)) => {
+            // Cached Web UI session stayed valid across a `deluged` daemon restart: reconnect
+            // to the daemon host once and retry the RPC call.
+            if ensure_daemon_connected(http, conn, cookie.as_deref()).await {
+                rpc_call_raw(http, conn, cookie.as_deref(), method, params)
+                    .await
+                    .map_err(DelugeRpcError::into_anyhow)
+            } else {
+                Err(err)
+            }
         }
         Err(DelugeRpcError::Other(err)) => Err(err),
     }

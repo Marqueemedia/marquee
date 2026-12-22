@@ -1,3 +1,10 @@
+//! Input validation, normalization, and transactional relation-sync helpers for `CatalogService`.
+//!
+//! Owns title/status/external-ID/alias sanitization, LIKE escaping, and in-TX upserts for
+//! `genres`, `people`, `media_item_credits`, `media_external_ids`, and `media_aliases`.
+//! Does *not* own HTTP image fetching or top-level catalog service entry points (`catalog::media_items`).
+//! Invariants: strips control characters, bounds column lengths, and batches writes in `CATALOG_BATCH_CHUNK_SIZE`.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use marquee_db::entities::{

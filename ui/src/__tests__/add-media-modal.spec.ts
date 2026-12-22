@@ -475,4 +475,72 @@ describe('AddMediaModal multi-version builder', () => {
       wrapper.unmount();
     }
   });
+
+  it('pre-selects the default library for the media type instead of the alphabetically first library', async () => {
+    listLibrariesMock.mockResolvedValueOnce([
+      {
+        id: '10',
+        name: '4K Movies',
+        media_type: 'movie',
+        enabled: true,
+        is_default: false,
+        default_quality_profile_id: '2',
+        root_folders: [{ id: '100', library_id: '10', path: '/mnt/movies-4k', is_default: true }],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+        default_use_season_folders: false,
+        default_tags: [],
+      },
+      {
+        id: '20',
+        name: 'Movies',
+        media_type: 'movie',
+        enabled: true,
+        is_default: true,
+        default_quality_profile_id: '1',
+        root_folders: [{ id: '200', library_id: '20', path: '/mnt/movies', is_default: true }],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+        default_use_season_folders: false,
+        default_tags: [],
+      },
+    ]);
+
+    const wrapper = mount(AddMediaModal, {
+      attachTo: document.body,
+      props: {
+        open: false,
+        mediaType: 'movie',
+        initialSelection: {
+          media_type: 'movie',
+          title: 'Arrival',
+          year: 2016,
+          tmdb_id: 329865,
+          tvdb_id: null,
+          imdb_id: null,
+          poster_url: null,
+          overview: 'First contact.',
+          local_media_item_id: null,
+        },
+      },
+      global: { plugins: [i18n] },
+    });
+
+    try {
+      await wrapper.setProps({ open: true });
+      await flushPromises();
+
+      const dialog = document.body.querySelector('[role="dialog"]')!;
+      const libSelect = dialog.querySelector('select[id^="add-lib-"]') as HTMLSelectElement;
+      expect(libSelect.value).toBe('20');
+
+      // User can still switch manually to 4K Movies
+      libSelect.value = '10';
+      libSelect.dispatchEvent(new Event('change'));
+      await flushPromises();
+      expect(libSelect.value).toBe('10');
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

@@ -1,3 +1,9 @@
+//! Delay profile CRUD HTTP routes (`/quality/delay-profiles/*`).
+//!
+//! Owns delay profile DTOs and tag bounds while delegating protocol/delay rule persistence to
+//! `marquee-core::quality` and auditing deletions.
+//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -17,6 +23,7 @@ use marquee_domain::{DelayProfileId, TagId};
 use super::{MAX_TAG_IDS, default_true, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
@@ -144,7 +151,7 @@ async fn list_delay_profiles(
 )]
 async fn create_delay_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveDelayProfileBody>,
 ) -> Result<(StatusCode, Json<DelayProfileResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -203,7 +210,7 @@ async fn get_delay_profile(
 )]
 async fn update_delay_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveDelayProfileBody>,
 ) -> Result<Json<DelayProfileResponse>, ApiError> {

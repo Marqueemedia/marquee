@@ -1,3 +1,9 @@
+//! Movie collection HTTP routes (`/collections/*`).
+//!
+//! Delegates collection CRUD, item membership, and TMDB collection sync triggers to
+//! `marquee-core::catalog` and `marquee-core::jobs`.
+//! Invariants: read endpoints require `library.view`; create, update, and sync endpoints require `library.manage`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -25,6 +31,7 @@ use marquee_domain::{
 use super::{deserialize_double_option, validate_image_url_opt, validate_overview_opt};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -195,7 +202,7 @@ async fn list_collections(
 )]
 async fn upsert_collection(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<UpsertCollectionBody>,
 ) -> Result<(StatusCode, Json<CollectionDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -286,7 +293,7 @@ async fn get_collection(
 )]
 async fn update_collection(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateCollectionBody>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {
@@ -348,7 +355,8 @@ async fn sync_collections(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Collection refreshed from TMDB", body = CollectionDetailResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 503, description = "Upstream TMDB service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn sync_collection(
@@ -357,11 +365,10 @@ async fn sync_collection(
     Path(id): Path<i64>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let tmdb = state.runtime.settings.tmdb_client().await?;
     let col = state
         .runtime
         .catalog
-        .sync_collection_by_id(&tmdb, CollectionId::new(id))
+        .sync_collection(CollectionId::new(id), &state.runtime.settings)
         .await?;
     Ok(Json(col.into()))
 }

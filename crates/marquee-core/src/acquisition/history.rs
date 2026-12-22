@@ -1,3 +1,10 @@
+//! Download blocklist, activity history queries, queue status aggregation, and mark-failed mutations.
+//!
+//! Owns `download_blocklist` CRUD, paginated `activity_history` filtering, and failure marking on
+//! `AcquisitionService`. Does *not* own live download-client queue removal (`acquisition::cdh::queue`)
+//! or release grabbing (`acquisition::grab`).
+//! Invariants: read queries use `ReadDb`; case-insensitive download ID matching stays SQLite/PostgreSQL portable.
+
 use chrono::Utc;
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, media_items, tracked_downloads,
@@ -69,6 +76,17 @@ impl AcquisitionService {
                 let indexer_name = clean_opt(input.indexer_name.clone(), 128);
                 let download_id = clean_opt(input.download_id.clone(), 255);
                 Box::pin(async move {
+                    if let Some(media_id) = input.media_item_id
+                        && media_items::Entity::find_by_id(media_id.as_i64())
+                            .one(tx)
+                            .await?
+                            .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            media_id.as_i64()
+                        )));
+                    }
                     download_blocklist::ActiveModel {
                         media_item_id: Set(input.media_item_id.map(MediaItemId::as_i64)),
                         indexer_name: Set(indexer_name),

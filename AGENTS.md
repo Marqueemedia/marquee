@@ -17,9 +17,9 @@ marquee-domain ──▶ marquee-db ──────────────�
 ```
 
 - **`marquee-domain`:** Pure Rust types, typed ID newtypes, enums, release parser, quality scorer, naming templates, hygiene checks, and download state machines. **Zero** `sqlx`/`sea-orm`, **zero** `axum`, **zero** `tokio`, **zero** HTTP clients.
-- **`marquee-db`:** Squashed v2 migrations, SeaORM entities, `DbPools` (SQLite R/W split + PostgreSQL), SQL repositories, and atomic rollup maintenance.
-- **`marquee-integrations`:** Trait definitions (`DownloadClient`, `IndexerClient`, `MetadataProvider`, `MediaServerClient`, `NotificationChannel`), adapters, and `HttpResilience` (rate limits, retries, circuit breakers, persistent ETag cache). **No** direct DB table ownership for core domain entities.
-- **`marquee-core`:** Application services (`AuthService`, `ConfigStore`, `LibraryService`, `CatalogService`, `TargetService`, `TagService`, `QualityService`, `ScannerService`, `ImportService`, `AcquisitionService`, `IntegrationService`, `JobEngine`, `OutboxDispatcher`, `HealthService`). Single source of truth for all business rules and transactions.
+- **`marquee-db`:** Squashed & incremental v2 migrations, SeaORM entities, `DbPools` (SQLite R/W split + PostgreSQL), `PgLockExt` / `acquire_tx_advisory_lock_key` dialect helpers, SQL pagination, and atomic rollup maintenance.
+- **`marquee-integrations`:** Pluggable target traits & adapters (`DownloadClient`, `IndexerClient`, `MediaServerClient`, `NotificationChannel`, `ImportListProvider`, `AuthProvider`), metadata/quality-sync clients, `ffprobe` wrapper, and `HttpResilience` (rate limits, retries, circuit breakers, persistent ETag cache). **No** direct DB table ownership for core domain entities.
+- **`marquee-core`:** Application services (`AuthService`, `ConfigStore`, `LibraryService`, `CatalogService`, `TargetService`, `TagService`, `QualityService`, `ScannerService`, `ImportService`, `AcquisitionService`, `IntegrationService`, `JobEngine`, `OutboxDispatcher`, `HealthService`, read-only `ReadModelService`), plus `bootstrap` (initial roles/defaults/`ALL_JOB_SPECS` schedules) and `http_cache`. Single source of truth for all business rules and transactions.
 - **`marquee-arr-v3`:** Pure DTO compatibility bridge (`/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*`, `/arr/library/{library_id}/api/v3/*`) delegating exclusively to `marquee-core` services. **Never** query SeaORM directly from `marquee-arr-v3`.
 - **`marquee-server`:** Thin binary entry point, CLI, Axum `/api/v1/*` handlers, `utoipa` OpenAPI 3.1 generation, SSE stream, security middleware, and embedded `ui/dist/`.
 
@@ -30,19 +30,23 @@ marquee-domain ──▶ marquee-db ──────────────�
 1. **100% `rustls` — Zero OpenSSL:** Never add crates or features that pull in `openssl-sys` or `native-tls`.
 2. **Dual SQLite + PostgreSQL Compatibility (Single-Instance):** Every migration, index, `CHECK` constraint, `OnConflict` upsert, and query must work identically on **SQLite** and **PostgreSQL** and pass CI on both engines. Confine all dialect differences inside `marquee-db`.
 3. **Compile-Time Read/Write Separation:**
-   - HTTP `GET` handlers must only accept `ReadDb` (`DbPools::read()`). Never perform DB writes during `GET` requests.
+   - HTTP `GET` handlers must only accept `ReadDb` (`DbPools::read()`). Never perform DB writes during `GET` requests (including token/feed initialization or PIN state mutation).
    - SQLite writes run through a `max_connections(1)` pool using `BEGIN IMMEDIATE`; reads run through a separate read-only pool (`max_connections(8)`).
-   - Never hold a DB write transaction open across external HTTP calls or slow disk/process I/O (`ffprobe`, file copies).
+   - Never hold a DB write transaction open across external HTTP calls, Argon2 hashing, or slow disk/process I/O (`ffprobe`, file copies).
+   - When rebuilding SQLite tables via `sqlite_rebuild.rs`, recreate **every** index, unique index, and foreign key so SQLite and PostgreSQL schemas never drift.
 4. **Zero Mutable Global State (`OnceLock`):** Never introduce process-global mutable caches, mutex maps, semaphores, rate limiters, or cooldown maps. All runtime state lives inside instance-owned `AppRuntime` (`Arc<AppState>`) for clean test isolation and deterministic lifecycle.
 5. **No External Runtime Dependencies:** Single self-contained binary + DB only (no Redis, separate Node servers, or external queues/brokers).
 6. **Persistent Jobs & Transactional Outbox:**
    - Long-running operations (scans, refreshes, organize/rename, syncs, backups) enqueue into `jobs` (`202 Accepted` `{ job_id }`) and respect `CancellationToken` graceful drain.
    - External side effects after DB commits (media server refreshes, notifications, Cross-Seed webhooks) go through `outbox_events` inside the same write transaction.
-7. **Reverse Proxy & Security Hardening:**
+7. **Reverse Proxy, Zero-Escape RBAC & Wholly-Owned IAM:**
    - Honor `X-Forwarded-*` and Forward-Auth headers **only** when the TCP peer IP matches `TRUSTED_PROXIES`.
    - Enforce `csrf_guard_middleware` on cookie-authenticated `/api/v1/*` mutations (`X-Requested-With: Marquee` + `Origin` checks).
-   - Encrypt all secrets stored in DB tables with ChaCha20-Poly1305; never log plaintext secrets, API keys, or tokens.
-   - Enforce RBAC permissions on all protected routes and preserve last-Admin lockout protection.
+   - Encrypt all secrets stored in DB tables with ChaCha20-Poly1305; never log plaintext secrets, API keys, tokens, or unredacted job error strings; wrap core password/token inputs in `SecretString` (never plaintext `#[derive(Debug)]`).
+   - **Zero-Escape RBAC:** Every `/api/v1/*` and `/api/v3/*` route must explicitly declare a typed permission/session policy (verified by automated route-matrix tests). Keep `/api/v3/*` permissions at least as strict as `/api/v1/*`.
+   - **Interactive Session Control Plane:** Reject `AuthMethod::ApiKey` on `/iam/*`, `/invites*`, `/security/*`, `/settings/auth*`, `/settings/general` security fields (`trusted_proxies`, `public_url`, `frame_ancestors`), `/system/backups/*/restore*`, `/account/{plex,mdblist,trakt}*`, and `/import-lists/providers/trakt/oauth/*`.
+   - **Wholly-Owned IAM:** Reload live actor permissions inside `write_tx` (`resolve_actor_permissions_tx` + `expand_role_permissions`), require `is_effective_admin()` for system `Admin` mutations, preserve `user_roles.source` (never overwrite IdP-synced roles as `manual`), scope federated identities by issuer/origin, keep `user_identities` strictly login-only (never store non-login keys like MDBList there), and preserve usable last-Admin lockout protection.
+   - **Config & Backup Safety:** Route persistent settings through `ConfigStore` + the settings/backup registry — never write dynamic per-entity rows directly to `settings`.
 8. **Type-Safe Frontend Contract & Responsive UI:**
    - Annotate 100% of `/api/v1/*` endpoints with `utoipa` and keep `ui/src/api/schema.d.ts` in sync via `openapi-typescript`.
    - Frontend API calls go through `ui/src/lib/api.ts` (respecting `PUBLIC_URL` subpath routing) and typed `ui/src/api/*` modules.
@@ -53,6 +57,83 @@ marquee-domain ──▶ marquee-db ──────────────�
 
 ---
 
-## 3. Git & Remote Policy
+## 3. Module Ownership, Core-vs-Sidecar Boundaries & Code Documentation
 
+Keep modules cohesive and self-documenting so features are never "tacked on" to unrelated or top-level files:
+
+1. **Core Kernel vs. Strictly 1-Way Sidecars (Never Tack Sidecar Logic Onto Core):**
+   - **Core Kernel** (`auth/`, `iam/`, `external_auth/`, `libraries/`, `catalog/`, `targets/`, `scanner/`, `importer/`, `quality/`, `routing/`, `acquisition/`, `jobs/`, `outbox/`, `config_store/`) must **never** import sidecar modules or sidecar SeaORM entities (`requests`/`media_requests`, `invites`/`user_invites`, `watchlist`/`user_watchlist_items`, `import_lists`). Core exposes narrow lifecycle hooks/registries (`RoleDeleteGuard`, `IdentityLifecycleHook`, `TargetLifecycleHook`, `SettingDescriptor`, `JobSpec`) that sidecars plug into.
+   - **Sidecars** (`requests/`, `invites/`, `watchlist/`, `import_lists/`) must **never** directly query or mutate core auth/RBAC/identity tables (`users`, `roles`, `user_roles`, `role_permissions`, `user_identities`, raw `settings`); they call scoped Core service contracts and `ActorContext`.
+2. **Top-Down Pluggable Target Frameworks (Mirror `downloads/`):**
+   - Multi-provider integrations (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`) keep the trait, declarative `*Capabilities`, shared helpers, and factory in `mod.rs`, with **one dedicated file/module per target** (e.g., `media_servers/{plex/, jellyfin.rs, silo.rs}`).
+   - **Orchestrators coordinate; adapters own quirks:** Keep all external HTTP calls, headers, and protocol quirks strictly inside `marquee-integrations` (never raw `reqwest` in `marquee-core` or `marquee-server`). Consult [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) before calling external APIs.
+3. **One Clear Responsibility per File/Module (Cohesion Over Arbitrary Line Counts):**
+   - Do not append unrelated features, endpoints, or helpers onto an existing file just because it is open. If a file is growing past ~800 lines, check whether it has absorbed multiple responsibilities and extract a cohesive domain/feature submodule (or promote `foo.rs` → `foo/{mod.rs, ...}`) rather than creating generic `helpers.rs` / `utils.rs` dumping grounds.
+   - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
+4. **Codebase Map, Workspace Skills & Living Architecture Docs:**
+   - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, shared helpers, and architectural guard test map.
+   - **Keep Living Docs in Sync:** Whenever you add or split a module/submodule, pluggable target/provider, reusable shared helper (Rule of Two), or architectural guard test, update [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) (and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) for new external API endpoints) in the same commit.
+   - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs), and `marquee-code-audit` (incremental code audits & pre-feature audit gate).
+   - Reference [`docs/V2_DESIGN.md`](./docs/V2_DESIGN.md) (system architecture & 82-table schema overview) and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) (external API endpoints & **Never Use** rules).
+5. **File/Module Headers (Required & CI-Enforced):**
+   - **Rust:** Start every non-generated module (`crates/*/src/**/*.rs`, excluding `entities/` and `migration/`) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks). Enforced by `crates/marquee-core/tests/sidecar_boundaries.rs`.
+   - **TypeScript / Vue:** Add a concise top-of-file `/** ... */` JSDoc block on `ui/src/{api,stores,lib,composables,views}/` and reusable components describing role, state ownership, and key props/RBAC expectations.
+6. **Public Contract Docs (`///`):**
+   - Document public types/enums in `marquee-domain`, trait contracts and adapter quirks in `marquee-integrations`, and primary service/orchestrator entry points in `marquee-core`—focusing on **invariants, side effects (outbox/events/jobs), and error conditions** rather than restating function names.
+   - Skip redundant prose comments on mechanical SeaORM entity fields or self-explanatory `utoipa` DTO structs.
+7. **Inline Comments & Rustdoc Hygiene:**
+   - Use inline `//` comments only to explain *why* non-obvious logic exists (dialect quirks, lock ordering, protocol workarounds).
+   - Keep rustdoc intra-doc links valid (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).
+
+---
+
+## 4. Fast Verification Cheatsheet
+
+```bash
+# Fast local Rust inner loop (cargo-nextest, 15s slow-timeout)
+cargo nextest run -P fast --build-jobs 2 -p marquee-core -E 'test(foo)'
+
+# Full workspace CI test suite (SQLite + boundary/header/RBAC/OpenAPI guards)
+cargo nextest run -P ci --build-jobs 2 --workspace
+
+# Optional heavy 3,000-movie + 50-show scale soak benchmark (ignored by default)
+cargo nextest run -P soak --run-ignored only
+
+# PostgreSQL 17 dual-DB parity (when TEST_POSTGRES_URL is set)
+cargo nextest run -P ci -p marquee-db -p marquee-core -p marquee-server
+
+# Lint, rustdoc & supply-chain checks
+cargo clippy -j 2 --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc -j 2 --workspace --no-deps
+cargo deny check
+
+# Regenerate OpenAPI & TypeScript schema after /api/v1/* DTO or route changes
+cargo run -p marquee-server -- openapi --output ui/openapi.json
+cd ui && npm run api:gen && npm run build && npm run i18n:check && npm test
+```
+
+---
+
+## 5. Mandatory Code Audit Gate (Before New Features)
+
+Prevent giant rewrites by auditing incrementally **before** adding new features whenever recent additions cross a debt threshold.
+
+- **Baseline:** Measured from the most recent `chore(audit):` commit (`git log -1 --format=%H --grep='^chore(audit):'`), excluding generated files (`ui/openapi.json`, `ui/src/api/schema.d.ts`, `Cargo.lock`, `ui/package-lock.json`).
+- **Thresholds (any single trigger trips the gate):**
+  - **Handwritten additions:** `>= 2,500` inserted lines (`+`) since the last audit checkpoint (heads-up warning at `>= 1,500`).
+  - **File breadth:** `>= 25` modified/added source files since the last audit checkpoint.
+  - **Commit count:** `>= 5` `feat(...)` commits or `>= 10` total non-audit commits since the last audit checkpoint.
+  - **File bloat:** Any modified/added non-test source file crosses `800` lines (or grows by `+300` lines while already `> 800`).
+- **Required Agent Behavior:**
+  1. Before implementing any **new feature** (`feat`) or multi-file addition, check the diff volume since the last `chore(audit):` commit.
+  2. If any threshold is exceeded, **pause before writing feature code**, report the current audit debt (lines, files, commits, oversized files), and propose running the `marquee-code-audit` runbook first. Only skip the audit if the user explicitly waives it for that task.
+  3. After completing an audit (and its fixes), commit with a `chore(audit): <summary>` message to reset the baseline automatically.
+
+---
+
+## 6. Versioning, Changelog & Git Remote Policy
+
+- **SemVer 2.0 (`MAJOR.MINOR.PATCH[-rc.N]`):** Keep root `Cargo.toml` (`[workspace.package]`), `ui/package.json`, and the top entry of root `changelog.json` strictly in sync (verified by `marquee-core` unit tests).
+  - Bump `PATCH` (or `-rc.N` while in release-candidate phase) for fixes/tweaks, `MINOR` for new features, and `MAJOR` for breaking releases.
+  - On user-facing changes (`feat`, `fix`, `perf`, UI/API improvements), add concise bullets under `new`, `improved`, or `fixed` in `changelog.json` (which powers the in-app **What's New** modal and **Update Available** preview). Finalize and group entries at each `chore(audit):` checkpoint before promoting to `main`.
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.

@@ -1,3 +1,10 @@
+//! Bounded offset pagination request/response types shared across DB queries and API DTOs.
+//!
+//! Owns `PageRequest`, `NormalizedPage`, and `Paginated<T>` with saturating offset arithmetic
+//! and OpenAPI (`utoipa`) schema derives. Does *not* execute SQL queries (`marquee-core`) or
+//! handle Arr v3 wire pagination (`marquee-arr-v3`).
+//! Invariants: clamps `page` to `1..=10_000`, `page_size` to `1..=200`, and caps `has_more` at `MAX_PAGE_NUMBER`.
+
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 

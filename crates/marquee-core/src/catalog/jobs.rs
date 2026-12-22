@@ -1,3 +1,9 @@
+//! Background job handlers for periodic metadata refresh and monitored collection sync.
+//!
+//! Owns `MetadataRefreshJobHandler`, `CollectionSyncJobHandler`, and `movie_meets_minimum_availability`.
+//! Does *not* own single-item refresh logic (`catalog::refresh`) or dataset syncs (`catalog::sync_jobs`).
+//! Invariants: uses portable SQLite/PostgreSQL priority ordering and runs external TMDB calls outside DB write TXs.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
@@ -21,6 +27,7 @@ use serde_json::{Value, json};
 
 use super::types::{UpsertAliasInput, UpsertMovieInput};
 use crate::acquisition::JOB_TARGET_SEARCH;
+use crate::http_cache::{load_cached_etag, store_cached_etag};
 use crate::jobs::{EnqueueJobRequest, JobContext, JobHandler, target_search_dedup_key};
 use crate::media_fs::load_media_management_config;
 use crate::routing::EvaluateRoutingInput;
@@ -28,6 +35,11 @@ use crate::targets::CreateVersionTargetInput;
 
 const COLLECTION_DISCOVERY_BATCH_SIZE: usize = 12;
 const COLLECTION_DISCOVERY_CONCURRENCY: usize = 6;
+const CACHE_KEY_TVDB_UPDATES_CURSOR: &str = "tvdb:last_updates_sync_unix";
+const TVDB_UPDATES_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
+/// Quantize TVDB `/updates?since=...` timestamps to 15-minute UTC boundaries so caching relays
+/// can share `/v4/updates` CDN responses across instances without missing any updates.
+const TVDB_UPDATES_BUCKET_SECS: i64 = 15 * 60;
 
 /// Evaluate whether a movie satisfies a collection's `MinimumAvailability` threshold.
 pub(crate) fn movie_meets_minimum_availability(
@@ -79,12 +91,14 @@ pub struct MetadataRefreshJobHandler;
 #[async_trait]
 impl JobHandler for MetadataRefreshJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-        let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await else {
+        let tmdb_opt = ctx.runtime.settings.tmdb_client().await.ok();
+        let tvdb_opt = ctx.runtime.settings.tvdb_client().await.ok();
+        if tmdb_opt.is_none() && tvdb_opt.is_none() {
             return Ok(Some(json!({
                 "skipped": true,
-                "message": "Metadata refresh skipped (TMDB API key not configured)",
+                "message": "Metadata refresh skipped (neither TVDB nor TMDB is configured)",
             })));
-        };
+        }
 
         let limit = ctx
             .payload
@@ -93,7 +107,61 @@ impl JobHandler for MetadataRefreshJobHandler {
             .unwrap_or(200)
             .clamp(1, 5000);
 
-        let item_ids: Vec<(MediaItemId, String)> = {
+        let tvdb_only = tmdb_opt.is_none();
+
+        // Optional incremental TVDB `/updates` priority boost: fetch recently modified TVDB series IDs
+        // so shows with newly added episodes refresh first without polling the whole catalog.
+        let now_unix = Utc::now().timestamp();
+        let mut boosted_tvdb_ids: HashSet<i32> = HashSet::new();
+        let mut tvdb_updates_ok = false;
+        let mut boosted_truncated = false;
+        if let Some(ref tvdb) = tvdb_opt {
+            let prev_cursor = load_cached_etag(&ctx.runtime.db, CACHE_KEY_TVDB_UPDATES_CURSOR)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&ts| ts > 0 && now_unix.saturating_sub(ts) <= TVDB_UPDATES_MAX_AGE_SECS);
+            if let Some(since_ts) = prev_cursor {
+                let bucketed_since = since_ts - since_ts.rem_euclid(TVDB_UPDATES_BUCKET_SECS);
+                match tvdb.series_updates(bucketed_since, 5).await {
+                    Ok(records) => {
+                        for rec in records {
+                            boosted_tvdb_ids.insert(rec.record_id);
+                        }
+                        tvdb_updates_ok = true;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "TVDB /updates (series) check failed during metadata refresh (non-fatal)"
+                        );
+                    }
+                }
+                // TVDB `type=series` only reports series-level edits; also poll `type=episodes`
+                // so episode-only additions/edits boost their parent `seriesId` (non-fatal).
+                match tvdb.episode_updates(bucketed_since, 5).await {
+                    Ok(records) => {
+                        for rec in records {
+                            if let Some(sid) = rec.series_id {
+                                boosted_tvdb_ids.insert(sid);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "TVDB /updates (episodes) check failed during metadata refresh (non-fatal)"
+                        );
+                    }
+                }
+            } else {
+                // First run / stale cursor: seed cursor once this job completes cleanly.
+                tvdb_updates_ok = true;
+            }
+        }
+
+        let mut item_ids: Vec<(MediaItemId, String)> = {
             let conn = ctx.runtime.db.read().conn();
             let backend = conn.get_database_backend();
 
@@ -113,12 +181,19 @@ impl JobHandler for MetadataRefreshJobHandler {
                         media_external_ids::Entity,
                         media_external_ids::Column::Provider,
                     ))
-                    .is_in([
-                        ExternalIdProvider::TmdbMovie.as_str(),
-                        ExternalIdProvider::TmdbTv.as_str(),
-                        ExternalIdProvider::Tvdb.as_str(),
-                        ExternalIdProvider::Imdb.as_str(),
-                    ]),
+                    .is_in(if tvdb_only {
+                        vec![
+                            ExternalIdProvider::Tvdb.as_str(),
+                            ExternalIdProvider::Imdb.as_str(),
+                        ]
+                    } else {
+                        vec![
+                            ExternalIdProvider::TmdbMovie.as_str(),
+                            ExternalIdProvider::TmdbTv.as_str(),
+                            ExternalIdProvider::Tvdb.as_str(),
+                            ExternalIdProvider::Imdb.as_str(),
+                        ]
+                    }),
                 )
                 .and_where(
                     Expr::col((
@@ -176,6 +251,12 @@ impl JobHandler for MetadataRefreshJobHandler {
                 )
                 .order_by((media_items::Entity, media_items::Column::Id), Order::Asc)
                 .limit(limit);
+            if tvdb_only {
+                stmt.and_where(
+                    Expr::col((media_items::Entity, media_items::Column::MediaType))
+                        .ne(MediaType::Movie.as_str()),
+                );
+            }
 
             conn.query_all_raw(backend.build(&stmt))
                 .await?
@@ -188,7 +269,59 @@ impl JobHandler for MetadataRefreshJobHandler {
                 .collect()
         };
 
+        if !boosted_tvdb_ids.is_empty() {
+            let conn = ctx.runtime.db.read().conn();
+            let tvdb_strs: Vec<String> = boosted_tvdb_ids.iter().map(ToString::to_string).collect();
+            let mut boosted_media_ids: Vec<i64> = Vec::new();
+            for chunk in tvdb_strs.chunks(500) {
+                let rows = media_external_ids::Entity::find()
+                    .filter(
+                        media_external_ids::Column::Provider.eq(ExternalIdProvider::Tvdb.as_str()),
+                    )
+                    .filter(media_external_ids::Column::ExternalId.is_in(chunk.iter().cloned()))
+                    .all(conn)
+                    .await
+                    .unwrap_or_default();
+                boosted_media_ids.extend(rows.into_iter().map(|r| r.media_item_id));
+            }
+            if !boosted_media_ids.is_empty() {
+                let boosted_set: HashSet<i64> = boosted_media_ids.iter().copied().collect();
+                let dedup_ids: Vec<i64> = boosted_set.iter().copied().collect();
+                let mut boosted_models = Vec::new();
+                for chunk in dedup_ids.chunks(500) {
+                    let rows = media_items::Entity::find()
+                        .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
+                        .all(conn)
+                        .await
+                        .unwrap_or_default();
+                    boosted_models.extend(rows);
+                }
+                // Deterministic priority: healthy items before recently failed items, then by Id.
+                boosted_models.sort_by_key(|m| (m.metadata_refresh_failed_at.is_some(), m.id));
+                let mut boosted_items: Vec<(MediaItemId, String)> = boosted_models
+                    .into_iter()
+                    .map(|m| (MediaItemId::new(m.id), m.title))
+                    .collect();
+                if boosted_items.len() > limit as usize {
+                    boosted_truncated = true;
+                }
+                item_ids.retain(|(id, _)| !boosted_set.contains(&id.as_i64()));
+                boosted_items.extend(item_ids);
+                boosted_items.truncate(limit as usize);
+                item_ids = boosted_items;
+            }
+        }
+
         if item_ids.is_empty() {
+            if tvdb_updates_ok {
+                let _ = store_cached_etag(
+                    &ctx.runtime.db,
+                    CACHE_KEY_TVDB_UPDATES_CURSOR,
+                    &now_unix.to_string(),
+                    chrono::Duration::days(15),
+                )
+                .await;
+            }
             return Ok(Some(json!({
                 "refreshed": 0,
                 "message": "No matched items to refresh",
@@ -197,6 +330,7 @@ impl JobHandler for MetadataRefreshJobHandler {
 
         let total = i32::try_from(item_ids.len()).unwrap_or(i32::MAX);
         let mut refreshed = 0usize;
+        let mut not_modified = 0usize;
         let mut failed = 0usize;
 
         for (idx, (item_id, title)) in item_ids.into_iter().enumerate() {
@@ -210,22 +344,21 @@ impl JobHandler for MetadataRefreshJobHandler {
             match ctx
                 .runtime
                 .catalog
-                .refresh_metadata_with_settings(
+                .refresh_media_metadata_if_modified(
                     item_id,
-                    &tmdb,
-                    None,
                     Some(&ctx.runtime.quality),
-                    Some(&ctx.runtime.settings),
+                    &ctx.runtime.settings,
                 )
                 .await
             {
-                Ok(_) => refreshed += 1,
+                Ok(true) => refreshed += 1,
+                Ok(false) => not_modified += 1,
                 Err(err) => {
                     failed += 1;
                     tracing::warn!(
                         media_item_id = %item_id,
                         title = %title,
-                        error = %err,
+                        error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
                         "metadata refresh failed for item"
                     );
                     let failed_at = Utc::now().fixed_offset();
@@ -251,21 +384,45 @@ impl JobHandler for MetadataRefreshJobHandler {
             }
         }
 
-        let _ = ctx
-            .report_progress(
-                total,
-                total,
-                Some(format!(
-                    "Metadata refresh finished ({refreshed} refreshed, {failed} failed)"
-                )),
+        // Only advance the TVDB `/updates` cursor after the loop completes without cancellation
+        // or boosted-item truncation so missed updates are never silently dropped.
+        if tvdb_updates_ok && !boosted_truncated {
+            let _ = store_cached_etag(
+                &ctx.runtime.db,
+                CACHE_KEY_TVDB_UPDATES_CURSOR,
+                &now_unix.to_string(),
+                chrono::Duration::days(15),
             )
             .await;
+        }
 
-        tracing::info!(refreshed, failed, "completed scheduled metadata refresh");
+        let summary_msg = if not_modified > 0 {
+            format!(
+                "Metadata refresh finished ({refreshed} refreshed, {not_modified} unchanged, {failed} failed)"
+            )
+        } else {
+            format!("Metadata refresh finished ({refreshed} refreshed, {failed} failed)")
+        };
+        let _ = ctx
+            .report_progress(total, total, Some(summary_msg))
+            .await;
+
+        tracing::info!(
+            refreshed,
+            not_modified,
+            failed,
+            "completed scheduled metadata refresh"
+        );
+        let result_msg = if not_modified > 0 {
+            format!("Refreshed metadata for {refreshed} item(s) ({not_modified} unchanged)")
+        } else {
+            format!("Refreshed metadata for {refreshed} item(s)")
+        };
         Ok(Some(json!({
             "refreshed": refreshed,
+            "not_modified": not_modified,
             "failed": failed,
-            "message": format!("Refreshed metadata for {refreshed} item(s)"),
+            "message": result_msg,
         })))
     }
 }
@@ -281,7 +438,7 @@ impl JobHandler for CollectionSyncJobHandler {
         let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await else {
             return Ok(Some(json!({
                 "skipped": true,
-                "message": "Collection sync skipped (TMDB API key not configured)",
+                "message": "Collection sync skipped (TMDB metadata is disabled or not configured)",
             })));
         };
 
@@ -458,6 +615,7 @@ impl JobHandler for CollectionSyncJobHandler {
                     .collect();
                 let libs = libraries::Entity::find()
                     .filter(libraries::Column::MediaType.eq(MediaType::Movie.as_str()))
+                    .order_by_desc(libraries::Column::IsDefault)
                     .order_by_asc(libraries::Column::Id)
                     .all(conn)
                     .await?;
@@ -832,7 +990,6 @@ impl JobHandler for CollectionSyncJobHandler {
 mod tests {
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_db::entities::{import_exclusions, jobs as jobs_entity};
     use marquee_domain::naming::MediaManagementConfig;
     use marquee_domain::{MinimumAvailability, SourceKind};
@@ -1000,7 +1157,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let rt = Arc::new(AppRuntime::new(
             db.clone(),
             Arc::new(SecretKey::ephemeral_for_tests()),
@@ -1015,6 +1172,7 @@ mod tests {
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,
+                trakt_client_secret: None,
             })
             .await
             .unwrap();
@@ -1035,6 +1193,7 @@ mod tests {
                 scan_label_mode: marquee_domain::ScanLabelMode::Auto,
                 scan_custom_label: None,
                 enabled: true,
+                is_default: false,
                 default_tag_ids: Vec::new(),
             })
             .await
@@ -1183,7 +1342,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let rt = Arc::new(AppRuntime::new(
             db.clone(),
             Arc::new(SecretKey::ephemeral_for_tests()),
@@ -1198,6 +1357,7 @@ mod tests {
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,
+                trakt_client_secret: None,
             })
             .await
             .unwrap();

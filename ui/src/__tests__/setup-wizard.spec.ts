@@ -3,36 +3,57 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
+import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import SetupView from '@/views/auth/SetupView.vue';
 import { useAuthStore } from '@/stores/auth';
 
+const browseFilesystemMock = vi.fn();
+
+vi.mock('@/api/system', () => ({
+  browseFilesystem: (...args: unknown[]) => browseFilesystemMock(...args),
+}));
+
 vi.mock('@/api/settings', () => ({
   getMetadataSettings: vi.fn().mockResolvedValue({
+    use_marquee_relay: true,
+    relay_available: true,
+    tmdb_mode: 'relay',
+    tvdb_mode: 'relay',
     has_tmdb_api_key: false,
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
+    tmdb_base_url: '',
+    tvdb_base_url: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
     include_adult: false,
-    default_episode_ordering: 'tmdb_aired',
+    default_episode_ordering: 'tvdb_aired',
     anime_mapping_sync_enabled: true,
     imdb_ratings_sync_enabled: false,
+    tvmaze_enabled: true,
   }),
   putMetadataSettings: vi.fn().mockResolvedValue({
+    use_marquee_relay: true,
+    relay_available: true,
+    tmdb_mode: 'api_key',
+    tvdb_mode: 'relay',
     has_tmdb_api_key: true,
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
+    tmdb_base_url: '',
+    tvdb_base_url: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
     include_adult: false,
-    default_episode_ordering: 'tmdb_aired',
+    default_episode_ordering: 'tvdb_aired',
     anime_mapping_sync_enabled: true,
     imdb_ratings_sync_enabled: false,
+    tvmaze_enabled: true,
   }),
-  testTmdb: vi.fn().mockResolvedValue({ ok: true, latency_ms: 42 }),
-  testTvdb: vi.fn(),
+  testTmdb: vi.fn().mockResolvedValue({ ok: true, token_type: 'relay', latency_ms: 42 }),
+  testTvdb: vi.fn().mockResolvedValue({ ok: true, mode: 'relay', latency_ms: 35 }),
   testTvMaze: vi.fn(),
   syncAnimeMappings: vi.fn(),
   syncImdbRatings: vi.fn(),
@@ -140,7 +161,10 @@ describe('SetupView guided wizard', () => {
     const wrapper = mount(SetupView, { global: { plugins: [i18n, router] } });
     await flushPromises();
 
-    expect(wrapper.text()).toContain('Metadata Provider (TMDB)');
+    expect(wrapper.text()).toContain('Metadata Providers (TheTVDB & TMDB)');
+    expect(wrapper.text()).toContain('Built-in Marquee Metadata Relay: Active');
+    expect(wrapper.text()).toContain('Test TVDB');
+    expect(wrapper.text()).toContain('Test TMDB');
 
     const skipBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Skip');
     await skipBtn!.trigger('click');
@@ -148,5 +172,39 @@ describe('SetupView guided wizard', () => {
 
     expect(wrapper.text()).toContain('Media Libraries & Root Folders');
     expect(wrapper.text()).toContain('Add Movies');
+
+    // Clicking a library preset should NOT pre-fill nonexistent /media/movies paths
+    const addMoviesBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Movies'));
+    await addMoviesBtn!.trigger('click');
+    await flushPromises();
+
+    expect(document.body.textContent).not.toContain('/media/movies');
+    wrapper.unmount();
+  });
+
+  it('FolderBrowser falls back to nearest readable parent directory when initialPath does not exist', async () => {
+    browseFilesystemMock.mockReset();
+    browseFilesystemMock.mockImplementation(async ({ path }: { path: string }) => {
+      if (path === '/media/movies' || path === '/media') {
+        throw new Error(`Cannot access path '${path}': No such file or directory (os error 2)`);
+      }
+      return {
+        path: '/',
+        parent: null,
+        entries: [{ name: 'mnt', path: '/mnt', is_dir: true, size_bytes: null }],
+      };
+    });
+
+    const browser = mount(FolderBrowser, {
+      props: { initialPath: '/media/movies' },
+    });
+    await flushPromises();
+
+    expect(browseFilesystemMock).toHaveBeenCalledWith({ path: '/media/movies', include_files: false });
+    expect(browseFilesystemMock).toHaveBeenCalledWith({ path: '/media', include_files: false });
+    expect(browseFilesystemMock).toHaveBeenCalledWith({ path: '/', include_files: false });
+    expect(browser.find('[role="alert"]').exists()).toBe(false);
+    expect(browser.text()).toContain('mnt');
+    browser.unmount();
   });
 });

@@ -1,3 +1,10 @@
+//! Simple Lifecycle Mode catalog, stage grouping, anime presets, and plain-English rule evaluator.
+//!
+//! Owns `SimpleCatalog` (loaded from embedded `data/simple_catalog.json`), `SimpleProfileConfig`,
+//! `AnimeSimplePreset`, `BadGroupsFeed`, `FALLBACK_BAD_GROUPS`, `apply_simple_stage_groups`, and
+//! `evaluate_simple_rules`. Does *not* own advanced custom formats (`conditions.rs`) or live feed
+//! fetching (`marquee-integrations::quality_sync`). Invariant: embedded catalog is the single source of truth for Rust and UI.
+
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};

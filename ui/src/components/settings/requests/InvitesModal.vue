@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * Modal for creating, copying, revoking, and deleting shareable Marquee invite links
+ * (local and/or Plex signup) with role/profile/quota snapshots.
+ */
 import { computed, reactive, ref, watch } from 'vue';
 import {
   AlertCircle,

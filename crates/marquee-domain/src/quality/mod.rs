@@ -1,3 +1,10 @@
+//! Pure release quality resolution, custom-format compilation, scoring, simulation, and upgrade engine.
+//!
+//! Owns and re-exports `categories`, `compiled`, `conditions`, `release_profiles`, `resolution`,
+//! `scorer`, `simple`, `simulator`, `summary`, `types`, and `upgrade`. Does *not* own database
+//! persistence (`marquee-core::quality`) or guide fetching (`marquee-integrations::quality_sync`).
+//! Invariant: 100% pure, deterministic evaluation with zero DB, network, or async dependencies.
+
 pub mod categories;
 pub mod compiled;
 pub mod conditions;

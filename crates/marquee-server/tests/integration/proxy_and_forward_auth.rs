@@ -11,7 +11,7 @@ use tower::ServiceExt;
 use marquee_core::AppRuntime;
 use marquee_server::ProxyConfig;
 
-use crate::common::{boot_admin_env, send_json};
+use crate::common::{boot_admin_env, send, send_json};
 
 async fn boot_env() -> (TempDir, Arc<AppRuntime>, axum::Router, marquee_core::AuthPrincipal, String) {
     let mut proxy = ProxyConfig::default();
@@ -864,7 +864,18 @@ async fn part_6a_edge_and_route_security_hardening() {
 async fn part_6b_system_health_rbac_and_route_validation_bounds() {
     let (_dir, rt, app, _admin, admin_key) = boot_env().await;
 
-    // Create a Viewer user (has library.view, lacks system.settings) via IAM API
+    // Create a Viewer user (has library.view, lacks system.settings) via interactive session.
+    let (_, admin_sess_token) = rt
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("admin login");
+    let admin_cookie = format!("marquee_v2_session={admin_sess_token}");
+    let admin_sess_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
     let (st, roles) = send_json(&app, Method::GET, "/api/v1/iam/roles", Some(&admin_key), None).await;
     assert_eq!(st, StatusCode::OK);
     let viewer_role_id = roles
@@ -876,11 +887,26 @@ async fn part_6b_system_health_rbac_and_route_validation_bounds() {
         .as_str()
         .unwrap()
         .to_string();
-    let (st, created_viewer) = send_json(
+    // API key is forbidden from mutating IAM (`F-03`/`IAM-01`).
+    let (st, _) = send_json(
         &app,
         Method::POST,
         "/api/v1/iam/users",
         Some(&admin_key),
+        Some(json!({
+            "username": "viewer6b",
+            "password": "Viewer6bPassword123!",
+            "role_ids": [viewer_role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, created_viewer) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_sess_headers,
         Some(json!({
             "username": "viewer6b",
             "password": "Viewer6bPassword123!",
@@ -985,12 +1011,21 @@ async fn part_6b_system_health_rbac_and_route_validation_bounds() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 7. OIDC test rejects embedded credentials in issuer_url via validate_base_url.
+    // 7. OIDC test requires interactive session + system.users and rejects embedded credentials via validate_base_url.
     let (st, _) = send_json(
         &app,
         Method::POST,
         "/api/v1/settings/auth/oidc/test",
         Some(&admin_key),
+        Some(json!({ "issuer_url": "https://user:pass@idp.example.com" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/settings/auth/oidc/test",
+        &admin_sess_headers,
         Some(json!({ "issuer_url": "https://user:pass@idp.example.com" })),
     )
     .await;

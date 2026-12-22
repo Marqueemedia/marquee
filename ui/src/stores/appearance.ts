@@ -1,3 +1,9 @@
+/**
+ * Pinia store for visual theme, color mode, corner radius, and locale preferences.
+ *
+ * Applies appearance tokens synchronously to the DOM and `localStorage` on every change,
+ * and syncs the `appearance` section to `usePreferencesStore` when authenticated.
+ */
 import { computed, ref, watch } from 'vue';
 import { usePreferredDark } from '@vueuse/core';
 import { defineStore } from 'pinia';

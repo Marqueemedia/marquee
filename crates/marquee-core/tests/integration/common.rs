@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use marquee_core::{AppRuntime, SecretKey};
-use marquee_db::DbPools;
+use marquee_core::{AppRuntime, SecretKey, connect_migrate_and_bootstrap};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_integrations::HttpClientFactory;
 use tempfile::TempDir;
@@ -10,9 +9,9 @@ pub async fn test_runtime(db_name: &str) -> (TempDir, Arc<AppRuntime>) {
     let dir = TempDir::new().expect("temp dir");
     let db_path = dir.path().join(db_name);
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
+    let db = connect_migrate_and_bootstrap(&url)
         .await
-        .expect("connect and migrate");
+        .expect("connect and bootstrap");
     let key = Arc::new(SecretKey::ephemeral_for_tests());
     (dir, Arc::new(AppRuntime::new(db, key)))
 }
@@ -36,9 +35,9 @@ pub async fn boot_runtime_with_data_dir(db_name: &str) -> (AppRuntime, TempDir) 
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join(db_name);
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
+    let db = connect_migrate_and_bootstrap(&url)
         .await
-        .expect("connect_and_migrate");
+        .expect("connect_migrate_and_bootstrap");
     let key = Arc::new(SecretKey::ephemeral_for_tests());
     let http = HttpClientFactory::new_default();
     let data_dir = dir.path().join("data");

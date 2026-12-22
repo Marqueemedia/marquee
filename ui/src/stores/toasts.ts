@@ -1,3 +1,9 @@
+/**
+ * Pinia store for transient global toast notifications (`ok`, `info`, `warn`, `err`).
+ *
+ * Caps visible toasts at 4, deduplicates identical notifications within a 1.5s window,
+ * and supports hover pause/resume timers and optional navigation or callback actions.
+ */
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
 

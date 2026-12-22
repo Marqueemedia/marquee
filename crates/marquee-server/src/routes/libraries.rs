@@ -1,3 +1,10 @@
+//! Library, root folder, and scan trigger HTTP routes (`/libraries/*`).
+//!
+//! Delegates library/root-folder CRUD and asynchronous library scan enqueuing to
+//! `marquee-core::libraries` and `marquee-core::jobs`.
+//! Invariants: reads require `library.view`; creates/root-folder additions require `library.manage` +
+//! `system.settings`; updates/scans require `library.manage`; deletes require `library.delete`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -23,6 +30,7 @@ use marquee_domain::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage, RequireLibraryManageAndSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -77,6 +85,7 @@ pub struct LibraryResponse {
     pub default_use_season_folders: bool,
     pub monitor_on_scan: bool,
     pub enabled: bool,
+    pub is_default: bool,
     pub root_folders: Vec<RootFolderResponse>,
     pub default_tags: Vec<LibraryTagResponse>,
     pub created_at: DateTime<Utc>,
@@ -99,6 +108,7 @@ impl From<LibraryView> for LibraryResponse {
             default_use_season_folders: v.default_use_season_folders,
             monitor_on_scan: v.monitor_on_scan,
             enabled: v.enabled,
+            is_default: v.is_default,
             root_folders: v.root_folders.into_iter().map(Into::into).collect(),
             default_tags: v.default_tags.into_iter().map(Into::into).collect(),
             created_at: v.created_at,
@@ -140,6 +150,8 @@ pub struct CreateLibraryBody {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
     pub root_folders: Vec<String>,
     #[serde(default)]
     pub default_tag_ids: Vec<TagId>,
@@ -164,6 +176,7 @@ pub struct UpdateLibraryBody {
     pub default_use_season_folders: Option<bool>,
     pub monitor_on_scan: Option<bool>,
     pub enabled: Option<bool>,
+    pub is_default: Option<bool>,
     pub default_tag_ids: Option<Vec<TagId>>,
 }
 
@@ -208,10 +221,13 @@ async fn list_libraries(
 async fn create_library(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<CreateLibraryBody>,
 ) -> Result<(StatusCode, Json<LibraryResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if !body.root_folders.is_empty() {
+        principal.require_permission("system.settings")?;
+    }
     if body.root_folders.len() > MAX_ROOT_FOLDERS {
         return Err(ApiError::BadRequest(format!(
             "Cannot specify more than {MAX_ROOT_FOLDERS} root folders"
@@ -242,6 +258,7 @@ async fn create_library(
             default_use_season_folders: body.default_use_season_folders,
             monitor_on_scan: body.monitor_on_scan,
             enabled: body.enabled,
+            is_default: body.is_default,
             root_folders: body.root_folders,
             default_tag_ids: body.default_tag_ids,
         })
@@ -297,7 +314,7 @@ async fn get_library(
 )]
 async fn update_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateLibraryBody>,
 ) -> Result<Json<LibraryResponse>, ApiError> {
@@ -328,6 +345,7 @@ async fn update_library(
                 default_use_season_folders: body.default_use_season_folders,
                 monitor_on_scan: body.monitor_on_scan,
                 enabled: body.enabled,
+                is_default: body.is_default,
                 default_tag_ids: body.default_tag_ids,
             },
         )
@@ -382,11 +400,12 @@ async fn delete_library(
 async fn add_root_folder(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManageAndSystemSettings(principal): RequireLibraryManageAndSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<AddRootFolderBody>,
 ) -> Result<(StatusCode, Json<RootFolderResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let rf = state
         .runtime
         .libraries

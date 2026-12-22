@@ -56,6 +56,9 @@ function formatDate(iso: string | null | undefined): string {
               <span class="break-all text-xs font-medium text-fg">
                 {{ s.user_agent || 'Unknown client' }}
               </span>
+              <span v-if="s.auth_provider" class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip">
+                {{ s.auth_provider }}
+              </span>
               <span v-if="s.is_current" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-ok-soft text-ok rounded-chip">
                 Current
               </span>

@@ -1,6 +1,11 @@
 <script setup lang="ts">
+/**
+ * Signature poster plate primitive with obi strip, lifecycle status tone, version chips, and bulk-selection overlay.
+ *
+ * Pure presentational component shared across Library, Collections, Discover, and Dashboard cards.
+ */
 import { computed } from 'vue';
-import { Check, EyeOff } from 'lucide-vue-next';
+import { Check, Eye, EyeOff } from 'lucide-vue-next';
 import { type LifecycleTone, type ObiVersionChip, toneColorVar } from './types';
 
 const props = withDefaults(
@@ -125,17 +130,21 @@ function handlePlateClick(): void {
         class="pointer-events-none absolute inset-0 bg-accent/20 transition-colors"
       />
 
-      <!-- Top-left: Monitored status dot + optional rating score pill -->
+      <!-- Top-left: Monitored status icon + optional rating score pill -->
       <div
         v-if="showMonitoredDot || score"
         class="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5"
       >
         <span
           v-if="showMonitoredDot"
-          class="h-2.5 w-2.5 rounded-full border border-black/50 shadow-xs"
-          :class="monitored ? 'bg-emerald-500' : 'bg-zinc-500/80'"
+          data-obi-monitored
+          :title="monitored ? 'Monitored' : 'Unmonitored'"
+          class="inline-flex h-5 w-5 items-center justify-center rounded-md border border-border/60 bg-bg/85 backdrop-blur-xs shadow-xs"
           aria-hidden="true"
-        />
+        >
+          <Eye v-if="monitored" class="h-3 w-3 text-ok" />
+          <EyeOff v-else class="h-3 w-3 text-subtle" />
+        </span>
         <span
           v-if="score"
           data-obi-score
@@ -143,28 +152,6 @@ function handlePlateClick(): void {
           class="inline-flex items-center rounded-md border border-border/60 bg-bg/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-warn backdrop-blur-xs shadow-xs"
         >
           {{ score }}
-        </span>
-      </div>
-
-      <!-- Top-right: Frosted quality / version badge (v1 style) -->
-      <div
-        v-if="versions.length > 0"
-        class="pointer-events-none absolute right-1.5 top-1.5 z-10 flex flex-col items-end gap-1"
-      >
-        <span
-          class="inline-flex items-center gap-1 rounded-md border border-border/60 bg-bg/85 px-1.5 py-0.5 text-[10px] font-semibold text-fg backdrop-blur-xs shadow-xs"
-        >
-          <span
-            class="h-1.5 w-1.5 rounded-full shrink-0"
-            :style="{ backgroundColor: toneColorVar(versions[0].status) }"
-          />
-          <span>{{ versions[0].label }}</span>
-        </span>
-        <span
-          v-if="versions.length > 1"
-          class="inline-flex items-center rounded-md border border-border/60 bg-bg/85 px-1.5 py-0.5 text-[10px] font-semibold text-info backdrop-blur-xs shadow-xs"
-        >
-          {{ versions.length }}v
         </span>
       </div>
 
@@ -235,7 +222,7 @@ function handlePlateClick(): void {
           class="ml-auto flex items-center gap-1.5 shrink-0"
         >
           <EyeOff
-            v-if="!monitored"
+            v-if="!monitored && !showMonitoredDot"
             class="h-3 w-3 text-subtle"
             aria-hidden="true"
           />

@@ -1,7 +1,15 @@
+//! Filesystem-backed Torrent and Usenet Blackhole download client adapter.
+//!
+//! Owns watch-folder writes (`.torrent`, `.magnet`, `.nzb`), completed-folder queue scanning,
+//! write-probe health checks, and stem/video-extension external-ID matching (`matches_external_id`).
+//! Does *not* own HTTP payload prefetch (`downloads::payload`) or Read-Only Safe Mode policy
+//! enforcement (`marquee-core`).
+//! Quirks: rejects symlink watch/completed roots, enforces a 16 MiB file cap, and uses fuzzy
+//! stem matching across watch and completed directories.
+
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use marquee_domain::DownloadClientType;
@@ -411,45 +419,91 @@ pub async fn add_download(
             );
         }
     }
-    let unique = Uuid::new_v4().simple();
-    let tmp_path = target_dir.join(format!(".{stem}.{unique}.tmp"));
-    let write_res: Result<()> = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await
+    let target_dir_owned = target_dir.clone();
+    let dest_path_owned = dest_path.clone();
+    let stem_prefix = format!(".{stem}.");
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write;
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&stem_prefix)
+            .suffix(".tmp")
+            .tempfile_in(&target_dir_owned)
             .with_context(|| {
-                format!("Failed to create Blackhole temp file {}", tmp_path.display())
+                format!(
+                    "Failed to create Blackhole temp file in {}",
+                    target_dir_owned.display()
+                )
             })?;
-        file.write_all(&bytes)
-            .await
-            .with_context(|| format!("Failed to write Blackhole temp file {}", tmp_path.display()))?;
-        file.flush()
-            .await
-            .with_context(|| format!("Failed to flush Blackhole temp file {}", tmp_path.display()))?;
+        tmp.as_file_mut()
+            .write_all(&bytes)
+            .with_context(|| {
+                format!(
+                    "Failed to write Blackhole temp file {}",
+                    tmp.path().display()
+                )
+            })?;
+        // External torrent/usenet watch daemons may run under a different UID/GID than Marquee;
+        // set 0644 on the open FD before rename so watch folders remain readable by the client.
+        #[cfg(unix)]
+        {
+            let _ = rustix::fs::fchmod(
+                tmp.as_file(),
+                rustix::fs::Mode::from_bits_truncate(0o644),
+            );
+        }
+        tmp.as_file_mut()
+            .sync_all()
+            .with_context(|| {
+                format!(
+                    "Failed to sync Blackhole temp file {}",
+                    tmp.path().display()
+                )
+            })?;
+
+        let dest_name = dest_path_owned
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid Blackhole destination filename"))?;
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(&target_dir_owned, cap_std::ambient_authority())
+                .with_context(|| {
+                    format!(
+                        "Failed to open confined Blackhole directory {}",
+                        target_dir_owned.display()
+                    )
+                })?;
+        if let Ok(dest_meta) = cap_dir.symlink_metadata(dest_name)
+            && (dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir())
+        {
+            bail!(
+                "Refusing to overwrite symlink or directory at Blackhole destination {}",
+                dest_path_owned.display()
+            );
+        }
+
+        tmp.persist(&dest_path_owned).map_err(|err| {
+            anyhow::Error::new(err.error).context(format!(
+                "Failed to finalize Blackhole file {}",
+                dest_path_owned.display()
+            ))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, fsync, open};
+            if let Ok(dir_fd) = open(
+                &target_dir_owned,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                let _ = fsync(&dir_fd);
+            }
+        }
         Ok(())
-    }
-    .await;
-    if let Err(e) = write_res {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(e);
-    }
-    if let Ok(dest_meta) = tokio::fs::symlink_metadata(&dest_path).await
-        && (dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir())
-    {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        bail!(
-            "Refusing to overwrite symlink or directory at Blackhole destination {}",
-            dest_path.display()
-        );
-    }
-    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(e).with_context(|| {
-            format!("Failed to finalize Blackhole file {}", dest_path.display())
-        });
-    }
+    })
+    .await
+    .context("Blackhole write task panicked")??;
 
     Ok(Some(stem))
 }

@@ -1,3 +1,10 @@
+//! Reverse-proxy trust resolution, `RequestContext` extraction, and CSP/framing configuration.
+//!
+//! Owns `ProxyConfig`, live-reloadable `ProxyConfigHandle`, strict validation for `public_url`,
+//! `trusted_proxies`, and `frame_ancestors`, and `proxy_context_middleware`.
+//! Invariants: `X-Forwarded-*` and `CF-Connecting-IP` headers are honored only when the TCP peer IP
+//! matches a trusted proxy CIDR; hop counts are walked right-to-left to prevent header spoofing.
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};

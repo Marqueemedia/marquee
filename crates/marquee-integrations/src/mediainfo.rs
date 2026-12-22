@@ -1,3 +1,10 @@
+//! Bounded `ffprobe` media inspection runner and stream/HDR/language parser.
+//!
+//! Owns `MediaInfoProber`, `ProbedMediaInfo`, `ffprobe_available`, and `parse_ffprobe_json`
+//! for extracting resolution, codecs, bit depth, HDR, audio/subtitle languages, and runtime.
+//! Does *not* own filesystem scanning or DB persistence (`marquee-core::scanner` / `importer`).
+//! Invariants: instance-owned `Semaphore` concurrency cap, `-protocol_whitelist file`, 8 MiB stdout cap, and 15s timeout.
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
@@ -43,6 +50,36 @@ impl Default for MediaInfoProber {
     }
 }
 
+fn build_ffprobe_args(canonical: &Path) -> Vec<OsString> {
+    let mut input_arg = OsString::from("file:");
+    #[cfg(windows)]
+    {
+        let raw = canonical.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            input_arg.push(stripped);
+        } else {
+            input_arg.push(canonical.as_os_str());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        input_arg.push(canonical.as_os_str());
+    }
+
+    vec![
+        OsString::from("-v"),
+        OsString::from("quiet"),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
+        OsString::from("-print_format"),
+        OsString::from("json"),
+        OsString::from("-show_format"),
+        OsString::from("-show_streams"),
+        OsString::from("-i"),
+        input_arg,
+    ]
+}
+
 impl MediaInfoProber {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
@@ -72,39 +109,15 @@ impl MediaInfoProber {
             return None;
         }
 
-        let mut input_arg = OsString::from("file:");
-        #[cfg(windows)]
-        {
-            let raw = canonical.to_string_lossy();
-            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-                input_arg.push(stripped);
-            } else {
-                input_arg.push(canonical.as_os_str());
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            input_arg.push(canonical.as_os_str());
-        }
+        let args = build_ffprobe_args(&canonical);
         let _permit = self.semaphore.acquire().await.ok()?;
 
         let mut cmd = Command::new("ffprobe");
-        cmd.args([
-            "-v",
-            "quiet",
-            "-protocol_whitelist",
-            "file",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            "-i",
-        ])
-        .arg(&input_arg)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -593,5 +606,69 @@ mod tests {
         assert_eq!(info.audio_codec.as_deref(), Some("TrueHD Atmos"));
         assert_eq!(info.audio_channels.as_deref(), Some("7.1"));
         assert_eq!(info.audio_languages, vec!["eng", "jpn"]);
+    }
+
+    #[test]
+    fn ffprobe_args_enforce_file_protocol_and_never_start_with_flag_dash() {
+        for tricky in [
+            "-help.mkv",
+            "-version.mkv",
+            "--show-license.mkv",
+            "a;b.mkv",
+            "$(id).mkv",
+            "'quotes'.mkv",
+            "concat:evil.mkv",
+            "http://169.254.169.254/a.mkv",
+        ] {
+            let p = Path::new("/media/movies").join(tricky);
+            let args = build_ffprobe_args(&p);
+            let wl_idx = args
+                .iter()
+                .position(|a| a == "-protocol_whitelist")
+                .expect("must pass -protocol_whitelist");
+            assert_eq!(args[wl_idx + 1], "file");
+            let input_arg = args.last().unwrap().to_string_lossy();
+            assert!(
+                input_arg.starts_with("file:"),
+                "input arg must start with file: prefix, got {input_arg}"
+            );
+            assert!(
+                !input_arg.starts_with('-'),
+                "input arg must never start with '-': {input_arg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_file_handles_tricky_filenames_and_non_files_safely() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let prober = MediaInfoProber::new(2);
+
+        for name in [
+            "-help.mkv",
+            "-version.mkv",
+            "a;b.mkv",
+            "$(id).mkv",
+            "'quotes'.mkv",
+            "concat:evil.mkv",
+        ] {
+            let file_path = dir.path().join(name);
+            std::fs::write(&file_path, b"not a real video file").unwrap();
+            // Must never panic, hang, execute shell metacharacters, or parse flags as valid media.
+            assert!(
+                prober.probe_file(&file_path).await.is_none(),
+                "dummy file '{name}' should safely return None"
+            );
+        }
+
+        // Directories and broken symlinks must be rejected before spawning ffprobe.
+        assert!(prober.probe_file(dir.path()).await.is_none());
+        #[cfg(unix)]
+        {
+            let broken_link = dir.path().join("broken.mkv");
+            std::os::unix::fs::symlink(dir.path().join("does-not-exist.mkv"), &broken_link)
+                .unwrap();
+            assert!(prober.probe_file(&broken_link).await.is_none());
+        }
     }
 }

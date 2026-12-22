@@ -1,3 +1,9 @@
+//! Unmatched media resolution, metadata refresh, and file-episode assignment HTTP routes (`/library/unmatched*`, `/media/{id}/rematch`, `/files/{id}/assign-episodes`).
+//!
+//! Delegates unmatched item/file queries, TMDB metadata refreshes, rematch/merge flows, and manual
+//! episode assignments to `marquee-core::catalog`.
+//! Invariants: read endpoints require `library.view`; refresh, rematch, and assign endpoints require `library.manage`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -6,22 +12,19 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    EnqueueJobRequest, JOB_LIBRARY_RESCAN, UnmatchedCountView, UnmatchedFileView,
-    UnmatchedItemView, UnmatchedSummaryView,
+    UnmatchedCountView, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
 };
-use marquee_domain::{
-    EpisodeId, LibraryId, MediaFileId, MediaItemId, MediaType, QueueClass, VersionTargetId,
-};
+use marquee_domain::{EpisodeId, LibraryId, MediaFileId, MediaItemId, MediaType, VersionTargetId};
 
 use super::catalog::MediaItemDetailResponse;
 use super::{MAX_EPISODE_IDS, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct UnmatchedQuery {
@@ -119,8 +122,9 @@ impl From<UnmatchedSummaryView> for UnmatchedSummaryResponse {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RematchMediaBody {
-    pub tmdb_id: i32,
-    /// When true and another library item already owns this TMDB ID, move this item's
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    /// When true and another library item already owns this external ID, move this item's
     /// version targets and files onto that existing item and remove the duplicate entry.
     #[serde(default)]
     pub merge_if_exists: bool,
@@ -198,7 +202,11 @@ async fn count_unmatched(
     tag = "Media",
     params(("id" = MediaItemId, Path, description = "Media item ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Metadata refreshed from TMDB", body = MediaItemDetailResponse))
+    responses(
+        (status = 200, description = "Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series)", body = MediaItemDetailResponse),
+        (status = 404, description = "Media item not found", body = crate::error::ErrorEnvelope),
+        (status = 503, description = "Upstream metadata provider unavailable", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn refresh_media_metadata(
     State(state): State<Arc<ServerState>>,
@@ -206,16 +214,13 @@ async fn refresh_media_metadata(
     Path(id): Path<i64>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let tmdb = state.runtime.settings.tmdb_client().await?;
     let updated = state
         .runtime
         .catalog
-        .refresh_metadata_with_settings(
+        .refresh_media_metadata(
             MediaItemId::new(id),
-            &tmdb,
-            None,
             Some(&state.runtime.quality),
-            Some(&state.runtime.settings),
+            &state.runtime.settings,
         )
         .await?;
     Ok(Json(updated.into()))
@@ -232,53 +237,47 @@ async fn refresh_media_metadata(
 )]
 async fn rematch_media_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<RematchMediaBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    if body.tmdb_id <= 0 {
+    if let Some(tid) = body.tmdb_id
+        && tid <= 0
+    {
         return Err(ApiError::validation(
             "tmdb_id",
             "tmdb_id must be a positive integer",
         ));
     }
-    let tmdb = state.runtime.settings.tmdb_client().await?;
+    if let Some(tvdb) = body.tvdb_id
+        && tvdb <= 0
+    {
+        return Err(ApiError::validation(
+            "tvdb_id",
+            "tvdb_id must be a positive integer",
+        ));
+    }
+    if body.tmdb_id.is_none() && body.tvdb_id.is_none() {
+        return Err(ApiError::validation(
+            "tmdb_id",
+            "Either tmdb_id or tvdb_id must be provided",
+        ));
+    }
     let mid = MediaItemId::new(id);
     let updated = state
         .runtime
         .catalog
-        .rematch_media_item_with_settings(
+        .rematch_media_item_by_external_id(
             mid,
-            &tmdb,
             body.tmdb_id,
+            body.tvdb_id,
             body.merge_if_exists,
             Some(&state.runtime.quality),
-            Some(&state.runtime.settings),
+            &state.runtime.settings,
+            Some(principal.user_id),
         )
         .await?;
-    let surviving_id = updated.id;
-    if updated.media_type != MediaType::Movie
-        && let Err(err) = state
-            .runtime
-            .jobs
-            .enqueue(EnqueueJobRequest {
-                kind: JOB_LIBRARY_RESCAN.to_string(),
-                queue_class: QueueClass::DiskIo,
-                dedup_key: Some(format!("rescan:media:{surviving_id}")),
-                priority: 5,
-                payload: json!({ "media_item_id": surviving_id }),
-                max_attempts: 1,
-                created_by_user_id: Some(principal.user_id),
-            })
-            .await
-    {
-        tracing::warn!(
-            media_item_id = %surviving_id,
-            error = %err,
-            "failed enqueuing post-rematch library rescan job"
-        );
-    }
     Ok(Json(updated.into()))
 }
 
@@ -293,7 +292,7 @@ async fn rematch_media_item(
 )]
 async fn assign_file_episodes(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<AssignFileEpisodesBody>,
 ) -> Result<StatusCode, ApiError> {

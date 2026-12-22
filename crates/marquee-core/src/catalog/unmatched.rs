@@ -1,3 +1,9 @@
+//! Read-only queries for unmatched catalog items (missing TMDB ID) and unlinked series files.
+//!
+//! Owns `CatalogService::list_unmatched` and `count_unmatched` over `ReadDb`. Does *not* own
+//! TMDB rematching (`catalog::refresh`) or file-episode assignment (`catalog::episodes`).
+//! Invariants: read-only (`ReadDb`), shares identical SQL predicates between list and count, and hydrates in bounded chunks.
+
 use std::collections::{BTreeSet, HashMap};
 
 use marquee_db::entities::{
@@ -6,14 +12,14 @@ use marquee_db::entities::{
 use marquee_domain::{
     ExternalIdProvider, LibraryId, MediaFileId, MediaItemId, MediaType, VersionTargetId,
 };
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query, SelectStatement};
+use sea_orm::sea_query::{Alias, Cond, Expr, ExprTrait, Query, SelectStatement};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use super::{CATALOG_BATCH_CHUNK_SIZE, CatalogService};
 use super::types::{UnmatchedCountView, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView};
 use crate::error::CoreError;
 
-fn tmdb_exists_subquery() -> SelectStatement {
+fn matched_external_id_exists_subquery() -> SelectStatement {
     let mut sub = Query::select();
     sub.expr(Expr::val(1))
         .from(media_external_ids::Entity)
@@ -24,15 +30,39 @@ fn tmdb_exists_subquery() -> SelectStatement {
             ))
             .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
         )
-        .and_where(
-            Expr::col((
-                media_external_ids::Entity,
-                media_external_ids::Column::Provider,
-            ))
-            .is_in([
-                ExternalIdProvider::TmdbMovie.as_str(),
-                ExternalIdProvider::TmdbTv.as_str(),
-            ]),
+        .cond_where(
+            Cond::any()
+                .add(
+                    Cond::all()
+                        .add(
+                            Expr::col((media_items::Entity, media_items::Column::MediaType))
+                                .eq(MediaType::Movie.as_str()),
+                        )
+                        .add(
+                            Expr::col((
+                                media_external_ids::Entity,
+                                media_external_ids::Column::Provider,
+                            ))
+                            .eq(ExternalIdProvider::TmdbMovie.as_str()),
+                        ),
+                )
+                .add(
+                    Cond::all()
+                        .add(
+                            Expr::col((media_items::Entity, media_items::Column::MediaType))
+                                .ne(MediaType::Movie.as_str()),
+                        )
+                        .add(
+                            Expr::col((
+                                media_external_ids::Entity,
+                                media_external_ids::Column::Provider,
+                            ))
+                            .is_in([
+                                ExternalIdProvider::TmdbTv.as_str(),
+                                ExternalIdProvider::Tvdb.as_str(),
+                            ]),
+                        ),
+                ),
         )
         .and_where(
             Expr::col((
@@ -73,7 +103,7 @@ fn base_unmatched_items_query(library_id: Option<LibraryId>) -> SelectStatement 
             Expr::col((media_items::Entity, media_items::Column::Id))
                 .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
         )
-        .and_where(Expr::exists(tmdb_exists_subquery()).not());
+        .and_where(Expr::exists(matched_external_id_exists_subquery()).not());
     if let Some(lid) = library_id {
         stmt.and_where(
             Expr::col((version_targets::Entity, version_targets::Column::LibraryId))

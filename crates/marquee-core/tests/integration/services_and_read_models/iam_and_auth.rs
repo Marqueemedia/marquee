@@ -1,0 +1,1836 @@
+//! IAM last-admin guards, RBAC anti-escalation, secret encryption, and external auth (Plex/Jellyfin/OIDC) tests.
+
+use super::*;
+
+#[tokio::test]
+async fn iam_last_admin_guard_roles_and_external_auth_flows() {
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // 1. Setup initial Admin
+    let (admin, _admin_token) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    // Last-admin lockout protection
+    assert!(
+        runtime
+            .iam
+            .delete_user(
+                admin.user_id,
+                Some(admin.user_id),
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .iam
+            .update_user(
+                admin.user_id,
+                UpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: None,
+                    role_ids: None,
+                    disabled: Some(true),
+                },
+                Some(admin.user_id),
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .is_err()
+    );
+
+    // 2. Built-in role protection (cannot delete or rename Viewer/User/Moderator, but can edit permissions)
+    let roles = runtime.iam.list_roles().await.expect("list roles");
+    let viewer = roles
+        .iter()
+        .find(|r| r.name == "Viewer")
+        .expect("Viewer built-in role");
+    assert!(
+        runtime
+            .iam
+            .delete_role(
+                viewer.id,
+                Some(admin.user_id),
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .is_err(),
+        "built-in Viewer role must not be deletable"
+    );
+    assert!(
+        runtime
+            .iam
+            .update_role(
+                viewer.id,
+                SaveRoleInput {
+                    name: "RenamedViewer".to_string(),
+                    description: viewer.description.clone(),
+                    permissions: viewer.permissions.clone(),
+                },
+                Some(admin.user_id),
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .is_err(),
+        "built-in Viewer role must not be renameable"
+    );
+    let viewer_updated = runtime
+        .iam
+        .update_role(
+            viewer.id,
+            SaveRoleInput {
+                name: "Viewer".to_string(),
+                description: Some("Customized read-only access".to_string()),
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("MarqueeTest/1.0".to_string()),
+            ),
+        )
+        .await
+        .expect("updating permissions on built-in non-system role must succeed");
+    assert_eq!(viewer_updated.permissions, vec!["library.view".to_string()]);
+
+    // 2b. Custom role + second user + permission overrides
+    let custom_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Curator".to_string(),
+                description: Some("Can view and manage library".to_string()),
+                permissions: vec!["library.view".to_string(), "library.manage".to_string()],
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create role");
+
+    let curator = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "curator".to_string(),
+                email: Some("curator@example.com".to_string()),
+                password: Some("CuratorPass123!".to_string()),
+                role_ids: vec![custom_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("MarqueeTest/1.0".to_string()),
+            ),
+        )
+        .await
+        .expect("create user");
+    assert!(curator.permissions.contains("library.manage"));
+
+    let updated_curator = runtime
+        .iam
+        .set_user_permission_overrides(
+            curator.id,
+            vec![PermissionOverrideInput {
+                permission: "library.manage".to_string(),
+                effect: PermissionEffect::Deny,
+            }],
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set overrides");
+    assert!(!updated_curator.permissions.contains("library.manage"));
+
+    // 3. Configure external auth providers (Forward-Auth, Jellyfin, OIDC)
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.jellyfin.enabled = true;
+    auth_cfg.jellyfin.server_url = mock.uri();
+    auth_cfg.jellyfin.auto_provision = true;
+    auth_cfg.oidc.enabled = true;
+    auth_cfg.oidc.issuer_url = mock.uri();
+    auth_cfg.oidc.client_id = "marquee-client".to_string();
+    auth_cfg.oidc.auto_provision = true;
+
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: Some("oidc-secret".to_string()),
+        })
+        .await
+        .expect("update auth settings");
+
+    // 3a. Forward-Auth auto-provision + session validation
+    let (fa_principal, fa_token) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "alice",
+            Some("alice@example.com"),
+            &[],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("forward auth login");
+    assert_eq!(fa_principal.username, "alice");
+    let verified = runtime
+        .auth
+        .authenticate_session(&fa_token)
+        .await
+        .expect("verify forward auth session");
+    assert_eq!(verified.user_id, fa_principal.user_id);
+
+    // 3b. Jellyfin login against wiremock
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "User": { "Id": "jf-user-99", "Name": "bob_jf" },
+            "AccessToken": "jf-tok"
+        })))
+        .mount(&mock)
+        .await;
+
+    let (jf_principal, _jf_token) = runtime
+        .external_auth
+        .jellyfin_login("bob_jf", "pass", marquee_core::AuditContext::default())
+        .await
+        .expect("jellyfin login");
+    assert_eq!(jf_principal.username, "bob_jf");
+
+    // 3c. OIDC PKCE flow against wiremock (AUD-B1-006: requires verified id_token)
+    const TEST_ED25519_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH0KFRVI1322hGatXszw4hURkZEdAax1owkoRdKr5f0C\n-----END PRIVATE KEY-----\n";
+    const TEST_ED25519_X: &str = "_CaMrINlCa2FlXb3g7oek3YmLnIiNYH1aDogF6Oakck";
+
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": mock.uri(),
+            "authorization_endpoint": format!("{}/authorize", mock.uri()),
+            "token_endpoint": format!("{}/token", mock.uri()),
+            "userinfo_endpoint": format!("{}/userinfo", mock.uri()),
+            "jwks_uri": format!("{}/jwks", mock.uri())
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": "test-ed-1",
+                "alg": "EdDSA",
+                "use": "sig",
+                "x": TEST_ED25519_X
+            }]
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "sub-carol-42",
+            "preferred_username": "carol",
+            "email": "carol@example.com"
+        })))
+        .mount(&mock)
+        .await;
+
+    // First verify that an OIDC token response without `id_token` is rejected.
+    let no_id_token_guard = Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "oidc-access-123"
+        })))
+        .mount_as_scoped(&mock)
+        .await;
+
+    let oidc_start_reject = runtime
+        .external_auth
+        .oidc_start("https://marquee.example.com/api/v1/auth/oidc/callback")
+        .await
+        .expect("oidc start (reject)");
+    let missing_id_tok_err = runtime
+        .external_auth
+        .oidc_callback(
+            &oidc_start_reject.state,
+            "auth-code-xyz",
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("userinfo-only OIDC login without id_token must be rejected");
+    assert!(matches!(
+        missing_id_tok_err,
+        marquee_core::CoreError::Unauthorized(_)
+    ));
+    drop(no_id_token_guard);
+
+    // Now return a properly signed EdDSA id_token matching the flow's nonce, iss, and aud.
+    let oidc_start = runtime
+        .external_auth
+        .oidc_start("https://marquee.example.com/api/v1/auth/oidc/callback")
+        .await
+        .expect("oidc start");
+    assert!(oidc_start.authorize_url.contains("code_challenge_method=S256"));
+    let parsed_auth_url = url::Url::parse(&oidc_start.authorize_url).expect("parse authorize_url");
+    let nonce = parsed_auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "nonce")
+        .map(|(_, v)| v.to_string())
+        .expect("nonce in authorize_url");
+    let mut jwt_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    jwt_header.kid = Some("test-ed-1".to_string());
+    let id_token = jsonwebtoken::encode(
+        &jwt_header,
+        &json!({
+            "iss": mock.uri(),
+            "aud": "marquee-client",
+            "sub": "sub-carol-42",
+            "nonce": nonce,
+            "exp": (Utc::now().timestamp() + 300),
+            "preferred_username": "carol",
+            "email": "carol@example.com"
+        }),
+        &jsonwebtoken::EncodingKey::from_ed_pem(TEST_ED25519_PEM.as_bytes()).expect("ed pem"),
+    )
+    .expect("sign id_token");
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "oidc-access-123",
+            "id_token": id_token
+        })))
+        .mount(&mock)
+        .await;
+
+    let (oidc_principal, _oidc_token) = runtime
+        .external_auth
+        .oidc_callback(
+            &oidc_start.state,
+            "auth-code-xyz",
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("oidc callback");
+    assert_eq!(oidc_principal.username, "carol");
+
+    // 3d. AUD-B1-002, AUD-B1-003, AUD-B1-004, AUD-B1-007, AUD-B1-008 regressions:
+    // list_users matches get_user effective permissions for system Admin.
+    let admin_detail = runtime.iam.get_user(admin.user_id).await.expect("get admin");
+    let listed_admin = runtime
+        .iam
+        .list_users()
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.id == admin.user_id)
+        .expect("admin in list_users");
+    assert_eq!(listed_admin.permissions, admin_detail.permissions);
+
+    // Grant external Plex access (create mode), issue session, then revoke -> session invalidated & audit log well-formed.
+    let granted = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-77".to_string(),
+                external_username: "plex_friend".to_string(),
+                external_email: Some("friend@example.com".to_string()),
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("TestUA/1.0".to_string()),
+            ),
+        )
+        .await
+        .expect("grant plex access");
+    let granted_uid: marquee_domain::UserId = granted.user_id.parse().expect("valid v7 uid");
+    let (_p, friend_tok) = runtime
+        .auth
+        .issue_session_for_user(granted_uid, "plex", None, None, Some(7))
+        .await
+        .expect("issue session");
+    assert!(runtime.auth.authenticate_session(&friend_tok).await.is_ok());
+
+    // Duplicate email on external create maps to Conflict (not 500).
+    let dup_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-78".to_string(),
+                external_username: "plex_friend_dup".to_string(),
+                external_email: Some("friend@example.com".to_string()),
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("duplicate email must fail with Conflict");
+    assert!(matches!(dup_err, marquee_core::CoreError::Conflict(_)));
+
+    // Revoke external access -> active session must be invalidated immediately.
+    runtime
+        .external_auth
+        .revoke_external_user_access(
+            "plex",
+            "plex-sub-77",
+            Some(admin.user_id),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("TestUA/1.0".to_string()),
+            ),
+        )
+        .await
+        .expect("revoke plex access");
+    assert!(
+        runtime.auth.authenticate_session(&friend_tok).await.is_err(),
+        "Revoking external access must invalidate active sessions"
+    );
+
+    // Verify audit log for external revoke has actor user_id, provider="plex", real IP, and target_user_id in details.
+    let revoke_audits = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.plex_access_revoked".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("revoke audit logs");
+    assert_eq!(revoke_audits.items.len(), 1);
+    let rev_entry = &revoke_audits.items[0];
+    assert_eq!(rev_entry.user_id.as_deref(), Some(admin.user_id.to_string().as_str()));
+    assert_eq!(rev_entry.provider.as_deref(), Some("plex"));
+    assert_eq!(rev_entry.ip_address.as_deref(), Some("10.0.0.5"));
+    assert_eq!(
+        rev_entry.details.as_ref().and_then(|d| d.get("target_user_id")).and_then(|v| v.as_str()),
+        Some(granted.user_id.as_str())
+    );
+
+    // Email > 254 chars rejected in IAM create_user.
+    let long_email_err = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "long_email_user".to_string(),
+                email: Some(format!("{}@example.com", "a".repeat(250))),
+                password: None,
+                role_ids: vec![],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("email > 254 chars must fail validation");
+    assert!(matches!(
+        long_email_err,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    // Role CRUD audit log recorded (AUD-B1-008).
+    let role_audits = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("iam.role_created".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("role_created audit logs");
+    assert!(!role_audits.items.is_empty());
+
+    // 4. Audit logs recorded & admin recovery works
+    let audit = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter::default())
+        .await
+        .expect("audit logs");
+    assert!(audit.total >= 4);
+
+    runtime
+        .auth
+        .recover_admin_password("admin", "RecoveredPass999!")
+        .await
+        .expect("recover admin");
+    let (recovered_admin, _) = runtime
+        .auth
+        .login_local("admin", "RecoveredPass999!", None, None)
+        .await
+        .expect("login with recovered password");
+    assert_eq!(recovered_admin.user_id, admin.user_id);
+}
+#[tokio::test]
+async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // AUD-B6-001: Storing TMDB/TVDB keys and testing against a different override_base_url
+    // without providing an explicit override_api_key must be rejected.
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: marquee_core::MetadataSettings {
+                tmdb_base_url: mock.uri(),
+                tvdb_base_url: mock.uri(),
+                ..Default::default()
+            },
+            tmdb_api_key: Some("stored-tmdb-secret".to_string()),
+            tvdb_api_key: Some("stored-tvdb-secret".to_string()),
+            tvdb_pin: Some("1234-pin".to_string()),
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .expect("save metadata settings");
+
+    let tmdb_exfil = runtime
+        .settings
+        .test_tmdb_with_url(None, Some("https://evil.example/3"))
+        .await
+        .expect_err("must refuse sending stored TMDB key to a different origin");
+    assert!(matches!(
+        tmdb_exfil,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    let tvdb_exfil = runtime
+        .settings
+        .test_tvdb_with_url(None, None, Some("https://evil.example/v4"))
+        .await
+        .expect_err("must refuse sending stored TVDB credentials to a different origin");
+    assert!(matches!(
+        tvdb_exfil,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    // AUD-B6-002: Jellyfin media server created with per-row AAD decrypts cleanly in list_jellyfin_auth_users
+    // using the modern Jellyfin 10.11/12+ Authorization: MediaBrowser header.
+    Mock::given(method("GET"))
+        .and(path("/Users"))
+        .and(wiremock::matchers::header_regex(
+            "Authorization",
+            r#"^MediaBrowser .*Token="jf-row-aad-secret""#,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "Id": "jf-user-1",
+                "Name": "Alice",
+                "Policy": { "IsAdministrator": true, "IsDisabled": false }
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let jf_server = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Living Room Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: mock.uri(),
+                api_token: Some("jf-row-aad-secret".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: false,
+                notify_on_delete: false,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("create jellyfin media server");
+
+    let jf_users = runtime
+        .external_auth
+        .list_jellyfin_auth_users(Some(jf_server.id), &runtime.secret_key)
+        .await
+        .expect("list_jellyfin_auth_users must decrypt per-row AAD token");
+    assert_eq!(jf_users.server_users.len(), 1);
+    assert_eq!(jf_users.server_users[0].username, "Alice");
+}
+#[tokio::test]
+async fn external_auth_audit_hardening_and_role_sync() {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // Seed an initial Admin so we can test last-admin protection, grants, and recovery guard.
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    // 1. OIDC discovery test parity: rejects missing jwks_uri and issuer mismatch, accepts blank issuer.
+    {
+        let _no_jwks = Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": mock.uri(),
+                "authorization_endpoint": format!("{}/authorize", mock.uri()),
+                "token_endpoint": format!("{}/token", mock.uri())
+            })))
+            .mount_as_scoped(&mock)
+            .await;
+        let err = runtime
+            .external_auth
+            .test_oidc_discovery(&mock.uri(), false)
+            .await
+            .expect_err("discovery without jwks_uri must fail test");
+        assert!(matches!(err, marquee_core::CoreError::External(_)));
+    }
+    {
+        let _mismatch = Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": "https://wrong-issuer.example.com",
+                "authorization_endpoint": format!("{}/authorize", mock.uri()),
+                "token_endpoint": format!("{}/token", mock.uri()),
+                "jwks_uri": format!("{}/jwks", mock.uri())
+            })))
+            .mount_as_scoped(&mock)
+            .await;
+        let err = runtime
+            .external_auth
+            .test_oidc_discovery(&mock.uri(), false)
+            .await
+            .expect_err("discovery with mismatched issuer must fail test");
+        assert!(matches!(err, marquee_core::CoreError::External(_)));
+    }
+    {
+        let _blank_issuer = Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": "   ",
+                "authorization_endpoint": format!("{}/authorize", mock.uri()),
+                "token_endpoint": format!("{}/token", mock.uri()),
+                "jwks_uri": format!("{}/jwks", mock.uri())
+            })))
+            .mount_as_scoped(&mock)
+            .await;
+        let res = runtime
+            .external_auth
+            .test_oidc_discovery(&mock.uri(), false)
+            .await
+            .expect("blank doc.issuer must fall back to configured issuer");
+        assert_eq!(res.issuer, mock.uri());
+    }
+
+    // 2. Forward-Auth multi-group role mapping (order-independent) + role sync on subsequent login +
+    //    empty-email normalization so two users with "" email both provision cleanly.
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.forward_auth.default_role = "User".to_string();
+    auth_cfg.forward_auth.group_role_map = BTreeMap::from([
+        ("everyone".to_string(), "Viewer".to_string()),
+        ("admins".to_string(), "Admin".to_string()),
+    ]);
+    auth_cfg.plex.enabled = true;
+    auth_cfg.plex.auto_provision = true;
+    auth_cfg.plex.require_server_access = false;
+    auth_cfg.plex.allowed_machine_ids = vec!["   ".to_string()];
+    auth_cfg.jellyfin.enabled = true;
+    auth_cfg.jellyfin.server_url = mock.uri();
+    auth_cfg.jellyfin.auto_provision = false;
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("save auth settings");
+
+    // Two users with blank emails must both provision without hitting UNIQUE(email) conflict.
+    let (p1, _) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "multi_role_user",
+            Some("   "),
+            &["everyone".to_string(), "admins".to_string()],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("provision multi-role user");
+    assert!(p1.roles.contains(&"Admin".to_string()));
+    assert!(p1.roles.contains(&"Viewer".to_string()));
+
+    let (p2, _) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "second_blank_email_user",
+            Some(""),
+            &["everyone".to_string()],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("second blank email user must not conflict");
+    assert_eq!(p2.roles, vec!["Viewer".to_string()]);
+
+    // Subsequent login with updated groups removes `Admin` from provider-sourced roles and keeps `Viewer`.
+    let (p1_synced, _) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "multi_role_user",
+            Some(""),
+            &["everyone".to_string()],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("re-login syncs provider roles");
+    assert_eq!(p1_synced.user_id, p1.user_id);
+    assert_eq!(p1_synced.roles, vec!["Viewer".to_string()]);
+
+    // 3. `AuthService::recover_admin_password` rejects non-Admin users.
+    let non_admin_err = runtime
+        .auth
+        .recover_admin_password("second_blank_email_user", "NewValidPass123!")
+        .await
+        .expect_err("recover_admin_password must reject non-Admin users");
+    assert!(matches!(non_admin_err, marquee_core::CoreError::Forbidden(_)));
+
+    // 4. Pre-seeded empty `auth.plex_client_id` row updates cleanly (no PK violation) +
+    //    concurrent `plex_poll` consumes the PIN atomically (only 1 succeeds) +
+    //    whitespace-only `allowed_machine_ids` does not lock out users + empty username falls back to title.
+    let now = Utc::now().fixed_offset();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::settings::ActiveModel {
+                    key: Set("auth.plex_client_id".to_string()),
+                    schema_version: Set(1),
+                    value_text: Set("   ".to_string()),
+                    encrypted: Set(false),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("seed blank plex_client_id");
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 4242,
+            "code": "ZXCV"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/4242"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "authToken": "plex-tok-ok"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 77701,
+            "username": "",
+            "title": "HomeKid",
+            "email": ""
+        })))
+        .mount(&mock)
+        .await;
+
+    let ext_auth = marquee_core::ExternalAuthService::new(
+        runtime.db.clone(),
+        runtime.secret_key.clone(),
+        runtime.auth.clone(),
+        runtime.settings.clone(),
+        runtime.http_factory.clone(),
+    )
+    .with_plex_api_base(mock.uri());
+
+    let pin = ext_auth.plex_start().await.expect("plex_start heals empty client_id row");
+    let (r_a, r_b) = tokio::join!(
+        ext_auth.plex_poll(pin.pin_id, marquee_core::AuditContext::default()),
+        ext_auth.plex_poll(pin.pin_id, marquee_core::AuditContext::default()),
+    );
+    let successes: Vec<_> = [r_a, r_b].into_iter().filter_map(Result::ok).collect();
+    assert_eq!(
+        successes.len(),
+        1,
+        "concurrent plex_poll on the same authorized PIN must succeed exactly once"
+    );
+    assert_eq!(
+        successes[0].0.principal.as_ref().unwrap().username,
+        "HomeKid"
+    );
+
+    // 5. Explicit grants hardening: create rejects already-linked identity, link rejects disabled user,
+    //    link update preserves original created_at, and >254 char email fails validation.
+    let created_grant = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-guard-1".to_string(),
+                external_username: "guard_user".to_string(),
+                external_email: Some("guard@example.com".to_string()),
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("initial create grant");
+
+    let dup_create_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-guard-1".to_string(),
+                external_username: "guard_user_2".to_string(),
+                external_email: None,
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("create mode must reject already-linked identity");
+    assert!(matches!(dup_create_err, marquee_core::CoreError::Conflict(_)));
+
+    let updated_grant = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-guard-1".to_string(),
+                external_username: "guard_user_renamed".to_string(),
+                external_email: Some("guard@example.com".to_string()),
+                mode: "link".to_string(),
+                marquee_user_id: Some(created_grant.user_id.clone()),
+                role: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("re-link grant preserves created_at");
+    assert_eq!(updated_grant.created_at, created_grant.created_at);
+
+    let disabled_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "disabled_target".to_string(),
+                email: None,
+                password: None,
+                role_ids: vec![],
+                disabled: true,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create disabled user");
+    let disabled_link_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-disabled".to_string(),
+                external_username: "disabled_ext".to_string(),
+                external_email: None,
+                mode: "link".to_string(),
+                marquee_user_id: Some(disabled_user.id.to_string()),
+                role: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("linking external identity to disabled user must fail validation");
+    assert!(matches!(
+        disabled_link_err,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    // 6. Failed Jellyfin login writes `auth.login_failed` audit entry.
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    let jf_err = runtime
+        .external_auth
+        .jellyfin_login(
+            "baduser",
+            "badpass",
+            marquee_core::AuditContext::new(Some("203.0.113.9".to_string()), None),
+        )
+        .await
+        .expect_err("401 from jellyfin must fail");
+    assert!(matches!(jf_err, marquee_core::CoreError::Unauthorized(_)));
+    let failed_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.login_failed".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list login_failed audits");
+    assert!(
+        failed_logs
+            .items
+            .iter()
+            .any(|l| l.provider.as_deref() == Some("jellyfin")
+                && l.ip_address.as_deref() == Some("203.0.113.9")),
+        "failed Jellyfin login must record auth.login_failed audit event"
+    );
+}
+#[tokio::test]
+async fn auth_and_iam_stage1a_hardening() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. Setup admin & verify fast-fail on empty tokens/keys and prune_audit_logs bounds.
+    let (admin, admin_token) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            Some("127.0.0.1".to_string()),
+            Some("TestAgent/1.0".to_string()),
+        )
+        .await
+        .expect("initial setup");
+
+    assert!(runtime.auth.authenticate_session("   ").await.is_err());
+    assert!(runtime.auth.authenticate_api_key("   ").await.is_err());
+    assert!(matches!(
+        runtime.auth.prune_audit_logs(0).await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 2. Wrong current password logs `auth.password_change_failed`.
+    let bad_pw_err = runtime
+        .auth
+        .change_password(
+            admin.user_id,
+            Some("WrongPassword!"),
+            "BrandNewPassword123!",
+            Some(&admin_token),
+            marquee_core::AuditContext::new(Some("10.1.2.3".to_string()), None),
+        )
+        .await
+        .expect_err("wrong current password must fail");
+    assert!(matches!(bad_pw_err, marquee_core::CoreError::Unauthorized(_)));
+    let pw_fail_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.password_change_failed".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list password_change_failed logs");
+    assert_eq!(pw_fail_logs.items.len(), 1);
+    assert_eq!(pw_fail_logs.items[0].ip_address.as_deref(), Some("10.1.2.3"));
+
+    // 3. Logout records `auth.logout` audit event and revokes session.
+    runtime
+        .auth
+        .logout_with_audit(
+            &admin_token,
+            marquee_core::AuditContext::new(Some("10.1.2.4".to_string()), None),
+        )
+        .await
+        .expect("logout_with_audit");
+    assert!(runtime.auth.authenticate_session(&admin_token).await.is_err());
+    let logout_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.logout".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list logout logs");
+    assert_eq!(logout_logs.items.len(), 1);
+    assert_eq!(logout_logs.items[0].ip_address.as_deref(), Some("10.1.2.4"));
+
+    // 4. Disabled user cannot create API keys or change password; API key name rejects control chars.
+    let disabled_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "disabled_acct".to_string(),
+                email: None,
+                password: Some("ValidPass123!".to_string()),
+                role_ids: vec![],
+                disabled: true,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create disabled user");
+    assert!(matches!(
+        runtime
+            .auth
+            .create_api_key(disabled_user.id, "key1", None)
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        runtime
+            .auth
+            .create_api_key(admin.user_id, "bad\nkey", None)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        runtime
+            .auth
+            .change_password(
+                disabled_user.id,
+                Some("ValidPass123!"),
+                "NewValidPass456!",
+                None,
+                marquee_core::AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // 5. Prefix filter escaping: create an API key (event_type = "api_key.created") and verify
+    //    `api_key.` matches it while `api%key.` / `api_X.` do not match via unescaped wildcards.
+    let (_k, _) = runtime
+        .auth
+        .create_api_key(admin.user_id, "Ops Key", None)
+        .await
+        .expect("create api key");
+    let api_key_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("api_key.".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("filter api_key. prefix");
+    assert_eq!(api_key_logs.items.len(), 1);
+    assert_eq!(api_key_logs.items[0].event_type, "api_key.created");
+
+    let wildcard_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("%.".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("wildcard prefix must be escaped");
+    assert_eq!(wildcard_logs.items.len(), 0);
+
+    // 6. Case-insensitive built-in role collision rejected in IAM roles CRUD.
+    let builtin_collide = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "admin".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("lowercase 'admin' must conflict with built-in Admin");
+    assert!(matches!(builtin_collide, marquee_core::CoreError::Conflict(_)));
+
+    // 7. Oversized preferences JSON rejected at core IamService boundary.
+    let huge_prefs = json!({ "blob": "x".repeat(marquee_core::MAX_PREFERENCES_JSON_BYTES + 64) });
+    let pref_err = runtime
+        .iam
+        .update_user_preferences(admin.user_id, huge_prefs)
+        .await
+        .expect_err("oversized preferences must fail validation");
+    assert!(matches!(pref_err, marquee_core::CoreError::Validation { .. }));
+
+    // 8. Control chars in username rejected & `iam.user_updated` records forensic change flags.
+    let ctrl_err = runtime
+        .iam
+        .update_user(
+            disabled_user.id,
+            UpdateUserInput {
+                username: Some("bad\nuser".to_string()),
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("control chars in username must fail");
+    assert!(matches!(ctrl_err, marquee_core::CoreError::Validation { .. }));
+
+    runtime
+        .iam
+        .update_user(
+            disabled_user.id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: Some("RotatedPass789!".to_string()),
+                role_ids: None,
+                disabled: Some(false),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("re-enable and rotate password");
+    let update_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("iam.user_updated".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list user_updated logs");
+    let details = update_logs.items[0].details.as_ref().expect("details");
+    assert_eq!(details.get("password_changed"), Some(&json!(true)));
+    assert_eq!(details.get("disabled"), Some(&json!(false)));
+    assert!(!details.to_string().contains("RotatedPass789!"));
+}
+#[tokio::test]
+async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() {
+    use marquee_core::{
+        AuditContext, AutomationSettings, CreateUserInput, PermissionOverrideInput,
+        SaveDownloadClientInput, SaveIndexerInput, SaveMediaServerInput,
+        SaveNotificationChannelInput, SaveRemotePathMappingInput, SaveRoleInput, SetupRequest,
+        UpdateAuthSettingsInput, UpdateAutomationSettingsInput, UpdateUserInput,
+    };
+    use marquee_db::entities::{indexers, notification_channels};
+    use marquee_domain::{
+        DownloadClientType, FreeleechMode, IndexerProtocol, MediaServerType,
+        NotificationChannelType, PermissionEffect,
+    };
+    use sea_orm::EntityTrait;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (runtime, data_dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Audit 01 #3: AcquisitionService::with_data_dir rejects root, system dirs, symlinks, and data_dir overlaps.
+    let acq = runtime
+        .acquisition
+        .clone()
+        .with_data_dir(data_dir.path().to_path_buf());
+    let outside_tmp = tempfile::tempdir().unwrap();
+    let ok_watch = outside_tmp.path().join("watch");
+    std::fs::create_dir_all(&ok_watch).unwrap();
+
+    for bad_path in [
+        "/".to_string(),
+        "C:\\".to_string(),
+        "/etc".to_string(),
+        "/proc/self".to_string(),
+        data_dir.path().to_string_lossy().to_string(),
+        data_dir.path().join("sub").to_string_lossy().to_string(),
+        data_dir
+            .path()
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    ] {
+        assert!(
+            matches!(
+                acq.create_download_client(SaveDownloadClientInput {
+                    name: "Bad BH".to_string(),
+                    client_type: DownloadClientType::TorrentBlackhole,
+                    base_url: bad_path.clone(),
+                    username: None,
+                    secret: None,
+                    category_movies: None,
+                    category_tv: None,
+                    category_anime: None,
+                    priority: 1,
+                    enabled: true,
+                    remove_completed: false,
+                    remove_failed: false,
+                    add_paused: false,
+                    ignore_tls_errors: false,
+                    seed_relocate_path: None,
+                    tag_ids: vec![],
+                })
+                .await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "blackhole must reject {bad_path}"
+        );
+        assert!(
+            matches!(
+                acq.create_remote_path_mapping(SaveRemotePathMappingInput {
+                    host: "seedbox".to_string(),
+                    remote_path: "/downloads".to_string(),
+                    local_path: bad_path.clone(),
+                })
+                .await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "RPM local_path must reject {bad_path}"
+        );
+    }
+
+    // 2. Audit 04 #1: Two-step same_url_origin secret exfiltration blocked in auth & automation settings.
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.oidc.issuer_url = "https://idp.trusted.example".to_string();
+    auth_cfg.oidc.client_id = "marquee-client".to_string();
+    let saved_auth = runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg.clone(),
+            oidc_client_secret: Some("oidc-super-secret".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(saved_auth.has_oidc_client_secret);
+
+    // Step 1: clearing issuer_url while omitting secret MUST clear the stored secret automatically.
+    let mut cleared_issuer_cfg = auth_cfg.clone();
+    cleared_issuer_cfg.oidc.issuer_url = String::new();
+    let after_clear = runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: cleared_issuer_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    assert!(!after_clear.has_oidc_client_secret);
+    assert!(
+        runtime
+            .settings
+            .get_auth_secrets()
+            .await
+            .unwrap()
+            .oidc_client_secret
+            .is_none()
+    );
+
+    // Also setting a secret with empty issuer_url then setting issuer_url without secret MUST fail.
+    let mut no_issuer = auth_cfg.clone();
+    no_issuer.oidc.issuer_url = String::new();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: no_issuer,
+            oidc_client_secret: Some("orphan-secret".to_string()),
+        })
+        .await
+        .unwrap();
+    let mut evil_issuer = auth_cfg.clone();
+    evil_issuer.oidc.issuer_url = "https://attacker.example".to_string();
+    assert!(matches!(
+        runtime
+            .settings
+            .update_auth(UpdateAuthSettingsInput {
+                settings: evil_issuer,
+                oidc_client_secret: None,
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "oidc_client_secret"
+    ));
+
+    // Automation cross_seed_webhook_url two-step check.
+    let auto = AutomationSettings {
+        cross_seed_webhook_url: Some("http://127.0.0.1:2468/api/webhook".to_string()),
+        ..Default::default()
+    };
+    let saved_auto = runtime
+        .settings
+        .update_automation_with_secrets(UpdateAutomationSettingsInput {
+            settings: auto.clone(),
+            cross_seed_api_key: Some("cs-secret-1".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(saved_auto.has_cross_seed_api_key);
+
+    let mut cleared_auto = auto.clone();
+    cleared_auto.cross_seed_webhook_url = None;
+    let after_clear_auto = runtime
+        .settings
+        .update_automation_with_secrets(UpdateAutomationSettingsInput {
+            settings: cleared_auto,
+            cross_seed_api_key: None,
+        })
+        .await
+        .unwrap();
+    assert!(!after_clear_auto.has_cross_seed_api_key);
+
+    // 3. DELTA-2: Cross-type and TLS downgrade guards on MediaServerService & NotificationService.
+    let ms = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Plex Guard".to_string(),
+                server_type: MediaServerType::Plex,
+                base_url: "https://plex.local:32400".to_string(),
+                api_token: Some("plex-tok-secret".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: false,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Cross-type update without re-entering token must fail.
+    assert!(matches!(
+        runtime
+            .media_servers
+            .update(
+                ms.id,
+                SaveMediaServerInput {
+                    name: "Plex Guard".to_string(),
+                    server_type: MediaServerType::Jellyfin,
+                    base_url: "https://plex.local:32400".to_string(),
+                    api_token: None,
+                    plex_discovery_token: None,
+                    plex_machine_id: None,
+                    allow_insecure_tls: false,
+                    enabled: false,
+                    notify_on_import: true,
+                    notify_on_upgrade: true,
+                    notify_on_rename: true,
+                    notify_on_delete: true,
+                    path_mappings: vec![],
+                },
+                None,
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "api_token"
+    ));
+
+    // TLS downgrade in test_unsaved without re-entering token must fail.
+    assert!(matches!(
+        runtime
+            .media_servers
+            .test_unsaved(
+                SaveMediaServerInput {
+                    name: "Plex Guard".to_string(),
+                    server_type: MediaServerType::Plex,
+                    base_url: "https://plex.local:32400".to_string(),
+                    api_token: None,
+                    plex_discovery_token: None,
+                    plex_machine_id: None,
+                    allow_insecure_tls: true,
+                    enabled: false,
+                    notify_on_import: true,
+                    notify_on_upgrade: true,
+                    notify_on_rename: true,
+                    notify_on_delete: true,
+                    path_mappings: vec![],
+                },
+                Some(ms.id),
+                None,
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "api_token"
+    ));
+
+    // 4. Audit 04 #2: Encrypt & redact TorrentRss base_url, additional_params, and Slack webhook config.url.
+    let rss_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rss"))
+        .and(query_param("passkey", "tracker-secret-999"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item><title>Movie.2025.1080p</title><link>https://ex/1.torrent</link></item></channel></rss>"#,
+        ))
+        .expect(2)
+        .mount(&rss_srv)
+        .await;
+
+    let rss_url_raw = format!("{}/rss?passkey=tracker-secret-999&freeleech=1", rss_srv.uri());
+    let created_rss = acq
+        .create_indexer(SaveIndexerInput {
+            name: "Private RSS".to_string(),
+            protocol: IndexerProtocol::TorrentRss,
+            base_url: rss_url_raw.clone(),
+            api_key: None,
+            categories: vec![],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: false,
+            enable_automatic_search: false,
+            priority: 10,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: None,
+            additional_params: Some("passkey=param-secret-777&freeleech=1".to_string()),
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // View redacts both base_url and additional_params.
+    assert!(!created_rss.base_url.contains("tracker-secret-999"));
+    assert!(created_rss.base_url.contains("passkey=REDACTED"));
+    assert_eq!(
+        created_rss.additional_params.as_deref(),
+        Some("passkey=REDACTED&freeleech=1")
+    );
+
+    // Raw DB row stores both encrypted with `enc:` prefix.
+    let raw_idx = indexers::Entity::find_by_id(created_rss.id.as_i64())
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw_idx.base_url.starts_with("enc:"));
+    assert!(!raw_idx.base_url.contains("tracker-secret-999"));
+    assert!(
+        raw_idx
+            .additional_params
+            .as_deref()
+            .is_some_and(|s| s.starts_with("enc:") && !s.contains("param-secret-777"))
+    );
+
+    // Updating with the redacted URL & additional_params on same origin preserves the real secrets!
+    let updated_rss = acq
+        .update_indexer(
+            created_rss.id,
+            SaveIndexerInput {
+                name: "Private RSS Renamed".to_string(),
+                protocol: IndexerProtocol::TorrentRss,
+                base_url: created_rss.base_url.clone(),
+                api_key: None,
+                categories: vec![],
+                enabled: true,
+                enable_rss: true,
+                enable_interactive_search: false,
+                enable_automatic_search: false,
+                priority: 5,
+                rate_limit_per_min: 60,
+                minimum_seeders: 0,
+                use_proxy: false,
+                download_client_id: None,
+                api_path: None,
+                additional_params: created_rss.additional_params.clone(),
+                retention_days: None,
+                allow_insecure_tls: false,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::None,
+                skip_stalled_strikes: false,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(updated_rss.base_url.contains("passkey=REDACTED"));
+
+    // Live test_indexer & test_indexer_config with redacted URL both send the real decrypted passkey.
+    acq.test_indexer(created_rss.id).await.unwrap();
+    acq.test_indexer_config(
+        Some(created_rss.id),
+        IndexerProtocol::TorrentRss,
+        &updated_rss.base_url,
+        None,
+        None,
+        false,
+        updated_rss.additional_params.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Notification channel with secret webhook URL is encrypted in DB, redacted in view, and guarded on type/TLS change.
+    let hook_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/services/T11111/B22222/super-slack-secret"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&hook_srv)
+        .await;
+    let slack_url = format!("{}/services/T11111/B22222/super-slack-secret", hook_srv.uri());
+    let notif = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Slack Secret Hook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some(slack_url),
+                ..Default::default()
+            },
+            secrets: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        notif
+            .config
+            .url
+            .as_deref()
+            .is_some_and(|u| u.ends_with("/services/T11111/B22222/REDACTED"))
+    );
+    let raw_notif = notification_channels::Entity::find_by_id(notif.id.as_i64())
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw_notif.config_json.contains("\"enc:"));
+    assert!(!raw_notif.config_json.contains("super-slack-secret"));
+
+    // Cross-type change or TLS downgrade while submitting the redacted secret URL must be rejected.
+    assert!(matches!(
+        runtime
+            .notifications
+            .update(
+                notif.id,
+                SaveNotificationChannelInput {
+                    name: "Slack Secret Hook".to_string(),
+                    channel_type: NotificationChannelType::Ntfy,
+                    enabled: true,
+                    allow_insecure_tls: false,
+                    on_grab: true,
+                    on_import: true,
+                    on_upgrade: true,
+                    on_rename: false,
+                    on_delete: false,
+                    on_download_failed: true,
+                    on_health_issue: true,
+                    config: notif.config.clone(),
+                    secrets: None,
+                },
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "secrets"
+    ));
+    assert!(matches!(
+        runtime
+            .notifications
+            .test_unsaved(
+                SaveNotificationChannelInput {
+                    name: "Slack Secret Hook".to_string(),
+                    channel_type: NotificationChannelType::Webhook,
+                    enabled: true,
+                    allow_insecure_tls: true,
+                    on_grab: true,
+                    on_import: true,
+                    on_upgrade: true,
+                    on_rename: false,
+                    on_delete: false,
+                    on_download_failed: true,
+                    on_health_issue: true,
+                    config: notif.config.clone(),
+                    secrets: None,
+                },
+                Some(notif.id),
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "secrets"
+    ));
+
+    // Same-origin test_unsaved with the redacted URL preserves and delivers to the real URL.
+    runtime
+        .notifications
+        .test_unsaved(
+            SaveNotificationChannelInput {
+                name: "Slack Secret Hook".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: notif.config.clone(),
+                secrets: None,
+            },
+            Some(notif.id),
+        )
+        .await
+        .unwrap();
+
+    // 5. Audit 02 #3: Delegated system.users anti-escalation checks.
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let admin_role_id = roles.iter().find(|r| r.name == "Admin").unwrap().id;
+    let viewer_role_id = roles.iter().find(|r| r.name == "Viewer").unwrap().id;
+
+    let user_mgr_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "UserAdminDelegated".to_string(),
+                description: Some("Delegated user manager".to_string()),
+                permissions: vec!["system.users".to_string(), "library.view".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let delegated = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "delegated_mgr".to_string(),
+                email: None,
+                password: Some("DelegatedPass123!".to_string()),
+                role_ids: vec![user_mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Delegated user CANNOT assign Admin role when creating a user.
+    assert!(matches!(
+        runtime
+            .iam
+            .create_user(
+                CreateUserInput {
+                    username: "escalated_admin".to_string(),
+                    email: None,
+                    password: Some("EscPass123!".to_string()),
+                    role_ids: vec![admin_role_id],
+                    disabled: false,
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CANNOT create a role with system.settings.
+    assert!(matches!(
+        runtime
+            .iam
+            .create_role(
+                SaveRoleInput {
+                    name: "SneakyAdmin".to_string(),
+                    description: None,
+                    permissions: vec!["system.settings".to_string()],
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CANNOT modify, reset password of, override, or delete the Admin user.
+    assert!(matches!(
+        runtime
+            .iam
+            .update_user(
+                admin.user_id,
+                UpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: Some("HijackedPass123!".to_string()),
+                    role_ids: None,
+                    disabled: None,
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        runtime
+            .iam
+            .delete_user(admin.user_id, Some(delegated.id), AuditContext::default())
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        runtime
+            .iam
+            .set_user_permission_overrides(
+                admin.user_id,
+                vec![],
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CAN create a Viewer user (subset of its permissions: wait — Viewer has calendar.view
+    // which delegated does NOT hold! So Viewer must also be rejected, while a role with only library.view succeeds!).
+    assert!(matches!(
+        runtime
+            .iam
+            .create_user(
+                CreateUserInput {
+                    username: "viewer_attempt".to_string(),
+                    email: None,
+                    password: Some("ViewerPass123!".to_string()),
+                    role_ids: vec![viewer_role_id],
+                    disabled: false,
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    let lib_only_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "LibViewerOnly".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(delegated.id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let lower_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "lower_user".to_string(),
+                email: None,
+                password: Some("LowerPass123!".to_string()),
+                role_ids: vec![lib_only_role.id],
+                disabled: false,
+            },
+            Some(delegated.id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Delegated user CANNOT grant system.settings override to lower_user.
+    assert!(matches!(
+        runtime
+            .iam
+            .set_user_permission_overrides(
+                lower_user.id,
+                vec![PermissionOverrideInput {
+                    permission: "system.settings".to_string(),
+                    effect: PermissionEffect::Grant,
+                }],
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CAN delete lower_user and lib_only_role.
+    runtime
+        .iam
+        .delete_user(lower_user.id, Some(delegated.id), AuditContext::default())
+        .await
+        .unwrap();
+    runtime
+        .iam
+        .delete_role(
+            lib_only_role.id,
+            Some(delegated.id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+}

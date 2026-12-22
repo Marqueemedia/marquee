@@ -1,0 +1,105 @@
+# Marquee v2.0 — Codebase Map & Ownership Guide
+
+> **Purpose:** Fast, evergreen starting map for agents and contributors. Read [`AGENTS.md`](../AGENTS.md) for invariants, then use this map to jump directly to the owning crate, module, architectural guard test, and fastest verification command.
+
+---
+
+## 1. Crate Dependency Graph & Responsibilities
+
+```text
+marquee-domain ──▶ marquee-db ──────────────┐
+       │                                    ▼
+       └──────────▶ marquee-integrations ──▶ marquee-core ──▶ marquee-arr-v3
+                                                  │                │
+                                                  └────────────────┴──▶ marquee-server
+```
+
+| Crate | Path | Owns | Must NOT Own |
+| :--- | :--- | :--- | :--- |
+| **`marquee-domain`** | `crates/marquee-domain/src/` | Typed IDs (`ids.rs`), string enums (`enums.rs`), permissions (`permissions.rs`), release `parser/`, `quality/` scorer, `naming/` templates, `hygiene.rs`, `routing.rs`, `download_state.rs`, `requests.rs` | `sqlx`/`sea-orm`, `tokio`, `axum`, HTTP clients |
+| **`marquee-db`** | `crates/marquee-db/src/` | Dual SQLite/PostgreSQL `DbPools` (`pools/{mod,sqlite_fs}.rs`), `PgLockExt` + `acquire_tx_advisory_lock_key`, SeaORM `entities/`, squashed/incremental `migration/` + `sqlite_rebuild.rs`, atomic `rollups.rs`, `pagination.rs` | Application policy, JSON `settings` parsing, domain heuristics |
+| **`marquee-integrations`** | `crates/marquee-integrations/src/` | Pooled SSRF-safe `http/{mod,ssrf,redact}.rs`, `resilience.rs` (RPS/circuit breaker/ETag), `mediainfo.rs` (`ffprobe`), `cross_seed.rs`, `update_check.rs`, pluggable target frameworks (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`), `indexers/`, `metadata/`, `quality_sync/` | Direct DB ownership of core domain entities; `openssl-sys`/`native-tls` |
+| **`marquee-core`** | `crates/marquee-core/src/` | Single source of truth for business rules, write transactions, `AppRuntime` (`runtime.rs`), `bootstrap.rs`, `ConfigStore`, `JobEngine` (`jobs/`), `OutboxDispatcher` (`outbox.rs`), Core Kernel services & 1-way Sidecars | Direct `reqwest` calls; SQL dialect `if/else` outside `marquee-db`; sidecar imports inside Core Kernel |
+| **`marquee-arr-v3`** | `crates/marquee-arr-v3/src/` | Radarr/Sonarr v3 compatibility DTO bridge (`activity/`, `integrations/`, `media/`, `quality/`, `system/`) | Direct SeaORM queries; weaker RBAC than `/api/v1/*` |
+| **`marquee-server`** | `crates/marquee-server/src/` | Axum binary (`main.rs`), `router.rs`, security/CSRF/audit `middleware.rs`, `proxy.rs`, `/api/v1/*` `routes/`, `utoipa` OpenAPI + `openapi_public.rs` + `docs_ui.rs`, embedded `spa.rs` | Business rules; DB writes in `GET` handlers |
+
+---
+
+## 2. `marquee-core` — Core Kernel vs. Strictly 1-Way Sidecars
+
+Enforced by [`crates/marquee-core/tests/sidecar_boundaries.rs`](../crates/marquee-core/tests/sidecar_boundaries.rs).
+
+### Core Kernel (Never imports Sidecars)
+- **Runtime & Boot:** `runtime.rs` (`AppRuntime`, service wiring, zero `OnceLock` globals), `bootstrap.rs` (default roles, libraries, quality profiles, `ALL_JOB_SPECS` schedules), `config_store.rs` (typed settings + ChaCha20-Poly1305 AAD), `crypto.rs`, `http_cache.rs` (persistent ETag cache), `events.rs` (`DomainEvent`), `hooks.rs` (`RoleDeleteGuard`, `IdentityLifecycleHook`, `TargetLifecycleHook`), `error.rs`.
+- **Auth & Wholly-Owned IAM:** `auth/` (sessions, epoch-checked `SessionStore`, API keys, calendar tokens, audit logs), `iam/` (users, roles, live-DB anti-escalation, lockout guard), `external_auth/` (Plex, Jellyfin/Silo, OIDC, Forward-Auth, login-only `user_identities`).
+- **Libraries, Catalog & Quality:** `libraries/` (libraries, root folders, virtual libraries), `catalog/` (movies, series, seasons, episodes, credits, metadata refresh, anime/IMDb sync jobs), `targets/` (media version targets), `quality/` (quality profiles, custom formats, TRaSH/Profilarr sync), `tags.rs`, `routing/` (routing rules & root resolution).
+- **Files, Acquisition & Jobs:** `media_fs/` (`paths`, `os_primitives`, `transfer`, `recycle_bin`, `metadata`), `scanner/` (library disk scan & match), `importer/` (import pipeline, organize/rename, `cross_seed.rs`), `acquisition/` (indexers, download clients, search/grab, CDH, blocklist, delayed grabs), `jobs/` (`JobEngine`, `JobSpec` / `ALL_JOB_SPECS`, cancellation drain), `outbox.rs` (`OutboxDispatcher`), `media_servers.rs`, `notifications/`, `settings/`, `system/` (`mod`, `updates`, `fs_browse`, `changelog`, `logs`, `backups/{mod,settings_registry,validation,key_rotation}`), `read_models/` (strictly `ReadDb`-only query projections).
+
+### Strictly 1-Way Sidecars (Never touch Core IAM/Auth/Settings tables directly)
+- `requests/` — User media requests, quotas, auto-approval, fulfillment orchestration.
+- `invites/` — Encrypted invite codes, role/quota grants, redemption via Core IAM contracts.
+- `watchlist/` — User watchlists, Plex Discover / MDBList / Trakt sync, auto-request triggers.
+- `import_lists/` — MDBList / Trakt / pluggable list sync jobs, OAuth grants & exclusions.
+
+---
+
+## 3. Pluggable Target Frameworks (`marquee-integrations`)
+
+Each multi-provider directory keeps its trait, declarative `*Capabilities`, shared helpers, and factory in `mod.rs`, with **one file/module per concrete target**:
+
+| Domain | Directory | Concrete Targets |
+| :--- | :--- | :--- |
+| Download Clients | `downloads/` | `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs` |
+| Media Servers | `media_servers/` | `plex/{mod,cloud,watchlist}.rs`, `jellyfin.rs`, `silo.rs` |
+| Notifications | `notifications/` | `discord.rs`, `ntfy.rs`, `gotify.rs`, `pushover.rs`, `telegram.rs`, `webhook.rs` |
+| Import Lists | `lists/` | `mdblist.rs`, `trakt.rs` |
+| Auth Providers | `auth_providers/` | `oidc.rs` (plus Plex/Jellyfin/Silo helpers in `media_servers/`) |
+| Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/{mod,movies,tv,discover,dto}.rs`, `tvdb/{mod,series,episodes,search,dto,lang}.rs`, `trakt/{mod,oauth,feeds,dto}.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
+
+Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) for official docs and **Never Use** rules.
+
+---
+
+## 4. Frontend Layout (`ui/src/`)
+
+- `ui/src/api/` — Typed endpoint modules + generated `schema.d.ts` (synced from `ui/openapi.json` via `npm run api:gen`).
+- `ui/src/lib/` — Shared transport (`api.ts`, `http.ts`), provider/target descriptors (`integrationDescriptors.ts`, `targetPresentation.ts`), formatting, themes, navigation.
+- `ui/src/stores/` — Pinia stores (`auth`, `appearance`, `dashboard`, `jobs`, `preferences`, `shell`, `toasts`).
+- `ui/src/composables/` — Reactive feature state, SSE subscriptions (`useSseEvent.ts`), filtering, selection, detail/action logic.
+- `ui/src/views/` — Route-level page layouts (`account`, `activity`, `auth`, `calendar`, `collections`, `dashboard`, `discover`, `library`, `media`, `people`, `search`, `settings`).
+- `ui/src/components/` — Reusable UI primitives, modals, and feature cards.
+- `ui/src/__tests__/` — 25 Vitest specs (`vmThreads` pool) including `DomainEvent` parity and responsive/a11y guards.
+
+---
+
+## 5. Canonical Shared Helpers (Reuse First — Never Rebuild)
+
+| Layer | Location | Reusable Helpers |
+| :--- | :--- | :--- |
+| **HTTP / SSRF / Redaction** | `marquee-integrations/src/http/{mod,ssrf,redact}.rs` | `HttpClientFactory::get_or_build_no_redirects`, `read_limited_{bytes,text,json}`, `validate_base_url`, `same_url_origin`, `reject_cloud_metadata_url`, `redact_secrets_in_text`, `redact_url_secrets`, `cached_long_session_*` |
+| **Resilience & Rate Limits** | `marquee-integrations/src/resilience.rs` | `HttpResilience::{send_with_retry, send_with_retry_gated, acquire_rate_limit, check_rate_limit, parse_retry_after}` |
+| **Metadata Protocol** | `marquee-integrations/src/metadata/mod.rs` | `ConditionalFetch<T>`, `send_with_resilience`, `strip_bearer_prefix`, `extract_etag_header`, `validate_relay_base_url`, `normalize_search_query` |
+| **Core Catalog, FS & Cache** | `marquee-core/src/{catalog,media_fs,http_cache,crypto}.rs` | `catalog::load_known_catalog_posters`, `catalog::refresh::series::persist_refreshed_series`, `media_fs::os_primitives::{rename_noreplace, open_regular_file_nofollow, sync_parent_dir}`, `http_cache::{load_cached_etag, store_cached_etag}`, `SecretKey::{encrypt_with_aad, decrypt_with_aad}` |
+| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `composables/{useTraktDeviceAuth,useReleaseAlerts,useCalendarState}.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/{ConfirmModal,WhatsNewModal,DataAttributionsCard}.vue`, `components/library/views/LibrarySecondaryFilters.vue`, `components/calendar/{CalendarEventRow,CalendarEventChip}.vue`, `components/settings/system/*` |
+
+---
+
+## 6. Architectural Guard Tests (Run These When Touching Sensitive Seams)
+
+| Invariant Guarded | Test Location |
+| :--- | :--- |
+| Core-vs-Sidecar 1-way boundaries & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
+| Dual SQLite ↔ PostgreSQL 82-table schema & rollup parity | `crates/marquee-db/tests/schema_and_pools/{migrations,parity,rollups}.rs` |
+| Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
+| Arr v3 compatibility & RBAC parity (`/api/v3/*`) | `crates/marquee-server/tests/integration/arr_v3_ecosystem/` |
+| OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |
+| Proxy trust, Forward-Auth, CSRF, session revocation | `crates/marquee-server/tests/integration/{auth_and_session_security,proxy_and_forward_auth,audit_logging}.rs` |
+| Scale import & multi-library routing invariants (plus ignored 3k-movie soak) | `crates/marquee-core/tests/integration/scale_import_and_routing/` |
+| Property-based fuzzing for release/RSS/Torznab/naming parsers | `crates/{marquee-domain,marquee-integrations}/tests/proptest_parsers.rs` |
+
+---
+
+## 7. Living Reference Docs & Skills
+
+- **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
+- **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-code-audit`

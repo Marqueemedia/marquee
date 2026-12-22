@@ -1,3 +1,10 @@
+//! Top-level Axum router assembly, OpenAPI 3.1 aggregation, and global middleware stack.
+//!
+//! Mounts `/healthz`, `/api/docs`, `/api/v1/*`, Arr v3 compatibility bridges (`/api/v3`, `/radarr`,
+//! `/sonarr`, `/arr/library/{library_id}`), and embedded SPA assets under optional `PUBLIC_URL` subpaths.
+//! Invariants: enforces request-ID propagation, concurrency load shedding, CSRF guards on `/api/v1/*`,
+//! security headers, and mounts SSE outside the 120s HTTP request timeout layer.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +21,9 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower::ServiceBuilder;
-use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer};
+use tower_http::{
+    catch_panic::CatchPanicLayer, compression::CompressionLayer, timeout::TimeoutLayer,
+};
 use tracing::Instrument;
 use utoipa::{
     Modify, OpenApi, ToSchema,
@@ -182,29 +191,68 @@ async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -
     res
 }
 
+fn error_code_for_status(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::REQUEST_TIMEOUT => "request_timeout",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ if status.is_client_error() => "bad_request",
+        _ => "internal_error",
+    }
+}
+
+fn sanitize_plain_rejection_message(status: StatusCode, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return status
+            .canonical_reason()
+            .unwrap_or("Request failed")
+            .to_string();
+    }
+    // Avoid exposing Rust primitive type names (e.g. `i32`, `i64`, `u64`) from Axum Path rejections.
+    if trimmed.starts_with("Invalid URL:") {
+        return "Invalid URL path parameter".to_string();
+    }
+    marquee_core::redact_secrets_in_text(&marquee_core::redact_urls_in_text(trimmed))
+}
+
 async fn error_request_id_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let is_head = req.method() == axum::http::Method::HEAD;
     let request_id = req
         .headers()
         .get(&REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let res = next.run(req).await;
-    let Some(req_id) = request_id else {
-        return res;
-    };
     let status = res.status();
     if !(status.is_client_error() || status.is_server_error()) {
         return res;
     }
-    let is_json = res
+    let content_type = res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_json = content_type
+        .as_deref()
         .is_some_and(|ct| ct.starts_with("application/json"));
-    if !is_json {
+    let is_plain_or_empty = content_type
+        .as_deref()
+        .is_none_or(|ct| ct.starts_with("text/plain"));
+
+    if !is_json && !is_plain_or_empty {
         return res;
     }
     if res
@@ -216,6 +264,35 @@ async fn error_request_id_middleware(
     {
         return res;
     }
+
+    if is_plain_or_empty {
+        let (mut parts, body) = res.into_parts();
+        let bytes = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let raw = String::from_utf8_lossy(&bytes);
+        let message = sanitize_plain_rejection_message(status, &raw);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        if is_head {
+            return Response::from_parts(parts, axum::body::Body::empty());
+        }
+        let encoded = serde_json::to_vec(&ErrorEnvelope {
+            error: message,
+            code: error_code_for_status(status),
+            request_id,
+            details: None,
+        })
+        .unwrap_or_else(|_| b"{\"error\":\"Request failed\",\"code\":\"bad_request\"}".to_vec());
+        return Response::from_parts(parts, axum::body::Body::from(encoded));
+    }
+
+    let Some(req_id) = request_id else {
+        return res;
+    };
     let (mut parts, body) = res.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
         parts.headers.remove(header::CONTENT_LENGTH);
@@ -278,10 +355,10 @@ fn v1_sse_openapi_router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(routes::events::sse_events))
 }
 
-/// Builds the complete OpenAPI 3.1 document for `/api/v1/*` (paths prefixed with `/api/v1`).
+/// Builds the complete internal OpenAPI 3.1 document for `/api/v1/*` (paths prefixed with `/api/v1`).
 ///
-/// Used by `GET /api/v1/openapi.json` and the `marquee openapi` CLI export that feeds
-/// `ui/src/api/schema.d.ts` generation.
+/// Used by the `marquee openapi` CLI export that feeds `ui/src/api/schema.d.ts` generation.
+/// (`GET /api/v1/openapi.json` serves the curated subset built by [`crate::openapi_public::public_openapi_document`].)
 pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
@@ -360,9 +437,11 @@ fn build_router_with_concurrency_semaphore(
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    // Generate the OpenAPI document nested under `/api/v1` so spec paths include `/api/v1/...`.
-    let openapi = openapi_document();
-    let openapi_bytes = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_else(|_| b"{}".to_vec()));
+    // Serve the curated public OpenAPI 3.1 document at `/api/v1/openapi.json` (while `openapi_document()`
+    // remains the full internal spec for `marquee openapi` UI codegen and RBAC route-matrix tests).
+    let public_openapi = crate::openapi_public::public_openapi_document();
+    let openapi_bytes =
+        Bytes::from(serde_json::to_vec(&public_openapi).unwrap_or_else(|_| b"{}".to_vec()));
 
     let (v1_timed_router, _) =
         v1_openapi_router(auth_rate_limiter.clone(), Some(state.clone())).split_for_parts();
@@ -440,6 +519,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter.clone()),
             )
             .with_state(runtime.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         )
         .nest(
@@ -450,6 +533,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter.clone()),
             )
             .with_state(runtime.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         )
         .nest(
@@ -460,6 +547,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter.clone()),
             )
             .with_state(runtime.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         )
         .nest(
@@ -469,14 +560,22 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter),
             )
             .with_state(runtime)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         );
 
     let spa_proxy = proxy_handle.clone();
-    let core_app = core_app.fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
-        let proxy = spa_proxy.clone();
-        async move { crate::spa::spa_fallback(proxy, method, uri).await }
-    });
+    let core_app = core_app.fallback(
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              headers: axum::http::HeaderMap| {
+            let proxy = spa_proxy.clone();
+            async move { crate::spa::spa_fallback(proxy, method, uri, headers).await }
+        },
+    );
 
     // Apply bounded concurrency limiting + immediate 503 load shedding to application/API routes,
     // while keeping `/healthz` (and `{base_path}/healthz`) completely outside the limiter so
@@ -510,9 +609,34 @@ fn build_router_with_concurrency_semaphore(
         .layer(middleware::from_fn_with_state(
             proxy_handle,
             security_headers_middleware,
-        ));
+        ))
+        .layer(CatchPanicLayer::custom(handle_panic_response));
 
     combined.with_state(state).layer(outer_layers)
+}
+
+/// Convert any unexpected handler panic into a redacted `500 Internal Server Error` JSON envelope
+/// without leaking stack traces, secrets, or internal state to HTTP callers.
+fn handle_panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let raw = if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let redacted = marquee_core::redact_secrets_in_text(&marquee_core::redact_urls_in_text(&raw));
+    tracing::error!(panic = %redacted, "HTTP handler panicked");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorEnvelope {
+            error: "Internal server error".to_string(),
+            code: "internal_error",
+            request_id: None,
+            details: None,
+        }),
+    )
+        .into_response()
 }
 
 fn is_low_signal_http_path(path: &str) -> bool {
@@ -578,12 +702,11 @@ mod tests {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use marquee_core::SecretKey;
-    use marquee_db::DbPools;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn healthz_bypasses_concurrency_limit_while_api_load_sheds_with_503() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = marquee_core::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let secret = Arc::new(SecretKey::ephemeral_for_tests());
         let runtime = Arc::new(AppRuntime::new(db, secret));
 
@@ -687,5 +810,34 @@ mod tests {
         assert_eq!(json["error"], "Error response too large");
         assert_eq!(json["code"], "internal_error");
         assert_eq!(json["request_id"], "req_test_big_err");
+    }
+
+    #[tokio::test]
+    async fn catch_panic_layer_returns_redacted_500_json_envelope() {
+        let panicking_app = Router::new()
+            .route(
+                "/boom",
+                get(|| async {
+                    panic!("secret=super_secret_token_12345 exploded");
+                    #[allow(unreachable_code)]
+                    StatusCode::OK
+                }),
+            )
+            .layer(CatchPanicLayer::custom(handle_panic_response));
+
+        let res = panicking_app
+            .oneshot(Request::builder().uri("/boom").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            !body_str.contains("super_secret_token_12345"),
+            "panic payload must never leak into HTTP response body"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "Internal server error");
+        assert_eq!(json["code"], "internal_error");
     }
 }

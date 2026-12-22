@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Descriptor-driven create/edit modal for media server targets (Plex, Jellyfin, Emby, Silo).
+ * Owns form state, Plex OAuth PIN discovery polling, path-mapping editing, and unsaved connection
+ * tests; delegates list persistence and refresh actions to `MediaServersSettingsView.vue`.
+ */
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   CheckCircle2,
@@ -28,6 +33,10 @@ import {
   type PathMapping,
 } from '@/api/integrations';
 import { ApiClientError } from '@/lib/api';
+import {
+  MEDIA_SERVER_PROVIDER_LIST,
+  MEDIA_SERVER_PROVIDERS,
+} from '@/lib/integrationDescriptors';
 import { isSafeHttpUrl } from '@/lib/navigation';
 
 const props = withDefaults(
@@ -77,15 +86,14 @@ const form = reactive({
   path_mappings: [] as PathMapping[],
 });
 
-const isPlex = computed(() => form.server_type === 'plex');
+const providerDescriptor = computed(
+  () => MEDIA_SERVER_PROVIDERS[form.server_type] ?? MEDIA_SERVER_PROVIDERS.plex,
+);
+const supportsPinDiscovery = computed(() => providerDescriptor.value.supportsPinDiscovery);
 const selectedPlexServer = computed(
   () => plexServers.value.find((s) => s.machine_id === selectedMachineId.value) ?? null,
 );
-const urlPlaceholder = computed(() => {
-  if (form.server_type === 'plex') return 'http://plex:32400';
-  if (form.server_type === 'emby') return 'http://emby:8096';
-  return 'http://jellyfin:8096';
-});
+const defaultProviderNames = new Set(MEDIA_SERVER_PROVIDER_LIST.map((p) => p.defaultName));
 
 const discoveredRemotePaths = computed(() => {
   if (!testResult.value) return [];
@@ -152,7 +160,7 @@ watch(
       advancedOpen.value = form.path_mappings.length > 0 || s.allow_insecure_tls;
     } else {
       const st = initType ?? 'plex';
-      form.name = st === 'plex' ? 'Plex' : st === 'emby' ? 'Emby' : 'Jellyfin';
+      form.name = MEDIA_SERVER_PROVIDERS[st]?.defaultName ?? 'Plex';
       autoFilledName.value = form.name;
       form.server_type = st;
       form.base_url = '';
@@ -172,9 +180,19 @@ watch(
 
 watch(
   () => form.server_type,
-  () => {
-    if (!isPlex.value) {
+  (nextType) => {
+    const nextDesc = MEDIA_SERVER_PROVIDERS[nextType] ?? MEDIA_SERVER_PROVIDERS.plex;
+    if (!nextDesc.supportsPinDiscovery) {
       stopPlexPolling();
+    }
+    if (
+      !props.editing &&
+      (!form.name.trim() ||
+        form.name === autoFilledName.value ||
+        defaultProviderNames.has(form.name.trim()))
+    ) {
+      form.name = nextDesc.defaultName;
+      autoFilledName.value = nextDesc.defaultName;
     }
   },
 );
@@ -282,12 +300,12 @@ function removePathMapping(idx: number): void {
 
 function buildPayload() {
   return {
-    name: form.name.trim() || (form.server_type === 'plex' ? 'Plex' : form.server_type),
+    name: form.name.trim() || providerDescriptor.value.defaultName,
     server_type: form.server_type,
     base_url: form.base_url.trim(),
     api_token: form.api_token.trim() || null,
-    plex_discovery_token: isPlex.value ? plexDiscoveryToken.value : null,
-    plex_machine_id: isPlex.value ? selectedMachineId.value : null,
+    plex_discovery_token: supportsPinDiscovery.value ? plexDiscoveryToken.value : null,
+    plex_machine_id: supportsPinDiscovery.value ? selectedMachineId.value : null,
     enabled: form.enabled,
     allow_insecure_tls: form.allow_insecure_tls,
     notify_on_import: form.notify_on_import,
@@ -322,7 +340,7 @@ async function runTest(): Promise<void> {
       res.server_name &&
       (!form.name.trim() ||
         form.name === autoFilledName.value ||
-        ['Plex', 'Jellyfin', 'Emby'].includes(form.name.trim()))
+        defaultProviderNames.has(form.name.trim()))
     ) {
       form.name = res.server_name;
       autoFilledName.value = res.server_name;
@@ -375,15 +393,19 @@ async function submit(): Promise<void> {
         <label class="block space-y-1">
           <span class="micro-label">Server Type</span>
           <select v-model="form.server_type" class="field text-base sm:text-sm" :disabled="Boolean(editing)">
-            <option value="plex">Plex Media Server</option>
-            <option value="jellyfin">Jellyfin</option>
-            <option value="emby">Emby</option>
+            <option
+              v-for="provider in MEDIA_SERVER_PROVIDER_LIST"
+              :key="provider.type"
+              :value="provider.type"
+            >
+              {{ provider.label }}
+            </option>
           </select>
         </label>
       </div>
 
       <!-- Plex OAuth PIN Sign-In & Auto-Discovery -->
-      <div v-if="isPlex" class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
+      <div v-if="supportsPinDiscovery" class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div class="micro-label">PLEX ACCOUNT SIGN-IN</div>
@@ -462,16 +484,28 @@ async function submit(): Promise<void> {
           v-model="form.base_url"
           type="url"
           class="field font-mono text-base sm:text-sm"
-          :placeholder="urlPlaceholder"
+          :placeholder="providerDescriptor.urlPlaceholder"
           required
         />
+        <span v-if="providerDescriptor.urlHint" class="block text-[11px] text-muted">
+          {{ providerDescriptor.urlHint }}
+        </span>
       </label>
 
-      <label v-if="!isPlex || showManualPlexToken" class="block space-y-1">
+      <label v-if="!supportsPinDiscovery || showManualPlexToken" class="block space-y-1">
         <span class="micro-label">
-          {{ isPlex ? 'X-Plex-Token' : 'API Key' }} {{ editing?.has_api_token ? '(leave blank to keep)' : '' }}
+          {{ providerDescriptor.tokenLabel }} {{ editing?.has_api_token ? '(leave blank to keep)' : '' }}
         </span>
-        <input v-model="form.api_token" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
+        <input
+          v-model="form.api_token"
+          type="password"
+          class="field font-mono text-base sm:text-sm"
+          :placeholder="providerDescriptor.tokenPlaceholder"
+          autocomplete="off"
+        />
+        <span v-if="providerDescriptor.tokenHint" class="block text-[11px] text-muted">
+          {{ providerDescriptor.tokenHint }}
+        </span>
       </label>
 
       <!-- Collapsible Triggers -->

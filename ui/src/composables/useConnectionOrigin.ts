@@ -1,3 +1,9 @@
+/**
+ * Composable for toggling between public (`PUBLIC_URL`) and local/container connection origins.
+ *
+ * Loads persisted `public_url` from General Settings and computes copyable base URLs for
+ * Arr v3 bridges, calendar feeds, and external integration setup snippets.
+ */
 import { computed, ref, type Ref } from 'vue';
 import { getGeneralSettings } from '@/api/settings';
 import { resolveLocalOrigin, resolvePublicOrigin } from '@/lib/formUtils';

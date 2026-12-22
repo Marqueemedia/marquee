@@ -1,3 +1,10 @@
+//! Periodic RSS feed polling, catalog matching, watermark persistence, and auto-grab triggering.
+//!
+//! Owns `AcquisitionService::rss_sync`, snapshot preloading on `ReadDb`, lazy per-item hydration,
+//! and RSS watermark advancement. Does *not* own interactive/automatic searches (`target_search`,
+//! `auto_sweep`) or delayed grab execution (`acquisition::grab::delayed`).
+//! Invariants: skips in `read_only_mode`, enforces `max_auto_grabs_per_hour`, and runs RSS HTTP fetches outside write TXs.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;

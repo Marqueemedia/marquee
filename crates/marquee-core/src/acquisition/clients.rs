@@ -1,3 +1,11 @@
+//! Download client and remote path mapping CRUD, secret encryption, and connection testing.
+//!
+//! Owns `download_clients`, `download_client_tags`, and `remote_path_mappings` persistence and
+//! client adapter construction on `AcquisitionService`. Does *not* own wire adapters
+//! (`marquee-integrations::downloads`) or queue polling (`acquisition::cdh`).
+//! Invariants: encrypts secrets with per-row AAD, enforces same-origin on credential reuse, and runs HTTP tests outside write TXs.
+
+use marquee_db::PgLockExt;
 use std::collections::HashMap;
 
 use chrono::Utc;
@@ -7,12 +15,12 @@ use marquee_db::entities::{
 use marquee_domain::{DownloadClientId, DownloadClientType, RemotePathMappingId, TagId};
 use marquee_integrations::downloads::{
     ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
-    build_download_client, client_protocol, is_blackhole,
+    build_download_client, client_capabilities, client_protocol,
 };
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use secrecy::ExposeSecret;
 
@@ -237,7 +245,7 @@ impl AcquisitionService {
                             id.as_i64()
                         )));
                     };
-                    if !is_blackhole(input.client_type)
+                    if !client_capabilities(input.client_type).uses_local_filesystem
                         && new_secret_op.is_none()
                         && row.secret_enc.is_some()
                         && !same_url_origin(&row.base_url, &base_url)
@@ -298,11 +306,12 @@ impl AcquisitionService {
                 Box::pin(async move {
                     // Serialize against concurrent grabs on PostgreSQL so a grab cannot sneak in
                     // and commit with client_id = NULL after the active_count check.
-                    let mut client_query = download_clients::Entity::find_by_id(id.as_i64());
-                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
-                        client_query = client_query.lock_exclusive();
-                    }
-                    if client_query.one(tx).await?.is_none() {
+                    if download_clients::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
                         return Err(CoreError::NotFound(format!(
                             "Download client {} not found",
                             id.as_i64()
@@ -359,7 +368,7 @@ impl AcquisitionService {
                 CoreError::NotFound(format!("Download client {} not found", id.as_i64()))
             })?;
         let parsed_type = row.client_type.parse::<DownloadClientType>()?;
-        if is_blackhole(parsed_type)
+        if client_capabilities(parsed_type).test_writes_to_disk
             && crate::media_fs::load_media_management_config(&self.config_store)
                 .await?
                 .read_only_mode
@@ -436,7 +445,8 @@ impl AcquisitionService {
         secret: Option<String>,
         ignore_tls_errors: bool,
     ) -> Result<ClientTestResult, CoreError> {
-        if is_blackhole(client_type)
+        let caps = client_capabilities(client_type);
+        if caps.test_writes_to_disk
             && crate::media_fs::load_media_management_config(&self.config_store)
                 .await?
                 .read_only_mode
@@ -457,7 +467,7 @@ impl AcquisitionService {
                     {
                         match row.secret_enc.as_deref() {
                             Some(enc) => {
-                                if !is_blackhole(client_type)
+                                if !caps.uses_local_filesystem
                                     && !same_url_origin(&row.base_url, &clean_url)
                                 {
                                     return Err(CoreError::validation(

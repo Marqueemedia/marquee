@@ -57,6 +57,7 @@ function seedAdminAuth() {
       default_use_season_folders: true,
       monitor_on_scan: false,
       enabled: true,
+      is_default: true,
       root_folders: [],
       default_tags: [],
       created_at: '2026-01-01T00:00:00Z',
@@ -228,15 +229,16 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
       },
     });
 
-    // Hidden when no jobs exist
-    expect(wrapper.find('[data-topbar-jobs]').exists()).toBe(false);
-
-    // Track a running job -> topbar pill appears and opens popover
-    jobs.track('42', 'library_scan_all');
-    await flushPromises();
+    // Always mounted with a fixed footprint (prevents topbar search bar layout shift)
     const trigger = wrapper.find('[data-topbar-jobs-trigger]');
     expect(trigger.exists()).toBe(true);
-    expect(trigger.text()).toContain('1 job running');
+    expect(trigger.attributes('aria-label')).toBe('Background jobs: Idle');
+
+    // Track a running job -> badge + aria-label update in place and popover opens
+    jobs.track('42', 'library_scan_all');
+    await flushPromises();
+    expect(trigger.attributes('aria-label')).toBe('Background jobs: 1 job running');
+    expect(trigger.text()).toContain('1');
 
     await trigger.trigger('click');
     await flushPromises();
@@ -255,6 +257,15 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await toastEl.find('button[aria-label="Dismiss notification"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-toast-item]').exists()).toBe(false);
+
+    // Centered two-tier canvas width: wide on workspace routes, max-w-5xl on settings & account routes
+    const canvas = wrapper.find('[data-shell-canvas]');
+    expect(canvas.classes()).toContain('mx-auto');
+    expect(canvas.classes()).toContain('max-w-[1600px]');
+
+    await router.push('/account/appearance');
+    await flushPromises();
+    expect(canvas.classes()).toContain('max-w-5xl');
   });
 
   it('GlobalSearch command palette jumps to settings via > prefix and AppShell toggles mobile search + renders MobileBottomNav + Settings health dots', async () => {
@@ -308,7 +319,30 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await flushPromises();
     expect(shellWrapper.find('[data-mobile-search-bar]').exists()).toBe(true);
 
+    // Mobile Libraries tab opens the thumb-reachable library picker sheet when multiple libraries exist
+    shell.libraries = [
+      { id: '1', name: 'Movies', media_type: 'movie', enabled: true } as never,
+      { id: '2', name: 'TV Shows', media_type: 'series', enabled: true } as never,
+    ];
+    await flushPromises();
+    const libTrigger = shellWrapper.find('[data-mobile-libraries-trigger]');
+    expect(libTrigger.text()).toContain('Libraries');
+    await libTrigger.trigger('click');
+    await flushPromises();
+    const sheet = shellWrapper.find('[data-mobile-library-sheet]');
+    expect(sheet.exists()).toBe(true);
+    expect(sheet.text()).toContain('Movies');
+    expect(sheet.text()).toContain('TV Shows');
+    const tvChoice = sheet.findAll('button').find((b) => b.text().includes('TV Shows'));
+    await tvChoice!.trigger('click');
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/library/2');
+    });
+    expect(shellWrapper.find('[data-mobile-library-sheet]').exists()).toBe(false);
+
     // Settings sidebar renders warning badge for Metadata and omits green healthy dots on clean pages
+    await router.push('/settings/downloads');
+    await flushPromises();
     expect(shellWrapper.find('[data-settings-health-badge]').exists()).toBe(true);
     expect(shellWrapper.find('[data-settings-healthy-dot]').exists()).toBe(false);
   });

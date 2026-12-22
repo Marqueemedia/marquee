@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Primary physical and virtual library browse view (`/library/:libraryId`, `/virtual-library/:virtualLibraryId`).
+ *
+ * Orchestrates shelf, overview, compact, ledger, and split-studio layouts by composing
+ * `useLibraryFilters`, `useLibraryBrowse`, `useLibrarySelection`, `useAuthStore`, `useShellStore`,
+ * and `useJobsStore`. Route requires `library.view`; scans, edits, and deletes enforce `library.manage` / `library.delete`.
+ */
 import { computed, onMounted, ref, toRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { onKeyStroke, useMediaQuery } from '@vueuse/core';
@@ -447,7 +454,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-[1600px] px-4 py-4 sm:px-6 space-y-4">
+  <div class="space-y-4 min-w-0">
     <LibraryFilterBar
       v-model:quick-status="quickStatus"
       v-model:filter-versions="filterVersions"

@@ -239,6 +239,9 @@ async function handleSave(): Promise<void> {
       <!-- Tag Scoping (hidden for Default profile) -->
       <div v-if="!form.is_default" class="space-y-1.5 border-t border-border pt-3">
         <span class="micro-label">Apply to Tags (optional)</span>
+        <p class="text-[11px] text-muted">
+          Leave empty to apply globally (overrides Default when Priority is lower), or pick tags to scope to specific titles.
+        </p>
         <div v-if="tags.length > 0" class="flex flex-wrap gap-1.5">
           <button
             v-for="tag in tags"

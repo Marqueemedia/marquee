@@ -100,6 +100,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/account/trakt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_account_trakt_status"];
+        put: operations["put_account_trakt"];
+        post?: never;
+        delete: operations["unlink_account_trakt"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/trakt/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["poll_account_trakt_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/trakt/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["start_account_trakt_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/trakt/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_account_trakt_sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/change-password": {
         parameters: {
             query?: never;
@@ -1156,6 +1220,22 @@ export interface paths {
         patch: operations["update_user"];
         trace?: never;
     };
+    "/api/v1/iam/users/{id}/identities/{identity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["revoke_user_identity_admin"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/users/{id}/overrides": {
         parameters: {
             query?: never;
@@ -1181,6 +1261,22 @@ export interface paths {
         };
         get: operations["get_user_request_policy"];
         put: operations["put_user_request_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/users/{id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_user_sessions_admin"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1214,6 +1310,54 @@ export interface paths {
         get: operations["browse_mdblist_lists"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/providers/trakt/browse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["browse_trakt_lists"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/providers/trakt/oauth/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["poll_trakt_import_list_oauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/providers/trakt/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["start_trakt_import_list_oauth"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3508,6 +3652,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/metadata/trakt/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_trakt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/metadata/tvdb/test": {
         parameters: {
             query?: never;
@@ -3636,6 +3796,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/changelog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["system_changelog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/diagnostics": {
         parameters: {
             query?: never;
@@ -3756,6 +3932,38 @@ export interface paths {
             cookie?: never;
         };
         get: operations["system_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/update-branch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["save_update_branch"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/update-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["system_update_check"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4274,6 +4482,12 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        BrowseTraktListsBody: {
+            grant_id?: string | null;
+            saved_list_id?: components["schemas"]["ImportListId"] | null;
+            /** @description `"user"` (OAuth personal lists), `"trending"`, or `"popular"`. */
+            scope?: string | null;
+        };
         BulkEditTargetsBody: {
             add_tag_ids?: components["schemas"]["TagId"][];
             label?: string | null;
@@ -4363,6 +4577,9 @@ export interface components {
         CalendarFeedTokenResponse: {
             token: string;
         };
+        CalendarFeedTokenStatusResponse: {
+            token?: string | null;
+        };
         CatalogImportBody: {
             branch: string;
             /** @description `"profilarr"` or `"trash"` */
@@ -4396,18 +4613,30 @@ export interface components {
             current_password?: string | null;
             new_password: string;
         };
+        ChangelogEntryDto: {
+            date: string;
+            fixed: string[];
+            improved: string[];
+            new: string[];
+            title?: string | null;
+            version: string;
+        };
+        ChangelogResponse: {
+            current_version: string;
+            entries: components["schemas"]["ChangelogEntryDto"][];
+        };
         /** @description Non-sensitive per-channel configuration stored in `config_json`. */
         ChannelPublicConfig: {
             /** @description Telegram chat ID (e.g. `-1001234567890`). */
             chat_id?: string | null;
             /**
              * Format: int32
-             * @description Optional ntfy/Gotify priority (1..5 or 1..10).
+             * @description Optional ntfy/Gotify/Pushover priority.
              */
             priority?: number | null;
             /** @description Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`. */
             url?: string | null;
-            /** @description Optional Discord display username override. */
+            /** @description Optional Discord display username override or ntfy Basic Auth username (when paired with `token`). */
             username?: string | null;
         };
         ChannelSecretBody: {
@@ -4523,6 +4752,7 @@ export interface components {
             sync_interval_minutes?: number;
             tag_ids?: components["schemas"]["TagId"][];
             target_library_id?: components["schemas"]["LibraryId"] | null;
+            trakt_oauth_grant_id?: string | null;
         };
         CreateInviteBody: {
             allow_local?: boolean;
@@ -4548,6 +4778,7 @@ export interface components {
             default_tag_ids?: components["schemas"]["TagId"][];
             default_use_season_folders?: boolean;
             enabled?: boolean;
+            is_default?: boolean;
             media_type: components["schemas"]["MediaType"];
             monitor_on_scan?: boolean;
             name: string;
@@ -5311,7 +5542,7 @@ export interface components {
         /** @enum {string} */
         ImportListMediaFilter: "all" | "movie" | "series" | "anime";
         /** @enum {string} */
-        ImportListProviderType: "mdblist";
+        ImportListProviderType: "mdblist" | "trakt";
         ImportListResponse: {
             action: components["schemas"]["ImportListAction"];
             config: unknown;
@@ -5354,6 +5585,24 @@ export interface components {
             fetched_count: number;
             ok: boolean;
             sample_titles: string[];
+        };
+        ImportListTraktOAuthPollBody: {
+            poll_id: string;
+            saved_list_id?: components["schemas"]["ImportListId"] | null;
+        };
+        ImportListTraktOAuthPollResponse: {
+            grant_id?: string | null;
+            status: string;
+            username?: string | null;
+        };
+        ImportListTraktOAuthStartResponse: {
+            /** Format: int64 */
+            expires_in: number;
+            /** Format: int64 */
+            interval: number;
+            poll_id: string;
+            user_code: string;
+            verification_url: string;
         };
         /** @enum {string} */
         ImportModeDto: "auto" | "hardlink_or_copy" | "copy" | "move";
@@ -5527,6 +5776,7 @@ export interface components {
             default_use_season_folders: boolean;
             enabled: boolean;
             id: components["schemas"]["LibraryId"];
+            is_default: boolean;
             media_type: components["schemas"]["MediaType"];
             monitor_on_scan: boolean;
             name: string;
@@ -5946,6 +6196,7 @@ export interface components {
             last_status?: string | null;
             /** Format: date-time */
             last_synced_at?: string | null;
+            machine_id?: string | null;
             name: string;
             notify_on_delete: boolean;
             notify_on_import: boolean;
@@ -5960,11 +6211,12 @@ export interface components {
         };
         MediaServerTestResult: {
             libraries: components["schemas"]["RemoteLibraryInfo"][];
+            machine_id?: string | null;
             server_name: string;
             server_version: string;
         };
         /** @enum {string} */
-        MediaServerType: "plex" | "jellyfin" | "emby";
+        MediaServerType: "plex" | "jellyfin" | "emby" | "silo";
         /** @enum {string} */
         MediaType: "movie" | "series" | "anime";
         MetadataSettingsResponse: {
@@ -5972,6 +6224,7 @@ export interface components {
             default_episode_ordering: string;
             has_mdblist_api_key: boolean;
             has_tmdb_api_key: boolean;
+            has_trakt_client_secret: boolean;
             has_tvdb_api_key: boolean;
             has_tvdb_pin: boolean;
             imdb_ratings_sync_enabled: boolean;
@@ -5985,9 +6238,15 @@ export interface components {
             mdblist_ratings_ttl_days: number;
             prefer_english_titles: boolean;
             region: string;
+            relay_available: boolean;
             tmdb_base_url: string;
+            tmdb_mode: string;
+            trakt_base_url: string;
+            trakt_client_id: string;
             tvdb_base_url: string;
+            tvdb_mode: string;
             tvmaze_enabled: boolean;
+            use_marquee_relay: boolean;
         };
         /** @enum {string} */
         MinimumAvailability: "announced" | "in_cinemas" | "released";
@@ -7041,6 +7300,7 @@ export interface components {
             matched_rule_name: string;
             media_item_id: components["schemas"]["MediaItemId"];
             media_type: components["schemas"]["MediaType"];
+            routing_mode: components["schemas"]["RoutingMode"];
             suggested_folder_path?: string | null;
             suggested_label?: string | null;
             title: string;
@@ -7099,12 +7359,14 @@ export interface components {
         };
         RematchMediaBody: {
             /**
-             * @description When true and another library item already owns this TMDB ID, move this item's
+             * @description When true and another library item already owns this external ID, move this item's
              *     version targets and files onto that existing item and remove the duplicate entry.
              */
             merge_if_exists?: boolean;
             /** Format: int32 */
-            tmdb_id: number;
+            tmdb_id?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
         };
         RemoteLibraryInfo: {
             id: string;
@@ -7196,7 +7458,7 @@ export interface components {
             tv_window_days: number;
         };
         /** @enum {string} */
-        RequestSource: "manual" | "plex_watchlist" | "mdblist_watchlist" | "import_list";
+        RequestSource: "manual" | "plex_watchlist" | "mdblist_watchlist" | "trakt_watchlist" | "import_list";
         /** @enum {string} */
         RequestStatus: "pending" | "approved" | "processing" | "partially_available" | "available" | "declined" | "cancelled" | "failed";
         RequestSummaryResponse: {
@@ -7579,6 +7841,7 @@ export interface components {
          */
         SessionId: string;
         SessionResponse: {
+            auth_provider?: string | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -7758,6 +8021,8 @@ export interface components {
             config_dir: string;
             database_backend: string;
             ffprobe_available: boolean;
+            git_branch?: string | null;
+            git_sha?: string | null;
             os: string;
             secret_key_source: string;
             /** Format: date-time */
@@ -7774,6 +8039,8 @@ export interface components {
             /** Format: int64 */
             download_clients: number;
             id: components["schemas"]["TagId"];
+            /** Format: int64 */
+            import_lists: number;
             /** Format: int64 */
             indexers: number;
             /** Format: int64 */
@@ -7817,6 +8084,7 @@ export interface components {
             provider: components["schemas"]["ImportListProviderType"];
             saved_list_id?: components["schemas"]["ImportListId"] | null;
             secret_override?: string | null;
+            trakt_oauth_grant_id?: string | null;
         };
         TestIndexerConfigBody: {
             additional_params?: string | null;
@@ -7847,6 +8115,11 @@ export interface components {
         TestTmdbBody: {
             api_key?: string | null;
             base_url?: string | null;
+        };
+        TestTraktBody: {
+            base_url?: string | null;
+            client_id?: string | null;
+            client_secret?: string | null;
         };
         TestTvdbBody: {
             api_key?: string | null;
@@ -7923,6 +8196,55 @@ export interface components {
             updated_at: string;
             version_target_id?: components["schemas"]["VersionTargetId"] | null;
         };
+        TraktAccountLinkStatusResponse: {
+            app_configured: boolean;
+            auto_request_enabled: boolean;
+            /** Format: date-time */
+            last_synced_at?: string | null;
+            linked: boolean;
+            oauth_configured: boolean;
+            token_stale: boolean;
+            username?: string | null;
+        };
+        TraktDeviceLinkPollBody: {
+            poll_id: string;
+        };
+        TraktDeviceLinkPollResponse: {
+            link?: components["schemas"]["TraktAccountLinkStatusResponse"] | null;
+            status: string;
+        };
+        TraktDeviceLinkStartResponse: {
+            /** Format: int64 */
+            expires_in: number;
+            /** Format: int64 */
+            interval: number;
+            poll_id: string;
+            user_code: string;
+            verification_url: string;
+        };
+        /** @description Provider-agnostic summary of a Trakt list (for Browse My Lists / Trending / Popular pickers). */
+        TraktListSummary: {
+            description?: string | null;
+            /** Format: int64 */
+            id: number;
+            is_private: boolean;
+            /** Format: int32 */
+            item_count?: number | null;
+            /** Format: int64 */
+            likes?: number | null;
+            name: string;
+            slug: string;
+            url: string;
+            username: string;
+        };
+        TraktTestOutcome: {
+            has_client_secret: boolean;
+            /** Format: int64 */
+            latency_ms: number;
+            ok: boolean;
+            username?: string | null;
+            vip: boolean;
+        };
         TvMazeTestResponse: {
             /** Format: int64 */
             latency_ms: number;
@@ -7933,7 +8255,7 @@ export interface components {
         TvdbTestOutcome: {
             /** Format: int64 */
             latency_ms: number;
-            /** @description `"user_pin"` when authenticated with a TVDB v4 Subscriber PIN, else `"project_key"`. */
+            /** @description `"relay"` when using keyless caching relay, `"user_pin"` with a Subscriber PIN, else `"project_key"`. */
             mode: string;
             ok: boolean;
         };
@@ -7986,6 +8308,9 @@ export interface components {
             /** @description Optional personal MDBList API key. Provide to link/rotate; omit to update only `auto_request_enabled`. */
             api_key?: string | null;
             auto_request_enabled?: boolean | null;
+        };
+        UpdateAccountTraktBody: {
+            auto_request_enabled: boolean;
         };
         UpdateApiKeyBody: {
             /** Format: date-time */
@@ -8055,6 +8380,28 @@ export interface components {
             /** @description `"trash"` | `"dictionarry"` | `"both"` | `"custom"` */
             source: string;
         };
+        UpdateBranchRequest: {
+            branch: string;
+        };
+        UpdateBranchResponse: {
+            branch: string;
+        };
+        UpdateCheckResponse: {
+            branch: string;
+            /** Format: date-time */
+            checked_at: string;
+            commit_url?: string | null;
+            current_sha?: string | null;
+            current_version: string;
+            error?: string | null;
+            latest_changelog?: components["schemas"]["ChangelogEntryDto"] | null;
+            /** Format: date-time */
+            latest_commit_date?: string | null;
+            latest_commit_message?: string | null;
+            latest_sha?: string | null;
+            latest_version?: string | null;
+            update_available: boolean;
+        };
         UpdateCollectionBody: {
             library_id?: components["schemas"]["LibraryId"] | null;
             minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
@@ -8098,6 +8445,7 @@ export interface components {
             sync_interval_minutes?: number;
             tag_ids?: components["schemas"]["TagId"][];
             target_library_id?: components["schemas"]["LibraryId"] | null;
+            trakt_oauth_grant_id?: string | null;
         };
         UpdateLibraryBody: {
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
@@ -8106,6 +8454,7 @@ export interface components {
             default_tag_ids?: components["schemas"]["TagId"][] | null;
             default_use_season_folders?: boolean | null;
             enabled?: boolean | null;
+            is_default?: boolean | null;
             monitor_on_scan?: boolean | null;
             name?: string | null;
             scan_custom_label?: string | null;
@@ -8163,10 +8512,14 @@ export interface components {
             region: string;
             tmdb_api_key?: string | null;
             tmdb_base_url?: string;
+            trakt_base_url?: string;
+            trakt_client_id?: string;
+            trakt_client_secret?: string | null;
             tvdb_api_key?: string | null;
             tvdb_base_url?: string;
             tvdb_pin?: string | null;
             tvmaze_enabled?: boolean;
+            use_marquee_relay?: boolean;
         };
         UpdateQualityDefinitionBody: {
             /** Format: double */
@@ -8325,7 +8678,7 @@ export interface components {
             backdrop_url?: string | null;
             broadcast_type?: string | null;
             content_rating?: string | null;
-            episode_ordering?: components["schemas"]["EpisodeOrdering"];
+            episode_ordering?: components["schemas"]["EpisodeOrdering"] | null;
             external_ids?: components["schemas"]["ExternalIdDto"][];
             genres?: string[];
             media_type: components["schemas"]["MediaType"];
@@ -8355,6 +8708,7 @@ export interface components {
             created_at: string;
             id: components["schemas"]["UserIdentityId"];
             provider: string;
+            provider_issuer?: string | null;
             provider_subject: string;
         };
         /** @example 1 */
@@ -8430,10 +8784,16 @@ export interface components {
             identities: components["schemas"]["UserIdentityResponse"][];
             overrides: components["schemas"]["PermissionOverrideDto"][];
             permissions: string[];
+            role_assignments: components["schemas"]["UserRoleAssignmentResponse"][];
             roles: string[];
             /** Format: date-time */
             updated_at: string;
             username: string;
+        };
+        UserRoleAssignmentResponse: {
+            role_id: components["schemas"]["RoleId"];
+            role_name: string;
+            source: string;
         };
         /** @enum {string} */
         VersionFolderLayout: "shared_folder" | "separate_folders";
@@ -8568,7 +8928,7 @@ export interface components {
             year?: number | null;
         };
         /** @enum {string} */
-        WatchlistSource: "local" | "plex" | "mdblist";
+        WatchlistSource: "local" | "plex" | "mdblist" | "trakt";
     };
     responses: never;
     parameters: never;
@@ -8594,6 +8954,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MdbListAccountLinkStatusResponse"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -8629,6 +8998,24 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MDBList account is already linked to another user */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     unlink_account_mdblist: {
@@ -8646,6 +9033,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
         };
     };
@@ -8667,6 +9063,24 @@ export interface operations {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
                 };
             };
+            /** @description MDBList account not linked */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_account_plex_status: {
@@ -8685,6 +9099,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlexAccountLinkStatusResponse"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -8866,6 +9289,222 @@ export interface operations {
                 };
             };
             /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_account_trakt_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current user Trakt watchlist link status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraktAccountLinkStatusResponse"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_account_trakt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAccountTraktBody"];
+            };
+        };
+        responses: {
+            /** @description Trakt watchlist auto-request preference updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraktAccountLinkStatusResponse"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Trakt account not linked */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    unlink_account_trakt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trakt account unlinked and synced watchlist cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    poll_account_trakt_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TraktDeviceLinkPollBody"];
+            };
+        };
+        responses: {
+            /** @description Trakt Device Code poll outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraktDeviceLinkPollResponse"];
+                };
+            };
+            /** @description Requires interactive session or poll_id belongs to another user */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Trakt account already linked to another user */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    start_account_trakt_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trakt OAuth Device Code created for account linking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraktDeviceLinkStartResponse"];
+                };
+            };
+            /** @description Trakt app credentials not configured */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    trigger_account_trakt_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Personal Trakt watchlist sync job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+            /** @description Trakt account not linked */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9699,13 +10338,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Dedicated calendar iCal feed token */
+            /** @description Current user's personal calendar iCal feed token (null if not yet generated) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CalendarFeedTokenResponse"];
+                    "application/json": components["schemas"]["CalendarFeedTokenStatusResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -9717,7 +10356,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing calendar.view permission */
+            /** @description Requires interactive session and calendar.view permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9737,7 +10376,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Rotated dedicated calendar iCal feed token */
+            /** @description Minted or rotated personal calendar iCal feed token */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -9755,7 +10394,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing system.settings or library.manage permission */
+            /** @description Requires interactive session with calendar.view permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9977,6 +10616,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Upstream TMDB service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_dashboard: {
@@ -10032,6 +10680,15 @@ export interface operations {
             };
             /** @description TMDB API key not configured */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream TMDB service unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10117,6 +10774,15 @@ export interface operations {
                     "application/json": components["schemas"]["Paginated_BlocklistEntryResponse"];
                 };
             };
+            /** @description Invalid pagination parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     add_blocklist: {
@@ -10139,6 +10805,24 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BlocklistEntryResponse"];
+                };
+            };
+            /** @description Invalid blocklist entry */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Referenced media item not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -11325,6 +12009,15 @@ export interface operations {
                     "application/json": components["schemas"]["UserResponse"];
                 };
             };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Duplicate username or email */
             409: {
                 headers: {
@@ -11416,6 +12109,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Cannot delete last Admin */
             409: {
                 headers: {
@@ -11452,7 +12154,66 @@ export interface operations {
                     "application/json": components["schemas"]["UserResponse"];
                 };
             };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Last Admin lockout or duplicate */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    revoke_user_identity_admin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User UUID */
+                id: components["schemas"]["UserId"];
+                /** @description External identity ID */
+                identity_id: components["schemas"]["UserIdentityId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description External login identity unlinked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Identity not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Cannot unlink sole login method for last active Admin */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11585,6 +12346,47 @@ export interface operations {
             };
         };
     };
+    list_user_sessions_admin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User UUID */
+                id: components["schemas"]["UserId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active sessions for target user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionResponse"][];
+                };
+            };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description User not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_import_lists: {
         parameters: {
             query?: never;
@@ -11661,6 +12463,119 @@ export interface operations {
             };
             /** @description MDBList API key not configured */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    browse_trakt_lists: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BrowseTraktListsBody"];
+            };
+        };
+        responses: {
+            /** @description Available Trakt lists for selection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraktListSummary"][];
+                };
+            };
+            /** @description Trakt Client ID or OAuth not configured */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    poll_trakt_import_list_oauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportListTraktOAuthPollBody"];
+            };
+        };
+        responses: {
+            /** @description Trakt OAuth Device Code poll outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListTraktOAuthPollResponse"];
+                };
+            };
+            /** @description Invalid poll_id or saved_list_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    start_trakt_import_list_oauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trakt OAuth Device Code created for Import List authorization */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListTraktOAuthStartResponse"];
+                };
+            };
+            /** @description Trakt Client ID / Secret not configured */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and system.settings permission */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13290,6 +14205,15 @@ export interface operations {
                     "application/json": components["schemas"]["HygienePolicy"];
                 };
             };
+            /** @description Invalid hygiene policy payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     import_file: {
@@ -13360,6 +14284,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NamingPreviewSet"];
+                };
+            };
+            /** @description Invalid media management config */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -13580,6 +14513,24 @@ export interface operations {
                     "application/json": components["schemas"]["PlexPinResponse"];
                 };
             };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream Plex.tv service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     poll_plex_pin: {
@@ -13601,6 +14552,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlexDiscoveryPollResponse"];
+                };
+            };
+            /** @description Requires interactive session with system.settings or PIN belongs to another user */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Plex PIN is unknown, expired, or already consumed */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream Plex.tv service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -14079,13 +15057,31 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Metadata refreshed from TMDB */
+            /** @description Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["MediaItemDetailResponse"];
+                };
+            };
+            /** @description Media item not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream metadata provider unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -14240,6 +15236,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Notification channel configuration is incomplete or invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_notification: {
@@ -14331,6 +15336,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Notification channel configuration is incomplete or invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Notification channel not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
         };
     };
@@ -14551,6 +15574,15 @@ export interface operations {
                     "application/json": components["schemas"]["CatalogProfileEntryResponse"][];
                 };
             };
+            /** @description Invalid catalog query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     import_catalog: {
@@ -14573,6 +15605,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogImportResponse"];
+                };
+            };
+            /** @description Invalid catalog import request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -15288,6 +16329,15 @@ export interface operations {
                     "application/json": components["schemas"]["QualitySyncSettingsResponse"];
                 };
             };
+            /** @description Invalid quality sync settings payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     list_sync_sources: {
@@ -15972,6 +17022,7 @@ export interface operations {
             query?: {
                 library_id?: components["schemas"]["LibraryId"] | null;
                 media_type?: components["schemas"]["MediaType"] | null;
+                include_pinned?: boolean;
             };
             header?: never;
             path?: never;
@@ -16707,6 +17758,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Jellyfin/Emby connection failed */
             503: {
                 headers: {
@@ -16764,6 +17824,15 @@ export interface operations {
             };
             /** @description Invalid issuer URL */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17134,6 +18203,39 @@ export interface operations {
             };
         };
     };
+    test_trakt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TestTraktBody"] | null;
+            };
+        };
+        responses: {
+            /** @description Trakt connection test succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraktTestOutcome"];
+                };
+            };
+            /** @description Trakt unreachable or invalid Client ID */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     test_tvdb: {
         parameters: {
             query?: never;
@@ -17383,7 +18485,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": string;
+                    "application/json": unknown;
+                };
+            };
+            /** @description Invalid backup filename */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Not found */
@@ -17429,6 +18540,35 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    system_changelog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Embedded release changelog entries (newest first) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangelogResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17639,6 +18779,109 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemStatusResponse"];
+                };
+            };
+        };
+    };
+    save_update_branch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateBranchRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved update check branch */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateBranchResponse"];
+                };
+            };
+            /** @description Invalid branch name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    system_update_check: {
+        parameters: {
+            query?: {
+                /** @description Optional branch override to check without saving (defaults to saved `update_branch`). */
+                branch?: string | null;
+                /** @description Bypass the 5-minute in-memory update check cache when true. */
+                refresh?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Version comparison against the configured GitHub branch */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateCheckResponse"];
+                };
+            };
+            /** @description Invalid branch name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -18067,6 +19310,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WantedListResponse"];
+                };
+            };
+            /** @description Invalid pagination parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
