@@ -30,8 +30,13 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
+  # On `develop` pushes, lint/test/audit/supply-chain checks run locally via
+  # `.githooks/pre-push` (`scripts/ci-check.sh`) so GitHub fast-paths straight
+  # into `docker-build` -> `docker-manifest`. `main`, `v*` tags, PRs, and manual
+  # `workflow_dispatch` runs always execute the full GitHub CI gate.
   ui-and-security:
     name: UI, Audit & Supply-Chain
+    if: github.event_name != 'push' || github.ref != 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -78,6 +83,7 @@ jobs:
 
   rust-lint-doc:
     name: Rust Clippy & Rustdoc
+    if: github.event_name != 'push' || github.ref != 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -106,6 +112,7 @@ jobs:
 
   rust-test-openapi:
     name: Rust Nextest & OpenAPI Parity
+    if: github.event_name != 'push' || github.ref != 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -146,6 +153,7 @@ jobs:
 
   test-postgres:
     name: Dual-DB Verification (PostgreSQL 17)
+    if: github.event_name != 'push' || github.ref != 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -191,11 +199,17 @@ jobs:
     name: Build, Scan & Push Digest (${{ matrix.platform }})
     needs: [ui-and-security, rust-lint-doc, rust-test-openapi, test-postgres]
     if: >-
+      !cancelled() &&
       github.event_name != 'pull_request' &&
-      needs.ui-and-security.result == 'success' &&
-      needs.rust-lint-doc.result == 'success' &&
-      needs.rust-test-openapi.result == 'success' &&
-      needs.test-postgres.result == 'success'
+      (
+        (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
+        (
+          needs.ui-and-security.result == 'success' &&
+          needs.rust-lint-doc.result == 'success' &&
+          needs.rust-test-openapi.result == 'success' &&
+          needs.test-postgres.result == 'success'
+        )
+      )
     strategy:
       fail-fast: true
       matrix:

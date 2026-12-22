@@ -89,7 +89,12 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
 
 ## 4. Fast Verification Cheatsheet
 
+Versioned Git hooks in [`.githooks/`](./.githooks/) (enabled via `git config core.hooksPath .githooks`) run fast staged checks on `pre-commit` and the path-filtered local CI gate ([`scripts/ci-check.sh`](./scripts/ci-check.sh)) on `pre-push`.
+
 ```bash
+# Full local CI gate (UI audit/i18n/test/build, cargo-deny, trivy fs, clippy, rustdoc, nextest, OpenAPI parity)
+./scripts/ci-check.sh
+
 # Fast local Rust inner loop (cargo-nextest, 15s slow-timeout)
 cargo nextest run -P fast --build-jobs 2 -p marquee-core -E 'test(foo)'
 
@@ -137,3 +142,4 @@ Prevent giant rewrites by auditing incrementally **before** adding new features 
   - Bump `PATCH` (or `-rc.N` while in release-candidate phase) for fixes/tweaks, `MINOR` for new features, and `MAJOR` for breaking releases.
   - On user-facing changes (`feat`, `fix`, `perf`, UI/API improvements), add concise bullets under `new`, `improved`, or `fixed` in `changelog.json` (which powers the in-app **What's New** modal and **Update Available** preview). Finalize and group entries at each `chore(audit):` checkpoint before promoting to `main`.
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.
+  - **Local-First `develop` CI:** Pushes to `develop` skip the redundant lint/audit/test jobs in [`.github/workflows/ci-docker.yml`](./.github/workflows/ci-docker.yml) and fast-path straight to `docker-build` (with container Trivy scan) → `docker-manifest`, relying on local verification via `.githooks/pre-push` / `./scripts/ci-check.sh`. Never bypass `pre-push` (`--no-verify`) on code pushes to `develop` unless explicitly requested. Pushes to `main`, `v*` tags, PRs, and `workflow_dispatch` always run the full GitHub CI gate.
