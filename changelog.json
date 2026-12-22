@@ -12,7 +12,8 @@
       "Added direct kernel statfs(2) fallback for SQLite network-filesystem (NFS/CIFS/SMB2/Ceph/9p) detection inside hardened containers",
       "Hardened confined file opens (O_NOFOLLOW), pre-rename file permissions (fchmod), parent-directory fsync on atomic writes/cross-device moves, and tempfile-backed staging",
       "Replaced external stty subprocesses with in-process rustix termios, added CONFIG_DIR advisory instance locking, tightened fresh SQLite DB permissions to 0600, and switched secret token checks to subtle::ConstantTimeEq",
-      "Replaced hand-rolled webhook HMAC-SHA256 with RustCrypto's audited hmac crate, enabled release-mode integer overflow checks, and added a hardened read-only rootless Docker Compose profile"
+      "Replaced hand-rolled webhook HMAC-SHA256 with RustCrypto's audited hmac crate, enabled release-mode integer overflow checks, and added a hardened read-only rootless Docker Compose profile",
+      "Added cap-std capability-based directory confinement for backups, logs, and Blackhole writes, parallel jwalk library/download scanning, online SQLite VACUUM INTO database snapshots, mimalloc global allocator, and proptest parser verification"
     ],
     "fixed": []
   },

@@ -93,6 +93,38 @@ impl DbPools {
         self.sqlite_network_fs_warning.as_deref()
     }
 
+    /// Creates a consistent, defragmented online snapshot of a SQLite database using
+    /// `VACUUM INTO ?` without interrupting concurrent readers or copying live `-wal`/`-shm` files.
+    ///
+    /// Returns an error on PostgreSQL backends (operators should use `pg_dump`) or if `dest_path`
+    /// already exists (SQLite requires `VACUUM INTO` targets to be new files).
+    pub async fn vacuum_into_sqlite(&self, dest_path: &Path) -> Result<()> {
+        if self.engine != DbEngine::Sqlite {
+            bail!("VACUUM INTO is only supported on SQLite backends");
+        }
+        let dest_str = dest_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("SQLite backup path must be valid UTF-8"))?;
+        if dest_str.contains('\0') {
+            bail!("SQLite backup path must not contain NUL bytes");
+        }
+        if dest_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("SQLite backup path must not contain parent-directory ('..') components");
+        }
+        self.writer
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "VACUUM INTO ?",
+                [dest_str.into()],
+            ))
+            .await
+            .with_context(|| format!("SQLite VACUUM INTO '{}' failed", dest_path.display()))?;
+        Ok(())
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn writer_conn(&self) -> &DatabaseConnection {
@@ -1372,6 +1404,27 @@ mod tests {
         let pools = DbPools::connect_and_migrate(&url).await.unwrap();
         let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "expected 0600 on fresh SQLite DB, got {mode:04o}");
+        pools.close_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn vacuum_into_sqlite_produces_readable_consistent_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("source.sqlite");
+        let snap_path = dir.path().join("snapshot.sqlite");
+        let pools = DbPools::connect_and_migrate(&sqlite_url_for_path(&db_path))
+            .await
+            .unwrap();
+
+        pools.vacuum_into_sqlite(&snap_path).await.unwrap();
+        assert!(snap_path.is_file());
+        assert!(std::fs::metadata(&snap_path).unwrap().len() > 0);
+
+        // Snapshot must open cleanly as an independent SQLite database with the migrated schema.
+        let snap_pools = DbPools::connect_and_migrate(&sqlite_url_for_path(&snap_path))
+            .await
+            .unwrap();
+        snap_pools.close_gracefully().await;
         pools.close_gracefully().await;
     }
 }

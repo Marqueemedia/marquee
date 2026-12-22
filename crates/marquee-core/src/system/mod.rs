@@ -1108,13 +1108,43 @@ pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError
     Ok(trimmed.to_string())
 }
 
-pub(super) fn resolve_confined_regular_file(
+/// Opens a capability-confined directory handle (`cap-std::fs::Dir`), refusing symlinked roots.
+///
+/// Operations through the returned [`cap_std::fs::Dir`] use Linux `openat2(RESOLVE_BENEATH)` or
+/// component-wise `openat(..., O_NOFOLLOW)`, eliminating multi-component symlink/traversal races.
+pub(super) fn open_confined_dir(
+    dir: &Path,
+    label: &str,
+) -> Result<cap_std::fs::Dir, CoreError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::validation(
+            format!("{label} directory must not be a symbolic link"),
+            Some("path"),
+        ));
+    }
+    cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(format!("{label} directory not found"))
+        } else {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed opening {label} directory '{}': {e}",
+                dir.display()
+            ))
+        }
+    })
+}
+
+/// Opens a regular non-symlink file inside `dir` using a capability-confined [`cap_std::fs::Dir`]
+/// handle so neither the leaf nor any intermediate directory component can escape `dir`.
+pub(super) fn open_confined_regular_file(
     dir: &Path,
     safe_filename: &str,
     label: &str,
-) -> Result<PathBuf, CoreError> {
-    let candidate = dir.join(safe_filename);
-    let meta = match std::fs::symlink_metadata(&candidate) {
+) -> Result<std::fs::File, CoreError> {
+    let cap_dir = open_confined_dir(dir, label)?;
+    let sym_meta = match cap_dir.symlink_metadata(safe_filename) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(CoreError::NotFound(format!(
@@ -1127,42 +1157,82 @@ pub(super) fn resolve_confined_regular_file(
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
         return Err(CoreError::validation(
             format!("{label} '{safe_filename}' must be a regular non-symlink file"),
             Some("filename"),
         ));
     }
-    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!("Failed canonicalizing directory: {e}"))
+    let cap_file = cap_dir.open(safe_filename).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(format!("{label} '{safe_filename}' not found"))
+        } else {
+            CoreError::validation(
+                format!("{label} '{safe_filename}' cannot be opened safely: {e}"),
+                Some("filename"),
+            )
+        }
     })?;
-    let canon_file = std::fs::canonicalize(&candidate).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!("Failed canonicalizing {label}: {e}"))
+    let std_file = cap_file.into_std();
+    let fd_meta = std_file.metadata().map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed stating {label} '{safe_filename}': {e}"
+        ))
     })?;
-    if !canon_file.starts_with(&canon_dir) {
+    if !fd_meta.file_type().is_file() {
         return Err(CoreError::validation(
-            format!("{label} '{safe_filename}' escapes its confined directory"),
+            format!("{label} '{safe_filename}' must be a regular non-symlink file"),
             Some("filename"),
         ));
     }
-    Ok(canon_file)
+    Ok(std_file)
 }
 
-/// Strictly bounded regular-file read that avoids TOCTOU memory exhaustion if a file grows
-/// after `symlink_metadata`.
+/// Removes a regular non-symlink file inside `dir` via a capability-confined [`cap_std::fs::Dir`]
+/// handle (`unlinkat` relative to the open directory FD).
+pub(super) fn remove_confined_regular_file(
+    dir: &Path,
+    safe_filename: &str,
+    label: &str,
+) -> Result<(), CoreError> {
+    let cap_dir = open_confined_dir(dir, label)?;
+    let sym_meta = match cap_dir.symlink_metadata(safe_filename) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(format!(
+                "{label} '{safe_filename}' not found"
+            )));
+        }
+        Err(e) => {
+            return Err(CoreError::Internal(anyhow::anyhow!(
+                "Failed inspecting {label} '{safe_filename}': {e}"
+            )));
+        }
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(CoreError::validation(
+            format!("{label} '{safe_filename}' must be a regular non-symlink file"),
+            Some("filename"),
+        ));
+    }
+    cap_dir.remove_file(safe_filename).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed deleting {label} '{safe_filename}': {e}"
+        ))
+    })
+}
+
+/// Strictly bounded regular-file read from a capability-confined directory that avoids TOCTOU
+/// path-escape races and memory exhaustion if a file grows after stat.
 pub(super) fn read_confined_file_bounded(
-    path: &Path,
+    dir: &Path,
+    safe_filename: &str,
     max_bytes: u64,
     label: &str,
-    safe_filename: &str,
 ) -> Result<Vec<u8>, CoreError> {
     use std::io::Read;
 
-    let file = crate::media_fs::open_regular_file_nofollow(path).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed opening {label} '{safe_filename}': {e}"
-        ))
-    })?;
+    let file = open_confined_regular_file(dir, safe_filename, label)?;
     let meta = file.metadata().map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed stating {label} '{safe_filename}': {e}"

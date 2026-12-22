@@ -17,8 +17,7 @@ use marquee_integrations::http::redact_secrets_in_text;
 use crate::error::CoreError;
 
 use super::{
-    SystemService, read_confined_file_bounded, resolve_confined_regular_file,
-    validate_safe_filename,
+    SystemService, open_confined_regular_file, validate_safe_filename,
 };
 
 const MAX_LOG_LINES: usize = 2000;
@@ -116,10 +115,7 @@ impl SystemService {
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
 
-            let path = resolve_confined_regular_file(&dir, &fname_clone, "Log file")?;
-            let mut file = crate::media_fs::open_regular_file_nofollow(&path).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed opening log '{fname_clone}': {e}"))
-            })?;
+            let mut file = open_confined_regular_file(&dir, &fname_clone, "Log file")?;
             let file_len = file
                 .metadata()
                 .map_err(|e| {
@@ -177,14 +173,11 @@ impl SystemService {
         let safe = validate_safe_filename(filename)?;
         let dir = self.log_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let path = resolve_confined_regular_file(&dir, &safe, "Log file")?;
-            let meta = std::fs::metadata(&path).map_err(|e| {
+            let mut f = open_confined_regular_file(&dir, &safe, "Log file")?;
+            let meta = f.metadata().map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed stating log file '{safe}': {e}"))
             })?;
             let (raw, truncated) = if meta.len() > MAX_LOG_DOWNLOAD_BYTES {
-                let mut f = std::fs::File::open(&path).map_err(|e| {
-                    CoreError::Internal(anyhow::anyhow!("Failed opening log file '{safe}': {e}"))
-                })?;
                 let start = meta.len().saturating_sub(MAX_LOG_DOWNLOAD_BYTES);
                 f.seek(SeekFrom::Start(start)).map_err(|e| {
                     CoreError::Internal(anyhow::anyhow!("Failed seeking log file '{safe}': {e}"))
@@ -202,8 +195,19 @@ impl SystemService {
                 }
                 (buf, true)
             } else {
-                let buf = read_confined_file_bounded(&path, MAX_LOG_DOWNLOAD_BYTES, "Log file", &safe)?;
-                (buf, false)
+                let mut buf = Vec::with_capacity(meta.len().min(MAX_LOG_DOWNLOAD_BYTES) as usize);
+                f.take(MAX_LOG_DOWNLOAD_BYTES.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed reading log file '{safe}': {e}"
+                        ))
+                    })?;
+                let was_truncated = buf.len() as u64 > MAX_LOG_DOWNLOAD_BYTES;
+                if was_truncated {
+                    buf.truncate(MAX_LOG_DOWNLOAD_BYTES as usize);
+                }
+                (buf, was_truncated)
             };
             let text = String::from_utf8_lossy(&raw);
             let mut out = String::with_capacity(text.len() + 64);

@@ -8,14 +8,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use jwalk::WalkDir;
 use marquee_db::entities::episodes;
 use marquee_domain::parser::{
     ParsedRelease, extract_bare_episode_number, extract_season_from_folder,
     is_anime_extra_filename, is_video_file, parse_release_name,
 };
 use marquee_domain::{EpisodeId, MediaType, RootFolderId};
-use walkdir::WalkDir;
 
 use crate::error::CoreError;
 use crate::media_fs::{
@@ -258,27 +259,31 @@ pub(super) async fn discover_video_files_in_dir(
 
         let mut files = Vec::new();
         let mut walk_errors = Vec::new();
+        let recycle_bin_filter = Arc::new(recycle_bin);
         let walker = WalkDir::new(&target_canon)
             .follow_links(false)
+            .skip_hidden(false)
+            .sort(true)
             .max_depth(MAX_SCAN_DEPTH)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_symlink() {
-                    return false;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_str().unwrap_or("");
-                    if is_ignored_dir_name(name) {
+            .process_read_dir(move |_depth, _path, _state, children| {
+                children.retain(|child_res| {
+                    let Ok(entry) = child_res else {
+                        return true;
+                    };
+                    if entry.file_type().is_symlink() {
                         return false;
                     }
-                    if is_within_recycle_bin(entry.path(), recycle_bin.as_deref()) {
-                        return false;
+                    if entry.file_type().is_dir() {
+                        let name = entry.file_name().to_str().unwrap_or("");
+                        if is_ignored_dir_name(name) {
+                            return false;
+                        }
+                        if is_within_recycle_bin(&entry.path(), recycle_bin_filter.as_deref()) {
+                            return false;
+                        }
                     }
-                }
-                true
+                    true
+                });
             });
 
         for entry_res in walker {
@@ -289,14 +294,22 @@ pub(super) async fn discover_video_files_in_dir(
                     continue;
                 }
             };
-            if !entry.file_type().is_file() {
+            if let Some(err) = entry
+                .read_children
+                .as_ref()
+                .and_then(|rc| rc.error())
+            {
+                walk_errors.push(err.to_string());
+                continue;
+            }
+            if entry.depth() == 0 || !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            if ensure_within_root(&root_canon, path).is_err() {
+            if ensure_within_root(&root_canon, &path).is_err() {
                 continue;
             }
-            if !is_video_file(path) {
+            if !is_video_file(&path) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -328,10 +341,11 @@ pub(super) async fn discover_video_files_in_dir(
                 .map(str::to_string)
                 .filter(|name| target_base_name.as_deref() != Some(name.as_str()));
 
+            let file_name_owned = file_name.to_string();
             files.push(DiscoveredVideoFile {
-                abs_path: path.to_path_buf(),
+                abs_path: path,
                 relative_path,
-                file_name: file_name.to_string(),
+                file_name: file_name_owned,
                 parent_dir_name,
                 size_bytes,
             });
@@ -361,41 +375,48 @@ pub(super) async fn discover_unmatched_files(
 
         let mut out = Vec::new();
         let mut hit_cap = false;
+        let recycle_bin_filter = Arc::new(recycle_bin);
+        let owned_dirs_arc = Arc::new(owned_dirs);
+        let owned_dirs_filter = owned_dirs_arc.clone();
         let walker = WalkDir::new(&rf_canon)
             .follow_links(false)
+            .skip_hidden(false)
+            .sort(true)
             .max_depth(MAX_SCAN_DEPTH)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_symlink() {
-                    return false;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_str().unwrap_or("");
-                    if is_ignored_dir_name(name) {
+            .process_read_dir(move |_depth, _path, _state, children| {
+                children.retain(|child_res| {
+                    let Ok(entry) = child_res else {
+                        return false;
+                    };
+                    if entry.file_type().is_symlink() {
                         return false;
                     }
-                    if is_within_recycle_bin(entry.path(), recycle_bin.as_deref()) {
-                        return false;
+                    if entry.file_type().is_dir() {
+                        let name = entry.file_name().to_str().unwrap_or("");
+                        if is_ignored_dir_name(name) {
+                            return false;
+                        }
+                        let entry_path = entry.path();
+                        if is_within_recycle_bin(&entry_path, recycle_bin_filter.as_deref()) {
+                            return false;
+                        }
+                        if owned_dirs_filter.contains(&entry_path) {
+                            return false;
+                        }
                     }
-                    if owned_dirs.contains(entry.path()) {
-                        return false;
-                    }
-                }
-                true
+                    true
+                });
             });
 
-        for entry in walker.filter_map(Result::ok) {
-            if !entry.file_type().is_file() {
+        for entry in walker.into_iter().filter_map(Result::ok) {
+            if entry.depth() == 0 || !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            if owned_dirs.contains(path) {
+            if owned_dirs_arc.contains(&path) {
                 continue;
             }
-            if ensure_within_root(&rf_canon, path).is_err() || !is_video_file(path) {
+            if ensure_within_root(&rf_canon, &path).is_err() || !is_video_file(&path) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {

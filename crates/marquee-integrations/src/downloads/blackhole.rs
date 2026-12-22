@@ -461,7 +461,19 @@ pub async fn add_download(
                 )
             })?;
 
-        if let Ok(dest_meta) = std::fs::symlink_metadata(&dest_path_owned)
+        let dest_name = dest_path_owned
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid Blackhole destination filename"))?;
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(&target_dir_owned, cap_std::ambient_authority())
+                .with_context(|| {
+                    format!(
+                        "Failed to open confined Blackhole directory {}",
+                        target_dir_owned.display()
+                    )
+                })?;
+        if let Ok(dest_meta) = cap_dir.symlink_metadata(dest_name)
             && (dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir())
         {
             bail!(

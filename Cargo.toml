@@ -93,6 +93,9 @@ quick-xml = "0.42"
 regex = "1"
 fancy-regex = "0.17"
 walkdir = "2.5"
+jwalk = "0.9"
+cap-std = "3.4"
+mimalloc = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -106,6 +109,7 @@ tempfile = "3"
 
 # Dev / Test Dependencies
 http-body-util = "0.1"
+proptest = "1"
 wiremock = "0.6"
 
 # Optimize pure cryptographic/hashing crates in dev & test profiles so Argon2/AEAD

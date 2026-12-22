@@ -25,6 +25,7 @@ clap.workspace = true
 futures.workspace = true
 governor.workspace = true
 ipnet.workspace = true
+mimalloc.workspace = true
 mime_guess.workspace = true
 moka.workspace = true
 rust-embed.workspace = true

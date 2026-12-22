@@ -9,6 +9,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use jwalk::WalkDir;
 use marquee_db::entities::{episodes, media_items, tracked_downloads};
 use marquee_domain::EpisodeId;
 use marquee_domain::parser::{
@@ -16,7 +17,6 @@ use marquee_domain::parser::{
     is_video_file, parse_release_name,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use walkdir::WalkDir;
 
 use crate::acquisition::AcquisitionService;
 use crate::acquisition::search::match_release_to_item_episodes;
@@ -328,20 +328,22 @@ pub(super) async fn discover_output_files(
 
         let walker = WalkDir::new(&output_path)
             .follow_links(false)
+            .skip_hidden(false)
+            .sort(true)
             .max_depth(6)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                !e.file_type().is_symlink()
+            .process_read_dir(|_depth, _path, _state, children| {
+                children.retain(|child_res| {
+                    child_res
+                        .as_ref()
+                        .is_ok_and(|e| !e.file_type().is_symlink())
+                });
             });
 
-        for entry in walker.filter_map(Result::ok) {
-            if !entry.file_type().is_file() {
+        for entry in walker.into_iter().filter_map(Result::ok) {
+            if entry.depth() == 0 || !entry.file_type().is_file() {
                 continue;
             }
-            let p = entry.path().to_path_buf();
+            let p = entry.path();
             all_paths.push(p.clone());
 
             let in_ignored_dir = p
