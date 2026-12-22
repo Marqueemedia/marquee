@@ -2,11 +2,10 @@
 /**
  * Upcoming episodes and movie release calendar view (`/calendar`).
  *
- * Uses `useAuthStore` and `useShellStore` to browse month/agenda schedules, inspect release
- * details in a slide-over, copy personal iCalendar feed URLs, and trigger searches.
- * Route requires `calendar.view`; search triggers require `queue.manage` and `auth.canWrite`.
+ * Delegates date math, filtering, iCal feed token management, and search actions to
+ * `useCalendarState`, and renders month/week/agenda layouts with `CalendarEventRow` and
+ * `CalendarEventChip`. Route requires `calendar.view`; search requires `queue.manage` + `auth.canWrite`.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   ArrowUpRight,
@@ -22,336 +21,53 @@ import {
   SlidersHorizontal,
   Zap,
 } from 'lucide-vue-next';
+import CalendarEventChip from '@/components/calendar/CalendarEventChip.vue';
+import CalendarEventRow from '@/components/calendar/CalendarEventRow.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
-import { type LifecycleTone, toneColorVar } from '@/components/primitives/types';
-import { automaticSearch } from '@/api/acquisition';
-import {
-  calendarFeedUrl,
-  getCalendar,
-  getCalendarFeedToken,
-  rotateCalendarFeedToken,
-  type CalendarEntryResponse,
-} from '@/api/dashboard';
-import { ApiClientError } from '@/lib/api';
-import { copyToClipboard } from '@/lib/clipboard';
+import { toneColorVar } from '@/components/primitives/types';
+import { formatShortDay, useCalendarState } from '@/composables/useCalendarState';
 import { episodeCode, formatDate } from '@/lib/format';
-import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
-const auth = useAuthStore();
 const shell = useShellStore();
-const canSearchQueue = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
-const canRotateFeedToken = computed(() => auth.hasPermission('calendar.view') && auth.canWrite);
-
-type ViewMode = 'month' | 'week' | 'agenda';
-const viewMode = ref<ViewMode>('month');
-const anchorDate = ref<Date>(new Date());
-const mediaTypeFilter = ref<'all' | 'movie' | 'series' | 'anime'>('all');
-const libraryFilter = ref('all');
-const includeUnmonitored = ref(false);
-const searchQuery = ref('');
-const mobileFiltersOpen = ref(false);
-const expandedMonthDays = ref<Record<string, boolean>>({});
-
-const loading = ref(true);
-const error = ref('');
-const entries = ref<CalendarEntryResponse[]>([]);
-const inspected = ref<CalendarEntryResponse | null>(null);
-const copiedIcal = ref(false);
-const copyingIcal = ref(false);
-const rotatingToken = ref(false);
-const confirmRotateOpen = ref(false);
-const rotateError = ref('');
-const searchingEvent = ref(false);
-const searchFeedback = ref('');
-
-function toIsoDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-function addDays(d: Date, delta: number): Date {
-  const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + delta);
-  return next;
-}
-
-const todayIso = ref(toIsoDate(new Date()));
-const selectedDayIso = ref(todayIso.value);
-let calendarSeq = 0;
-let searchSeq = 0;
-
-const activeFilterCount = computed(() => {
-  let count = 0;
-  if (searchQuery.value.trim()) count += 1;
-  if (mediaTypeFilter.value !== 'all') count += 1;
-  if (libraryFilter.value !== 'all') count += 1;
-  if (includeUnmonitored.value) count += 1;
-  return count;
-});
-
-function formatShortDay(d: Date | string): string {
-  const dateObj =
-    typeof d === 'string'
-      ? (() => {
-          const [y, m, day] = d.slice(0, 10).split('-').map(Number);
-          return new Date(y!, (m ?? 1) - 1, day ?? 1);
-        })()
-      : d;
-  return dateObj.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-}
-
-const range = computed(() => {
-  const base = anchorDate.value;
-  if (viewMode.value === 'month') {
-    const first = new Date(base.getFullYear(), base.getMonth(), 1);
-    const last = new Date(base.getFullYear(), base.getMonth() + 1, 0);
-    const gridStart = addDays(first, -first.getDay());
-    const gridEnd = addDays(last, 6 - last.getDay());
-    return {
-      start: toIsoDate(gridStart),
-      end: toIsoDate(gridEnd),
-      label: base.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }),
-      shortLabel: base.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }),
-      days: (() => {
-        const list: Date[] = [];
-        for (let cur = new Date(gridStart); cur <= gridEnd; cur = addDays(cur, 1)) {
-          list.push(new Date(cur));
-        }
-        return list;
-      })(),
-    };
-  }
-  if (viewMode.value === 'week') {
-    const start = addDays(base, -base.getDay());
-    const end = addDays(start, 6);
-    const days = Array.from({ length: 7 }, (_, i) => addDays(start, i));
-    const fmtShort = (d: Date) =>
-      d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    return {
-      start: toIsoDate(start),
-      end: toIsoDate(end),
-      label: `${formatDate(start)} — ${formatDate(end)}`,
-      shortLabel: `${fmtShort(start)} – ${fmtShort(end)}`,
-      days,
-    };
-  }
-  // Agenda: -7d to +35d
-  const start = addDays(base, -7);
-  const end = addDays(base, 35);
-  const fmtShort = (d: Date) =>
-    d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  return {
-    start: toIsoDate(start),
-    end: toIsoDate(end),
-    label: `${formatDate(start)} — ${formatDate(end)}`,
-    shortLabel: `${fmtShort(start)} – ${fmtShort(end)}`,
-    days: [] as Date[],
-  };
-});
-
-const filteredEntries = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase();
-  return entries.value.filter((e) => {
-    if (mediaTypeFilter.value !== 'all' && e.media_type !== mediaTypeFilter.value) return false;
-    if (libraryFilter.value !== 'all' && String(e.library_id) !== libraryFilter.value) return false;
-    if (q && !e.title.toLowerCase().includes(q) && !(e.episode_title ?? '').toLowerCase().includes(q)) {
-      return false;
-    }
-    return true;
-  });
-});
-
-const entriesByDate = computed(() => {
-  const map = new Map<string, CalendarEntryResponse[]>();
-  for (const e of filteredEntries.value) {
-    const key = e.date.slice(0, 10);
-    const list = map.get(key) ?? [];
-    list.push(e);
-    map.set(key, list);
-  }
-  return map;
-});
-
-const agendaDays = computed(() =>
-  Array.from(entriesByDate.value.entries()).sort(([a], [b]) => a.localeCompare(b)),
-);
-
-const selectedDayEvents = computed(() => entriesByDate.value.get(selectedDayIso.value) ?? []);
-
-function goToday(): void {
-  const now = new Date();
-  todayIso.value = toIsoDate(now);
-  anchorDate.value = now;
-  selectedDayIso.value = todayIso.value;
-}
-
-function toggleMonthDayExpanded(iso: string): void {
-  expandedMonthDays.value = {
-    ...expandedMonthDays.value,
-    [iso]: !expandedMonthDays.value[iso],
-  };
-}
-
-function eventTone(e: CalendarEntryResponse): LifecycleTone {
-  if (!e.monitored) return 'muted';
-  if (e.has_file) return 'ok';
-  if (e.date.slice(0, 10) < todayIso.value) return 'err';
-  return 'warn';
-}
-
-function eventStatusLabel(e: CalendarEntryResponse): string {
-  if (!e.monitored) return 'Unmonitored';
-  if (e.has_file) return 'Downloaded';
-  if (e.date.slice(0, 10) < todayIso.value) return 'Missing';
-  return 'Upcoming';
-}
-
-function stepPeriod(dir: -1 | 1): void {
-  const base = anchorDate.value;
-  if (viewMode.value === 'month') {
-    const next = new Date(base.getFullYear(), base.getMonth() + dir, 1);
-    anchorDate.value = next;
-    selectedDayIso.value = toIsoDate(next);
-  } else if (viewMode.value === 'week') {
-    const next = addDays(base, dir * 7);
-    anchorDate.value = next;
-    selectedDayIso.value = toIsoDate(next);
-  } else {
-    anchorDate.value = addDays(base, dir * 14);
-  }
-}
-
-async function loadCalendar(): Promise<void> {
-  const seq = ++calendarSeq;
-  todayIso.value = toIsoDate(new Date());
-  loading.value = true;
-  error.value = '';
-  try {
-    const res = await getCalendar({
-      start: range.value.start,
-      end: range.value.end,
-      include_unmonitored: includeUnmonitored.value,
-    });
-    if (seq !== calendarSeq) return;
-    entries.value = res;
-  } catch (err) {
-    if (seq !== calendarSeq) return;
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load calendar.';
-  } finally {
-    if (seq === calendarSeq) {
-      loading.value = false;
-    }
-  }
-}
-
-let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
-
-onBeforeUnmount(() => {
-  if (copyResetTimer) {
-    clearTimeout(copyResetTimer);
-    copyResetTimer = null;
-  }
-});
-
-async function copyIcalUrl(): Promise<void> {
-  if (copyingIcal.value) return;
-  copyingIcal.value = true;
-  error.value = '';
-  try {
-    const status = await getCalendarFeedToken();
-    let token = status.token;
-    if (!token) {
-      if (!canRotateFeedToken.value) {
-        error.value =
-          'No personal iCal feed token exists yet, and minting one is disabled in Read-Only Safe Mode.';
-        return;
-      }
-      token = (await rotateCalendarFeedToken()).token;
-    }
-    const rel = calendarFeedUrl({
-      include_unmonitored: includeUnmonitored.value,
-      token,
-    });
-    const full = typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel;
-    const ok = await copyToClipboard(full);
-    if (ok) {
-      copiedIcal.value = true;
-      if (copyResetTimer) clearTimeout(copyResetTimer);
-      copyResetTimer = setTimeout(() => {
-        copyResetTimer = null;
-        copiedIcal.value = false;
-      }, 2000);
-    } else {
-      error.value = 'Unable to copy automatically — check browser clipboard permissions.';
-    }
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load iCal feed token.';
-  } finally {
-    copyingIcal.value = false;
-  }
-}
-
-async function handleRotateIcalToken(): Promise<void> {
-  if (rotatingToken.value) return;
-  rotatingToken.value = true;
-  rotateError.value = '';
-  try {
-    await rotateCalendarFeedToken();
-    confirmRotateOpen.value = false;
-    copiedIcal.value = false;
-  } catch (err) {
-    rotateError.value =
-      err instanceof ApiClientError ? err.message : 'Failed to rotate iCal feed token.';
-  } finally {
-    rotatingToken.value = false;
-  }
-}
-
-async function handleSearchInspected(): Promise<void> {
-  if (!inspected.value || !canSearchQueue.value || searchingEvent.value) return;
-  const seq = ++searchSeq;
-  const ev = inspected.value;
-  searchingEvent.value = true;
-  searchFeedback.value = '';
-  try {
-    const res = await automaticSearch({
-      version_target_id: String(ev.version_target_id),
-      season: ev.season_number ?? undefined,
-      episode: ev.episode_number ?? undefined,
-    });
-    if (seq !== searchSeq || inspected.value !== ev) return;
-    const accepted = res.releases.filter((r) => r.accepted).length;
-    const grabbed = res.grabbed ?? 0;
-    const delayed = res.delayed ?? 0;
-    const grabErrors = res.grab_errors?.length ?? 0;
-    const parts = [
-      `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable`,
-      `${grabbed} grabbed`,
-      `${delayed} delayed`,
-    ];
-    if (grabErrors > 0) parts.push(`${grabErrors} grab error(s)`);
-    searchFeedback.value = `${parts.join(', ')}.`;
-  } catch (err) {
-    if (seq !== searchSeq || inspected.value !== ev) return;
-    searchFeedback.value = err instanceof ApiClientError ? err.message : 'Search failed.';
-  } finally {
-    if (seq === searchSeq) {
-      searchingEvent.value = false;
-    }
-  }
-}
-
-watch(inspected, () => {
-  searchSeq += 1;
-  searchingEvent.value = false;
-  searchFeedback.value = '';
-});
-
-watch([range, includeUnmonitored], () => void loadCalendar());
-onMounted(() => void loadCalendar());
+const {
+  canSearchQueue,
+  canRotateFeedToken,
+  viewMode,
+  mediaTypeFilter,
+  libraryFilter,
+  includeUnmonitored,
+  searchQuery,
+  mobileFiltersOpen,
+  loading,
+  error,
+  inspected,
+  copiedIcal,
+  copyingIcal,
+  rotatingToken,
+  confirmRotateOpen,
+  rotateError,
+  searchingEvent,
+  searchFeedback,
+  todayIso,
+  selectedDayIso,
+  activeFilterCount,
+  range,
+  filteredEntries,
+  calendarCells,
+  agendaDays,
+  selectedDayEvents,
+  goToday,
+  toggleMonthDayExpanded,
+  eventTone,
+  eventStatusLabel,
+  stepPeriod,
+  loadCalendar,
+  copyIcalUrl,
+  handleRotateIcalToken,
+  handleSearchInspected,
+} = useCalendarState();
 </script>
 
 <template>
@@ -637,34 +353,13 @@ onMounted(() => void loadCalendar());
 
           <ul class="divide-y divide-border">
             <li v-for="(ev, idx) in dayEvents" :key="`${ev.version_target_id}-${ev.episode_id ?? idx}`">
-              <button
-                type="button"
-                class="w-full relative px-4 py-2.5 pl-5 text-left flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-obi/50 cursor-pointer min-w-0"
-                @click="inspected = ev"
-              >
-                <span
-                  class="absolute inset-y-0 left-0 w-[3px]"
-                  :style="{ backgroundColor: toneColorVar(eventTone(ev)) }"
-                />
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <div class="flex flex-wrap items-center gap-2 min-w-0">
-                    <span class="font-mono text-xs font-semibold text-fg shrink-0">
-                      {{
-                        ev.season_number != null && ev.episode_number != null
-                          ? episodeCode(ev.season_number, ev.episode_number)
-                          : ev.event_kind.toUpperCase()
-                      }}
-                    </span>
-                    <span class="text-sm font-medium text-fg truncate">{{ ev.title }}</span>
-                  </div>
-                  <div v-if="ev.episode_title" class="text-xs text-muted truncate">
-                    {{ ev.episode_title }}
-                  </div>
-                </div>
-                <span class="font-mono text-[11px] shrink-0" :style="{ color: toneColorVar(eventTone(ev)) }">
-                  {{ eventStatusLabel(ev) }}
-                </span>
-              </button>
+              <CalendarEventRow
+                :event="ev"
+                :tone="eventTone(ev)"
+                :status-label="eventStatusLabel(ev)"
+                variant="agenda"
+                @select="inspected = $event"
+              />
             </li>
           </ul>
         </div>
@@ -682,70 +377,49 @@ onMounted(() => void loadCalendar());
 
           <div class="grid grid-cols-7 gap-px bg-border">
             <div
-              v-for="day in range.days"
-              :key="toIsoDate(day)"
+              v-for="cell in calendarCells"
+              :key="cell.iso"
               class="min-h-[108px] p-2 space-y-1.5 bg-bg min-w-0"
               :class="[
-                toIsoDate(day) === todayIso ? 'bg-obi/30' : '',
-                day.getMonth() !== anchorDate.getMonth() ? 'opacity-45' : '',
+                cell.isToday ? 'bg-obi/30' : '',
+                !cell.inCurrentMonth ? 'opacity-45' : '',
               ]"
             >
               <div class="flex items-center justify-between">
                 <span
                   class="inline-flex h-6 w-6 items-center justify-center rounded-full font-mono text-xs tabular-nums"
                   :class="
-                    toIsoDate(day) === todayIso
+                    cell.isToday
                       ? 'bg-accent text-accent-fg font-semibold'
                       : 'text-muted'
                   "
                 >
-                  {{ day.getDate() }}
+                  {{ cell.day.getDate() }}
                 </span>
                 <span
-                  v-if="(entriesByDate.get(toIsoDate(day)) ?? []).length > 0"
+                  v-if="cell.events.length > 0"
                   class="font-mono text-[10px] text-muted tabular-nums"
                 >
-                  {{ (entriesByDate.get(toIsoDate(day)) ?? []).length }}
+                  {{ cell.events.length }}
                 </span>
               </div>
 
               <div class="space-y-1">
-                <button
-                  v-for="(ev, idx) in (
-                    expandedMonthDays[toIsoDate(day)]
-                      ? (entriesByDate.get(toIsoDate(day)) ?? [])
-                      : (entriesByDate.get(toIsoDate(day)) ?? []).slice(0, 3)
-                  )"
+                <CalendarEventChip
+                  v-for="(ev, idx) in cell.visibleMonthEvents"
                   :key="`${ev.version_target_id}-${ev.episode_id ?? idx}`"
-                  type="button"
-                  class="w-full relative pl-2 pr-1.5 py-1 text-left border border-border bg-card hover:border-border-strong rounded-[2px] cursor-pointer block min-w-0"
-                  @click="inspected = ev"
-                >
-                  <span
-                    class="absolute inset-y-0 left-0 w-[2px]"
-                    :style="{ backgroundColor: toneColorVar(eventTone(ev)) }"
-                  />
-                  <div class="font-mono text-[10px] font-semibold text-fg truncate">
-                    {{
-                      ev.season_number != null && ev.episode_number != null
-                        ? episodeCode(ev.season_number, ev.episode_number)
-                        : ev.event_kind.toUpperCase()
-                    }}
-                  </div>
-                  <div class="text-[11px] text-muted truncate">{{ ev.title }}</div>
-                </button>
+                  :event="ev"
+                  :tone="eventTone(ev)"
+                  @select="inspected = $event"
+                />
 
                 <button
-                  v-if="(entriesByDate.get(toIsoDate(day)) ?? []).length > 3"
+                  v-if="cell.events.length > 3"
                   type="button"
                   class="w-full text-left px-1 font-mono text-[11px] text-accent hover:underline cursor-pointer"
-                  @click="toggleMonthDayExpanded(toIsoDate(day))"
+                  @click="toggleMonthDayExpanded(cell.iso)"
                 >
-                  {{
-                    expandedMonthDays[toIsoDate(day)]
-                      ? 'Show less'
-                      : `+${(entriesByDate.get(toIsoDate(day)) ?? []).length - 3} more`
-                  }}
+                  {{ cell.expanded ? 'Show less' : `+${cell.events.length - 3} more` }}
                 </button>
               </div>
             </div>
@@ -767,31 +441,31 @@ onMounted(() => void loadCalendar());
 
             <div class="grid grid-cols-7 gap-0.5">
               <button
-                v-for="day in range.days"
-                :key="`m-${toIsoDate(day)}`"
+                v-for="cell in calendarCells"
+                :key="`m-${cell.iso}`"
                 type="button"
                 class="h-12 flex flex-col items-center justify-center gap-1 rounded-ui transition-colors cursor-pointer"
                 :class="[
-                  toIsoDate(day) === selectedDayIso
+                  cell.iso === selectedDayIso
                     ? 'bg-accent text-accent-fg font-semibold'
-                    : toIsoDate(day) === todayIso
+                    : cell.isToday
                       ? 'border border-accent text-fg font-semibold'
                       : 'text-fg hover:bg-obi/50',
-                  day.getMonth() !== anchorDate.getMonth() && toIsoDate(day) !== selectedDayIso
+                  !cell.inCurrentMonth && cell.iso !== selectedDayIso
                     ? 'opacity-35'
                     : '',
                 ]"
-                @click="selectedDayIso = toIsoDate(day)"
+                @click="selectedDayIso = cell.iso"
               >
-                <span class="font-mono text-xs tabular-nums leading-none">{{ day.getDate() }}</span>
+                <span class="font-mono text-xs tabular-nums leading-none">{{ cell.day.getDate() }}</span>
                 <span class="flex items-center justify-center gap-0.5 h-2">
                   <span
-                    v-for="(ev, idx) in (entriesByDate.get(toIsoDate(day)) ?? []).slice(0, 3)"
+                    v-for="(ev, idx) in cell.events.slice(0, 3)"
                     :key="`dot-${ev.version_target_id}-${ev.episode_id ?? idx}`"
                     class="h-1.5 w-1.5 rounded-full"
                     :style="{
                       backgroundColor:
-                        toIsoDate(day) === selectedDayIso ? 'currentColor' : toneColorVar(eventTone(ev)),
+                        cell.iso === selectedDayIso ? 'currentColor' : toneColorVar(eventTone(ev)),
                     }"
                   />
                 </span>
@@ -812,36 +486,15 @@ onMounted(() => void loadCalendar());
             </div>
 
             <div v-if="selectedDayEvents.length > 0" class="space-y-1.5">
-              <button
+              <CalendarEventRow
                 v-for="(ev, idx) in selectedDayEvents"
                 :key="`sel-${ev.version_target_id}-${ev.episode_id ?? idx}`"
-                type="button"
-                class="w-full relative pl-3.5 pr-3 py-2 text-left border border-border bg-bg hover:border-border-strong rounded-ui flex items-center justify-between gap-2 min-w-0 cursor-pointer"
-                @click="inspected = ev"
-              >
-                <span
-                  class="absolute inset-y-0 left-0 w-[3px] rounded-l-ui"
-                  :style="{ backgroundColor: toneColorVar(eventTone(ev)) }"
-                />
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <div class="flex items-center gap-1.5 min-w-0">
-                    <span class="font-mono text-xs font-semibold text-fg shrink-0">
-                      {{
-                        ev.season_number != null && ev.episode_number != null
-                          ? episodeCode(ev.season_number, ev.episode_number)
-                          : ev.event_kind.toUpperCase()
-                      }}
-                    </span>
-                    <span class="text-xs font-medium text-fg truncate">{{ ev.title }}</span>
-                  </div>
-                  <div v-if="ev.episode_title" class="text-xs text-muted truncate">
-                    {{ ev.episode_title }}
-                  </div>
-                </div>
-                <span class="font-mono text-[11px] shrink-0" :style="{ color: toneColorVar(eventTone(ev)) }">
-                  {{ eventStatusLabel(ev) }}
-                </span>
-              </button>
+                :event="ev"
+                :tone="eventTone(ev)"
+                :status-label="eventStatusLabel(ev)"
+                variant="bg"
+                @select="inspected = $event"
+              />
             </div>
 
             <div
@@ -860,42 +513,30 @@ onMounted(() => void loadCalendar());
         <div class="hidden md:block">
           <div class="grid grid-cols-7 border-b border-border bg-obi font-mono text-[11px] uppercase text-muted">
             <div
-              v-for="day in range.days"
-              :key="`wh-${toIsoDate(day)}`"
+              v-for="cell in calendarCells"
+              :key="`wh-${cell.iso}`"
               class="px-2.5 py-2 text-center"
-              :class="toIsoDate(day) === todayIso ? 'text-accent font-semibold' : ''"
+              :class="cell.isToday ? 'text-accent font-semibold' : ''"
             >
-              {{ day.toLocaleDateString(undefined, { weekday: 'short' }) }} {{ day.getDate() }}
+              {{ cell.day.toLocaleDateString(undefined, { weekday: 'short' }) }} {{ cell.day.getDate() }}
             </div>
           </div>
 
           <div class="grid grid-cols-7 gap-px bg-border">
             <div
-              v-for="day in range.days"
-              :key="`wc-${toIsoDate(day)}`"
+              v-for="cell in calendarCells"
+              :key="`wc-${cell.iso}`"
               class="min-h-[220px] p-2 space-y-1.5 bg-bg min-w-0"
-              :class="toIsoDate(day) === todayIso ? 'bg-obi/30' : ''"
+              :class="cell.isToday ? 'bg-obi/30' : ''"
             >
-              <button
-                v-for="(ev, idx) in entriesByDate.get(toIsoDate(day)) ?? []"
+              <CalendarEventChip
+                v-for="(ev, idx) in cell.events"
                 :key="`wev-${ev.version_target_id}-${ev.episode_id ?? idx}`"
-                type="button"
-                class="w-full relative pl-2 pr-1.5 py-1.5 text-left border border-border bg-card hover:border-border-strong rounded-[2px] cursor-pointer block min-w-0"
-                @click="inspected = ev"
-              >
-                <span
-                  class="absolute inset-y-0 left-0 w-[2px]"
-                  :style="{ backgroundColor: toneColorVar(eventTone(ev)) }"
-                />
-                <div class="font-mono text-[10px] font-semibold text-fg truncate">
-                  {{
-                    ev.season_number != null && ev.episode_number != null
-                      ? episodeCode(ev.season_number, ev.episode_number)
-                      : ev.event_kind.toUpperCase()
-                  }}
-                </div>
-                <div class="text-[11px] text-muted truncate">{{ ev.title }}</div>
-              </button>
+                :event="ev"
+                :tone="eventTone(ev)"
+                comfortable
+                @select="inspected = $event"
+              />
             </div>
           </div>
         </div>
@@ -903,59 +544,31 @@ onMounted(() => void loadCalendar());
         <!-- Mobile Week View (< md): 7-Day Vertical Stack (zero horizontal scroll) -->
         <div class="md:hidden divide-y divide-border bg-bg">
           <div
-            v-for="day in range.days"
-            :key="`mw-${toIsoDate(day)}`"
+            v-for="cell in calendarCells"
+            :key="`mw-${cell.iso}`"
             class="p-3 space-y-2"
-            :class="toIsoDate(day) === todayIso ? 'bg-obi/30 border-l-2 border-l-accent' : ''"
+            :class="cell.isToday ? 'bg-obi/30 border-l-2 border-l-accent' : ''"
           >
             <div class="flex items-center justify-between font-mono text-xs">
-              <span
-                :class="
-                  toIsoDate(day) === todayIso ? 'font-semibold text-accent' : 'font-medium text-muted'
-                "
-              >
-                {{ formatShortDay(day) }}
-                <span v-if="toIsoDate(day) === todayIso" class="ml-1">· TODAY</span>
+              <span :class="cell.isToday ? 'font-semibold text-accent' : 'font-medium text-muted'">
+                {{ formatShortDay(cell.day) }}
+                <span v-if="cell.isToday" class="ml-1">· TODAY</span>
               </span>
               <span class="text-muted tabular-nums">
-                {{ (entriesByDate.get(toIsoDate(day)) ?? []).length || '—' }}
+                {{ cell.events.length || '—' }}
               </span>
             </div>
 
-            <div
-              v-if="(entriesByDate.get(toIsoDate(day)) ?? []).length > 0"
-              class="space-y-1.5"
-            >
-              <button
-                v-for="(ev, idx) in entriesByDate.get(toIsoDate(day)) ?? []"
+            <div v-if="cell.events.length > 0" class="space-y-1.5">
+              <CalendarEventRow
+                v-for="(ev, idx) in cell.events"
                 :key="`mwev-${ev.version_target_id}-${ev.episode_id ?? idx}`"
-                type="button"
-                class="w-full relative pl-3.5 pr-3 py-2 text-left border border-border bg-card hover:border-border-strong rounded-ui flex items-center justify-between gap-2 min-w-0 cursor-pointer"
-                @click="inspected = ev"
-              >
-                <span
-                  class="absolute inset-y-0 left-0 w-[3px] rounded-l-ui"
-                  :style="{ backgroundColor: toneColorVar(eventTone(ev)) }"
-                />
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <div class="flex items-center gap-1.5 min-w-0">
-                    <span class="font-mono text-xs font-semibold text-fg shrink-0">
-                      {{
-                        ev.season_number != null && ev.episode_number != null
-                          ? episodeCode(ev.season_number, ev.episode_number)
-                          : ev.event_kind.toUpperCase()
-                      }}
-                    </span>
-                    <span class="text-xs font-medium text-fg truncate">{{ ev.title }}</span>
-                  </div>
-                  <div v-if="ev.episode_title" class="text-xs text-muted truncate">
-                    {{ ev.episode_title }}
-                  </div>
-                </div>
-                <span class="font-mono text-[11px] shrink-0" :style="{ color: toneColorVar(eventTone(ev)) }">
-                  {{ eventStatusLabel(ev) }}
-                </span>
-              </button>
+                :event="ev"
+                :tone="eventTone(ev)"
+                :status-label="eventStatusLabel(ev)"
+                variant="card"
+                @select="inspected = $event"
+              />
             </div>
           </div>
         </div>

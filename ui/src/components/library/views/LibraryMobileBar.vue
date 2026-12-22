@@ -36,10 +36,10 @@ import type {
   LibrarySortBy,
   LibraryViewMode,
 } from '@/lib/libraryCard';
-import { qualityProfileOptionLabel } from '@/lib/quality';
 import type { TrackedJob } from '@/stores/jobs';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { useOverlayStack } from '@/composables/useOverlayStack';
+import LibrarySecondaryFilters from './LibrarySecondaryFilters.vue';
 
 const props = defineProps<{
   metrics: CommandMetric[];
@@ -378,200 +378,46 @@ useOverlayStack(anySheetOpen, {
             </div>
           </div>
 
-          <!-- Filter Grid -->
-          <div class="grid grid-cols-2 gap-3">
-            <div class="space-y-1">
-              <label class="block micro-label">Quality Profile</label>
-              <select
-                :value="filterProfileId"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterProfileId', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">All Profiles</option>
-                <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                  {{ qualityProfileOptionLabel(p) }}
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">Resolution</label>
-              <select
-                :value="filterResolution"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterResolution', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">Any</option>
-                <option v-for="b in facets?.resolutions ?? []" :key="b.value" :value="b.value">
-                  {{ b.value }} ({{ b.count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">HDR</label>
-              <select
-                :value="filterHdr"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterHdr', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">Any</option>
-                <option v-for="b in facets?.hdr_formats ?? []" :key="b.value" :value="b.value">
-                  {{ b.value }} ({{ b.count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">Content Rating</label>
-              <select
-                :value="filterContentRating ?? ''"
-                aria-label="Filter by content rating"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterContentRating', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">Any Rating</option>
-                <option
-                  v-if="filterContentRating && !(facets?.content_ratings ?? []).some((b) => b.value.toLowerCase() === (filterContentRating ?? '').toLowerCase())"
-                  :value="filterContentRating"
-                >
-                  {{ filterContentRating }}
-                </option>
-                <option v-for="b in facets?.content_ratings ?? []" :key="b.value" :value="b.value">
-                  {{ b.value }} ({{ b.count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">Genre</label>
-              <select
-                :value="filterGenreId"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterGenreId', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">All Genres</option>
-                <option v-for="g in genres" :key="String(g.id)" :value="String(g.id)">
-                  {{ g.name }}
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">Tag</label>
-              <select
-                :value="filterTagId"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterTagId', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">All Tags</option>
-                <option v-for="t in tags" :key="String(t.id)" :value="String(t.id)">
-                  {{ t.name }}
-                </option>
-              </select>
-            </div>
-
-            <div v-if="(people && people.length > 0) || Boolean(filterPersonId)" class="space-y-1">
-              <label class="block micro-label">Cast &amp; Crew</label>
-              <select
-                :value="filterPersonId ?? ''"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterPersonId', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">All People</option>
-                <option v-for="p in people ?? []" :key="String(p.id)" :value="String(p.id)">
-                  {{ p.name }} ({{ p.media_count }})
-                </option>
-              </select>
-            </div>
-
-            <div v-if="showStatusFilter" class="space-y-1">
-              <label class="block micro-label">Status</label>
-              <select
-                :value="filterStatus"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterStatus', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">Any Status</option>
-                <option v-for="b in facets?.statuses ?? []" :key="b.value" :value="b.value">
-                  {{ b.value }} ({{ b.count }})
-                </option>
-              </select>
-            </div>
-
-            <div v-if="showMediaTypeFilter" class="space-y-1">
-              <label class="block micro-label">Media Type</label>
-              <select
-                :value="filterMediaType"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterMediaType', ($event.target as HTMLSelectElement).value as '' | MediaType)"
-              >
-                <option value="">All Types</option>
-                <option v-for="b in facets?.media_types ?? []" :key="b.value" :value="b.value">
-                  {{ b.value.toUpperCase() }} ({{ b.count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">Version Label</label>
-              <select
-                :value="filterLabel ?? ''"
-                aria-label="Filter by version label"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterLabel', ($event.target as HTMLSelectElement).value)"
-              >
-                <option value="">All Versions</option>
-                <option
-                  v-if="filterLabel && !(facets?.labels ?? []).some((b) => b.value.toLowerCase() === (filterLabel ?? '').toLowerCase())"
-                  :value="filterLabel"
-                >
-                  {{ filterLabel }}
-                </option>
-                <option v-for="b in facets?.labels ?? []" :key="b.value" :value="b.value">
-                  {{ b.value }} ({{ b.count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="space-y-1">
-              <label class="block micro-label">Versions</label>
-              <select
-                :value="filterVersions ?? ''"
-                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
-                @change="emit('update:filterVersions', ($event.target as HTMLSelectElement).value as LibraryVersionsFilter)"
-              >
-                <option value="">Any</option>
-                <option value="multi">Has Versions (2+)</option>
-                <option value="single">Single Version</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Year Range -->
-          <div class="space-y-1.5">
-            <label class="block micro-label">Release Year</label>
-            <div class="flex items-center gap-2">
-              <input
-                :value="filterYearMin"
-                type="number"
-                placeholder="Min year"
-                class="field flex-1 font-mono tabular-nums text-base"
-                @input="emit('update:filterYearMin', ($event.target as HTMLInputElement).value)"
-              />
-              <span class="text-xs text-muted">–</span>
-              <input
-                :value="filterYearMax"
-                type="number"
-                placeholder="Max year"
-                class="field flex-1 font-mono tabular-nums text-base"
-                @input="emit('update:filterYearMax', ($event.target as HTMLInputElement).value)"
-              />
-            </div>
-            <p v-if="yearRangeInvalid" role="alert" class="text-xs text-err">
-              Min year must be ≤ max year.
-            </p>
-          </div>
+          <!-- Filter Grid & Year Range -->
+          <LibrarySecondaryFilters
+            layout="mobile"
+            :filter-profile-id="filterProfileId"
+            :filter-resolution="filterResolution"
+            :filter-hdr="filterHdr"
+            :filter-content-rating="filterContentRating"
+            :filter-genre-id="filterGenreId"
+            :filter-person-id="filterPersonId"
+            :filter-tag-id="filterTagId"
+            :filter-status="filterStatus"
+            :filter-media-type="filterMediaType"
+            :filter-label="filterLabel"
+            :filter-versions="filterVersions"
+            :filter-year-min="filterYearMin"
+            :filter-year-max="filterYearMax"
+            :year-range-invalid="yearRangeInvalid"
+            :has-any-filter="hasAnyFilter"
+            :show-status-filter="showStatusFilter"
+            :show-media-type-filter="showMediaTypeFilter"
+            :profiles="profiles"
+            :genres="genres"
+            :people="people"
+            :tags="tags"
+            :facets="facets"
+            @update:filter-profile-id="emit('update:filterProfileId', $event)"
+            @update:filter-resolution="emit('update:filterResolution', $event)"
+            @update:filter-hdr="emit('update:filterHdr', $event)"
+            @update:filter-content-rating="emit('update:filterContentRating', $event)"
+            @update:filter-genre-id="emit('update:filterGenreId', $event)"
+            @update:filter-person-id="emit('update:filterPersonId', $event)"
+            @update:filter-tag-id="emit('update:filterTagId', $event)"
+            @update:filter-status="emit('update:filterStatus', $event)"
+            @update:filter-media-type="emit('update:filterMediaType', $event)"
+            @update:filter-label="emit('update:filterLabel', $event)"
+            @update:filter-versions="emit('update:filterVersions', $event)"
+            @update:filter-year-min="emit('update:filterYearMin', $event)"
+            @update:filter-year-max="emit('update:filterYearMax', $event)"
+            @reset-filters="emit('resetFilters')"
+          />
         </div>
       </div>
     </div>

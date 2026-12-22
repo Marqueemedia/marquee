@@ -17,7 +17,6 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   SlidersHorizontal,
   Table2,
@@ -25,6 +24,7 @@ import {
 } from 'lucide-vue-next';
 import { type CommandMetric, toneColorVar } from '@/components/primitives/types';
 import LibraryMobileBar from './LibraryMobileBar.vue';
+import LibrarySecondaryFilters from './LibrarySecondaryFilters.vue';
 import type { BrowseFacetsResponse } from '@/api/libraries';
 import type { GenreResponse, MediaType } from '@/api/media';
 import type { LocalPersonSummaryResponse } from '@/api/people';
@@ -36,7 +36,6 @@ import type {
   LibrarySortBy,
   LibraryViewMode,
 } from '@/lib/libraryCard';
-import { qualityProfileOptionLabel } from '@/lib/quality';
 import type { TrackedJob } from '@/stores/jobs';
 
 const props = defineProps<{
@@ -375,210 +374,45 @@ const secondaryOpen = ref(false);
 
     <!-- Collapsible Secondary Filters Drawer -->
     <div v-if="secondaryOpen" class="rounded-xl border border-border bg-card p-3.5 shadow-xs">
-      <div class="grid gap-3 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-6">
-        <div class="space-y-1">
-          <label class="block micro-label">Quality Profile</label>
-          <select
-            :value="filterProfileId"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterProfileId', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">All Profiles</option>
-            <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-              {{ qualityProfileOptionLabel(p) }}
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">Resolution</label>
-          <select
-            :value="filterResolution"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterResolution', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">Any</option>
-            <option v-for="b in facets?.resolutions ?? []" :key="b.value" :value="b.value">
-              {{ b.value }} ({{ b.count }})
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">HDR</label>
-          <select
-            :value="filterHdr"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterHdr', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">Any</option>
-            <option v-for="b in facets?.hdr_formats ?? []" :key="b.value" :value="b.value">
-              {{ b.value }} ({{ b.count }})
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">Content Rating</label>
-          <select
-            :value="filterContentRating ?? ''"
-            aria-label="Filter by content rating"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterContentRating', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">Any Rating</option>
-            <option
-              v-if="filterContentRating && !(facets?.content_ratings ?? []).some((b) => b.value.toLowerCase() === (filterContentRating ?? '').toLowerCase())"
-              :value="filterContentRating"
-            >
-              {{ filterContentRating }}
-            </option>
-            <option v-for="b in facets?.content_ratings ?? []" :key="b.value" :value="b.value">
-              {{ b.value }} ({{ b.count }})
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">Genre</label>
-          <select
-            :value="filterGenreId"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterGenreId', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">All Genres</option>
-            <option v-for="g in genres" :key="String(g.id)" :value="String(g.id)">
-              {{ g.name }}
-            </option>
-          </select>
-        </div>
-
-        <div v-if="(people && people.length > 0) || Boolean(filterPersonId)" class="space-y-1">
-          <label class="block micro-label">Cast &amp; Crew</label>
-          <select
-            :value="filterPersonId ?? ''"
-            aria-label="Filter by person"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterPersonId', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">All People</option>
-            <option v-for="p in people ?? []" :key="String(p.id)" :value="String(p.id)">
-              {{ p.name }} ({{ p.media_count }})
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">Tag</label>
-          <select
-            :value="filterTagId"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterTagId', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">All Tags</option>
-            <option v-for="t in tags" :key="String(t.id)" :value="String(t.id)">
-              {{ t.name }}
-            </option>
-          </select>
-        </div>
-
-        <div v-if="showStatusFilter" class="space-y-1">
-          <label class="block micro-label">Status</label>
-          <select
-            :value="filterStatus"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterStatus', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">Any Status</option>
-            <option v-for="b in facets?.statuses ?? []" :key="b.value" :value="b.value">
-              {{ b.value }} ({{ b.count }})
-            </option>
-          </select>
-        </div>
-
-        <div v-if="showMediaTypeFilter" class="space-y-1">
-          <label class="block micro-label">Media Type</label>
-          <select
-            :value="filterMediaType"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterMediaType', ($event.target as HTMLSelectElement).value as '' | MediaType)"
-          >
-            <option value="">All Types</option>
-            <option v-for="b in facets?.media_types ?? []" :key="b.value" :value="b.value">
-              {{ b.value.toUpperCase() }} ({{ b.count }})
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">Version Label</label>
-          <select
-            :value="filterLabel ?? ''"
-            aria-label="Filter by version label"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterLabel', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">All Versions</option>
-            <option
-              v-if="filterLabel && !(facets?.labels ?? []).some((b) => b.value.toLowerCase() === (filterLabel ?? '').toLowerCase())"
-              :value="filterLabel"
-            >
-              {{ filterLabel }}
-            </option>
-            <option v-for="b in facets?.labels ?? []" :key="b.value" :value="b.value">
-              {{ b.value }} ({{ b.count }})
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label class="block micro-label">Versions</label>
-          <select
-            :value="filterVersions ?? ''"
-            aria-label="Filter by versions"
-            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
-            @change="emit('update:filterVersions', ($event.target as HTMLSelectElement).value as LibraryVersionsFilter)"
-          >
-            <option value="">Any</option>
-            <option value="multi">Has Versions (2+)</option>
-            <option value="single">Single Version</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <input
-            :value="filterYearMin"
-            type="number"
-            aria-label="Minimum release year"
-            placeholder="Year min"
-            class="field w-28 font-mono tabular-nums text-base sm:text-xs"
-            @input="emit('update:filterYearMin', ($event.target as HTMLInputElement).value)"
-          />
-          <span class="text-xs text-muted" aria-hidden="true">–</span>
-          <input
-            :value="filterYearMax"
-            type="number"
-            aria-label="Maximum release year"
-            placeholder="Year max"
-            class="field w-28 font-mono tabular-nums text-base sm:text-xs"
-            @input="emit('update:filterYearMax', ($event.target as HTMLInputElement).value)"
-          />
-          <span v-if="yearRangeInvalid" role="alert" class="text-xs text-err">
-            Min year must be ≤ max year.
-          </span>
-        </div>
-        <button
-          v-if="hasAnyFilter"
-          type="button"
-          class="inline-flex h-8 items-center gap-1.5 text-xs text-muted hover:text-fg cursor-pointer"
-          @click="emit('resetFilters')"
-        >
-          <RotateCcw class="h-3.5 w-3.5" />
-          Reset Filters
-        </button>
-      </div>
+      <LibrarySecondaryFilters
+        layout="desktop"
+        :filter-profile-id="filterProfileId"
+        :filter-resolution="filterResolution"
+        :filter-hdr="filterHdr"
+        :filter-content-rating="filterContentRating"
+        :filter-genre-id="filterGenreId"
+        :filter-person-id="filterPersonId"
+        :filter-tag-id="filterTagId"
+        :filter-status="filterStatus"
+        :filter-media-type="filterMediaType"
+        :filter-label="filterLabel"
+        :filter-versions="filterVersions"
+        :filter-year-min="filterYearMin"
+        :filter-year-max="filterYearMax"
+        :year-range-invalid="yearRangeInvalid"
+        :has-any-filter="hasAnyFilter"
+        :show-status-filter="showStatusFilter"
+        :show-media-type-filter="showMediaTypeFilter"
+        :profiles="profiles"
+        :genres="genres"
+        :people="people"
+        :tags="tags"
+        :facets="facets"
+        @update:filter-profile-id="emit('update:filterProfileId', $event)"
+        @update:filter-resolution="emit('update:filterResolution', $event)"
+        @update:filter-hdr="emit('update:filterHdr', $event)"
+        @update:filter-content-rating="emit('update:filterContentRating', $event)"
+        @update:filter-genre-id="emit('update:filterGenreId', $event)"
+        @update:filter-person-id="emit('update:filterPersonId', $event)"
+        @update:filter-tag-id="emit('update:filterTagId', $event)"
+        @update:filter-status="emit('update:filterStatus', $event)"
+        @update:filter-media-type="emit('update:filterMediaType', $event)"
+        @update:filter-label="emit('update:filterLabel', $event)"
+        @update:filter-versions="emit('update:filterVersions', $event)"
+        @update:filter-year-min="emit('update:filterYearMin', $event)"
+        @update:filter-year-max="emit('update:filterYearMax', $event)"
+        @reset-filters="emit('resetFilters')"
+      />
     </div>
 
     <!-- Optional inline banners (SSE scan progress, bulk search, letter filter) -->

@@ -15,7 +15,9 @@ use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 
 mod metadata;
+mod os_primitives;
 mod paths;
+mod recycle_bin;
 mod transfer;
 
 pub const CONFIG_KEY_MEDIA_MANAGEMENT: &str = "media_management";
@@ -35,13 +37,16 @@ pub use paths::{
     validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
     validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
+pub use os_primitives::{open_regular_file_nofollow, rename_noreplace, sync_parent_dir};
+pub use recycle_bin::{
+    RecycleBinCleanupSummary, cleanup_expired_recycle_bin,
+    cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
+    prune_empty_dirs_up_to,
+};
 pub(crate) use transfer::create_dir_all_with_perms;
 pub use transfer::{
-    RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
-    atomic_transfer_file_with_fallback, cleanup_expired_recycle_bin,
-    cleanup_expired_recycle_bin_with_data_dir, is_case_only_same_file, move_to_recycle_bin,
-    move_to_recycle_bin_as, open_regular_file_nofollow, prune_empty_dirs_up_to, rename_noreplace,
-    sync_parent_dir,
+    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
+    is_case_only_same_file,
 };
 
 use transfer::parse_safe_unix_mode;

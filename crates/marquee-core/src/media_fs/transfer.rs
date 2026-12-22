@@ -1,21 +1,19 @@
-//! Atomic file transfer, hardlink/reflink/copy/move execution, and recycle-bin operations.
+//! Atomic file transfer, hardlink/reflink/copy/move execution, and permission helpers.
 //!
-//! Owns `atomic_transfer_file`, `move_to_recycle_bin`, `cleanup_expired_recycle_bin`, and
-//! `prune_empty_dirs_up_to`. Does *not* own path confinement rules (`media_fs::paths`) or DB updates.
+//! Owns `atomic_transfer_file`, `atomic_transfer_file_with_fallback`, `is_case_only_same_file`,
+//! `create_dir_all_with_perms`, and `parse_safe_unix_mode`. Does *not* own low-level OS syscalls
+//! (`media_fs::os_primitives`), recycle bin (`media_fs::recycle_bin`), or path confinement (`media_fs::paths`).
 //! Invariants: refuses symlinks/non-regular files, handles `EXDEV`/`ENAMETOOLONG` (eCryptfs) and SMB lock retries.
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
-use super::paths::{
-    ensure_within_root, normalize_rel_path, validate_recycle_bin_path,
-    validate_recycle_bin_path_with_data_dir,
+use super::os_primitives::{
+    is_cross_device_error, is_name_too_long_error, is_transient_rename_lock_error,
+    open_regular_file_nofollow, rename_noreplace_with_retry, rename_with_retry, sync_parent_dir,
+    try_ficlone,
 };
 use crate::error::CoreError;
 
@@ -37,161 +35,7 @@ pub enum TransferOutcome {
     AlreadyInPlace,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RecycleBinCleanupSummary {
-    pub deleted_files: usize,
-    pub freed_bytes: u64,
-    pub pruned_dirs: usize,
-}
-
 const ECRYPTFS_FALLBACK_MAX_BYTES: usize = 140;
-const RENAME_LOCK_BACKOFF_MS: &[u64] = &[50, 100, 150];
-
-fn is_cross_device_error(err: &std::io::Error) -> bool {
-    if err.kind() == ErrorKind::CrossesDevices {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error())
-    }
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
-}
-
-fn is_name_too_long_error(err: &std::io::Error) -> bool {
-    if err.kind() == ErrorKind::InvalidFilename {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn is_transient_rename_lock_error(err: &std::io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        matches!(
-            err.raw_os_error(),
-            Some(code)
-                if code == rustix::io::Errno::BUSY.raw_os_error()
-                    || code == rustix::io::Errno::ACCESS.raw_os_error()
-        )
-    }
-    #[cfg(windows)]
-    {
-        matches!(err.raw_os_error(), Some(5 | 32 | 33))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
-}
-
-/// Opens an existing regular file for reading without following symbolic links at the leaf
-/// (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC` on Unix), then verifies `fstat` reports a regular file.
-///
-/// Eliminates the TOCTOU window between `symlink_metadata` and `File::open`.
-pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        let file = std::fs::File::from(fd);
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("'{}' is not a regular file", path.display()),
-            ));
-        }
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("'{}' is not a regular non-symlink file", path.display()),
-            ));
-        }
-        let file = std::fs::File::open(path)?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("'{}' is not a regular file", path.display()),
-            ));
-        }
-        Ok(file)
-    }
-}
-
-/// Flushes the parent directory of `path` to durable storage (`fsync` on `O_RDONLY | O_DIRECTORY`)
-/// so a newly created or renamed directory entry survives sudden power loss.
-///
-/// Gracefully ignores `EINVAL`, `EROFS`, `EOPNOTSUPP`, and `EBADF` on filesystems (such as
-/// some SMB/CIFS or FUSE mounts) that do not support syncing directory descriptors.
-pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags, fsync, open};
-        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            return Ok(());
-        };
-        let dir_fd = match open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(
-                rustix::io::Errno::INVAL
-                | rustix::io::Errno::ROFS
-                | rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::ACCESS,
-            ) => return Ok(()),
-            Err(err) => return Err(std::io::Error::from(err)),
-        };
-        match fsync(&dir_fd) {
-            Ok(()) => Ok(()),
-            Err(
-                rustix::io::Errno::INVAL
-                | rustix::io::Errno::ROFS
-                | rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::BADF,
-            ) => Ok(()),
-            Err(err) => Err(std::io::Error::from(err)),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
 
 fn fchmod_open_file(file: &std::fs::File, perms: Option<(&str, &str)>) {
     #[cfg(unix)]
@@ -204,66 +48,6 @@ fn fchmod_open_file(file: &std::fs::File, perms: Option<(&str, &str)>) {
     {
         let _ = (file, perms);
     }
-}
-
-/// Atomically renames `src` to `dest`, failing with `AlreadyExists` if `dest` already exists.
-///
-/// Uses Linux `renameat2(RENAME_NOREPLACE)` via `rustix` when supported by the filesystem,
-/// falling back to a pre-check + `std::fs::rename` only if the kernel/FS reports `ENOSYS`,
-/// `EINVAL`, or `EOPNOTSUPP` (e.g. older FUSE/network mounts).
-pub fn rename_noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        match rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            src,
-            rustix::fs::CWD,
-            dest,
-            rustix::fs::RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(
-                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP,
-            ) => {
-                // Fall through to checked std::fs::rename on filesystems without renameat2 support.
-            }
-            Err(err) => return Err(std::io::Error::from(err)),
-        }
-    }
-
-    if std::fs::symlink_metadata(dest).is_ok() {
-        return Err(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!("destination '{}' already exists", dest.display()),
-        ));
-    }
-    std::fs::rename(src, dest)
-}
-
-fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
-    for &delay_ms in RENAME_LOCK_BACKOFF_MS {
-        match rename_noreplace(src, dest) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_transient_rename_lock_error(&err) => {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    rename_noreplace(src, dest)
-}
-
-fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
-    for &delay_ms in RENAME_LOCK_BACKOFF_MS {
-        match std::fs::rename(src, dest) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_transient_rename_lock_error(&err) => {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    std::fs::rename(src, dest)
 }
 
 fn format_rename_error(context: &str, src: &Path, dest: &Path, err: &std::io::Error) -> CoreError {
@@ -327,7 +111,7 @@ fn rename_with_retry_and_fallback(
     }
 }
 
-fn ensure_regular_non_symlink_file(path: &Path, role: &str) -> Result<(), CoreError> {
+pub(super) fn ensure_regular_non_symlink_file(path: &Path, role: &str) -> Result<(), CoreError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed reading metadata for {role} '{}': {e}",
@@ -569,16 +353,6 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn try_ficlone(src_file: &std::fs::File, dest_file: &std::fs::File) -> bool {
-    rustix::fs::ioctl_ficlone(dest_file, src_file).is_ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn try_ficlone(_src_file: &std::fs::File, _dest_file: &std::fs::File) -> bool {
-    false
-}
-
 fn copy_to_tmp_verified(
     src: &Path,
     tmp: &Path,
@@ -775,192 +549,12 @@ fn apply_file_permissions(path: &Path, perms: Option<(&str, &str)>) {
     let _ = (path, perms);
 }
 
-pub fn move_to_recycle_bin(
-    file_path: &Path,
-    root_path: &Path,
-    recycle_bin_path: &Path,
-) -> Result<PathBuf, CoreError> {
-    move_to_recycle_bin_as(file_path, file_path, root_path, recycle_bin_path)
-}
-
-pub fn move_to_recycle_bin_as(
-    src_path: &Path,
-    logical_path: &Path,
-    root_path: &Path,
-    recycle_bin_path: &Path,
-) -> Result<PathBuf, CoreError> {
-    ensure_regular_non_symlink_file(src_path, "recycle source")?;
-    validate_recycle_bin_path(recycle_bin_path)?;
-    create_dir_all_with_perms(recycle_bin_path, None)?;
-
-    let raw_rel = match (
-        std::fs::canonicalize(logical_path),
-        std::fs::canonicalize(root_path),
-    ) {
-        (Ok(fc), Ok(rc)) if fc.starts_with(&rc) => fc
-            .strip_prefix(&rc)
-            .ok()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf),
-        _ => logical_path
-            .strip_prefix(root_path)
-            .ok()
-            .map(Path::to_path_buf),
-    };
-
-    let safe_rel = raw_rel
-        .as_deref()
-        .and_then(|p| normalize_rel_path(p).ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            logical_path
-                .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("deleted_file"))
-        });
-
-    let mut dest = ensure_within_root(recycle_bin_path, &recycle_bin_path.join(&safe_rel))?;
-    if std::fs::symlink_metadata(&dest).is_ok() {
-        let ts = Utc::now().format("%Y%m%d%H%M%S").to_string();
-        let short = &Uuid::new_v4().simple().to_string()[..8];
-        let stem = dest
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
-        let ext = dest.extension().and_then(|e| e.to_str());
-        let renamed = match ext {
-            Some(e) if !e.is_empty() => format!("{stem}.{ts}.{short}.{e}"),
-            _ => format!("{stem}.{ts}.{short}"),
-        };
-        let parent_dir = dest.parent().unwrap_or(recycle_bin_path);
-        dest = ensure_within_root(recycle_bin_path, &parent_dir.join(renamed))?;
-    }
-
-    let (_, actual_dest) =
-        atomic_transfer_file_with_fallback(src_path, &dest, TransferMode::Move, None)?;
-    // Touch mtime so recycle-bin expiration counts from deletion time even on read-only files.
-    let now = SystemTime::now();
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&actual_dest) {
-        let _ = file.set_modified(now);
-    } else if let Ok(file) = std::fs::File::open(&actual_dest) {
-        let _ = file.set_modified(now);
-    }
-    Ok(actual_dest)
-}
-
-pub fn prune_empty_dirs_up_to(start_dir: &Path, stop_at_root: &Path) -> usize {
-    let Ok(root_canon) = std::fs::canonicalize(stop_at_root) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    let mut current = start_dir.to_path_buf();
-    loop {
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
-            _ => break,
-        }
-        let Ok(curr_canon) = std::fs::canonicalize(&current) else {
-            break;
-        };
-        if curr_canon == root_canon || !curr_canon.starts_with(&root_canon) {
-            break;
-        }
-        let Ok(mut entries) = std::fs::read_dir(&curr_canon) else {
-            break;
-        };
-        if entries.next().is_some() {
-            break;
-        }
-        if std::fs::remove_dir(&curr_canon).is_err() {
-            break;
-        }
-        removed += 1;
-        if !current.pop() {
-            break;
-        }
-    }
-    removed
-}
-
-pub fn cleanup_expired_recycle_bin(
-    recycle_bin_path: &Path,
-    cleanup_days: u32,
-) -> Result<RecycleBinCleanupSummary, CoreError> {
-    cleanup_expired_recycle_bin_with_data_dir(recycle_bin_path, cleanup_days, None)
-}
-
-pub fn cleanup_expired_recycle_bin_with_data_dir(
-    recycle_bin_path: &Path,
-    cleanup_days: u32,
-    data_dir: Option<&Path>,
-) -> Result<RecycleBinCleanupSummary, CoreError> {
-    if cleanup_days == 0 {
-        return Ok(RecycleBinCleanupSummary::default());
-    }
-    validate_recycle_bin_path_with_data_dir(recycle_bin_path, data_dir)?;
-    match std::fs::symlink_metadata(recycle_bin_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(CoreError::validation(
-                    "recycle_bin_path must be a non-symlink directory",
-                    Some("recycle_bin_path"),
-                ));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(RecycleBinCleanupSummary::default());
-        }
-        Err(e) => {
-            return Err(CoreError::Internal(anyhow::anyhow!(
-                "Failed inspecting recycle bin '{}': {e}",
-                recycle_bin_path.display()
-            )));
-        }
-    }
-    let bin_canon = std::fs::canonicalize(recycle_bin_path).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed canonicalizing recycle bin '{}': {e}",
-            recycle_bin_path.display()
-        ))
-    })?;
-    let max_age = Duration::from_secs(u64::from(cleanup_days) * 86_400);
-    let now = SystemTime::now();
-    let mut summary = RecycleBinCleanupSummary::default();
-
-    for entry in WalkDir::new(&bin_canon)
-        .follow_links(false)
-        .contents_first(true)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        let path = entry.path();
-        if path == bin_canon || entry.file_type().is_symlink() {
-            continue;
-        }
-        if entry.file_type().is_file() {
-            if let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && let Ok(elapsed) = now.duration_since(modified)
-                && elapsed >= max_age
-                && std::fs::remove_file(path).is_ok()
-            {
-                summary.deleted_files += 1;
-                summary.freed_bytes = summary.freed_bytes.saturating_add(meta.len());
-            }
-        } else if entry.file_type().is_dir()
-            && let Ok(mut rd) = std::fs::read_dir(path)
-            && rd.next().is_none()
-            && std::fs::remove_dir(path).is_ok()
-        {
-            summary.pruned_dirs += 1;
-        }
-    }
-
-    Ok(summary)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+    use std::time::{Duration, SystemTime};
+    use super::super::os_primitives::{is_transient_rename_lock_error, rename_noreplace};
+    use super::super::recycle_bin::move_to_recycle_bin;
     use super::*;
 
     #[test]
