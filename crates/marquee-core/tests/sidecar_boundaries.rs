@@ -66,7 +66,10 @@ const CORE_TO_SIDECAR_ALLOWLIST: &[&str] = &[
     "runtime.rs",
     "read_models/discover.rs",
     "tags.rs",
-    "system/backups.rs",
+    "system/backups/mod.rs",
+    "system/backups/settings_registry.rs",
+    "system/backups/validation.rs",
+    "system/backups/key_rotation.rs",
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
