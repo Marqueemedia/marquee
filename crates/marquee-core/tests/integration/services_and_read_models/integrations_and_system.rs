@@ -108,10 +108,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 url: Some(format!("{}/hook", mock.uri())),
                 ..Default::default()
             },
-            secrets: Some(ChannelSecretConfig {
-                signing_secret: Some("hmac-secret-123".to_string()),
-                ..Default::default()
-            }),
+            secrets: Some(ChannelSecretConfig::default().with_signing_secret("hmac-secret-123")),
         })
         .await
         .expect("create notification channel");
@@ -689,10 +686,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 url: Some("http://127.0.0.1:19001/hook".to_string()),
                 ..Default::default()
             },
-            secrets: Some(ChannelSecretConfig {
-                signing_secret: Some("hmac-secret-xyz".to_string()),
-                ..Default::default()
-            }),
+            secrets: Some(ChannelSecretConfig::default().with_signing_secret("hmac-secret-xyz")),
         })
         .await
         .unwrap();
@@ -756,10 +750,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
                     ..Default::default()
                 },
-                secrets: Some(ChannelSecretConfig {
-                    signing_secret: Some(String::new()),
-                    ..Default::default()
-                }),
+                secrets: Some(ChannelSecretConfig::default().with_signing_secret("")),
             },
         )
         .await
@@ -1384,10 +1375,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 url: Some("https://hooks.example.test/rotate".to_string()),
                 ..Default::default()
             },
-            secrets: Some(ChannelSecretConfig {
-                signing_secret: Some("hmac-rotate-secret".to_string()),
-                ..Default::default()
-            }),
+            secrets: Some(ChannelSecretConfig::default().with_signing_secret("hmac-rotate-secret")),
         })
         .await
         .expect("create notification");

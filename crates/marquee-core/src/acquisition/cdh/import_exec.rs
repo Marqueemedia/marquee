@@ -18,13 +18,11 @@ use marquee_domain::{
 };
 use marquee_integrations::downloads::{QueueItem, supports_relocate};
 use marquee_integrations::http::redact_urls_in_text;
-use serde_json::json;
 
 use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 use crate::importer::{ImportFileRequest, ImportMode};
-use crate::media_fs::{OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, TransferOutcome};
-use crate::outbox::OutboxEventInput;
+use crate::media_fs::TransferOutcome;
 use crate::settings::AutomationSettings;
 
 use super::discovery::{discover_output_files, validate_output_path_safety};
@@ -590,24 +588,13 @@ impl AcquisitionService {
             )
         };
 
-        let cross_seed_event = if protocol == DownloadProtocol::Torrent
-            && auto_cfg
-                .cross_seed_webhook_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|u| !u.is_empty())
-        {
-            Some(OutboxEventInput {
-                topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
-                dedup_key: Some(format!("cross_seed:{}:{ext_id}", td.id)),
-                payload: json!({
-                    "info_hash": ext_id,
-                    "path": output_path.to_string_lossy().to_string(),
-                }),
-            })
-        } else {
-            None
-        };
+        let cross_seed_event = super::build_cross_seed_outbox_event(
+            td.id,
+            protocol,
+            Some(ext_id),
+            &output_path,
+            auto_cfg,
+        );
 
         // Commit the CAS state transition and Cross-Seed outbox event atomically BEFORE removing
         // from the download client, so a lost CAS race never deletes client data and Cross-Seed

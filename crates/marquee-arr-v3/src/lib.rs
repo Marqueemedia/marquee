@@ -254,6 +254,62 @@ where
     }
 }
 
+/// Pre-body RBAC extractor requiring `queue.manage` before deserializing JSON request bodies.
+pub struct ArrRequireQueueManage(pub AuthPrincipal);
+
+impl<S> FromRequestParts<S> for ArrRequireQueueManage
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
+        principal.require_permission("queue.manage")?;
+        Ok(Self(principal))
+    }
+}
+
+/// Pre-body RBAC extractor requiring `system.settings` before deserializing JSON request bodies.
+pub struct ArrRequireSystemSettings(pub AuthPrincipal);
+
+impl<S> FromRequestParts<S> for ArrRequireSystemSettings
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
+        principal.require_permission("system.settings")?;
+        Ok(Self(principal))
+    }
+}
+
+/// Pre-body RBAC extractor for `POST /command`: rejects callers holding none of the command
+/// permissions (`system.settings`, `queue.manage`, `library.manage`) before inspecting the body.
+pub struct ArrRequireAnyCommandPermission(pub AuthPrincipal);
+
+impl<S> FromRequestParts<S> for ArrRequireAnyCommandPermission
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
+        if !principal.has_permission("system.settings")
+            && !principal.has_permission("queue.manage")
+            && !principal.has_permission("library.manage")
+        {
+            return Err(ArrError::forbidden(
+                "Missing required permission (system.settings, queue.manage, or library.manage)",
+            ));
+        }
+        Ok(Self(principal))
+    }
+}
+
 /// Extractor for the active `ArrScope` inserted by scope middleware.
 pub struct ArrScopeExt(pub ArrScope);
 

@@ -1,4 +1,4 @@
-//! Persistent application settings service (`general`, `auth`, `automation`, `metadata`).
+//! Persistent application settings service (`general`, `auth`, `automation`, `email`, `metadata`).
 //!
 //! Owns validation, secret separation, and `ConfigStore` persistence for core settings domains.
 //! Does *not* own calendar feed tokens (`crate::auth::calendar_tokens`), Cross-Seed outbox

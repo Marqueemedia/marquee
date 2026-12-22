@@ -242,10 +242,7 @@ mod tests {
                 chat_id: Some("-100123".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("123:supersecret".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default().with_token("123:supersecret"),
             false,
         );
         let err = ch

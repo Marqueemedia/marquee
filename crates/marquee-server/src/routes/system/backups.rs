@@ -266,6 +266,26 @@ pub struct RestoreBackupUploadBody {
     pub content: String,
 }
 
+fn require_sqlite_backup_admin(
+    principal: &marquee_core::AuthPrincipal,
+    filename: &str,
+    kind: Option<BackupKind>,
+) -> Result<(), ApiError> {
+    let is_sqlite = kind == Some(BackupKind::SqliteDatabase)
+        || filename.trim().to_ascii_lowercase().ends_with(".sqlite");
+    if is_sqlite
+        && (!principal.is_effective_admin()
+            || !principal.has_permission("system.settings")
+            || !principal.has_permission("system.users"))
+    {
+        return Err(ApiError::Forbidden(
+            "Full SQLite database backups require Admin role with system.settings and system.users permissions"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get,
     path = "/system/backups/{filename}/download",
@@ -275,6 +295,7 @@ pub struct RestoreBackupUploadBody {
     responses(
         (status = 200, description = "Stream backup JSON or SQLite snapshot file", content_type = "application/octet-stream", body = Vec<u8>),
         (status = 400, description = "Invalid backup filename", body = ErrorEnvelope),
+        (status = 403, description = "Insufficient permissions (SQLite snapshots require Admin with system.settings and system.users)", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
@@ -284,7 +305,9 @@ pub(super) async fn download_backup(
     Path(filename): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
+    require_sqlite_backup_admin(&principal, &filename, None)?;
     let (file, size_bytes, kind) = state.runtime.system.open_backup_file(&filename).await?;
+    require_sqlite_backup_admin(&principal, &filename, Some(kind))?;
     let content_type = match kind {
         BackupKind::ConfigJson => "application/json",
         BackupKind::SqliteDatabase => "application/vnd.sqlite3",
@@ -363,6 +386,7 @@ pub(super) async fn delete_backup(
     Path(filename): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;
+    require_sqlite_backup_admin(&principal, &filename, None)?;
     state.runtime.system.delete_backup(&filename).await?;
     state
         .record_audit(

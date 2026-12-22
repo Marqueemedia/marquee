@@ -1,5 +1,5 @@
 /**
- * Media requests, rolling quotas, request settings, and role/user request policies.
+ * Media requests, rolling quotas, request settings, role/user request policies, and shareable invites.
  */
 import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 

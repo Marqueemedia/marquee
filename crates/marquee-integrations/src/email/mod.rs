@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use zeroize::Zeroize;
 
-use crate::http::{SsrfBlockedError, is_blocked_metadata_ip, redact_secrets_in_text};
+use crate::http::{
+    SsrfBlockedError, is_blocked_metadata_hostname, is_blocked_metadata_ip,
+    redact_secrets_in_text,
+};
 
 pub use templates::{
     InviteEmailParams, RenderedEmail, escape_html, render_invite_email, render_notification_email,
@@ -151,7 +154,7 @@ pub fn validate_email_address(raw: &str) -> Result<String, SmtpError> {
 }
 
 /// Validates an SMTP host string (hostname or IP literal, no scheme/path/control chars)
-/// and blocks literal cloud-metadata IPs immediately.
+/// and blocks known cloud-metadata hostnames and literal metadata/link-local IPs immediately.
 pub fn validate_smtp_host(raw: &str) -> Result<String, SmtpError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -172,6 +175,11 @@ pub fn validate_smtp_host(raw: &str) -> Result<String, SmtpError> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
+    if is_blocked_metadata_hostname(unbracketed) {
+        return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
+            "Blocked cloud metadata SMTP host '{unbracketed}'"
+        ))));
+    }
     if let Ok(ip) = unbracketed.parse::<IpAddr>()
         && is_blocked_metadata_ip(ip)
     {
@@ -182,35 +190,43 @@ pub fn validate_smtp_host(raw: &str) -> Result<String, SmtpError> {
     Ok(unbracketed.to_string())
 }
 
-async fn resolve_and_check_ssrf(host: &str, port: u16) -> Result<(), SmtpError> {
+/// Resolves `host` and verifies EVERY returned address is outside blocked cloud-metadata/link-local
+/// ranges, returning the validated [`IpAddr`] to connect to directly (preventing DNS-rebinding TOCTOU).
+async fn resolve_and_check_ssrf(host: &str, port: u16) -> Result<IpAddr, SmtpError> {
+    if is_blocked_metadata_hostname(host) {
+        return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
+            "Blocked cloud metadata SMTP host '{host}'"
+        ))));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_metadata_ip(ip) {
             return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
                 "Blocked metadata/link-local SMTP IP '{ip}'"
             ))));
         }
-        return Ok(());
+        return Ok(ip);
     }
 
     let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
         SmtpError::Transient(format!("DNS lookup failed for SMTP host '{host}': {e}"))
     })?;
-    let mut saw_any = false;
+    let mut selected: Option<IpAddr> = None;
     for addr in addrs {
-        saw_any = true;
         if is_blocked_metadata_ip(addr.ip()) {
             return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
                 "SMTP host '{host}' resolved to blocked metadata/link-local IP '{}'",
                 addr.ip()
             ))));
         }
+        if selected.is_none() {
+            selected = Some(addr.ip());
+        }
     }
-    if !saw_any {
-        return Err(SmtpError::Transient(format!(
+    selected.ok_or_else(|| {
+        SmtpError::Transient(format!(
             "DNS lookup returned no addresses for SMTP host '{host}'"
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// Stateless outbound SMTP client built per config/secret pair.
@@ -235,20 +251,27 @@ impl SmtpClient {
         self
     }
 
-    fn build_transport(&self, host: &str) -> Result<AsyncSmtpTransport<Tokio1Executor>, SmtpError> {
+    fn build_transport(
+        &self,
+        tls_domain: &str,
+        connect_ip: IpAddr,
+    ) -> Result<AsyncSmtpTransport<Tokio1Executor>, SmtpError> {
         if self.config.port == 0 {
             return Err(SmtpError::InvalidConfig(
                 "SMTP port must be between 1 and 65535".to_string(),
             ));
         }
 
-        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-            .port(self.config.port)
-            .timeout(Some(self.timeout));
+        // Connect directly to the pre-validated IP to prevent DNS-rebinding TOCTOU while keeping
+        // the original hostname as `TlsParameters` domain for TLS SNI and certificate verification.
+        let mut builder =
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(connect_ip.to_string())
+                .port(self.config.port)
+                .timeout(Some(self.timeout));
 
         match self.config.encryption {
             SmtpEncryption::StartTls => {
-                let tls_params = TlsParameters::builder(host.to_string())
+                let tls_params = TlsParameters::builder(tls_domain.to_string())
                     .dangerous_accept_invalid_certs(self.config.allow_insecure_tls)
                     .build_rustls()
                     .map_err(|e| {
@@ -257,7 +280,7 @@ impl SmtpClient {
                 builder = builder.tls(Tls::Required(tls_params));
             }
             SmtpEncryption::ImplicitTls => {
-                let tls_params = TlsParameters::builder(host.to_string())
+                let tls_params = TlsParameters::builder(tls_domain.to_string())
                     .dangerous_accept_invalid_certs(self.config.allow_insecure_tls)
                     .build_rustls()
                     .map_err(|e| {
@@ -379,8 +402,8 @@ impl SmtpClient {
     /// Verifies TCP/TLS connectivity and SMTP authentication against the configured server.
     pub async fn test_connection(&self) -> Result<(), SmtpError> {
         let host = validate_smtp_host(&self.config.host)?;
-        resolve_and_check_ssrf(&host, self.config.port).await?;
-        let transport = self.build_transport(&host)?;
+        let connect_ip = resolve_and_check_ssrf(&host, self.config.port).await?;
+        let transport = self.build_transport(&host, connect_ip)?;
         let ok = transport
             .test_connection()
             .await
@@ -397,8 +420,8 @@ impl SmtpClient {
     pub async fn send_email(&self, msg: &EmailMessage) -> Result<(), SmtpError> {
         let host = validate_smtp_host(&self.config.host)?;
         let built = self.build_message(msg)?;
-        resolve_and_check_ssrf(&host, self.config.port).await?;
-        let transport = self.build_transport(&host)?;
+        let connect_ip = resolve_and_check_ssrf(&host, self.config.port).await?;
+        let transport = self.build_transport(&host, connect_ip)?;
         transport
             .send(built)
             .await
@@ -428,6 +451,26 @@ mod tests {
         assert!(validate_smtp_host("smtp.example.com").is_ok());
         assert!(validate_smtp_host("127.0.0.1").is_ok());
         assert!(validate_smtp_host("192.168.1.10").is_ok());
+        assert!(matches!(
+            validate_smtp_host("metadata.google.internal"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("metadata.goog."),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("instance-data.ec2.internal"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("metadata"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("[fd00:ec2::254]"),
+            Err(SmtpError::SsrfBlocked(_))
+        ));
         assert!(matches!(
             validate_smtp_host("169.254.169.254"),
             Err(SmtpError::SsrfBlocked(_))

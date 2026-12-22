@@ -1,9 +1,11 @@
 //! Arr v3 `/command` and `/rename` handlers dispatching background jobs to `marquee-core`.
 //!
 //! Owns command routing (`MoviesSearch`, `SeriesSearch`, `SeasonSearch`, `EpisodeSearch`,
-//! `RefreshMovie`/`RescanMovie`, `RefreshSeries`/`RescanSeries`, `RenameFiles`, RSS/health sync)
-//! and rename preview translation. Does *not* query SeaORM directly.
-//! Invariant: all search/refresh commands enforce `ctx.scoped_library_id` before enqueueing jobs.
+//! `RefreshMovie`/`RescanMovie`, `RefreshSeries`/`RescanSeries`, `RenameFiles`, RSS/health sync,
+//! and Unpackerr path-scoped `DownloadedMoviesScan`/`DownloadedEpisodesScan` with `path`,
+//! `downloadClientId`, and `importMode`) and rename preview translation. Does *not* query SeaORM.
+//! Invariants: rejects zero-permission callers pre-body, enforces per-command RBAC +
+//! `ALLOWED_ARR_COMMAND_FIELDS`, and confines `path` scans to configured roots.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
@@ -28,7 +30,9 @@ use marquee_core::{
 use marquee_domain::{JobId, JobState, LibraryId, MediaItemId, MediaType, QueueClass, VersionTargetId};
 
 use crate::media::{list_scoped_targets, load_scoped_target_and_item};
-use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrRequireAnyCommandPermission, ArrScope, ArrScopeExt,
+};
 
 use super::MAX_COMMAND_TARGET_IDS;
 use super::blocklist::load_scoped_blocklist_entries;
@@ -1014,7 +1018,7 @@ async fn handle_downloaded_scan_command(
 pub async fn run_command(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireAnyCommandPermission(principal): ArrRequireAnyCommandPermission,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let Some(body_obj) = body.as_object() else {

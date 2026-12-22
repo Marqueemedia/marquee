@@ -7,13 +7,20 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use marquee_db::entities::{episodes, media_external_ids, media_files};
+use marquee_db::entities::{
+    download_blocklist, episodes, media_aliases, media_external_ids, media_files, media_items,
+};
 use marquee_domain::EpisodeId;
 use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::{
     QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade, score_release_with_context,
 };
 use marquee_integrations::indexers::{RawRelease, sanitize_indexer_search_query};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+
+use crate::acquisition::SQL_IN_CHUNK_SIZE;
+use crate::error::CoreError;
+use crate::quality::{QualityService, profile_view_to_domain};
 
 pub(crate) fn match_release_to_item_episodes(
     media_type: &str,
@@ -597,6 +604,191 @@ pub(super) fn release_title_and_year_matches_item(
     }
 
     None
+}
+
+/// Shared read-only catalog lookup tables for correlating releases/files against monitored items.
+#[derive(Default)]
+pub(crate) struct CatalogMatchIndex {
+    pub(crate) items_by_id: HashMap<i64, media_items::Model>,
+    pub(crate) alias_map: HashMap<String, Vec<i64>>,
+    pub(super) ext_ids_by_item: HashMap<i64, ItemExternalIds>,
+    pub(super) ext_lookup: ExternalIdLookup,
+}
+
+impl CatalogMatchIndex {
+    /// Loads `media_items`, `media_aliases`, and optionally `media_external_ids` in `SQL_IN_CHUNK_SIZE` chunks.
+    pub(crate) async fn load(
+        conn: &DatabaseConnection,
+        item_ids: &[i64],
+        include_external_ids: bool,
+    ) -> Result<Self, CoreError> {
+        let mut items_by_id: HashMap<i64, media_items::Model> = HashMap::new();
+        for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            for item in media_items::Entity::find()
+                .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?
+            {
+                items_by_id.insert(item.id, item);
+            }
+        }
+
+        let mut alias_map: HashMap<String, Vec<i64>> = HashMap::new();
+        for item in items_by_id.values() {
+            for norm in normalized_title_variants(&item.title) {
+                alias_map.entry(norm).or_default().push(item.id);
+            }
+        }
+        for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            for alias in media_aliases::Entity::find()
+                .filter(media_aliases::Column::MediaItemId.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?
+            {
+                for norm in normalized_title_variants(&alias.alias) {
+                    alias_map.entry(norm).or_default().push(alias.media_item_id);
+                }
+            }
+        }
+
+        let mut ext_ids_by_item: HashMap<i64, ItemExternalIds> = HashMap::new();
+        let mut ext_lookup = ExternalIdLookup::default();
+        if include_external_ids {
+            let mut ext_by_item_rows: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
+            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for row in media_external_ids::Entity::find()
+                    .filter(media_external_ids::Column::MediaItemId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    ext_by_item_rows
+                        .entry(row.media_item_id)
+                        .or_default()
+                        .push(row);
+                }
+            }
+            for (iid, rows) in ext_by_item_rows {
+                let parsed_ext = ItemExternalIds::from_rows(&rows);
+                for v in &parsed_ext.tmdb_ids {
+                    ext_lookup.tmdb.entry(*v).or_default().push(iid);
+                }
+                for v in &parsed_ext.tvdb_ids {
+                    ext_lookup.tvdb.entry(*v).or_default().push(iid);
+                }
+                for v in &parsed_ext.imdb_ids {
+                    ext_lookup.imdb.entry(v.clone()).or_default().push(iid);
+                }
+                ext_ids_by_item.insert(iid, parsed_ext);
+            }
+        }
+
+        Ok(Self {
+            items_by_id,
+            alias_map,
+            ext_ids_by_item,
+            ext_lookup,
+        })
+    }
+}
+
+/// Shared global + per-item download blocklist lookup table (`rss_sync` and `push`).
+#[derive(Default)]
+pub(super) struct BlocklistLookup {
+    titles: HashMap<Option<i64>, HashSet<String>>,
+    hashes: HashMap<Option<i64>, HashSet<String>>,
+}
+
+impl BlocklistLookup {
+    pub(super) async fn load(
+        conn: &DatabaseConnection,
+        item_ids: &[i64],
+    ) -> Result<Self, CoreError> {
+        let mut rows = download_blocklist::Entity::find()
+            .filter(download_blocklist::Column::MediaItemId.is_null())
+            .all(conn)
+            .await?;
+        for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            rows.extend(
+                download_blocklist::Entity::find()
+                    .filter(download_blocklist::Column::MediaItemId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?,
+            );
+        }
+        let mut titles: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
+        let mut hashes: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
+        for b in rows {
+            titles
+                .entry(b.media_item_id)
+                .or_default()
+                .insert(b.release_title.trim().to_ascii_lowercase());
+            if let Some(h) = b.download_id.as_deref() {
+                let h_norm = h.trim().to_ascii_lowercase();
+                if !h_norm.is_empty() {
+                    hashes.entry(b.media_item_id).or_default().insert(h_norm);
+                }
+            }
+        }
+        Ok(Self { titles, hashes })
+    }
+
+    pub(super) fn is_blocked(
+        &self,
+        item_id: i64,
+        title_lower: &str,
+        hash_lower: Option<&str>,
+    ) -> bool {
+        [None, Some(item_id)].into_iter().any(|scope| {
+            self.titles
+                .get(&scope)
+                .is_some_and(|set| set.contains(title_lower))
+                || hash_lower.is_some_and(|h| {
+                    self.hashes
+                        .get(&scope)
+                        .is_some_and(|set| set.contains(h))
+                })
+        })
+    }
+}
+
+/// Verifies a candidate catalog item is compatible with a parsed release (rejecting TV releases
+/// for movies, contradicting external IDs, and unconfirmed `> 1` year mismatches).
+pub(super) fn release_matches_item_constraints(
+    item: &media_items::Model,
+    parsed: &ParsedRelease,
+    looks_like_tv: bool,
+    ext: Option<&ItemExternalIds>,
+    rel: &RawRelease,
+    ext_confirmed: bool,
+) -> bool {
+    if item.media_type == "movie" && looks_like_tv {
+        return false;
+    }
+    if let Some(ext) = ext
+        && release_external_id_matches(ext, rel) == Some(false)
+    {
+        return false;
+    }
+    if !ext_confirmed
+        && let (Some(ry), Some(iy)) = (parsed.year, item.year)
+        && (ry - iy).abs() > 1
+    {
+        return false;
+    }
+    true
+}
+
+/// Loads all quality profiles hydrated with global size limits into an ID-keyed cache.
+pub(super) async fn load_effective_quality_profiles(
+    quality: &QualityService,
+) -> Result<HashMap<i64, QualityProfile>, CoreError> {
+    let global_limits = quality.global_size_limits().await?;
+    let mut profiles_cache: HashMap<i64, QualityProfile> = HashMap::new();
+    for prof in quality.list_profiles().await? {
+        let effective = profile_view_to_domain(&prof).with_global_size_limits(&global_limits);
+        profiles_cache.insert(prof.id.as_i64(), effective);
+    }
+    Ok(profiles_cache)
 }
 
 #[cfg(test)]

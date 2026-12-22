@@ -1,7 +1,7 @@
-//! Shareable user invite sidecar (creation, listing, preview, local & Plex redemption, role delete guard).
+//! Shareable user invite sidecar (creation, listing, preview, local & Plex redemption, email dispatch, role delete guard).
 //!
-//! Owns `InviteService` and `InviteRoleDeleteGuard` (registered on Core `IamService` via
-//! `RoleDeleteGuard` so Core `iam/` never imports `user_invites`).
+//! Owns `InviteService`, `InviteEmailOutboxHandler` (`email.rs`), and `InviteRoleDeleteGuard`
+//! (registered on Core `IamService` via `RoleDeleteGuard` so Core `iam/` never imports `user_invites`).
 
 mod email;
 mod redeem;

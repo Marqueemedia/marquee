@@ -86,28 +86,8 @@ fn plan_series_import_files(
 
         if eps.is_empty()
             && let Some(dir_name) = parent_dir.as_deref()
-            && let Some(folder_season) = extract_season_from_folder(dir_name)
-            && let Some(bare_ep) = extract_bare_episode_number(file_name)
         {
-            let mut scene_set = BTreeSet::new();
-            for ep in item_episodes {
-                if ep.scene_season_number == Some(folder_season)
-                    && ep.scene_episode_number == Some(bare_ep)
-                {
-                    scene_set.insert(ep.id);
-                }
-            }
-            if !scene_set.is_empty() {
-                eps = scene_set.into_iter().map(EpisodeId::new).collect();
-            } else {
-                let mut canonical_set = BTreeSet::new();
-                for ep in item_episodes {
-                    if ep.season_number == folder_season && ep.episode_number == bare_ep {
-                        canonical_set.insert(ep.id);
-                    }
-                }
-                eps = canonical_set.into_iter().map(EpisodeId::new).collect();
-            }
+            eps = match_bare_episode_in_folder(dir_name, file_name, item_episodes);
         }
 
         if eps.is_empty() {
@@ -165,6 +145,39 @@ fn plan_series_import_files(
         .collect();
     plan.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(plan)
+}
+
+/// Fallback matcher for bare episode filenames (e.g. `01.mkv`) inside a season-named directory
+/// (e.g. `Season 01`), enforcing strict scene-first precedence over canonical numbering.
+pub(super) fn match_bare_episode_in_folder(
+    dir_name: &str,
+    file_name: &str,
+    item_episodes: &[episodes::Model],
+) -> Vec<EpisodeId> {
+    let Some(folder_season) = extract_season_from_folder(dir_name) else {
+        return Vec::new();
+    };
+    let Some(bare_ep) = extract_bare_episode_number(file_name) else {
+        return Vec::new();
+    };
+    let mut scene_set = BTreeSet::new();
+    for ep in item_episodes {
+        if ep.scene_season_number == Some(folder_season)
+            && ep.scene_episode_number == Some(bare_ep)
+        {
+            scene_set.insert(ep.id);
+        }
+    }
+    if !scene_set.is_empty() {
+        return scene_set.into_iter().map(EpisodeId::new).collect();
+    }
+    let mut canonical_set = BTreeSet::new();
+    for ep in item_episodes {
+        if ep.season_number == folder_season && ep.episode_number == bare_ep {
+            canonical_set.insert(ep.id);
+        }
+    }
+    canonical_set.into_iter().map(EpisodeId::new).collect()
 }
 
 impl AcquisitionService {

@@ -31,6 +31,8 @@ use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::error::CoreError;
+use crate::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK;
+use crate::outbox::OutboxEventInput;
 use crate::settings::AutomationSettings;
 
 use super::grab::TrackedDownloadView;
@@ -115,6 +117,37 @@ pub(super) async fn load_tracked_episodes_map(
         v.sort_by_key(|e| e.as_i64());
     }
     Ok(map)
+}
+
+/// Builds a Cross-Seed outbox webhook event for an imported torrent download when
+/// `cross_seed_webhook_url` is configured and a non-empty `external_id` is available.
+pub(super) fn build_cross_seed_outbox_event(
+    tracked_id: i64,
+    protocol: DownloadProtocol,
+    external_id: Option<&str>,
+    path: &Path,
+    auto_cfg: &AutomationSettings,
+) -> Option<OutboxEventInput> {
+    if protocol != DownloadProtocol::Torrent {
+        return None;
+    }
+    let ext_id = external_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let has_webhook = auto_cfg
+        .cross_seed_webhook_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| !u.is_empty());
+    if !has_webhook {
+        return None;
+    }
+    Some(OutboxEventInput {
+        topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
+        dedup_key: Some(format!("cross_seed:{tracked_id}:{ext_id}")),
+        payload: serde_json::json!({
+            "info_hash": ext_id,
+            "path": path.to_string_lossy().to_string(),
+        }),
+    })
 }
 
 pub(super) fn is_ready_to_import(

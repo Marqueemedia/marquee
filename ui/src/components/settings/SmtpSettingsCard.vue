@@ -3,6 +3,7 @@
  * Outbound SMTP Email transport settings card.
  * Owns loading, saving, credential clearing, and live test-email delivery for `/api/v1/settings/email*`.
  * Shared transport used by Email notification channels, invite emails, and per-requester request emails.
+ * Mutations and test delivery require an interactive session with `system.settings` (API keys rejected).
  */
 import { onMounted, reactive, ref } from 'vue';
 import {
@@ -80,6 +81,7 @@ function applyView(v: EmailSettingsResponse): void {
   publicUrlConfigured.value = v.public_url_configured;
   clearUsername.value = false;
   clearPassword.value = false;
+  showPassword.value = false;
 }
 
 function onEncryptionChange(): void {
@@ -181,7 +183,7 @@ onMounted(() => void load());
   <section class="border border-border rounded-ui bg-card p-4 space-y-4 min-w-0">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="space-y-1 min-w-0">
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <Mail class="h-4 w-4 text-accent shrink-0" />
           <h2 class="text-sm font-semibold text-fg">Outbound Email (SMTP)</h2>
           <span
@@ -231,8 +233,8 @@ onMounted(() => void load());
     </div>
 
     <form v-else class="space-y-4" @submit.prevent="handleSave">
-      <div class="grid grid-cols-1 sm:grid-cols-6 gap-3">
-        <div class="sm:col-span-3 space-y-1">
+      <div class="grid grid-cols-1 sm:grid-cols-12 gap-3">
+        <div class="sm:col-span-5 space-y-1">
           <label class="block text-xs font-medium text-muted" for="smtp-host">SMTP Host</label>
           <input
             id="smtp-host"
@@ -240,10 +242,10 @@ onMounted(() => void load());
             type="text"
             placeholder="smtp.example.com"
             autocomplete="off"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
           />
         </div>
-        <div class="sm:col-span-1 space-y-1">
+        <div class="sm:col-span-3 space-y-1">
           <label class="block text-xs font-medium text-muted" for="smtp-port">Port</label>
           <input
             id="smtp-port"
@@ -251,15 +253,15 @@ onMounted(() => void load());
             type="number"
             min="1"
             max="65535"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
           />
         </div>
-        <div class="sm:col-span-2 space-y-1">
+        <div class="sm:col-span-4 space-y-1">
           <label class="block text-xs font-medium text-muted" for="smtp-encryption">Encryption</label>
           <select
             id="smtp-encryption"
             v-model="form.encryption"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
             @change="onEncryptionChange"
           >
             <option value="start_tls">STARTTLS (587)</option>
@@ -278,7 +280,7 @@ onMounted(() => void load());
             type="email"
             placeholder="marquee@example.com"
             autocomplete="off"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
           />
         </div>
         <div class="space-y-1">
@@ -289,7 +291,7 @@ onMounted(() => void load());
             type="text"
             placeholder="Marquee"
             autocomplete="off"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
           />
         </div>
         <div class="space-y-1">
@@ -300,14 +302,14 @@ onMounted(() => void load());
             type="email"
             placeholder="admin@example.com"
             autocomplete="off"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
           />
         </div>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div class="space-y-1">
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="block text-xs font-medium text-muted" for="smtp-username">
               SMTP Username (optional)
             </label>
@@ -326,11 +328,11 @@ onMounted(() => void load());
             :disabled="clearUsername"
             :placeholder="hasUsername ? 'Saved — leave blank to keep' : 'SMTP username'"
             autocomplete="off"
-            class="input w-full text-base sm:text-sm"
+            class="field w-full text-base sm:text-sm"
           />
         </div>
         <div class="space-y-1">
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="block text-xs font-medium text-muted" for="smtp-password">
               SMTP Password (optional)
             </label>
@@ -350,13 +352,14 @@ onMounted(() => void load());
               :disabled="clearPassword"
               :placeholder="hasPassword ? 'Saved — leave blank to keep' : 'SMTP password or app password'"
               autocomplete="new-password"
-              class="input w-full pr-9 text-base sm:text-sm"
+              class="field w-full pr-10 text-base sm:text-sm"
             />
             <button
               type="button"
-              class="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-fg disabled:opacity-40"
+              class="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 text-muted hover:text-fg disabled:opacity-40"
               :disabled="clearPassword"
               :aria-label="showPassword ? 'Hide SMTP password' : 'Show SMTP password'"
+              :aria-pressed="showPassword"
               :title="showPassword ? 'Hide password' : 'Show password'"
               @click="showPassword = !showPassword"
             >
@@ -372,14 +375,14 @@ onMounted(() => void load());
         <span>Allow self-signed / invalid TLS certificates (LAN relays only)</span>
       </label>
 
-      <div class="pt-2 border-t border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div class="pt-2 border-t border-border flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 min-w-0 flex-1">
           <input
             v-model="testRecipient"
             type="email"
             placeholder="test@example.com"
             aria-label="Test email recipient"
-            class="input text-base sm:text-sm sm:max-w-xs"
+            class="field min-w-0 flex-1 text-base sm:text-sm lg:max-w-xs"
           />
           <button
             type="button"
@@ -393,7 +396,7 @@ onMounted(() => void load());
           </button>
         </div>
 
-        <button type="submit" class="btn btn-primary shrink-0" :disabled="saving">
+        <button type="submit" class="btn btn-primary shrink-0 self-start lg:self-auto" :disabled="saving">
           <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
           <Save v-else class="h-3.5 w-3.5" />
           <span>Save SMTP Settings</span>
@@ -402,7 +405,7 @@ onMounted(() => void load());
 
       <div
         v-if="testResult"
-        class="px-3 py-2 rounded-ui text-xs font-mono border"
+        class="px-3 py-2 rounded-ui text-xs font-mono border break-words"
         :class="
           testResult.ok
             ? 'border-ok/40 bg-ok-soft text-ok'

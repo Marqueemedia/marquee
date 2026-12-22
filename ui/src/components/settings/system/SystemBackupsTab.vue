@@ -4,7 +4,8 @@
  *
  * Handles full SQLite database snapshot creation, JSON configuration exports, streaming download
  * links, upload-restore file selection, staged SQLite restore status/cancellation, and confirmed
- * restore/delete actions. Restore actions are gated on `canRestoreBackups` (`system.users`).
+ * restore/delete actions. Restores and `.sqlite` snapshot downloads/deletes are gated on
+ * `canRestoreBackups` (effective `Admin` role with `system.settings` + `system.users`).
  */
 import { computed, onMounted, ref } from 'vue';
 import {
@@ -38,7 +39,7 @@ import { formatBytes, formatDateTime } from '@/lib/format';
 const props = defineProps<{
   backups: BackupEntryResponse[];
   canRestoreBackups: boolean;
-  databaseBackend: string;
+  databaseBackend: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -47,7 +48,10 @@ const emit = defineEmits<{
   error: [message: string];
 }>();
 
-const isSqlite = computed(() => props.databaseBackend.toLowerCase() === 'sqlite');
+const isSqlite = computed(() => (props.databaseBackend ?? '').toLowerCase() === 'sqlite');
+const isNonSqliteKnown = computed(
+  () => Boolean(props.databaseBackend) && !isSqlite.value,
+);
 
 const uploadInput = ref<HTMLInputElement | null>(null);
 const pendingUpload = ref<{ filename: string; content: string } | null>(null);
@@ -187,14 +191,18 @@ async function executeBackupAction(): Promise<void> {
         'feedback',
         `Staged database restore from "${res.source_filename}". Restart Marquee to complete the restore.`,
       );
-    } else if (kind === 'upload_restore' && pendingUpload.value) {
+    } else if (kind === 'upload_restore') {
+      if (!pendingUpload.value) {
+        confirmError.value = 'No uploaded backup file is pending.';
+        return;
+      }
       const res = await restoreBackupUpload(pendingUpload.value);
       pendingUpload.value = null;
       emit(
         'feedback',
         `Restored ${res.settings_restored} settings from uploaded file "${filename}".`,
       );
-    } else {
+    } else if (kind === 'delete') {
       await deleteBackup(filename);
       emit('feedback', `Deleted backup "${filename}".`);
     }
@@ -244,7 +252,7 @@ async function executeBackupAction(): Promise<void> {
 
     <!-- PostgreSQL pg_dump info banner -->
     <div
-      v-if="!isSqlite"
+      v-if="isNonSqliteKnown"
       class="flex items-start gap-2.5 border border-border bg-card px-4 py-3 rounded-ui text-xs text-muted"
     >
       <Info class="h-4 w-4 text-accent shrink-0 mt-0.5" />
@@ -270,7 +278,7 @@ async function executeBackupAction(): Promise<void> {
         @click="uploadInput?.click()"
       >
         <Upload class="h-3.5 w-3.5" />
-        <span>Upload &amp; Restore</span>
+        <span>Upload Settings (.json)</span>
       </button>
       <template v-if="isSqlite">
         <button
@@ -332,7 +340,12 @@ async function executeBackupAction(): Promise<void> {
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
-          <a :href="backupDownloadUrl(b.filename)" :download="b.filename" class="btn btn-sm">
+          <a
+            v-if="canRestoreBackups || b.kind !== 'sqlite_database'"
+            :href="backupDownloadUrl(b.filename)"
+            :download="b.filename"
+            class="btn btn-sm"
+          >
             <Download class="h-3.5 w-3.5" />
             <span>Download</span>
           </a>
@@ -351,6 +364,7 @@ async function executeBackupAction(): Promise<void> {
             <span>Restore</span>
           </button>
           <button
+            v-if="canRestoreBackups || b.kind !== 'sqlite_database'"
             type="button"
             class="btn btn-sm text-err"
             :aria-label="`Delete backup ${b.filename}`"

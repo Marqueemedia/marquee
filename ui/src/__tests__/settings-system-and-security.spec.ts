@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import MediaServersSettingsView from '@/views/settings/MediaServersSettingsView.vue';
 import NotificationChannelModal from '@/components/settings/NotificationChannelModal.vue';
+import SmtpSettingsCard from '@/components/settings/SmtpSettingsCard.vue';
 import NotificationsSettingsView from '@/views/settings/NotificationsSettingsView.vue';
 import IntegrationsSettingsView from '@/views/settings/IntegrationsSettingsView.vue';
 import MetadataSettingsView from '@/views/settings/MetadataSettingsView.vue';
@@ -1099,6 +1100,83 @@ describe('Settings — Integrations, Access & System', () => {
     expect(pgWrapper.text()).toContain('Create Settings Backup (.json)');
     expect(pgWrapper.text()).toContain('pg_dump');
     expect(pgWrapper.text()).not.toContain('Create Full DB Backup');
+
+    // Non-Admin (canRestoreBackups: false) hides .sqlite Download, Restore, and Delete while keeping .json controls.
+    const nonAdminWrapper = mount(SystemBackupsTab, {
+      props: {
+        backups,
+        canRestoreBackups: false,
+        databaseBackend: 'sqlite',
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    const downloadLinks = nonAdminWrapper.findAll('a[download]').map((a) => a.attributes('download'));
+    expect(downloadLinks).toEqual(['marquee-backup-20260101-120000-def456.json']);
+    const deleteLabels = nonAdminWrapper
+      .findAll('button[aria-label^="Delete backup "]')
+      .map((b) => b.attributes('aria-label'));
+    expect(deleteLabels).toEqual(['Delete backup marquee-backup-20260101-120000-def456.json']);
+    expect(nonAdminWrapper.findAll('button').filter((b) => b.text().trim() === 'Restore')).toHaveLength(0);
+  });
+
+  it('SmtpSettingsCard uses design-system .field classes (never nonexistent .input)', async () => {
+    const wrapper = mount(SmtpSettingsCard, { global: { plugins: [i18n] } });
+    await flushPromises();
+    expect(wrapper.findAll('.input')).toHaveLength(0);
+    expect(wrapper.findAll('input.field, select.field').length).toBeGreaterThanOrEqual(9);
+  });
+
+  it('NotificationChannelModal preserves multiline Apprise URLs across Show/Hide and isolates provider payloads', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+    });
+
+    const createMock = vi.mocked(integrationsApi.createNotificationChannel);
+    createMock.mockClear();
+
+    const wrapper = mount(NotificationChannelModal, {
+      props: { open: true, editing: null },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    // Enter a Discord webhook secret first, then switch provider to Apprise.
+    await wrapper.find('#notif-discord-webhook-url').setValue('https://discord.com/api/webhooks/1/secret');
+    await wrapper.find('select').setValue('apprise');
+    await flushPromises();
+
+    // Enter multiline Apprise URLs in hidden (default) state, toggle Show -> Hide -> Show, verify newline intact.
+    const multiline = 'slack://TokenA/TokenB/TokenC\nmailto://user:pass@example.com';
+    const urlsEl = wrapper.find<HTMLTextAreaElement>('#notif-apprise-urls');
+    expect(urlsEl.element.tagName).toBe('TEXTAREA');
+    await urlsEl.setValue(multiline);
+
+    const toggleBtn = wrapper.find('button[aria-label="Show secrets"]');
+    await toggleBtn.trigger('click');
+    await flushPromises();
+    await wrapper.find('button[aria-label="Hide secrets"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find<HTMLTextAreaElement>('#notif-apprise-urls').element.value).toBe(multiline);
+
+    // Fill required fields and submit: Discord webhook_url must NOT leak into Apprise payload.
+    const nameInput = wrapper.findAll('input[type="text"]')[0];
+    await nameInput.setValue('Homelab Apprise');
+    await wrapper.find('input[type="url"]').setValue('http://apprise:8000');
+    await wrapper.find('#notif-channel-form').trigger('submit');
+    await flushPromises();
+
+    expect(createMock).toHaveBeenCalledTimes(1);
+    const sent = createMock.mock.calls[0][0];
+    expect(sent.channel_type).toBe('apprise');
+    expect(sent.secrets?.webhook_url).toBeNull();
+    expect(sent.secrets?.apprise_urls).toBe(multiline);
   });
 
   it('TvdbConfigModal renders saveError and never emits hidden setDefaultTvdbOrdering=true', async () => {

@@ -192,16 +192,17 @@ impl Resolve for MetadataSafeDnsResolver {
     }
 }
 
-fn reject_cloud_metadata_host_and_ip(parsed: &Url) -> Result<()> {
-    let host = parsed
-        .host_str()
-        .context("URL is missing a host")?
+/// Returns `true` if `host` (hostname or bracketed/unbracketed IP string, ignoring trailing `.`)
+/// matches a known cloud instance metadata endpoint hostname or literal IP.
+pub fn is_blocked_metadata_hostname(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
-    if matches!(
+    matches!(
         host.as_str(),
         "169.254.169.254"
             | "169.254.170.2"
@@ -213,9 +214,19 @@ fn reject_cloud_metadata_host_and_ip(parsed: &Url) -> Result<()> {
             | "instance-data.ec2.internal"
             | "metadata.tencentyun.com"
             | "fd00:ec2::254"
-    ) {
+    )
+}
+
+fn reject_cloud_metadata_host_and_ip(parsed: &Url) -> Result<()> {
+    let raw_host = parsed.host_str().context("URL is missing a host")?;
+    if is_blocked_metadata_hostname(raw_host) {
         bail!("Requests to cloud metadata endpoints are blocked");
     }
+
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
 
     if let Ok(ip) = host.parse::<IpAddr>()
         && is_blocked_metadata_ip(ip)

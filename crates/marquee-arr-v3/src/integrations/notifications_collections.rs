@@ -1,6 +1,13 @@
 //! Arr v3 `/notification` and Radarr `/collection` compatibility handlers.
+//!
+//! Owns Radarr v5 / Sonarr v4 DTO translation for notification channels and movie collections.
+//! Does *not* own DB persistence, encryption, or notification delivery (`marquee-core::notifications`).
+//! Invariants: all notification endpoints enforce `system.settings` pre-body; `custom_script`
+//! channels additionally enforce an interactive effective-`Admin` session via
+//! `NotificationService::require_custom_script_admin_gate` (matching `/api/v1/notifications/*`).
 
 use super::*;
+use crate::ArrRequireSystemSettings;
 
 // ---------------------------------------------------------------------------
 // Notifications (/notification)
@@ -101,7 +108,10 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         NotificationChannelType::Telegram
     } else if impl_lower.contains("apprise") {
         NotificationChannelType::Apprise
-    } else if impl_lower.contains("customscript") || impl_lower.contains("custom_script") {
+    } else if impl_lower.contains("customscript")
+        || impl_lower.contains("custom_script")
+        || impl_lower.contains("custom script")
+    {
         NotificationChannelType::CustomScript
     } else if impl_lower.contains("email") || impl_lower.contains("smtp") {
         NotificationChannelType::Email
@@ -145,14 +155,30 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
     let webhook_url = field_str(obj, "webHookUrl")
         .or_else(|| field_str(obj, "webhookUrl"))
         .filter(|s| !s.chars().all(|c| c == '*'));
+    let password = field_str(obj, "password").filter(|s| !s.chars().all(|c| c == '*'));
     let token = field_str(obj, "token")
         .or_else(|| field_str(obj, "appToken"))
         .or_else(|| field_str(obj, "botToken"))
         .or_else(|| field_str(obj, "apiKey"))
+        .or_else(|| {
+            matches!(
+                channel_type,
+                NotificationChannelType::Apprise | NotificationChannelType::Ntfy
+            )
+            .then(|| password.clone())
+            .flatten()
+        })
         .filter(|s| !s.chars().all(|c| c == '*'));
     let user_key = field_str(obj, "userKey").filter(|s| !s.chars().all(|c| c == '*'));
     let signing_secret = field_str(obj, "signingSecret")
-        .or_else(|| field_str(obj, "password"))
+        .or_else(|| {
+            (!matches!(
+                channel_type,
+                NotificationChannelType::Apprise | NotificationChannelType::Ntfy
+            ))
+            .then_some(password)
+            .flatten()
+        })
         .filter(|s| !s.chars().all(|c| c == '*'));
     let apprise_urls = field_str(obj, "statelessUrls")
         .or_else(|| field_str(obj, "appriseUrls"))
@@ -216,31 +242,10 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
     })
 }
 
-async fn enforce_arr_custom_script_gate(
-    runtime: &AppRuntime,
-    principal: &marquee_core::AuthPrincipal,
-    incoming_type: Option<NotificationChannelType>,
-    existing_id: Option<NotificationChannelId>,
-) -> Result<(), ArrError> {
-    let mut requires_admin_session = incoming_type == Some(NotificationChannelType::CustomScript);
-    if !requires_admin_session
-        && let Some(id) = existing_id
-        && runtime.notifications.get_channel_type(id).await?
-            == Some(NotificationChannelType::CustomScript)
-    {
-        requires_admin_session = true;
-    }
-    if requires_admin_session {
-        principal.require_admin_session()?;
-    }
-    Ok(())
-}
-
 pub async fn list_notifications(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let rows = runtime.notifications.list().await?;
     Ok(Json(Value::Array(
         rows.iter().map(notification_to_arr_json).collect(),
@@ -249,10 +254,9 @@ pub async fn list_notifications(
 
 pub async fn get_notification(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let row = runtime
         .notifications
         .get(NotificationChannelId::new(id))
@@ -262,65 +266,69 @@ pub async fn get_notification(
 
 pub async fn create_notification(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("system.settings")?;
     let input = parse_arr_notification_input(&body)?;
-    enforce_arr_custom_script_gate(&runtime, &principal, Some(input.channel_type), None).await?;
+    runtime
+        .notifications
+        .require_custom_script_admin_gate(&principal, Some(input.channel_type), None)
+        .await?;
     let saved = runtime.notifications.create(input).await?;
     Ok((StatusCode::CREATED, Json(notification_to_arr_json(&saved))))
 }
 
 pub async fn update_notification(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let input = parse_arr_notification_input(&body)?;
     let channel_id = NotificationChannelId::new(id);
-    enforce_arr_custom_script_gate(
-        &runtime,
-        &principal,
-        Some(input.channel_type),
-        Some(channel_id),
-    )
-    .await?;
+    runtime
+        .notifications
+        .require_custom_script_admin_gate(&principal, Some(input.channel_type), Some(channel_id))
+        .await?;
     let saved = runtime.notifications.update(channel_id, input).await?;
     Ok(Json(notification_to_arr_json(&saved)))
 }
 
 pub async fn delete_notification(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("system.settings")?;
     let channel_id = NotificationChannelId::new(id);
-    enforce_arr_custom_script_gate(&runtime, &principal, None, Some(channel_id)).await?;
+    runtime
+        .notifications
+        .require_custom_script_admin_gate(&principal, None, Some(channel_id))
+        .await?;
     runtime.notifications.delete(channel_id).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn test_notification(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let existing_id = body
         .get("id")
         .and_then(Value::as_i64)
         .filter(|&id| id > 0)
         .map(NotificationChannelId::new);
     if let Some(id) = existing_id {
-        enforce_arr_custom_script_gate(&runtime, &principal, None, Some(id)).await?;
+        runtime
+            .notifications
+            .require_custom_script_admin_gate(&principal, None, Some(id))
+            .await?;
         runtime.notifications.test_channel(id).await?;
     } else {
         let input = parse_arr_notification_input(&body)?;
-        enforce_arr_custom_script_gate(&runtime, &principal, Some(input.channel_type), None)
+        runtime
+            .notifications
+            .require_custom_script_admin_gate(&principal, Some(input.channel_type), None)
             .await?;
         runtime.notifications.test_unsaved(input, None).await?;
     }

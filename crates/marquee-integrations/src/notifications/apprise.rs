@@ -312,11 +312,9 @@ mod tests {
                 apprise_format: Some("markdown".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("apprise-pass".to_string()),
-                apprise_urls: Some("slack://TokenA/TokenB\nmailto://alice:pass@example.com".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default()
+                .with_token("apprise-pass")
+                .with_apprise_urls("slack://TokenA/TokenB\nmailto://alice:pass@example.com"),
             false,
         );
         ch.send(&NotificationPayload::new(
@@ -347,11 +345,9 @@ mod tests {
                 apprise_tags: Some("alerts,ops".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("apprise-bearer".to_string()),
-                apprise_config_key: Some("super-secret-key".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default()
+                .with_token("apprise-bearer")
+                .with_apprise_config_key("super-secret-key"),
             false,
         );
         let err = err_ch

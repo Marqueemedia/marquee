@@ -40,7 +40,12 @@ import { formatBytes, formatDuration } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 
 const auth = useAuthStore();
-const canRestoreBackups = computed(() => auth.hasPermission('system.users'));
+const canRestoreBackups = computed(
+  () =>
+    Boolean(auth.principal?.roles.includes('Admin')) &&
+    auth.hasPermission('system.settings') &&
+    auth.hasPermission('system.users'),
+);
 
 const activeTab = ref<'status' | 'tasks' | 'backups' | 'logs'>('status');
 const loading = ref(true);
@@ -145,7 +150,7 @@ onMounted(() => void loadTab());
       role="status"
     >
       <CheckCircle2 class="h-4 w-4 shrink-0" />
-      <span>{{ feedback }}</span>
+      <span class="min-w-0 break-words">{{ feedback }}</span>
     </div>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
@@ -274,7 +279,7 @@ onMounted(() => void loadTab());
       v-else-if="activeTab === 'backups'"
       :backups="backups"
       :can-restore-backups="canRestoreBackups"
-      :database-backend="status?.database_backend ?? 'sqlite'"
+      :database-backend="status?.database_backend ?? null"
       @reload="loadTab()"
       @feedback="feedback = $event"
       @error="error = $event"

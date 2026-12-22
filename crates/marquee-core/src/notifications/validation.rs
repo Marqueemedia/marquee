@@ -509,10 +509,7 @@ mod tests {
             Some("https://evil.example.com/a")
         ));
 
-        let existing = ChannelSecretConfig {
-            signing_secret: Some("hmac-1".to_string()),
-            ..Default::default()
-        };
+        let existing = ChannelSecretConfig::default().with_signing_secret("hmac-1");
         assert!(preserves_stored_channel_credentials(&existing, None));
         assert!(preserves_stored_channel_credentials(
             &existing,
@@ -521,18 +518,12 @@ mod tests {
         // Explicitly clearing signing_secret via Some("") does NOT preserve it.
         assert!(!preserves_stored_channel_credentials(
             &existing,
-            Some(&ChannelSecretConfig {
-                signing_secret: Some(String::new()),
-                ..Default::default()
-            })
+            Some(&ChannelSecretConfig::default().with_signing_secret(""))
         ));
         // Explicitly supplying a new signing_secret does NOT preserve the old one.
         assert!(!preserves_stored_channel_credentials(
             &existing,
-            Some(&ChannelSecretConfig {
-                signing_secret: Some("new-secret".to_string()),
-                ..Default::default()
-            })
+            Some(&ChannelSecretConfig::default().with_signing_secret("new-secret"))
         ));
     }
 }

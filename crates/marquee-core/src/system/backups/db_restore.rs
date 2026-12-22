@@ -981,10 +981,10 @@ impl SystemService {
             if let Some(meta) = read_staged_meta_from_dir(&data_dir) {
                 return Some(meta);
             }
-            let staged_at = std::fs::metadata(data_dir.join(PENDING_DB_RESTORE_FILENAME))
+            let staged_at = sym
+                .modified()
                 .ok()
-                .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from)
+                .map(|t| DateTime::<Utc>::from(t.into_std()))
                 .unwrap_or_else(Utc::now);
             Some(StagedDbRestoreView {
                 source_filename: "(staged snapshot)".to_string(),

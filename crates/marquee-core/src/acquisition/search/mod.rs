@@ -20,8 +20,8 @@ use marquee_domain::{DownloadProtocol, EpisodeId, IndexerId, TagId, VersionTarge
 use serde::Serialize;
 
 pub(crate) use self::matching::{
-    UpgradeTargetContext, is_candidate_upgrade_over_target, match_release_to_item_episodes,
-    normalized_title_variants,
+    CatalogMatchIndex, UpgradeTargetContext, is_candidate_upgrade_over_target,
+    match_release_to_item_episodes, normalized_title_variants,
 };
 
 /// Arr-style indexer tag routing: untagged indexers apply to all targets; tagged indexers

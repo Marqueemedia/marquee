@@ -1,12 +1,15 @@
 <script setup lang="ts">
 /**
- * Modal for creating, copying, revoking, and deleting shareable Marquee invite links
+ * Modal for creating, copying, emailing, and revoking shareable Marquee invite links
  * (local and/or Plex signup) with role/profile/quota snapshots.
+ * Requires interactive session with `users.invite` (or `system.users`); probes `/api/v1/invites/email-status`
+ * to gate optional SMTP invite email dispatch.
  */
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   Copy,
   Link2,
   Loader2,
@@ -58,7 +61,10 @@ const loading = ref(false);
 const creating = ref(false);
 const revokingId = ref<string | null>(null);
 const modalError = ref('');
+const modalFeedback = ref('');
 const copiedId = ref<string | null>(null);
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
+let emailStatusSeq = 0;
 const invites = ref<UserInviteResponse[]>([]);
 const plexAuthEnabled = ref(true);
 const localAuthEnabled = ref(true);
@@ -145,13 +151,22 @@ async function copyInvite(inv: UserInviteResponse): Promise<void> {
   const ok = await copyToClipboard(url);
   if (ok) {
     copiedId.value = String(inv.id);
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
       if (copiedId.value === String(inv.id)) copiedId.value = null;
+      copyTimer = null;
     }, 2000);
   } else {
     modalError.value = `Copy failed — share this link manually: ${url}`;
   }
 }
+
+onUnmounted(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer);
+    copyTimer = null;
+  }
+});
 
 async function loadInvites(): Promise<void> {
   loading.value = true;
@@ -177,6 +192,10 @@ async function handleCreate(): Promise<void> {
   }
   creating.value = true;
   modalError.value = '';
+  modalFeedback.value = '';
+  const requestedEmailSend = draft.send_email;
+  const targetEmail =
+    requestedEmailSend ? draft.email.trim() || selectedTargetPlexUser.value?.email || '' : '';
   try {
     const target = selectedTargetPlexUser.value;
     const created = await createInvite({
@@ -198,8 +217,8 @@ async function handleCreate(): Promise<void> {
       target_plex_id: target?.external_id ?? null,
       target_plex_username: target?.username ?? null,
       target_plex_email: target?.email ?? null,
-      email: draft.send_email ? draft.email.trim() || target?.email || null : null,
-      send_email: draft.send_email,
+      email: requestedEmailSend ? targetEmail || null : null,
+      send_email: requestedEmailSend,
     });
     draft.label = '';
     draft.targetPlexId = '';
@@ -211,6 +230,9 @@ async function handleCreate(): Promise<void> {
     draft.send_email = false;
     draft.email = '';
     await loadInvites();
+    if (requestedEmailSend && targetEmail) {
+      modalFeedback.value = `Invite created and email queued for ${targetEmail}.`;
+    }
     if (created.code) {
       await copyInvite(created);
     }
@@ -279,13 +301,18 @@ watch(
         .catch(() => {
           // non-fatal
         });
+      modalFeedback.value = '';
+      emailStatusSeq += 1;
+      const reqSeq = emailStatusSeq;
       void getInviteEmailStatus()
         .then((cfg) => {
+          if (reqSeq !== emailStatusSeq || !props.open) return;
           smtpConfigured.value = cfg.smtp_configured;
           publicUrlConfigured.value = cfg.public_url_configured;
           emailStatusChecked.value = true;
         })
         .catch(() => {
+          if (reqSeq !== emailStatusSeq || !props.open) return;
           smtpConfigured.value = false;
           publicUrlConfigured.value = false;
           emailStatusChecked.value = true;
@@ -307,12 +334,20 @@ watch(
   >
     <div class="space-y-5">
       <div
+        v-if="modalFeedback"
+        role="status"
+        class="flex items-start gap-2 rounded-ui border border-ok/40 bg-ok-soft px-3 py-2 text-xs font-mono text-ok"
+      >
+        <CheckCircle2 class="h-4 w-4 shrink-0 mt-0.5" />
+        <span class="min-w-0 break-words">{{ modalFeedback }}</span>
+      </div>
+      <div
         v-if="modalError"
         role="alert"
         class="flex items-start gap-2 rounded-ui border border-err/40 bg-err-soft px-3 py-2 text-xs text-err"
       >
         <AlertCircle class="h-4 w-4 shrink-0 mt-0.5" />
-        <span>{{ modalError }}</span>
+        <span class="min-w-0 break-all">{{ modalError }}</span>
       </div>
 
       <!-- Create Invite Form -->

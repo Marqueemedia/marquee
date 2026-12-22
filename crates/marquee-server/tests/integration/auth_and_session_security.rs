@@ -353,7 +353,7 @@ async fn plex_pin_cookie_password_rate_limit_and_subpath_healthz() {
 
 #[tokio::test]
 async fn backup_restore_requires_interactive_admin_session_and_import_blocks_symlink_escape() {
-    let (_dir, runtime, app, _admin, admin_api_key) = boot_env().await;
+    let (_dir, runtime, app, admin, admin_api_key) = boot_env().await;
 
     // Seed a valid backup snapshot on disk.
     let backup = runtime
@@ -544,6 +544,65 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
     let dl_bytes = res_dl.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(dl_bytes.len() as u64, db_snap.size_bytes);
     assert!(dl_bytes.starts_with(b"SQLite format 3\0"));
+
+    // Non-Admin `system.settings` delegate and `system.settings`-only API key MUST be rejected
+    // with 403 on .sqlite snapshot download and deletion (prevents full-DB exfiltration/tampering).
+    let (_, settings_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "SettingsOnlyBackupKey",
+            Some(vec!["system.settings".to_string()]),
+        )
+        .await
+        .unwrap();
+    for (method, uri) in [
+        (
+            Method::GET,
+            format!("/api/v1/system/backups/{}/download", db_snap.filename),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/system/backups/{}", db_snap.filename),
+        ),
+    ] {
+        let res_op_sqlite = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(&uri)
+                    .header("X-Requested-With", "Marquee")
+                    .header(header::COOKIE, format!("marquee_v2_session={op_session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res_op_sqlite.status(),
+            StatusCode::FORBIDDEN,
+            "non-Admin system.settings user must be blocked on {method} {uri}"
+        );
+
+        let res_scoped_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(&uri)
+                    .header("X-Api-Key", &settings_only_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res_scoped_key.status(),
+            StatusCode::FORBIDDEN,
+            "system.settings-only API key must be blocked on {method} {uri}"
+        );
+    }
 
     // Live JSON restore endpoint rejects .sqlite snapshots with 400.
     let res_live_sqlite = app

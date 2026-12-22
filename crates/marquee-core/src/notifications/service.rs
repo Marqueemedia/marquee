@@ -25,6 +25,7 @@ use marquee_integrations::notifications::{
     build_notification_channel_with_data_dir, notification_channel_capabilities,
 };
 
+use crate::auth::AuthPrincipal;
 use crate::error::{CoreError, is_unique_violation};
 use crate::settings::SettingsService;
 
@@ -355,6 +356,80 @@ impl NotificationService {
         Ok(Some(ct))
     }
 
+    /// Single-source-of-truth RBAC gate for `custom_script` notification channels across both
+    /// `/api/v1/notifications/*` and `/api/v3/notification/*`: requires an interactive
+    /// effective-`Admin` session whenever creating, modifying, testing, or deleting a
+    /// `custom_script` channel (rejecting API keys and non-Admin `system.settings` delegates).
+    pub async fn require_custom_script_admin_gate(
+        &self,
+        principal: &AuthPrincipal,
+        incoming_type: Option<NotificationChannelType>,
+        existing_id: Option<NotificationChannelId>,
+    ) -> Result<(), CoreError> {
+        let mut requires_admin_session = incoming_type == Some(NotificationChannelType::CustomScript);
+        if !requires_admin_session
+            && let Some(id) = existing_id
+            && self.get_channel_type(id).await? == Some(NotificationChannelType::CustomScript)
+        {
+            requires_admin_session = true;
+        }
+        if requires_admin_session {
+            principal.require_admin_session()?;
+        }
+        Ok(())
+    }
+
+    /// Resolves effective public config and merged secrets when updating or testing against an
+    /// existing channel row, enforcing anti-exfiltration invariants (forbidding silent secret/URL
+    /// reuse across `channel_type` changes, `allow_insecure_tls` enablement, or URL origin changes).
+    fn resolve_existing_channel_update(
+        &self,
+        existing: &notification_channels::Model,
+        incoming_type: NotificationChannelType,
+        incoming_allow_insecure_tls: bool,
+        incoming_config: &ChannelPublicConfig,
+        incoming_secrets: Option<&ChannelSecretConfig>,
+    ) -> Result<(ChannelPublicConfig, ChannelSecretConfig), CoreError> {
+        let existing_public =
+            self.decrypt_public_config_for_id(existing.id, &existing.config_json)?;
+        let current_secrets =
+            self.decrypt_secrets_for_id(existing.id, existing.secret_config_enc.as_deref())?;
+        let (effective_config, preserved_secret_url) =
+            resolve_effective_public_config(&existing_public, incoming_config);
+        let reusing_any_secret =
+            preserves_any_stored_channel_credentials(&current_secrets, incoming_secrets)
+                || preserved_secret_url;
+
+        if existing.channel_type != incoming_type.as_str() && reusing_any_secret {
+            return Err(CoreError::validation(
+                "Changing notification channel type requires re-entering or clearing stored credentials",
+                Some("secrets"),
+            ));
+        }
+        if !existing.allow_insecure_tls && incoming_allow_insecure_tls && reusing_any_secret {
+            return Err(CoreError::validation(
+                "Enabling allow_insecure_tls requires re-entering or clearing stored credentials",
+                Some("secrets"),
+            ));
+        }
+        if notification_url_origin_changed(
+            existing_public.url.as_deref(),
+            effective_config.url.as_deref(),
+        ) && preserves_stored_channel_credentials(&current_secrets, incoming_secrets)
+        {
+            return Err(CoreError::validation(
+                "Changing notification channel URL origin requires re-entering or clearing stored credentials",
+                Some("secrets"),
+            ));
+        }
+
+        let mut effective_secrets = current_secrets;
+        if let Some(incoming) = incoming_secrets {
+            effective_secrets.merge_from(incoming);
+        }
+        Ok((effective_config, effective_secrets))
+    }
+
     pub async fn list(&self) -> Result<Vec<NotificationChannelView>, CoreError> {
         let rows = notification_channels::Entity::find()
             .order_by_asc(notification_channels::Column::Name)
@@ -514,51 +589,14 @@ impl NotificationService {
                             CoreError::NotFound(format!("Notification channel {id} not found"))
                         })?;
 
-                    let existing_public =
-                        svc.decrypt_public_config_for_id(existing.id, &existing.config_json)?;
-                    let current_secrets = svc.decrypt_secrets_for_id(
-                        existing.id,
-                        existing.secret_config_enc.as_deref(),
-                    )?;
-                    let (effective_config, preserved_secret_url) =
-                        resolve_effective_public_config(&existing_public, &incoming_config);
-                    let reusing_any_secret = preserves_any_stored_channel_credentials(
-                        &current_secrets,
-                        incoming_secrets.as_ref(),
-                    ) || preserved_secret_url;
-
-                    if existing.channel_type != input.channel_type.as_str() && reusing_any_secret {
-                        return Err(CoreError::validation(
-                            "Changing notification channel type requires re-entering or clearing stored credentials",
-                            Some("secrets"),
-                        ));
-                    }
-                    if !existing.allow_insecure_tls
-                        && input.allow_insecure_tls
-                        && reusing_any_secret
-                    {
-                        return Err(CoreError::validation(
-                            "Enabling allow_insecure_tls requires re-entering or clearing stored credentials",
-                            Some("secrets"),
-                        ));
-                    }
-                    if notification_url_origin_changed(
-                        existing_public.url.as_deref(),
-                        effective_config.url.as_deref(),
-                    ) && preserves_stored_channel_credentials(
-                        &current_secrets,
-                        incoming_secrets.as_ref(),
-                    ) {
-                        return Err(CoreError::validation(
-                            "Changing notification channel URL origin requires re-entering or clearing stored credentials",
-                            Some("secrets"),
-                        ));
-                    }
-
-                    let mut effective_secrets = current_secrets;
-                    if let Some(ref incoming) = incoming_secrets {
-                        effective_secrets.merge_from(incoming);
-                    }
+                    let (effective_config, effective_secrets) = svc
+                        .resolve_existing_channel_update(
+                            &existing,
+                            input.channel_type,
+                            input.allow_insecure_tls,
+                            &incoming_config,
+                            incoming_secrets.as_ref(),
+                        )?;
                     if input.channel_type == NotificationChannelType::Apprise {
                         validate_channel_ready_for_delivery(
                             input.channel_type,
@@ -682,43 +720,13 @@ impl NotificationService {
                 .ok_or_else(|| {
                     CoreError::NotFound(format!("Notification channel {id} not found"))
                 })?;
-            let existing_public =
-                self.decrypt_public_config_for_id(existing.id, &existing.config_json)?;
-            let mut current_secrets =
-                self.decrypt_secrets_for_id(existing.id, existing.secret_config_enc.as_deref())?;
-            let (effective_config, preserved_secret_url) =
-                resolve_effective_public_config(&existing_public, &input.config);
-            let reusing_any_secret = preserves_any_stored_channel_credentials(
-                &current_secrets,
+            self.resolve_existing_channel_update(
+                &existing,
+                input.channel_type,
+                input.allow_insecure_tls,
+                &input.config,
                 input.secrets.as_ref(),
-            ) || preserved_secret_url;
-
-            if existing.channel_type != input.channel_type.as_str() && reusing_any_secret {
-                return Err(CoreError::validation(
-                    "Changing notification channel type requires re-entering or clearing stored credentials",
-                    Some("secrets"),
-                ));
-            }
-            if !existing.allow_insecure_tls && input.allow_insecure_tls && reusing_any_secret {
-                return Err(CoreError::validation(
-                    "Enabling allow_insecure_tls requires re-entering or clearing stored credentials",
-                    Some("secrets"),
-                ));
-            }
-            if notification_url_origin_changed(
-                existing_public.url.as_deref(),
-                effective_config.url.as_deref(),
-            ) && preserves_stored_channel_credentials(&current_secrets, input.secrets.as_ref())
-            {
-                return Err(CoreError::validation(
-                    "Changing notification channel URL origin requires re-entering or clearing stored credentials",
-                    Some("secrets"),
-                ));
-            }
-            if let Some(ref incoming) = input.secrets {
-                current_secrets.merge_from(incoming);
-            }
-            (effective_config, current_secrets)
+            )?
         } else {
             (input.config, input.secrets.unwrap_or_default())
         };

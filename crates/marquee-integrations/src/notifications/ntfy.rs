@@ -173,10 +173,7 @@ mod tests {
                 username: Some("ntfy-user".to_string()),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("ntfy-pass".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default().with_token("ntfy-pass"),
             false,
         );
         ch.send(&NotificationPayload::new(
@@ -206,10 +203,7 @@ mod tests {
                 url: Some(format!("{}/my-topic", srv.uri())),
                 ..Default::default()
             },
-            ChannelSecretConfig {
-                token: Some("tk_secret".to_string()),
-                ..Default::default()
-            },
+            ChannelSecretConfig::default().with_token("tk_secret"),
             false,
         );
         ch.send(&NotificationPayload::new(

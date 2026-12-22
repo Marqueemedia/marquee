@@ -16060,6 +16060,16 @@
               }
             }
           },
+          "403": {
+            "description": "Insufficient permissions (SQLite snapshots require Admin with system.settings and system.users)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Not found",
             "content": {

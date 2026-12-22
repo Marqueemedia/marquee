@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 use utoipa::ToSchema;
+use zeroize::Zeroize;
 
 use marquee_domain::NotificationChannelType;
 
@@ -403,8 +404,9 @@ impl std::fmt::Debug for ChannelPublicConfig {
     }
 }
 
-/// Sensitive per-channel credentials stored AEAD-encrypted. Never returned in API responses.
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// Sensitive per-channel credentials stored AEAD-encrypted. Zeroized on drop and never returned in API responses.
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
 pub struct ChannelSecretConfig {
     /// Discord webhook URL (contains bearer token in path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +454,36 @@ impl std::fmt::Debug for ChannelSecretConfig {
 }
 
 impl ChannelSecretConfig {
+    pub fn with_webhook_url(mut self, v: impl Into<String>) -> Self {
+        self.webhook_url = Some(v.into());
+        self
+    }
+
+    pub fn with_token(mut self, v: impl Into<String>) -> Self {
+        self.token = Some(v.into());
+        self
+    }
+
+    pub fn with_user_key(mut self, v: impl Into<String>) -> Self {
+        self.user_key = Some(v.into());
+        self
+    }
+
+    pub fn with_signing_secret(mut self, v: impl Into<String>) -> Self {
+        self.signing_secret = Some(v.into());
+        self
+    }
+
+    pub fn with_apprise_urls(mut self, v: impl Into<String>) -> Self {
+        self.apprise_urls = Some(v.into());
+        self
+    }
+
+    pub fn with_apprise_config_key(mut self, v: impl Into<String>) -> Self {
+        self.apprise_config_key = Some(v.into());
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.webhook_url
             .as_deref()

@@ -13,14 +13,12 @@ use std::path::{Component, PathBuf};
 
 use chrono::Utc;
 use marquee_db::entities::{
-    download_clients, episodes, indexers, libraries, media_aliases, media_items, tracked_downloads,
+    download_clients, episodes, indexers, libraries, media_items, tracked_downloads,
     version_targets,
 };
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::parser::{
-    extract_bare_episode_number, extract_season_from_folder, parse_release_name,
-};
+use marquee_domain::parser::parse_release_name;
 use marquee_domain::{
     DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, LibraryId,
     MediaType, TrackedDownloadId, VersionTargetId,
@@ -28,27 +26,25 @@ use marquee_domain::{
 use marquee_integrations::downloads::QueueItem;
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::acquisition::search::{match_release_to_item_episodes, normalized_title_variants};
+use crate::acquisition::search::{
+    CatalogMatchIndex, match_release_to_item_episodes, normalized_title_variants,
+};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportMode};
-use crate::media_fs::{
-    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, TransferOutcome, load_hygiene_policy,
-    load_media_management_config,
-};
-use crate::outbox::OutboxEventInput;
+use crate::media_fs::{TransferOutcome, load_hygiene_policy, load_media_management_config};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::discovery::{
-    DiscoveredDownloadFiles, discover_output_files, validate_output_path_safety,
+    DiscoveredDownloadFiles, discover_output_files, match_bare_episode_in_folder,
+    validate_output_path_safety,
 };
 use super::{
-    CdhCycleSummary, external_ids_match, has_active_unpack_markers, is_seeding_finished,
-    load_tracked_episodes_map,
+    CdhCycleSummary, build_cross_seed_outbox_event, external_ids_match, has_active_unpack_markers,
+    is_seeding_finished, load_tracked_episodes_map,
 };
 
 /// Parameters for a path-scoped completed download scan (e.g., Unpackerr `DownloadedMoviesScan` /
@@ -503,26 +499,13 @@ impl AcquisitionService {
             )
         };
 
-        let cross_seed_event = if protocol == DownloadProtocol::Torrent
-            && let Some(ref ext_id) = td.external_id
-            && !ext_id.trim().is_empty()
-            && auto_cfg
-                .cross_seed_webhook_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|u| !u.is_empty())
-        {
-            Some(OutboxEventInput {
-                topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
-                dedup_key: Some(format!("cross_seed:{}:{}", td.id, ext_id.trim())),
-                payload: json!({
-                    "info_hash": ext_id.trim(),
-                    "path": req.scan_path.to_string_lossy().to_string(),
-                }),
-            })
-        } else {
-            None
-        };
+        let cross_seed_event = build_cross_seed_outbox_event(
+            td.id,
+            protocol,
+            td.external_id.as_deref(),
+            &req.scan_path,
+            &auto_cfg,
+        );
 
         if let Ok(final_state) = importing_state.transition(event)
             && self
@@ -603,34 +586,11 @@ impl AcquisitionService {
             }
             let item_ids: Vec<i64> = item_id_set.into_iter().collect();
 
-            let mut items_by_id: HashMap<i64, media_items::Model> = HashMap::new();
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for item in media_items::Entity::find()
-                    .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    items_by_id.insert(item.id, item);
-                }
-            }
-
-            let mut alias_map: HashMap<String, Vec<i64>> = HashMap::new();
-            for item in items_by_id.values() {
-                for norm in normalized_title_variants(&item.title) {
-                    alias_map.entry(norm).or_default().push(item.id);
-                }
-            }
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for alias in media_aliases::Entity::find()
-                    .filter(media_aliases::Column::MediaItemId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    for norm in normalized_title_variants(&alias.alias) {
-                        alias_map.entry(norm).or_default().push(alias.media_item_id);
-                    }
-                }
-            }
+            let CatalogMatchIndex {
+                items_by_id,
+                alias_map,
+                ..
+            } = CatalogMatchIndex::load(conn, &item_ids, false).await?;
 
             let episodic_ids: Vec<i64> = items_by_id
                 .values()
@@ -749,28 +709,8 @@ impl AcquisitionService {
                     match_release_to_item_episodes(&item.media_type, &effective_parsed, item_eps);
                 if eps.is_empty()
                     && let Some(dir_name) = parent_dir.as_deref().or(scan_dir_name.as_deref())
-                    && let Some(folder_season) = extract_season_from_folder(dir_name)
-                    && let Some(bare_ep) = extract_bare_episode_number(file_name)
                 {
-                    let mut scene_set = BTreeSet::new();
-                    for ep in item_eps {
-                        if ep.scene_season_number == Some(folder_season)
-                            && ep.scene_episode_number == Some(bare_ep)
-                        {
-                            scene_set.insert(ep.id);
-                        }
-                    }
-                    if !scene_set.is_empty() {
-                        eps = scene_set.into_iter().map(EpisodeId::new).collect();
-                    } else {
-                        let mut canonical_set = BTreeSet::new();
-                        for ep in item_eps {
-                            if ep.season_number == folder_season && ep.episode_number == bare_ep {
-                                canonical_set.insert(ep.id);
-                            }
-                        }
-                        eps = canonical_set.into_iter().map(EpisodeId::new).collect();
-                    }
+                    eps = match_bare_episode_in_folder(dir_name, file_name, item_eps);
                 }
                 if eps.is_empty() {
                     continue;

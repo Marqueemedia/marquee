@@ -249,6 +249,10 @@ impl SettingsService {
             let trimmed = raw_user.expose_secret().trim().to_string();
             secrets.username = (!trimmed.is_empty()).then_some(trimmed);
             secret_changed = true;
+        } else if (host_changed || tls_weakened) && secrets.username.is_some() {
+            // Do not silently carry a previous host/TLS profile's username across endpoint or TLS downgrades.
+            secrets.username = None;
+            secret_changed = true;
         }
         if let Some(raw_pass) = input.password {
             let pw = raw_pass.expose_secret();
@@ -523,5 +527,6 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.settings.encryption, SmtpEncryption::None);
         assert!(!cleared.has_password);
+        assert!(!cleared.has_username);
     }
 }

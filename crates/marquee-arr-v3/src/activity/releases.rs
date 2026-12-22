@@ -22,7 +22,7 @@ use marquee_domain::{
 use super::scope_media_types;
 use crate::media::{arr_quality_payload, find_scoped_episode_target, load_scoped_target_and_item};
 use crate::quality::indexer_flag_name_to_id;
-use crate::{ArrError, ArrPrincipal, ArrQuery, ArrScopeExt};
+use crate::{ArrError, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScopeExt};
 
 fn evaluated_release_to_arr(r: &EvaluatedReleaseView, target_id: i64, is_movie: bool) -> Value {
     let flags_mask: i64 = r
@@ -379,10 +379,9 @@ fn parse_push_indexer_flags(val: Option<&Value>) -> Option<u32> {
 pub async fn push_release(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("queue.manage")?;
 
     let Some(obj) = body.as_object() else {
         return Err(ArrError::bad_request(

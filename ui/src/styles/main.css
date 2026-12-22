@@ -747,6 +747,9 @@
     min-height: 5rem;
     line-height: 1.45;
   }
+  .field-masked-textarea {
+    -webkit-text-security: disc;
+  }
   @media (min-width: 640px) {
     .field,
     .field-input,

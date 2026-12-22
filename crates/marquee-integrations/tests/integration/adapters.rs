@@ -271,10 +271,8 @@ async fn notification_channels_all_six_providers() {
             username: Some("MarqueeBot".to_string()),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            webhook_url: Some(format!("{}/discord/hook", server.uri())),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_webhook_url(format!("{}/discord/hook", server.uri())),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -298,10 +296,7 @@ async fn notification_channels_all_six_providers() {
             priority: Some(4),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("ntfy-tok".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_token("ntfy-tok"),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -324,10 +319,7 @@ async fn notification_channels_all_six_providers() {
             priority: Some(7),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("app-secret".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_token("app-secret"),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -350,11 +342,9 @@ async fn notification_channels_all_six_providers() {
             priority: Some(0),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("po-app".to_string()),
-            user_key: Some("po-user".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_token("po-app")
+            .with_user_key("po-user"),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -378,10 +368,7 @@ async fn notification_channels_all_six_providers() {
             chat_id: Some("-100123456".to_string()),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("bot-tok".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_token("bot-tok"),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -407,10 +394,7 @@ async fn notification_channels_all_six_providers() {
             url: Some(format!("{}/webhook", server.uri())),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            signing_secret: Some("wh-secret".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_signing_secret("wh-secret"),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -438,11 +422,9 @@ async fn notification_channels_all_six_providers() {
             url: Some(format!("{}/apprise", server.uri())),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            token: Some("apprise-tok".to_string()),
-            apprise_urls: Some("slack://TokenA/TokenB".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_token("apprise-tok")
+            .with_apprise_urls("slack://TokenA/TokenB"),
         allow_insecure_tls: false,
     }
     .send(&payload)
@@ -476,10 +458,7 @@ async fn notification_channels_all_six_providers() {
             apprise_format: Some("markdown".to_string()),
             ..Default::default()
         },
-        secret_config: ChannelSecretConfig {
-            apprise_config_key: Some("homelab-key".to_string()),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default().with_apprise_config_key("homelab-key"),
         allow_insecure_tls: false,
     }
     .send(&failure_payload)
@@ -1296,10 +1275,8 @@ async fn http_redirect_ssrf_and_notification_error_redaction() {
         http: http.clone(),
         channel_type: NotificationChannelType::Discord,
         public_config: ChannelPublicConfig::default(),
-        secret_config: ChannelSecretConfig {
-            webhook_url: Some(format!("{}{}", discord_srv.uri(), webhook_path)),
-            ..Default::default()
-        },
+        secret_config: ChannelSecretConfig::default()
+            .with_webhook_url(format!("{}{}", discord_srv.uri(), webhook_path)),
         allow_insecure_tls: false,
     };
     let notif_err = channel

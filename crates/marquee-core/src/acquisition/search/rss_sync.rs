@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use marquee_db::entities::{
-    download_blocklist, download_clients, episodes, indexer_tags, indexers, media_aliases,
-    media_external_ids, media_file_episodes, media_files, media_items, movie_details,
-    tracked_downloads, version_target_episodes, version_target_tags, version_targets,
+    download_clients, episodes, indexer_tags, indexers, media_file_episodes, media_files,
+    media_items, movie_details, tracked_downloads, version_target_episodes, version_target_tags,
+    version_targets,
 };
 use marquee_domain::parser::{
     parse_release_name, release_matches_target_edition, release_matches_target_language,
@@ -35,15 +35,14 @@ use tokio_util::sync::CancellationToken;
 use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
-use crate::quality::profile_view_to_domain;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air};
 use super::matching::{
-    ExternalIdLookup, ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
-    evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
-    normalize_candidate_size_bytes, normalize_match_title, normalized_title_variants,
-    release_external_id_matches,
+    BlocklistLookup, CatalogMatchIndex, UpgradeTargetContext, candidate_eval_for_upgrade,
+    evaluate_upgrade_over_target, load_effective_quality_profiles, looks_like_tv_release,
+    match_release_to_item_episodes, normalize_candidate_size_bytes, normalize_match_title,
+    release_matches_item_constraints,
 };
 use super::{
     RssSyncSummary, indexer_download_protocol, indexer_matches_target_tags,
@@ -55,14 +54,10 @@ struct RssSyncState {
     rss_indexers: Vec<indexers::Model>,
     tags_by_indexer: HashMap<i64, Vec<TagId>>,
     targets_by_item: HashMap<i64, Vec<version_targets::Model>>,
-    items_by_id: HashMap<i64, media_items::Model>,
+    catalog: CatalogMatchIndex,
     movie_details_by_item: HashMap<i64, movie_details::Model>,
-    alias_map: HashMap<String, Vec<i64>>,
-    ext_ids_by_item: HashMap<i64, ItemExternalIds>,
-    ext_lookup: ExternalIdLookup,
     tags_by_target: HashMap<i64, Vec<TagId>>,
-    block_titles: HashMap<Option<i64>, HashSet<String>>,
-    block_hashes: HashMap<Option<i64>, HashSet<String>>,
+    blocklist: BlocklistLookup,
     ruleset: Arc<CompiledRuleset>,
     profiles_cache: HashMap<i64, QualityProfile>,
     bad_groups: Vec<String>,
@@ -192,14 +187,10 @@ impl AcquisitionService {
             rss_indexers,
             tags_by_indexer,
             targets,
-            items_by_id,
+            catalog,
             movie_details_by_item,
-            alias_map,
-            ext_ids_by_item,
-            ext_lookup,
             tags_by_target,
-            block_titles,
-            block_hashes,
+            blocklist,
         ) = {
             let conn = self.db.read().conn();
             let initial_hourly_grabs = if max_auto_grabs_per_hour > 0 {
@@ -275,63 +266,7 @@ impl AcquisitionService {
                 .collect();
             let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
 
-            let mut items_by_id: HashMap<i64, media_items::Model> = HashMap::new();
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for item in media_items::Entity::find()
-                    .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    items_by_id.insert(item.id, item);
-                }
-            }
-
-            let mut alias_map: HashMap<String, Vec<i64>> = HashMap::new();
-            for item in items_by_id.values() {
-                for norm in normalized_title_variants(&item.title) {
-                    alias_map.entry(norm).or_default().push(item.id);
-                }
-            }
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for alias in media_aliases::Entity::find()
-                    .filter(media_aliases::Column::MediaItemId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    for norm in normalized_title_variants(&alias.alias) {
-                        alias_map.entry(norm).or_default().push(alias.media_item_id);
-                    }
-                }
-            }
-
-            let mut ext_by_item_rows: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for row in media_external_ids::Entity::find()
-                    .filter(media_external_ids::Column::MediaItemId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    ext_by_item_rows
-                        .entry(row.media_item_id)
-                        .or_default()
-                        .push(row);
-                }
-            }
-            let mut ext_ids_by_item: HashMap<i64, ItemExternalIds> = HashMap::new();
-            let mut ext_lookup = ExternalIdLookup::default();
-            for (iid, rows) in ext_by_item_rows {
-                let parsed_ext = ItemExternalIds::from_rows(&rows);
-                for v in &parsed_ext.tmdb_ids {
-                    ext_lookup.tmdb.entry(*v).or_default().push(iid);
-                }
-                for v in &parsed_ext.tvdb_ids {
-                    ext_lookup.tvdb.entry(*v).or_default().push(iid);
-                }
-                for v in &parsed_ext.imdb_ids {
-                    ext_lookup.imdb.entry(v.clone()).or_default().push(iid);
-                }
-                ext_ids_by_item.insert(iid, parsed_ext);
-            }
+            let catalog = CatalogMatchIndex::load(conn, &item_ids, true).await?;
 
             let mut tags_by_indexer: HashMap<i64, Vec<TagId>> = HashMap::new();
             let rss_idx_ids: Vec<i64> = rss_indexers.iter().map(|i| i.id).collect();
@@ -362,35 +297,7 @@ impl AcquisitionService {
                 }
             }
 
-            let mut blocklist_rows = download_blocklist::Entity::find()
-                .filter(download_blocklist::Column::MediaItemId.is_null())
-                .all(conn)
-                .await?;
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                blocklist_rows.extend(
-                    download_blocklist::Entity::find()
-                        .filter(download_blocklist::Column::MediaItemId.is_in(chunk.iter().copied()))
-                        .all(conn)
-                        .await?,
-                );
-            }
-            let mut block_titles: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
-            let mut block_hashes: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
-            for b in blocklist_rows {
-                block_titles
-                    .entry(b.media_item_id)
-                    .or_default()
-                    .insert(b.release_title.trim().to_ascii_lowercase());
-                if let Some(h) = b.download_id.as_deref() {
-                    let h_norm = h.trim().to_ascii_lowercase();
-                    if !h_norm.is_empty() {
-                        block_hashes
-                            .entry(b.media_item_id)
-                            .or_default()
-                            .insert(h_norm);
-                    }
-                }
-            }
+            let blocklist = BlocklistLookup::load(conn, &item_ids).await?;
 
             let mut movie_details_by_item: HashMap<i64, movie_details::Model> = HashMap::new();
             if broadcast_pre_air_guard_enabled {
@@ -410,14 +317,10 @@ impl AcquisitionService {
                 rss_indexers,
                 tags_by_indexer,
                 targets,
-                items_by_id,
+                catalog,
                 movie_details_by_item,
-                alias_map,
-                ext_ids_by_item,
-                ext_lookup,
                 tags_by_target,
-                block_titles,
-                block_hashes,
+                blocklist,
             )
         };
 
@@ -427,12 +330,7 @@ impl AcquisitionService {
         }
 
         let ruleset = self.quality.compiled_ruleset().await?;
-        let global_limits = self.quality.global_size_limits().await?;
-        let mut profiles_cache: HashMap<i64, QualityProfile> = HashMap::new();
-        for prof in self.quality.list_profiles().await? {
-            let effective = profile_view_to_domain(&prof).with_global_size_limits(&global_limits);
-            profiles_cache.insert(prof.id.as_i64(), effective);
-        }
+        let profiles_cache = load_effective_quality_profiles(&self.quality).await?;
         let bad_groups = self.quality.active_bad_groups().await;
         let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
         let mut rss_indexers = rss_indexers;
@@ -445,14 +343,10 @@ impl AcquisitionService {
             rss_indexers,
             tags_by_indexer,
             targets_by_item,
-            items_by_id,
+            catalog,
             movie_details_by_item,
-            alias_map,
-            ext_ids_by_item,
-            ext_lookup,
             tags_by_target,
-            block_titles,
-            block_hashes,
+            blocklist,
             ruleset,
             profiles_cache,
             bad_groups,
@@ -558,13 +452,14 @@ impl AcquisitionService {
         let parsed = parse_release_name(&rel.title);
         let norm_title = normalize_match_title(&parsed.title);
         let mut candidate_item_ids: BTreeSet<i64> = state
+            .catalog
             .alias_map
             .get(&norm_title)
             .into_iter()
             .flatten()
             .copied()
             .collect();
-        let ext_matched_ids = state.ext_lookup.find_matches(rel);
+        let ext_matched_ids = state.catalog.ext_lookup.find_matches(rel);
         candidate_item_ids.extend(ext_matched_ids.iter().copied());
         if candidate_item_ids.is_empty() {
             return Ok(());
@@ -581,42 +476,28 @@ impl AcquisitionService {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        let looks_like_tv = looks_like_tv_release(&parsed, &rel.categories);
         for item_id in candidate_item_ids {
             let Some(item_targets) = state.targets_by_item.get(&item_id) else {
                 continue;
             };
-            let Some(item) = state.items_by_id.get(&item_id) else {
+            let Some(item) = state.catalog.items_by_id.get(&item_id) else {
                 continue;
             };
-            if item.media_type == "movie" && looks_like_tv_release(&parsed, &rel.categories) {
+            if !release_matches_item_constraints(
+                item,
+                &parsed,
+                looks_like_tv,
+                state.catalog.ext_ids_by_item.get(&item_id),
+                rel,
+                ext_matched_ids.contains(&item_id),
+            ) {
                 continue;
             }
-            if let Some(ext) = state.ext_ids_by_item.get(&item_id)
-                && release_external_id_matches(ext, rel) == Some(false)
+            if state
+                .blocklist
+                .is_blocked(item.id, &title_lower, hash_lower.as_deref())
             {
-                continue;
-            }
-            let ext_confirmed = ext_matched_ids.contains(&item_id);
-            if !ext_confirmed
-                && let (Some(ry), Some(iy)) = (parsed.year, item.year)
-                && (ry - iy).abs() > 1
-            {
-                continue;
-            }
-
-            let is_blocklisted = [None, Some(item.id)].into_iter().any(|scope| {
-                state
-                    .block_titles
-                    .get(&scope)
-                    .is_some_and(|set| set.contains(&title_lower))
-                    || hash_lower.as_deref().is_some_and(|h| {
-                        state
-                            .block_hashes
-                            .get(&scope)
-                            .is_some_and(|set| set.contains(h))
-                    })
-            });
-            if is_blocklisted {
                 continue;
             }
 

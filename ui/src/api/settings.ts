@@ -1,5 +1,5 @@
 /**
- * Instance settings: general, auth, automation, metadata providers.
+ * Instance settings: general, auth, automation, outbound email (SMTP), and metadata providers.
  */
 import { api, type Schema } from '@/lib/http';
 
@@ -120,7 +120,7 @@ export function putEmailSettings(body: UpdateEmailSettingsBody): Promise<EmailSe
 }
 
 export function testEmailSettings(body: TestEmailSettingsBody): Promise<TestEmailSettingsResponse> {
-  return api.post('/api/v1/settings/email/test', { body });
+  return api.post('/api/v1/settings/email/test', { body, timeoutMs: 30_000 });
 }
 
 export function getMetadataSettings(): Promise<MetadataSettingsResponse> {

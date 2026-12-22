@@ -3,10 +3,13 @@
  * Descriptor-driven modal for creating, editing, and testing notification channels.
  * Owns local form state, secret visibility toggle, unsaved test execution, and save submission;
  * delegates channel list state and deletion orchestration to `NotificationsSettingsView.vue`.
+ * Props: `open` controls visibility, `editing` populates existing channel settings.
+ * RBAC: requires `system.settings`; `custom_script` additionally requires an interactive `Admin` session.
  */
 import { computed, reactive, ref, watch } from 'vue';
 import { CheckCircle2, Eye, EyeOff, FlaskConical, Loader2, ShieldAlert } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import ChannelSecretField from '@/components/settings/ChannelSecretField.vue';
 import {
   createNotificationChannel,
   testUnsavedNotificationChannel,
@@ -38,6 +41,7 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const isAdmin = computed(() => Boolean(auth.principal?.roles.includes('Admin')));
 
+const formEl = ref<HTMLFormElement | null>(null);
 const saving = ref(false);
 const testingModal = ref(false);
 const modalError = ref('');
@@ -46,39 +50,70 @@ const showSecrets = ref(false);
 const clearAppriseUrls = ref(false);
 const clearAppriseConfigKey = ref(false);
 
-const form = reactive({
-  name: '',
-  channel_type: 'discord' as NotificationChannelType,
-  enabled: true,
-  allow_insecure_tls: false,
-  on_grab: true,
-  on_import: true,
-  on_upgrade: true,
-  on_rename: false,
-  on_delete: false,
-  on_download_failed: true,
-  on_health_issue: true,
-  on_request_pending: false,
-  on_request_approved: false,
-  on_request_declined: false,
-  on_request_available: false,
-  url: '',
-  username: '',
-  chat_id: '',
-  priority: '' as string | number,
-  apprise_tags: '',
-  apprise_format: 'text',
-  script_path: '',
-  script_args_text: '',
-  timeout_secs: '' as string | number,
-  recipients_text: '',
-  webhook_url: '',
-  token: '',
-  user_key: '',
-  signing_secret: '',
-  apprise_urls: '',
-  apprise_config_key: '',
-});
+type TriggerKey =
+  | 'on_grab'
+  | 'on_import'
+  | 'on_upgrade'
+  | 'on_rename'
+  | 'on_delete'
+  | 'on_download_failed'
+  | 'on_health_issue'
+  | 'on_request_pending'
+  | 'on_request_approved'
+  | 'on_request_declined'
+  | 'on_request_available';
+
+const EVENT_TRIGGERS: Array<{ key: TriggerKey; label: string }> = [
+  { key: 'on_grab', label: 'On Grab' },
+  { key: 'on_import', label: 'On Import' },
+  { key: 'on_upgrade', label: 'On Upgrade' },
+  { key: 'on_rename', label: 'On Rename' },
+  { key: 'on_delete', label: 'On Delete' },
+  { key: 'on_download_failed', label: 'On Download Failed' },
+  { key: 'on_health_issue', label: 'On Health Issue' },
+  { key: 'on_request_pending', label: 'On Request Pending' },
+  { key: 'on_request_approved', label: 'On Request Approved' },
+  { key: 'on_request_declined', label: 'On Request Declined' },
+  { key: 'on_request_available', label: 'On Request Available' },
+];
+
+function defaultFormState() {
+  return {
+    name: '',
+    channel_type: 'discord' as NotificationChannelType,
+    enabled: true,
+    allow_insecure_tls: false,
+    on_grab: true,
+    on_import: true,
+    on_upgrade: true,
+    on_rename: false,
+    on_delete: false,
+    on_download_failed: true,
+    on_health_issue: true,
+    on_request_pending: false,
+    on_request_approved: false,
+    on_request_declined: false,
+    on_request_available: false,
+    url: '',
+    username: '',
+    chat_id: '',
+    priority: '' as string | number,
+    apprise_tags: '',
+    apprise_format: 'text',
+    script_path: '',
+    script_args_text: '',
+    timeout_secs: '' as string | number,
+    recipients_text: '',
+    webhook_url: '',
+    token: '',
+    user_key: '',
+    signing_secret: '',
+    apprise_urls: '',
+    apprise_config_key: '',
+  };
+}
+
+const form = reactive(defaultFormState());
 
 const descriptor = computed(
   () => NOTIFICATION_CHANNEL_PROVIDERS[form.channel_type] ?? NOTIFICATION_CHANNEL_PROVIDERS.webhook,
@@ -98,6 +133,14 @@ const editFlags = computed(() => ({
 }));
 
 watch(
+  () => form.channel_type,
+  () => {
+    clearAppriseUrls.value = false;
+    clearAppriseConfigKey.value = false;
+  },
+);
+
+watch(
   () => [props.open, props.editing] as const,
   ([isOpen, c]) => {
     if (!isOpen) return;
@@ -107,7 +150,7 @@ watch(
     clearAppriseUrls.value = false;
     clearAppriseConfigKey.value = false;
     if (c) {
-      Object.assign(form, {
+      Object.assign(form, defaultFormState(), {
         name: c.name,
         channel_type: c.channel_type,
         enabled: c.enabled,
@@ -133,53 +176,16 @@ watch(
         script_args_text: (c.config.script_args ?? []).join('\n'),
         timeout_secs: c.config.timeout_secs != null ? String(c.config.timeout_secs) : '',
         recipients_text: (c.config.recipients ?? []).join(', '),
-        webhook_url: '',
-        token: '',
-        user_key: '',
-        signing_secret: '',
-        apprise_urls: '',
-        apprise_config_key: '',
       });
     } else {
-      Object.assign(form, {
-        name: '',
-        channel_type: 'discord' as NotificationChannelType,
-        enabled: true,
-        allow_insecure_tls: false,
-        on_grab: true,
-        on_import: true,
-        on_upgrade: true,
-        on_rename: false,
-        on_delete: false,
-        on_download_failed: true,
-        on_health_issue: true,
-        on_request_pending: false,
-        on_request_approved: false,
-        on_request_declined: false,
-        on_request_available: false,
-        url: '',
-        username: '',
-        chat_id: '',
-        priority: '' as string | number,
-        apprise_tags: '',
-        apprise_format: 'text',
-        script_path: '',
-        script_args_text: '',
-        timeout_secs: '' as string | number,
-        recipients_text: '',
-        webhook_url: '',
-        token: '',
-        user_key: '',
-        signing_secret: '',
-        apprise_urls: '',
-        apprise_config_key: '',
-      });
+      Object.assign(form, defaultFormState());
     }
   },
   { immediate: true },
 );
 
 function buildPayload(): SaveNotificationChannelBody {
+  const desc = descriptor.value;
   const priorityStr = String(form.priority ?? '').trim();
   const priorityNum = priorityStr ? Number(priorityStr) : null;
   const timeoutStr = String(form.timeout_secs ?? '').trim();
@@ -192,34 +198,35 @@ function buildPayload(): SaveNotificationChannelBody {
     .split(/[\n,;]+/)
     .map((addr) => addr.trim())
     .filter((addr) => addr.length > 0);
-  const appriseUrls: string | null = clearAppriseUrls.value
-    ? ''
-    : form.apprise_urls.trim() || null;
-  const appriseConfigKey: string | null = clearAppriseConfigKey.value
-    ? ''
-    : form.apprise_config_key.trim() || null;
-  const secrets =
-    form.webhook_url.trim() ||
-    form.token.trim() ||
-    form.user_key.trim() ||
-    form.signing_secret.trim() ||
+
+  const webhookUrl = desc.showWebhookUrlSecret ? form.webhook_url.trim() || null : null;
+  const token = desc.showToken ? form.token.trim() || null : null;
+  const userKey = desc.showUserKey ? form.user_key.trim() || null : null;
+  const signingSecret = desc.showSigningSecret ? form.signing_secret.trim() || null : null;
+  const appriseUrls: string | null = desc.showAppriseUrls
+    ? clearAppriseUrls.value
+      ? ''
+      : form.apprise_urls.trim() || null
+    : null;
+  const appriseConfigKey: string | null = desc.showAppriseConfigKey
+    ? clearAppriseConfigKey.value
+      ? ''
+      : form.apprise_config_key.trim() || null
+    : null;
+
+  const hasSecrets =
+    webhookUrl !== null ||
+    token !== null ||
+    userKey !== null ||
+    signingSecret !== null ||
     appriseUrls !== null ||
-    appriseConfigKey !== null
-      ? {
-          webhook_url: form.webhook_url.trim() || null,
-          token: form.token.trim() || null,
-          user_key: form.user_key.trim() || null,
-          signing_secret: form.signing_secret.trim() || null,
-          apprise_urls: appriseUrls,
-          apprise_config_key: appriseConfigKey,
-        }
-      : null;
+    appriseConfigKey !== null;
 
   return {
     name: form.name.trim(),
     channel_type: form.channel_type,
     enabled: form.enabled,
-    allow_insecure_tls: descriptor.value.showTlsOption ? form.allow_insecure_tls : false,
+    allow_insecure_tls: desc.showTlsOption ? form.allow_insecure_tls : false,
     on_grab: form.on_grab,
     on_import: form.on_import,
     on_upgrade: form.on_upgrade,
@@ -232,28 +239,38 @@ function buildPayload(): SaveNotificationChannelBody {
     on_request_declined: form.on_request_declined,
     on_request_available: form.on_request_available,
     config: {
-      url: form.url.trim() || null,
-      username: form.username.trim() || null,
-      chat_id: form.chat_id.trim() || null,
+      url: desc.urlMode !== 'none' ? form.url.trim() || null : null,
+      username: desc.showUsername ? form.username.trim() || null : null,
+      chat_id: desc.showChatId ? form.chat_id.trim() || null : null,
       priority:
-        priorityNum != null && Number.isFinite(priorityNum) ? Math.trunc(priorityNum) : null,
-      apprise_tags: descriptor.value.showAppriseTags ? form.apprise_tags.trim() || null : null,
-      apprise_format: descriptor.value.showAppriseFormat ? form.apprise_format || 'text' : null,
-      script_path: descriptor.value.showScriptPath ? form.script_path.trim() || null : null,
-      script_args:
-        descriptor.value.showScriptArgs && scriptArgs.length > 0 ? scriptArgs : null,
+        desc.showPriority && priorityNum != null && Number.isFinite(priorityNum)
+          ? Math.trunc(priorityNum)
+          : null,
+      apprise_tags: desc.showAppriseTags ? form.apprise_tags.trim() || null : null,
+      apprise_format: desc.showAppriseFormat ? form.apprise_format || 'text' : null,
+      script_path: desc.showScriptPath ? form.script_path.trim() || null : null,
+      script_args: desc.showScriptArgs && scriptArgs.length > 0 ? scriptArgs : null,
       timeout_secs:
-        descriptor.value.showScriptTimeout && timeoutNum != null && Number.isFinite(timeoutNum)
+        desc.showScriptTimeout && timeoutNum != null && Number.isFinite(timeoutNum)
           ? Math.trunc(timeoutNum)
           : null,
-      recipients:
-        descriptor.value.showRecipients && recipients.length > 0 ? recipients : null,
+      recipients: desc.showRecipients && recipients.length > 0 ? recipients : null,
     },
-    secrets,
+    secrets: hasSecrets
+      ? {
+          webhook_url: webhookUrl,
+          token,
+          user_key: userKey,
+          signing_secret: signingSecret,
+          apprise_urls: appriseUrls,
+          apprise_config_key: appriseConfigKey,
+        }
+      : null,
   };
 }
 
 async function handleModalTest(): Promise<void> {
+  if (blockedByAdminRequirement.value) return;
   if (!form.name.trim()) {
     modalError.value = 'Enter a channel name before testing.';
     return;
@@ -275,8 +292,24 @@ async function handleModalTest(): Promise<void> {
   }
 }
 
+function requestSave(): void {
+  if (blockedByAdminRequirement.value) return;
+  if (
+    formEl.value &&
+    typeof formEl.value.reportValidity === 'function' &&
+    !formEl.value.reportValidity()
+  ) {
+    return;
+  }
+  void save();
+}
+
 async function save(): Promise<void> {
-  if (!form.name.trim()) return;
+  if (blockedByAdminRequirement.value) return;
+  if (!form.name.trim()) {
+    modalError.value = 'Channel name is required.';
+    return;
+  }
   saving.value = true;
   modalError.value = '';
   try {
@@ -303,7 +336,7 @@ async function save(): Promise<void> {
     :busy="saving"
     @close="emit('close')"
   >
-    <form class="space-y-3" @submit.prevent="save">
+    <form id="notif-channel-form" ref="formEl" class="space-y-3" @submit.prevent="save">
       <p v-if="modalError" class="alert alert-err" role="alert">{{ modalError }}</p>
       <div
         v-if="modalFeedback"
@@ -311,7 +344,7 @@ async function save(): Promise<void> {
         role="status"
       >
         <CheckCircle2 class="h-4 w-4 shrink-0" />
-        <span>{{ modalFeedback }}</span>
+        <span class="min-w-0 break-words">{{ modalFeedback }}</span>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -345,36 +378,15 @@ async function save(): Promise<void> {
         </span>
       </div>
 
-      <div v-if="descriptor.showWebhookUrlSecret" class="block space-y-1">
-        <label for="notif-discord-webhook-url" class="micro-label block">
-          {{ descriptor.webhookUrlLabel }}
-          <span v-if="editing && editFlags.has_webhook_url" class="text-ok ml-1">(Configured)</span>
-        </label>
-        <div class="relative">
-          <input
-            id="notif-discord-webhook-url"
-            v-model="form.webhook_url"
-            :type="showSecrets ? 'text' : 'password'"
-            class="field font-mono text-base sm:text-sm pr-10"
-            :placeholder="
-              editFlags.has_webhook_url
-                ? '•••••••• (leave blank to keep)'
-                : descriptor.webhookUrlPlaceholder
-            "
-            autocomplete="off"
-          />
-          <button
-            type="button"
-            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
-            :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
-            :aria-pressed="showSecrets"
-            @click="showSecrets = !showSecrets"
-          >
-            <EyeOff v-if="showSecrets" class="h-4 w-4" />
-            <Eye v-else class="h-4 w-4" />
-          </button>
-        </div>
-      </div>
+      <ChannelSecretField
+        v-if="descriptor.showWebhookUrlSecret"
+        id="notif-discord-webhook-url"
+        v-model="form.webhook_url"
+        v-model:show-secrets="showSecrets"
+        :label="descriptor.webhookUrlLabel"
+        :configured="Boolean(editing && editFlags.has_webhook_url)"
+        :placeholder="descriptor.webhookUrlPlaceholder"
+      />
 
       <label v-if="descriptor.urlMode !== 'none'" class="block space-y-1">
         <span class="micro-label">{{ descriptor.urlLabel }}</span>
@@ -396,6 +408,7 @@ async function save(): Promise<void> {
           <input
             v-model="form.username"
             type="text"
+            autocomplete="off"
             class="field text-base sm:text-sm"
             :placeholder="descriptor.usernamePlaceholder"
           />
@@ -412,92 +425,38 @@ async function save(): Promise<void> {
         </label>
       </div>
 
-      <div v-if="descriptor.showToken" class="block space-y-1">
-        <label for="notif-channel-token" class="micro-label block">
-          {{ descriptor.tokenLabel }}
-          <span v-if="editing && editFlags.has_token" class="text-ok ml-1">(Configured)</span>
-        </label>
-        <div class="relative">
-          <input
-            id="notif-channel-token"
-            v-model="form.token"
-            :type="showSecrets ? 'text' : 'password'"
-            class="field font-mono text-base sm:text-sm pr-10"
-            :placeholder="editFlags.has_token ? '•••••••• (leave blank to keep)' : ''"
-            autocomplete="off"
-          />
-          <button
-            type="button"
-            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
-            :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
-            :aria-pressed="showSecrets"
-            @click="showSecrets = !showSecrets"
-          >
-            <EyeOff v-if="showSecrets" class="h-4 w-4" />
-            <Eye v-else class="h-4 w-4" />
-          </button>
-        </div>
-        <p v-if="descriptor.tokenHint" class="text-[11px] text-muted">{{ descriptor.tokenHint }}</p>
-      </div>
+      <ChannelSecretField
+        v-if="descriptor.showToken"
+        id="notif-channel-token"
+        v-model="form.token"
+        v-model:show-secrets="showSecrets"
+        :label="descriptor.tokenLabel"
+        :configured="Boolean(editing && editFlags.has_token)"
+        :hint="descriptor.tokenHint"
+      />
 
-      <div v-if="descriptor.showUserKey" class="block space-y-1">
-        <label for="notif-pushover-user-key" class="micro-label block">
-          User Key
-          <span v-if="editing && editFlags.has_user_key" class="text-ok ml-1">(Configured)</span>
-        </label>
-        <div class="relative">
-          <input
-            id="notif-pushover-user-key"
-            v-model="form.user_key"
-            :type="showSecrets ? 'text' : 'password'"
-            class="field font-mono text-base sm:text-sm pr-10"
-            :placeholder="editFlags.has_user_key ? '•••••••• (leave blank to keep)' : ''"
-            autocomplete="off"
-          />
-          <button
-            type="button"
-            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
-            :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
-            :aria-pressed="showSecrets"
-            @click="showSecrets = !showSecrets"
-          >
-            <EyeOff v-if="showSecrets" class="h-4 w-4" />
-            <Eye v-else class="h-4 w-4" />
-          </button>
-        </div>
-      </div>
+      <ChannelSecretField
+        v-if="descriptor.showUserKey"
+        id="notif-pushover-user-key"
+        v-model="form.user_key"
+        v-model:show-secrets="showSecrets"
+        label="User Key"
+        :configured="Boolean(editing && editFlags.has_user_key)"
+      />
 
       <label v-if="descriptor.showChatId" class="block space-y-1">
         <span class="micro-label">Chat ID</span>
         <input v-model="form.chat_id" type="text" class="field font-mono text-base sm:text-sm" />
       </label>
 
-      <div v-if="descriptor.showSigningSecret" class="block space-y-1">
-        <label for="notif-webhook-signing-secret" class="micro-label block">
-          HMAC Signing Secret (optional)
-          <span v-if="editing && editFlags.has_signing_secret" class="text-ok ml-1">(Configured)</span>
-        </label>
-        <div class="relative">
-          <input
-            id="notif-webhook-signing-secret"
-            v-model="form.signing_secret"
-            :type="showSecrets ? 'text' : 'password'"
-            class="field font-mono text-base sm:text-sm pr-10"
-            :placeholder="editFlags.has_signing_secret ? '•••••••• (leave blank to keep)' : ''"
-            autocomplete="off"
-          />
-          <button
-            type="button"
-            class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
-            :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
-            :aria-pressed="showSecrets"
-            @click="showSecrets = !showSecrets"
-          >
-            <EyeOff v-if="showSecrets" class="h-4 w-4" />
-            <Eye v-else class="h-4 w-4" />
-          </button>
-        </div>
-      </div>
+      <ChannelSecretField
+        v-if="descriptor.showSigningSecret"
+        id="notif-webhook-signing-secret"
+        v-model="form.signing_secret"
+        v-model:show-secrets="showSecrets"
+        label="HMAC Signing Secret (optional)"
+        :configured="Boolean(editing && editFlags.has_signing_secret)"
+      />
 
       <div v-if="descriptor.showAppriseUrls" class="block space-y-1">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -520,7 +479,7 @@ async function save(): Promise<void> {
             </label>
             <button
               type="button"
-              class="inline-flex items-center gap-1 text-[11px] font-mono text-muted hover:text-fg disabled:opacity-40"
+              class="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-mono text-muted hover:text-fg disabled:opacity-40"
               :disabled="clearAppriseUrls"
               :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
               :aria-pressed="showSecrets"
@@ -533,32 +492,19 @@ async function save(): Promise<void> {
           </div>
         </div>
         <textarea
-          v-if="showSecrets"
           id="notif-apprise-urls"
           v-model="form.apprise_urls"
           rows="3"
           :disabled="clearAppriseUrls"
           class="field font-mono text-base sm:text-sm"
+          :class="{ 'field-masked-textarea': !showSecrets }"
           :placeholder="
             editFlags.has_apprise_urls
               ? 'Leave blank to keep existing URLs'
               : 'slack://TokenA/TokenB/TokenC\nmailto://user:pass@example.com'
           "
           autocomplete="off"
-        />
-        <input
-          v-else
-          id="notif-apprise-urls"
-          v-model="form.apprise_urls"
-          type="password"
-          :disabled="clearAppriseUrls"
-          class="field font-mono text-base sm:text-sm"
-          :placeholder="
-            editFlags.has_apprise_urls
-              ? '•••••••• (leave blank to keep)'
-              : 'slack://TokenA/TokenB/TokenC, discord://...'
-          "
-          autocomplete="off"
+          spellcheck="false"
         />
         <p class="text-[11px] text-muted">
           Comma- or newline-separated Apprise service URLs for stateless <code>/notify</code>. Leave
@@ -570,50 +516,18 @@ async function save(): Promise<void> {
         v-if="descriptor.showAppriseConfigKey || descriptor.showAppriseTags"
         class="grid grid-cols-1 sm:grid-cols-2 gap-3"
       >
-        <div v-if="descriptor.showAppriseConfigKey" class="block space-y-1">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <label for="notif-apprise-config-key" class="micro-label block">
-              Stateful Config Key (optional)
-              <span v-if="editing && editFlags.has_apprise_config_key" class="text-ok ml-1">(Configured)</span>
-            </label>
-            <label
-              v-if="editing && editFlags.has_apprise_config_key"
-              class="inline-flex items-center gap-1 text-[11px] text-muted cursor-pointer"
-            >
-              <input
-                id="notif-clear-apprise-config-key"
-                v-model="clearAppriseConfigKey"
-                type="checkbox"
-                class="rounded border-border"
-              />
-              <span>Clear saved</span>
-            </label>
-          </div>
-          <div class="relative">
-            <input
-              id="notif-apprise-config-key"
-              v-model="form.apprise_config_key"
-              :type="showSecrets ? 'text' : 'password'"
-              :disabled="clearAppriseConfigKey"
-              class="field font-mono text-base sm:text-sm pr-10"
-              :placeholder="
-                editFlags.has_apprise_config_key ? '•••••••• (leave blank to keep)' : 'apprise-key'
-              "
-              autocomplete="off"
-            />
-            <button
-              type="button"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg disabled:opacity-40"
-              :disabled="clearAppriseConfigKey"
-              :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
-              :aria-pressed="showSecrets"
-              @click="showSecrets = !showSecrets"
-            >
-              <EyeOff v-if="showSecrets" class="h-4 w-4" />
-              <Eye v-else class="h-4 w-4" />
-            </button>
-          </div>
-        </div>
+        <ChannelSecretField
+          v-if="descriptor.showAppriseConfigKey"
+          id="notif-apprise-config-key"
+          v-model="form.apprise_config_key"
+          v-model:show-secrets="showSecrets"
+          v-model:clear-value="clearAppriseConfigKey"
+          label="Stateful Config Key (optional)"
+          :configured="Boolean(editing && editFlags.has_apprise_config_key)"
+          placeholder="apprise-key"
+          clearable
+          clear-id="notif-clear-apprise-config-key"
+        />
 
         <label v-if="descriptor.showAppriseTags" class="block space-y-1">
           <span class="micro-label">Stateful Tags (optional)</span>
@@ -719,49 +633,13 @@ async function save(): Promise<void> {
             <input v-model="form.allow_insecure_tls" type="checkbox" class="accent-[var(--accent)]" />
             <span>Allow Self-Signed TLS</span>
           </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_grab" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Grab</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_import" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Import</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_upgrade" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Upgrade</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_rename" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Rename</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_delete" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Delete</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_download_failed" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Download Failed</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_health_issue" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Health Issue</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_request_pending" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Request Pending</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_request_approved" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Request Approved</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_request_declined" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Request Declined</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.on_request_available" type="checkbox" class="accent-[var(--accent)]" />
-            <span>On Request Available</span>
+          <label
+            v-for="trig in EVENT_TRIGGERS"
+            :key="trig.key"
+            class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer"
+          >
+            <input v-model="form[trig.key]" type="checkbox" class="accent-[var(--accent)]" />
+            <span>{{ trig.label }}</span>
           </label>
         </div>
       </div>
@@ -783,7 +661,7 @@ async function save(): Promise<void> {
         type="button"
         class="btn btn-primary"
         :disabled="saving || blockedByAdminRequirement"
-        @click="save"
+        @click="requestSave"
       >
         Save
       </button>

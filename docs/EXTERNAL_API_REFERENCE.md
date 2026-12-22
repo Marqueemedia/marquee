@@ -2,7 +2,7 @@
 
 > **Purpose:** Single local reference for every external HTTP/RPC API Marquee v2 calls. For each API, this catalog records official documentation links, **Current Usage** (exact endpoints, auth, caching/resilience, and known gaps), **Possible Future Usage**, and **Never Use** (deprecated, retired, unsafe, or invariant-violating endpoints/patterns).
 >
-> **Last audited:** 2026-12-21 (TheTVDB v4 & Marquee Metadata Relay primary TV/Anime metadata integration + Trakt API v2 support & hardening + Step 4 external API hardening)
+> **Last audited:** 2026-12-22 (Outbound `rustls` SMTP Email transport, Apprise & Custom Script notification channels, Autobrr `/release/push` & Unpackerr path-scoped scans)
 
 ---
 
@@ -33,7 +33,8 @@
 | **Download Client** | Transmission RPC | https://github.com/transmission/transmission/blob/main/docs/rpc-spec.md | `marquee-integrations/src/downloads/transmission.rs` | `X-Transmission-Session-Id` cache (20m) + 1× 409 retry | Detects `X-Transmission-Rpc-Version` header (**done in Step 4**); full JSON-RPC 2.0 mode planned when Transmission 4.1+ drops legacy RPC |
 | **Download Client** | Deluge Web JSON-RPC | https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html | `marquee-integrations/src/downloads/deluge.rs` | `_session_id` cache (20m) + 1× auth/daemon reconnect retry | Auto-reconnects via `web.connected`/`web.connect` on restarted `deluged` (**done in Step 4**) |
 | **Download Client** | rTorrent XML-RPC | https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html | `marquee-integrations/src/downloads/rtorrent.rs` | None | `d.erase` does not delete local files; relocate/seed-limits unsupported |
-| **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook / Apprise / Custom Script | See §7 below | `marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth + Apprise stateless/stateful + hardened Custom Script local hook |
+| **Notifications** | Discord / Email / Telegram / Pushover / Gotify / ntfy / Webhook / Apprise / Custom Script | See §7 below | `marquee-integrations/src/notifications/{mod,discord,email,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth + Email channel + Apprise stateless/stateful + hardened Custom Script local hook |
+| **Email (SMTP)** | Outbound SMTP (`STARTTLS` / SMTPS / Plaintext) | RFC 5321 · RFC 5322 · https://docs.rs/lettre | `marquee-integrations/src/email/{mod,templates}.rs`, `marquee-core/src/{settings/email,notifications/email_outbox,invites/email}.rs` | Outbox retries (permanent 5xx vs transient 4xx) | 100% `rustls` (`aws-lc-rs`), cloud-metadata hostname + resolved-IP connect anti-SSRF (no DNS-rebinding TOCTOU), CRLF header sanitization, `Zeroize` drop + error redaction |
 | **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**) & outbox handler moved out of `settings/` into `importer/cross_seed.rs`; configurable `allow_insecure_tls` optional future enhancement |
 
 ---
@@ -551,12 +552,13 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ## 7. Notifications & Webhooks
 
-### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs`)
+### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,email,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs`)
 All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-After` handling, SSRF checks, `get_or_build_no_redirects`, declarative `NotificationChannelCapabilities`, and `build_notification_channel_with_data_dir(...)`.
 
 | Channel | Official Docs | Current Usage | Possible Future Usage | Never Use |
 | :--- | :--- | :--- | :--- | :--- |
 | **Discord** | https://discord.com/developers/docs/resources/webhook | `POST <webhook_url>` with `embeds[]` (enforcing Discord char limits) & optional `username` | `thread_id` query param for forum/thread channels; `avatar_url` | Posting >10 embeds or >6,000 total embed chars; ignoring `X-RateLimit-Reset-After` / `Retry-After` |
+| **Email** | See §7.2 (shared SMTP transport) | Dispatches responsive HTML + plain-text alert emails to up to 20 configured recipients via shared `SmtpClient` | Per-channel custom subject prefix | Storing separate SMTP credentials per channel instead of shared `settings.email`; sending unescaped HTML or raw CR/LF headers |
 | **Telegram** | https://core.telegram.org/bots/api | `POST {base}/bot{token}/sendMessage` (`parse_mode: "HTML"`, <=4096 chars); inspects `{"ok": false}` on HTTP 2xx | `message_thread_id` (Topics); `disable_notification` for quiet events | `parse_mode: "Markdown"` (legacy v1 breaks easily on underscores); logging full `/bot<token>/` URL |
 | **Pushover** | https://pushover.net/api | `POST https://api.pushover.net/1/messages.json` (`priority: -2..=1`) | `url` + `url_title` deep-link back to Marquee; `sound`; `device` targeting | `priority: 2` (emergency) without explicit `retry` (>=30s) and `expire` (<=10800s) — Pushover rejects it with `400` |
 | **Gotify** | https://gotify.net/docs/apidocs | `POST {url}/message` (`X-Gotify-Key` header, `priority: 0..=10`) | `extras.client::display.contentType: "text/markdown"` and `client::notification.click.url` | Passing `?token=` in query string instead of `X-Gotify-Key` header |
@@ -565,7 +567,20 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 | **Generic Webhook** | Internal contract | `POST {url}` JSON `NotificationPayload`, `X-Marquee-Event`, optional `X-Marquee-Signature-256` HMAC-SHA256 | Configurable custom headers (redacted) | Unsigned webhooks on untrusted networks; following redirects on webhook delivery |
 | **Custom Script** | Local executable contract | Direct `tokio::process::Command::new` with `env_clear()`, structured `MARQUEE_*` env vars, JSON payload on `stdin`, 1–120s timeout (`kill_on_drop`), 64 KiB output capture cap; interactive Admin session only | Optional working directory outside `data_dir` | Invoking via `sh -c`/`bash -c`/`cmd /C`; inheriting host env secrets (`MARQUEE_SECRET_KEY`, `DATABASE_URL`); executing symlinks or scripts inside `data_dir`; allowing API keys or non-Admin roles to create/edit/test scripts |
 
-### 7.2 Cross-Seed Webhook
+### 7.2 Outbound Email / SMTP Transport (`crates/marquee-integrations/src/email/{mod,templates}.rs`)
+- **Official Docs:** RFC 5321 (SMTP), RFC 5322 (Internet Message Format), https://docs.rs/lettre
+- **Code Locations:** `crates/marquee-integrations/src/email/{mod,templates}.rs`, `crates/marquee-core/src/settings/email.rs`, `crates/marquee-core/src/notifications/email_outbox.rs`, `crates/marquee-core/src/invites/email.rs`
+- **Current Usage:** Stateless `SmtpClient` built per delivery using `lettre` with `tokio1-rustls` + `aws-lc-rs` (**zero** OpenSSL / `native-tls`). Supports `StartTls` (587), `ImplicitTls` (465), and `None` (plaintext LAN relays, e.g. Mailpit), 15s timeout, multipart HTML + plain-text templates (`render_invite_email`, `render_notification_email`, `render_test_email`), and typed `SmtpError::{Permanent, Transient}` classification for outbox retries.
+- **Security Invariants:**
+  - `validate_smtp_host` and `resolve_and_check_ssrf` block cloud-metadata hostnames (`metadata.google.internal`, `instance-data`, etc.) and every resolved metadata/link-local IP, connecting directly to the validated `IpAddr` while keeping the configured hostname for TLS SNI and certificate validation (eliminating DNS-rebinding TOCTOU).
+  - `SmtpSecrets` derives `Zeroize` + `#[zeroize(drop)]`, redacts username/password from `Debug` and SMTP error text, and refuses silent credential reuse across host/port changes or TLS downgrades.
+  - All email headers strip CR/LF (`sanitize_header_value`), HTML interpolations escape `&<>"'`, and invite emails decrypt `code_enc` only at outbox dispatch time (zero plaintext invite codes in `outbox_events`).
+- **Never Use:**
+  - `lettre` `native-tls` or `openssl` features (violates 100% `rustls` invariant).
+  - Re-resolving hostnames inside `AsyncSmtpTransport::builder_dangerous(host)` after a separate SSRF check (DNS-rebinding TOCTOU).
+  - Storing plaintext invite codes or raw SMTP passwords in `outbox_events` payloads or `settings` JSON.
+
+### 7.3 Cross-Seed Webhook
 - **Official Docs:** https://www.cross-seed.org/docs/reference/api
 - **Code Locations:** `crates/marquee-integrations/src/cross_seed.rs`, `crates/marquee-core/src/importer/cross_seed.rs`
 - **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header), JSON `{"path": "...", "infoHash"?: "..."}` via `CrossSeedOutboxHandler` delegating to `send_cross_seed_webhook`.
