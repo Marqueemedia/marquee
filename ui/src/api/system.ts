@@ -20,9 +20,11 @@ export type DiskSpaceResponse = Schema<'DiskSpaceResponse'>;
 export type FsBrowseResponse = Schema<'FsBrowseResponse'>;
 export type FsEntryResponse = Schema<'FsEntryResponse'>;
 export type BackupEntryResponse = Schema<'BackupEntryResponse'>;
+export type BackupKindDto = Schema<'BackupKindDto'>;
 export type CreateBackupBody = Schema<'CreateBackupBody'>;
 export type BackupRestoreResponse = Schema<'BackupRestoreResponse'>;
 export type RestoreBackupUploadBody = Schema<'RestoreBackupUploadBody'>;
+export type StagedDbRestoreResponse = Schema<'StagedDbRestoreResponse'>;
 export type LogFileResponse = Schema<'LogFileResponse'>;
 export type LogTailResponse = Schema<'LogTailResponse'>;
 export type JobResponse = Schema<'JobResponse'>;
@@ -102,13 +104,31 @@ export function restoreBackupUpload(body: RestoreBackupUploadBody): Promise<Back
   return api.post('/api/v1/system/backups/restore-upload', { body, timeoutMs: 120_000 });
 }
 
-/** Direct download URL for a backup JSON file (respects PUBLIC_URL subpath). */
+/** Direct download URL for a backup JSON or SQLite snapshot file (respects PUBLIC_URL subpath). */
 export function backupDownloadUrl(filename: string): string {
   return apiUrl(`/api/v1/system/backups/${encodeURIComponent(filename)}/download`);
 }
 
 export async function deleteBackup(filename: string): Promise<void> {
   await api.delete('/api/v1/system/backups/{filename}', { path: { filename } });
+}
+
+/** Returns the currently staged SQLite database restore awaiting restart, if any. */
+export function getStagedDbRestore(): Promise<StagedDbRestoreResponse | null> {
+  return api.get('/api/v1/system/backups/staged-db-restore');
+}
+
+/** Validates and stages a `.sqlite` database snapshot for swap on next restart. */
+export function stageDbRestore(filename: string): Promise<StagedDbRestoreResponse> {
+  return api.post('/api/v1/system/backups/{filename}/stage-db-restore', {
+    path: { filename },
+    timeoutMs: 120_000,
+  });
+}
+
+/** Cancels a pending staged SQLite database restore. */
+export async function cancelStagedDbRestore(): Promise<void> {
+  await api.delete('/api/v1/system/backups/staged-db-restore');
 }
 
 // ── Logs ─────────────────────────────────────────────────────────────────

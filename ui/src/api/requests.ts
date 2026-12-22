@@ -32,6 +32,7 @@ export type UpdateUserRequestPolicyBody = Schema<'UpdateUserRequestPolicyBody'>;
 export type UserRequestPreferencesResponse = Schema<'UserRequestPreferencesResponse'>;
 export type UpdateUserRequestPreferencesBody = Schema<'UpdateUserRequestPreferencesBody'>;
 export type InviteStatusDto = Schema<'InviteStatusDto'>;
+export type InviteEmailStatusResponse = Schema<'InviteEmailStatusResponse'>;
 export type UserInviteResponse = Schema<'UserInviteResponse'>;
 export type CreateInviteBody = Schema<'CreateInviteBody'>;
 
@@ -152,6 +153,10 @@ export function putAccountRequestPreferences(
   body: UpdateUserRequestPreferencesBody,
 ): Promise<UserRequestPreferencesResponse> {
   return api.put('/api/v1/account/request-preferences', { body });
+}
+
+export function getInviteEmailStatus(signal?: AbortSignal): Promise<InviteEmailStatusResponse> {
+  return api.get('/api/v1/invites/email-status', { signal });
 }
 
 export function listInvites(signal?: AbortSignal): Promise<UserInviteResponse[]> {

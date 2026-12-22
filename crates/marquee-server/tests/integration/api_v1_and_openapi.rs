@@ -1436,6 +1436,8 @@ async fn schemathesis_regression_guards() {
         (Method::PUT, format!("/api/v1/iam/users/{nil_uuid}/overrides")),
         (Method::PUT, "/api/v1/settings/general".to_string()),
         (Method::PUT, "/api/v1/settings/auth".to_string()),
+        (Method::PUT, "/api/v1/settings/email".to_string()),
+        (Method::POST, "/api/v1/settings/email/test".to_string()),
         (Method::PUT, "/api/v1/settings/automation".to_string()),
         (Method::PUT, "/api/v1/settings/metadata".to_string()),
         (Method::POST, "/api/v1/settings/auth/jellyfin/test".to_string()),

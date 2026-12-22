@@ -27,7 +27,7 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::hooks::TargetLifecycleHook;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
-use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+use crate::outbox::{OUTBOX_TOPIC_EMAIL_SEND, OutboxDispatcher, OutboxEventInput};
 
 fn is_episode_aired(ep: &episodes::Model, now: DateTime<Utc>) -> bool {
     if let Some(ts) = ep.air_timestamp {
@@ -227,6 +227,24 @@ pub(crate) async fn reconcile_requests_for_target_tx(
                         topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
                         dedup_key: Some(format!("request_available:{}", req_id.as_i64())),
                         payload: json!({
+                            "event": "request_available",
+                            "request_id": req_id.as_i64(),
+                            "user_id": req_user_id_str,
+                            "media_type": req_media_type,
+                            "title": format!("Request Available: {req_title}"),
+                            "message": format!("'{req_title}' is now available in your library."),
+                        }),
+                    },
+                )
+                .await?;
+
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_EMAIL_SEND.to_string(),
+                        dedup_key: Some(format!("email:request_available:{}", req_id.as_i64())),
+                        payload: json!({
+                            "kind": "user_notification",
                             "event": "request_available",
                             "request_id": req_id.as_i64(),
                             "user_id": req_user_id_str,

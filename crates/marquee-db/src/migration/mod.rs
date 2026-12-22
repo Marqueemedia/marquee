@@ -21,6 +21,8 @@ mod m20261231_000018_iam_and_identity_hardening;
 mod m20270101_000019_sidecar_boundaries;
 mod m20270101_000020_media_server_silo;
 mod m20270101_000021_trakt_support;
+mod m20270101_000022_notification_apprise_and_script;
+mod m20270101_000023_notification_email_and_request_events;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -50,6 +52,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000019_sidecar_boundaries::Migration),
             Box::new(m20270101_000020_media_server_silo::Migration),
             Box::new(m20270101_000021_trakt_support::Migration),
+            Box::new(m20270101_000022_notification_apprise_and_script::Migration),
+            Box::new(m20270101_000023_notification_email_and_request_events::Migration),
         ]
     }
 }

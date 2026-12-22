@@ -15,12 +15,34 @@ use axum::{
 use marquee_core::CreateInviteInput;
 use marquee_domain::UserInviteId;
 
-use super::dto::{CreateInviteBody, UserInviteResponse};
+use super::dto::{CreateInviteBody, InviteEmailStatusResponse, UserInviteResponse};
 use super::{SessionRequestPolicyAccess};
 use super::{MAX_POLICY_GRANTS_INPUT, require_request_policy_access};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{ServerState, SessionUser};
 use crate::proxy::RequestContext;
+
+#[utoipa::path(
+    get,
+    path = "/invites/email-status",
+    tag = "Invites",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Whether outbound SMTP and Public URL are configured for invite emails", body = InviteEmailStatusResponse),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn get_invite_email_status(
+    State(state): State<Arc<ServerState>>,
+    SessionUser(principal): SessionUser,
+) -> Result<Json<InviteEmailStatusResponse>, ApiError> {
+    require_request_policy_access(&principal)?;
+    let email_view = state.runtime.settings.get_email().await?;
+    Ok(Json(InviteEmailStatusResponse {
+        smtp_configured: email_view.is_configured,
+        public_url_configured: email_view.public_url_configured,
+    }))
+}
 
 #[utoipa::path(
     get,
@@ -85,6 +107,8 @@ pub(super) async fn create_invite(
                 target_plex_id: body.target_plex_id,
                 target_plex_username: body.target_plex_username,
                 target_plex_email: body.target_plex_email,
+                email: body.email,
+                send_email: body.send_email,
             },
             ctx.audit_context(),
         )

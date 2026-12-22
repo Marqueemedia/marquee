@@ -114,8 +114,8 @@ pub use importer::{
     OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
 };
 pub use invites::{
-    AcceptLocalInviteInput, CreateInviteInput, InviteService, InviteStatus, PublicInvitePreview,
-    UserInviteView, user_invite_code_aad,
+    AcceptLocalInviteInput, CreateInviteInput, InviteEmailOutboxHandler, InviteService,
+    InviteStatus, PublicInvitePreview, UserInviteView, user_invite_code_aad,
 };
 pub use jobs::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobEngine, JobHandler, JobScheduleView,
@@ -134,11 +134,12 @@ pub use media_servers::{
     SaveMediaServerInput,
 };
 pub use notifications::{
-    NotificationChannelView, NotificationDispatchOutcome, NotificationOutboxHandler,
-    NotificationService, SaveNotificationChannelInput,
+    EmailOutboxHandler, NotificationChannelView, NotificationDispatchOutcome,
+    NotificationOutboxHandler, NotificationService, SaveNotificationChannelInput,
 };
 pub use outbox::{
-    LoggingOutboxHandler, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    LoggingOutboxHandler, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_EMAIL_SEND,
+    OUTBOX_TOPIC_INVITE_EMAIL, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
     OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput,
     OutboxHandler, RoutingOutboxHandler,
 };
@@ -184,18 +185,22 @@ pub use scanner::{
 pub use settings::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,
     AutomationSettingsView, CONFIG_KEY_AUTH, CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION,
-    CONFIG_KEY_AUTOMATION_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
-    CONFIG_KEY_METADATA_SECRETS, ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig,
+    CONFIG_KEY_AUTOMATION_SECRETS, CONFIG_KEY_EMAIL, CONFIG_KEY_EMAIL_SECRETS, CONFIG_KEY_GENERAL,
+    CONFIG_KEY_METADATA, CONFIG_KEY_METADATA_SECRETS, EmailSecrets, EmailSettings,
+    EmailSettingsView, EmailTestOutcome, ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig,
     MetadataSecrets, MetadataSettings, MetadataSettingsView, OidcPublicConfig, PlexAuthConfig,
     SettingsService, TvMazeTestOutcome, UpdateAuthSettingsInput, UpdateAutomationSettingsInput,
-    UpdateMetadataSettingsInput,
+    UpdateEmailSettingsInput, UpdateMetadataSettingsInput,
 };
 pub use system::{
-    BackupEntryView, BackupPolicy, BackupRestoreSummary, ChangelogEntry, DiskSpaceView,
-    FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP,
-    KeyRotationSummary, LogFileView, LogTailView, SettingDescriptor, SystemDiagnosticsView,
-    SystemService, SystemStatusView, UpdateCheckView, embedded_changelog, find_setting_descriptor,
-    rotate_database_secret_key, setting_descriptors,
+    AppliedDbRestoreSummary, BackupEntryView, BackupKind, BackupPolicy, BackupRestoreSummary,
+    ChangelogEntry, DEFAULT_BACKUP_RETENTION_PER_KIND, DiskSpaceView, FsBrowseResult, FsEntryView,
+    HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, KeyRotationSummary, LogFileView,
+    LogTailView, PENDING_DB_RESTORE_FILENAME, PENDING_DB_RESTORE_META_FILENAME, SettingDescriptor,
+    StagedDbRestoreView, SystemDiagnosticsView, SystemService, SystemStatusView, UpdateCheckView,
+    apply_staged_database_restore_if_pending, embedded_changelog, find_setting_descriptor,
+    restore_sqlite_database_offline, rotate_database_secret_key, setting_descriptors,
+    validate_sqlite_snapshot_file,
 };
 pub use tags::{TagService, TagSummary};
 pub use targets::{

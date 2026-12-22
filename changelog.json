@@ -1,5 +1,21 @@
 [
   {
+    "version": "2.0.0-rc.6",
+    "date": "2026-12-22",
+    "title": "Outbound SMTP Email, Apprise & Custom Script Channels, and Full SQLite Backups",
+    "new": [
+      "Added 100% rustls Outbound SMTP Email transport in Settings → Notifications with live test delivery, Email notification channels, user invitation emails, and per-requester request status emails (with Account Profile opt-out)",
+      "Added pluggable Apprise notification channel supporting both stateless encrypted service URLs and stateful server config keys with tag filtering",
+      "Added Admin-only Custom Script notification channel executing local hooks directly with cleared host environment, structured MARQUEE_* event variables, and JSON stdin payload",
+      "Added Full SQLite Database Backup & Restore in Settings → System → Backups with streaming downloads, automatic retention pruning, safe staged restore on restart, and an offline `marquee restore-db` CLI command"
+    ],
+    "improved": [
+      "Scheduled backup jobs on SQLite now create both a full crash-safe .sqlite snapshot and a portable .json settings export with independent retention pruning",
+      "Added request event triggers (Pending, Approved, Declined, Available) to notification channels and Arr v3 compatibility mapping for Email, Apprise, and Custom Script"
+    ],
+    "fixed": []
+  },
+  {
     "version": "2.0.0-rc.5",
     "date": "2026-12-22",
     "title": "Code Audit Hardening, Update-Check ETags & Mobile Filter Parity",

@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import MediaServersSettingsView from '@/views/settings/MediaServersSettingsView.vue';
+import NotificationChannelModal from '@/components/settings/NotificationChannelModal.vue';
 import NotificationsSettingsView from '@/views/settings/NotificationsSettingsView.vue';
 import IntegrationsSettingsView from '@/views/settings/IntegrationsSettingsView.vue';
 import MetadataSettingsView from '@/views/settings/MetadataSettingsView.vue';
@@ -13,7 +14,10 @@ import AuthSettingsView from '@/views/settings/AuthSettingsView.vue';
 import IamSettingsView from '@/views/settings/IamSettingsView.vue';
 import SecuritySettingsView from '@/views/settings/SecuritySettingsView.vue';
 import SystemSettingsView from '@/views/settings/SystemSettingsView.vue';
+import SystemBackupsTab from '@/components/settings/system/SystemBackupsTab.vue';
+import * as integrationsApi from '@/api/integrations';
 import * as securityApi from '@/api/security';
+import * as systemApi from '@/api/system';
 import { formatAuditEvent } from '@/lib/auditFormat';
 import { useAuthStore } from '@/stores/auth';
 
@@ -48,6 +52,8 @@ vi.mock('@/api/integrations', () => ({
       has_token: false,
       has_user_key: false,
       has_signing_secret: false,
+      has_apprise_urls: false,
+      has_apprise_config_key: false,
       on_grab: true,
       on_import: true,
       on_upgrade: true,
@@ -55,6 +61,10 @@ vi.mock('@/api/integrations', () => ({
       on_delete: false,
       on_download_failed: true,
       on_health_issue: true,
+      on_request_pending: false,
+      on_request_approved: false,
+      on_request_declined: false,
+      on_request_available: false,
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
@@ -91,6 +101,34 @@ vi.mock('@/api/settings', () => ({
     analytics_enabled: false,
   }),
   putGeneralSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
+  getEmailSettings: vi.fn().mockResolvedValue({
+    enabled: false,
+    host: '',
+    port: 587,
+    encryption: 'start_tls',
+    from_address: '',
+    from_name: 'Marquee',
+    reply_to: null,
+    allow_insecure_tls: false,
+    has_username: false,
+    has_password: false,
+    public_url_configured: true,
+    is_configured: false,
+  }),
+  putEmailSettings: vi.fn().mockImplementation((b) =>
+    Promise.resolve({
+      ...b,
+      has_username: Boolean(b.username),
+      has_password: Boolean(b.password),
+      public_url_configured: true,
+      is_configured: Boolean(b.enabled && b.host && b.from_address),
+    }),
+  ),
+  testEmailSettings: vi.fn().mockResolvedValue({
+    ok: true,
+    latency_ms: 42,
+    message: 'Test email sent',
+  }),
   getProxyDiagnostics: vi.fn().mockResolvedValue({
     observed_peer_ip: '172.18.0.5',
     effective_client_ip: '172.18.0.5',
@@ -303,9 +341,15 @@ vi.mock('@/api/system', () => ({
   listSchedules: vi.fn().mockResolvedValue([]),
   runSchedule: vi.fn(),
   listBackups: vi.fn().mockResolvedValue([]),
-  createBackup: vi.fn(),
+  createBackup: vi.fn().mockResolvedValue({ job_id: '77', kind: 'config_backup', deduplicated: false }),
   restoreBackup: vi.fn(),
   deleteBackup: vi.fn(),
+  getStagedDbRestore: vi.fn().mockResolvedValue(null),
+  stageDbRestore: vi.fn().mockResolvedValue({
+    source_filename: 'marquee-db-20260101-120000-abc123.sqlite',
+    staged_at: '2026-01-01T12:05:00Z',
+  }),
+  cancelStagedDbRestore: vi.fn().mockResolvedValue(undefined),
   listLogFiles: vi.fn().mockResolvedValue([]),
   tailLogs: vi.fn().mockResolvedValue({ lines: [], total_matched: 0 }),
 }));
@@ -345,6 +389,7 @@ describe('Settings — Integrations, Access & System', () => {
       global: { plugins: [i18n], stubs: { Teleport: true } },
     });
     await flushPromises();
+    expect(wrapper.text()).toContain('Outbound Email (SMTP)');
     expect(wrapper.text()).toContain('Homelab Discord');
 
     const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Channel'));
@@ -352,21 +397,200 @@ describe('Settings — Integrations, Access & System', () => {
     await addBtn!.trigger('click');
     await flushPromises();
 
-    const providerSelect = wrapper.find('select');
-    await providerSelect.setValue('ntfy');
+    const providerSelect = wrapper
+      .findAll('select')
+      .find((s) => s.find('option[value="ntfy"]').exists());
+    expect(providerSelect).toBeDefined();
+    await providerSelect!.setValue('ntfy');
     await flushPromises();
     expect(wrapper.text()).toContain('Basic Auth Username (optional)');
     expect(wrapper.text()).toContain('Priority (1–5, optional)');
     expect(wrapper.text()).toContain('HTTP Basic Auth password when Username is also set');
 
-    await providerSelect.setValue('telegram');
+    await providerSelect!.setValue('telegram');
     await flushPromises();
     expect(wrapper.text()).toContain('Bot Token');
     expect(wrapper.text()).toContain('Chat ID');
 
-    await providerSelect.setValue('webhook');
+    await providerSelect!.setValue('webhook');
     await flushPromises();
     expect(wrapper.text()).toContain('HMAC Signing Secret (optional)');
+
+    await providerSelect!.setValue('email');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Recipient Email Addresses');
+    expect(wrapper.text()).toContain('On Request Pending');
+
+    // Apprise descriptor fields & submission
+    await providerSelect!.setValue('apprise');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Apprise API Server URL');
+    expect(wrapper.text()).toContain('Stateless Notification URLs (encrypted)');
+    expect(wrapper.text()).toContain('Stateful Config Key (optional)');
+    expect(wrapper.text()).toContain('Message Format');
+
+    const nameInput = wrapper.find('input[required][type="text"]');
+    await nameInput.setValue('Homelab Apprise');
+    const urlInput = wrapper.find('input[type="url"]');
+    await urlInput.setValue('http://apprise:8000');
+    await wrapper.find('#notif-apprise-urls').setValue('slack://TokenA/TokenB');
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Save');
+    expect(saveBtn).toBeDefined();
+    await saveBtn!.trigger('click');
+    await flushPromises();
+    expect(integrationsApi.createNotificationChannel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Homelab Apprise',
+        channel_type: 'apprise',
+        config: expect.objectContaining({
+          url: 'http://apprise:8000',
+          apprise_format: 'text',
+        }),
+        secrets: expect.objectContaining({
+          apprise_urls: 'slack://TokenA/TokenB',
+        }),
+      }),
+    );
+
+    // Re-open modal as non-Admin -> Custom Script shows Admin-only warning & disables Save.
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-non-admin',
+      username: 'operator',
+      email: null,
+      roles: ['SettingsDelegate'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
+    await addBtn!.trigger('click');
+    await flushPromises();
+    const select2 = wrapper
+      .findAll('select')
+      .find((s) => s.find('option[value="custom_script"]').exists());
+    await select2!.setValue('custom_script');
+    await flushPromises();
+    expect(wrapper.text()).toContain('require an interactive Admin session');
+    expect(wrapper.text()).toContain('MARQUEE_EVENT_TYPE');
+    const blockedSave = wrapper.findAll('button').find((b) => b.text().trim() === 'Save');
+    expect(blockedSave!.attributes('disabled')).toBeDefined();
+
+    // Switch principal to Admin -> Custom Script submits script_path, script_args, timeout_secs.
+    auth.principal = {
+      ...auth.principal,
+      roles: ['Admin'],
+    };
+    await flushPromises();
+    expect(blockedSave!.attributes('disabled')).toBeUndefined();
+    const scriptNameInput = wrapper.find('input[required][type="text"]');
+    await scriptNameInput.setValue('Post-Import Hook');
+    const scriptPathInput = wrapper.find('input[placeholder="/usr/local/bin/marquee-notify.sh"]');
+    await scriptPathInput.setValue('/usr/local/bin/notify.sh');
+    const argsTextarea = wrapper.find('textarea');
+    await argsTextarea.setValue('--notify\n--quiet');
+    const timeoutInput = wrapper.find('#notif-script-timeout');
+    await timeoutInput.setValue('45');
+    await blockedSave!.trigger('click');
+    await flushPromises();
+    expect(integrationsApi.createNotificationChannel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Post-Import Hook',
+        channel_type: 'custom_script',
+        config: expect.objectContaining({
+          script_path: '/usr/local/bin/notify.sh',
+          script_args: ['--notify', '--quiet'],
+          timeout_secs: 45,
+        }),
+      }),
+    );
+  });
+
+  it('allows clearing saved Apprise config_key or urls when editing a channel', async () => {
+    vi.mocked(integrationsApi.updateNotificationChannel).mockResolvedValueOnce({
+      id: '42',
+      name: 'Stateful Apprise',
+      channel_type: 'apprise',
+      enabled: true,
+      allow_insecure_tls: false,
+      on_grab: false,
+      on_import: true,
+      on_upgrade: true,
+      on_rename: false,
+      on_delete: false,
+      on_download_failed: true,
+      on_health_issue: true,
+      on_request_pending: false,
+      on_request_approved: false,
+      on_request_declined: false,
+      on_request_available: false,
+      config: { url: 'http://apprise:8000', apprise_format: 'text' },
+      has_webhook_url: false,
+      has_token: false,
+      has_user_key: false,
+      has_signing_secret: false,
+      has_apprise_urls: true,
+      has_apprise_config_key: false,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+
+    const wrapper = mount(NotificationChannelModal, {
+      props: {
+        open: true,
+        editing: {
+          id: '42',
+          name: 'Stateful Apprise',
+          channel_type: 'apprise',
+          enabled: true,
+          allow_insecure_tls: false,
+          on_grab: false,
+          on_import: true,
+          on_upgrade: true,
+          on_rename: false,
+          on_delete: false,
+          on_download_failed: true,
+          on_health_issue: true,
+          on_request_pending: false,
+          on_request_approved: false,
+          on_request_declined: false,
+          on_request_available: false,
+          config: { url: 'http://apprise:8000', apprise_format: 'text', apprise_tags: 'ops' },
+          has_webhook_url: false,
+          has_token: false,
+          has_user_key: false,
+          has_signing_secret: false,
+          has_apprise_urls: true,
+          has_apprise_config_key: true,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    // Clear saved stateful config key and supply stateless notification URLs instead.
+    const clearKeyBox = wrapper.find('#notif-clear-apprise-config-key');
+    expect(clearKeyBox.exists()).toBe(true);
+    expect(wrapper.find('#notif-clear-apprise-urls').exists()).toBe(true);
+    await clearKeyBox.setValue(true);
+    await wrapper.find('#notif-apprise-urls').setValue('slack://TokenA/TokenB');
+    expect(wrapper.find('#notif-apprise-config-key').attributes('disabled')).toBeDefined();
+
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Save');
+    await saveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(integrationsApi.updateNotificationChannel).toHaveBeenCalledWith(
+      '42',
+      expect.objectContaining({
+        channel_type: 'apprise',
+        secrets: expect.objectContaining({
+          apprise_config_key: '',
+          apprise_urls: 'slack://TokenA/TokenB',
+        }),
+      }),
+    );
   });
 
   it('renders IntegrationsSettingsView with *arr v3 endpoints', async () => {
@@ -799,6 +1023,82 @@ describe('Settings — Integrations, Access & System', () => {
     await flushPromises();
     expect(wrapper.text()).toContain('2.0.0-alpha.1');
     expect(wrapper.text()).toContain('No health issues detected.');
+  });
+
+  it('SystemBackupsTab supports SQLite snapshots, staged DB restore banner/cancel, and PostgreSQL guidance', async () => {
+    const backups = [
+      {
+        filename: 'marquee-db-20260101-120000-abc123.sqlite',
+        kind: 'sqlite_database' as const,
+        size_bytes: 524_288,
+        created_at: '2026-01-01T12:00:00Z',
+      },
+      {
+        filename: 'marquee-backup-20260101-120000-def456.json',
+        kind: 'config_json' as const,
+        size_bytes: 4096,
+        created_at: '2026-01-01T12:00:00Z',
+      },
+    ];
+
+    const wrapper = mount(SystemBackupsTab, {
+      props: {
+        backups,
+        canRestoreBackups: true,
+        databaseBackend: 'sqlite',
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Create Full DB Backup');
+    expect(wrapper.text()).toContain('Export Settings (.json)');
+    expect(wrapper.text()).toContain('Full DB (.sqlite)');
+    expect(wrapper.text()).toContain('Settings (.json)');
+
+    // Clicking Create Full DB Backup sends kind: 'sqlite_database'.
+    const fullDbBtn = wrapper.findAll('button').find((b) => b.text().includes('Create Full DB Backup'));
+    expect(fullDbBtn).toBeDefined();
+    await fullDbBtn!.trigger('click');
+    await flushPromises();
+    expect(systemApi.createBackup).toHaveBeenCalledWith({ kind: 'sqlite_database' });
+
+    // Clicking Restore on the .sqlite row opens ConfirmModal and stages restore on confirm.
+    const restoreBtns = wrapper.findAll('button').filter((b) => b.text().trim() === 'Restore');
+    expect(restoreBtns.length).toBe(2);
+    await restoreBtns[0].trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Stage Database Restore');
+    const stageConfirmBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Stage Restore');
+    expect(stageConfirmBtn).toBeDefined();
+    await stageConfirmBtn!.trigger('click');
+    await flushPromises();
+    expect(systemApi.stageDbRestore).toHaveBeenCalledWith('marquee-db-20260101-120000-abc123.sqlite');
+    expect(wrapper.text()).toContain('Restart Marquee to complete the database restore');
+
+    // Clicking Cancel Pending Restore clears the banner.
+    const cancelPendingBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Cancel Pending Restore'));
+    expect(cancelPendingBtn).toBeDefined();
+    await cancelPendingBtn!.trigger('click');
+    await flushPromises();
+    expect(systemApi.cancelStagedDbRestore).toHaveBeenCalled();
+    expect(wrapper.text()).not.toContain('Pending Database Restore');
+
+    // PostgreSQL mode renders pg_dump guidance and settings-only button.
+    const pgWrapper = mount(SystemBackupsTab, {
+      props: {
+        backups: [backups[1]],
+        canRestoreBackups: true,
+        databaseBackend: 'postgres',
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+    expect(pgWrapper.text()).toContain('Create Settings Backup (.json)');
+    expect(pgWrapper.text()).toContain('pg_dump');
+    expect(pgWrapper.text()).not.toContain('Create Full DB Backup');
   });
 
   it('TvdbConfigModal renders saveError and never emits hidden setDefaultTvdbOrdering=true', async () => {

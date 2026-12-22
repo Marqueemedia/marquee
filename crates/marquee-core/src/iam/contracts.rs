@@ -187,6 +187,49 @@ impl IamService {
         }
         Ok(out)
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UserEmailNotificationTarget {
+    pub email: String,
+    pub email_notifications_enabled: bool,
+}
+
+impl IamService {
+    /// Loads an active (non-disabled) user's email address and opt-in preference
+    /// (`preferences_json.email_notifications_enabled`, defaulting to `true`) on `ReadDb`.
+    pub(crate) async fn get_user_email_notification_target(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<UserEmailNotificationTarget>, CoreError> {
+        let Some(user) = users::Entity::find_by_id(user_id.to_string())
+            .one(self.db.read().conn())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if user.disabled {
+            return Ok(None);
+        }
+        let Some(email) = user
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let email_notifications_enabled = serde_json::from_str::<serde_json::Value>(
+            &user.preferences_json,
+        )
+        .ok()
+        .and_then(|v| v.get("email_notifications_enabled").and_then(|b| b.as_bool()))
+        .unwrap_or(true);
+        Ok(Some(UserEmailNotificationTarget {
+            email: email.to_string(),
+            email_notifications_enabled,
+        }))
+    }
 
     /// Loads a single user's canonical RBAC summary on `ReadDb` or a transaction.
     pub(crate) async fn get_user_rbac_summary_conn<C: ConnectionTrait>(

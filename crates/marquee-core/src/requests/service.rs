@@ -39,7 +39,7 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::iam::IamService;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
-use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+use crate::outbox::{OUTBOX_TOPIC_EMAIL_SEND, OutboxDispatcher, OutboxEventInput};
 use crate::sanitize_poster_url;
 
 const MAX_NOTE_CHARS: usize = 500;
@@ -802,6 +802,23 @@ impl RequestService {
                     )
                     .await?;
 
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_EMAIL_SEND.to_string(),
+                            dedup_key: Some(format!("email:request_approved:{}", id.as_i64())),
+                            payload: json!({
+                                "kind": "user_notification",
+                                "event": "request_approved",
+                                "request_id": id.as_i64(),
+                                "user_id": req_uid,
+                                "title": format!("Request Approved: {req_title}"),
+                                "message": format!("Your request for '{req_title}' has been approved."),
+                            }),
+                        },
+                    )
+                    .await?;
+
                     Ok::<_, CoreError>(())
                 })
             })
@@ -862,6 +879,10 @@ impl RequestService {
                     update_request_seasons_status_tx(tx, id.as_i64(), RequestStatus::Declined, now)
                         .await?;
 
+                    let declined_msg = match reason {
+                        Some(ref r) => format!("Your request for '{req_title}' was declined: {r}"),
+                        None => format!("Your request for '{req_title}' was declined."),
+                    };
                     OutboxDispatcher::enqueue_in_tx(
                         tx,
                         OutboxEventInput {
@@ -872,10 +893,24 @@ impl RequestService {
                                 "request_id": id.as_i64(),
                                 "user_id": req_uid,
                                 "title": format!("Request Declined: {req_title}"),
-                                "message": match reason {
-                                    Some(ref r) => format!("Your request for '{req_title}' was declined: {r}"),
-                                    None => format!("Your request for '{req_title}' was declined."),
-                                },
+                                "message": declined_msg,
+                            }),
+                        },
+                    )
+                    .await?;
+
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_EMAIL_SEND.to_string(),
+                            dedup_key: Some(format!("email:request_declined:{}", id.as_i64())),
+                            payload: json!({
+                                "kind": "user_notification",
+                                "event": "request_declined",
+                                "request_id": id.as_i64(),
+                                "user_id": req_uid,
+                                "title": format!("Request Declined: {req_title}"),
+                                "message": declined_msg,
                             }),
                         },
                     )

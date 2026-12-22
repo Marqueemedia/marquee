@@ -74,6 +74,10 @@ vi.mock('@/api/requests', () => ({
   putUserRequestPolicy: (...a: unknown[]) => mockPutUserRequestPolicy(...a),
   getAccountRequestPreferences: (...a: unknown[]) => mockGetAccountRequestPreferences(...a),
   putAccountRequestPreferences: (...a: unknown[]) => mockPutAccountRequestPreferences(...a),
+  getInviteEmailStatus: vi.fn().mockResolvedValue({
+    smtp_configured: false,
+    public_url_configured: false,
+  }),
   listInvites: (...a: unknown[]) => mockListInvites(...a),
   createInvite: (...a: unknown[]) => mockCreateInvite(...a),
   revokeInvite: (...a: unknown[]) => mockRevokeInvite(...a),
@@ -138,6 +142,20 @@ vi.mock('@/api/integrations', () => ({
 
 vi.mock('@/api/settings', () => ({
   getMetadataSettings: vi.fn().mockResolvedValue({ has_tmdb_api_key: true }),
+  getEmailSettings: vi.fn().mockResolvedValue({
+    enabled: false,
+    host: '',
+    port: 587,
+    encryption: 'start_tls',
+    from_address: '',
+    from_name: 'Marquee',
+    reply_to: null,
+    allow_insecure_tls: false,
+    has_username: false,
+    has_password: false,
+    public_url_configured: false,
+    is_configured: false,
+  }),
 }));
 
 function setRolePermissions(roles: string[], permissions: string[]) {

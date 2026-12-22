@@ -32,6 +32,7 @@ use crate::error::CoreError;
 use crate::external_auth::ExternalAuthService;
 use crate::iam::{IamService, ManageRoleOptions, RoleRbacSummary};
 use crate::non_empty_trimmed;
+use crate::outbox::{OUTBOX_TOPIC_INVITE_EMAIL, OutboxDispatcher, OutboxEventInput};
 use crate::requests::{
     ensure_actor_can_grant_policy_privileges, validate_and_dedup_user_overrides,
     validate_quota_override,
@@ -335,6 +336,35 @@ impl InviteService {
                 })
             });
 
+        let send_invite_to_email: Option<String> = if input.send_email {
+            let candidate = non_empty_trimmed(input.email.as_deref())
+                .or_else(|| plex_target.as_ref().and_then(|t| t.email.as_deref()));
+            let Some(raw_email) = candidate else {
+                return Err(CoreError::validation(
+                    "Recipient email address is required when send_email is enabled",
+                    Some("email"),
+                ));
+            };
+            let valid_email = marquee_integrations::validate_email_address(raw_email)
+                .map_err(|e| CoreError::validation(e.to_string(), Some("email")))?;
+            let general = self.settings.get_general().await?;
+            if general.public_url.trim().is_empty() {
+                return Err(CoreError::validation(
+                    "Public URL must be configured in Settings -> General to send invitation emails",
+                    Some("send_email"),
+                ));
+            }
+            if self.settings.build_smtp_client().await?.is_none() {
+                return Err(CoreError::validation(
+                    "Outbound SMTP email must be enabled and configured in Settings -> Notifications to send invitation emails",
+                    Some("send_email"),
+                ));
+            }
+            Some(valid_email)
+        } else {
+            None
+        };
+
         let raw_code = generate_opaque_token();
         let code_hash = sha256_hex(&raw_code);
         let now = Utc::now();
@@ -355,6 +385,8 @@ impl InviteService {
                 let code_hash = code_hash.clone();
                 let actor_perms = actor_perms.clone();
                 let actor_uid = actor_uid.clone();
+                let actor_username = actor_username.clone();
+                let send_invite_to_email = send_invite_to_email.clone();
                 let secret_key = secret_key.clone();
                 let profile_overrides = input.profile_overrides.clone();
                 let quota_override = input.quota_override;
@@ -447,6 +479,23 @@ impl InviteService {
                     let mut active: user_invites::ActiveModel = created.into();
                     active.code_enc = Set(Some(enc));
                     let updated = active.update(tx).await?;
+
+                    if let Some(ref recipient_email) = send_invite_to_email {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_INVITE_EMAIL.to_string(),
+                                dedup_key: Some(format!("invite_email:{}", updated.id)),
+                                payload: json!({
+                                    "invite_id": updated.id,
+                                    "recipient_email": recipient_email,
+                                    "role_name": target_role.name,
+                                    "invited_by": actor_username,
+                                }),
+                            },
+                        )
+                        .await?;
+                    }
 
                     record_audit_tx(
                         tx,

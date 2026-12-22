@@ -465,6 +465,12 @@ impl From<InviteStatus> for InviteStatusDto {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct InviteEmailStatusResponse {
+    pub smtp_configured: bool,
+    pub public_url_configured: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct UserInviteResponse {
     pub id: UserInviteId,
     pub code: Option<String>,
@@ -543,6 +549,12 @@ pub struct CreateInviteBody {
     pub target_plex_username: Option<String>,
     #[serde(default)]
     pub target_plex_email: Option<String>,
+    /// Optional recipient email address when `send_email` is enabled.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Send an invitation email via the configured outbound SMTP relay.
+    #[serde(default)]
+    pub send_email: bool,
 }
 
 fn default_true_bool() -> bool {

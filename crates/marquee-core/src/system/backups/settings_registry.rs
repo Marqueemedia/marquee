@@ -11,7 +11,8 @@ use crate::requests::CONFIG_KEY_REQUESTS_SETTINGS;
 use crate::routing::CONFIG_KEY_VERSIONS_SETTINGS;
 use crate::settings::{
     CONFIG_KEY_AUTH, CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_AUTOMATION_SECRETS,
-    CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA, CONFIG_KEY_METADATA_SECRETS,
+    CONFIG_KEY_EMAIL, CONFIG_KEY_EMAIL_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
+    CONFIG_KEY_METADATA_SECRETS,
 };
 use crate::watchlist::CONFIG_KEY_WATCHLIST_SETTINGS;
 
@@ -89,6 +90,18 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
     },
     SettingDescriptor {
         key: CONFIG_KEY_METADATA_SECRETS,
+        encrypted: true,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: CONFIG_KEY_EMAIL,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: CONFIG_KEY_EMAIL_SECRETS,
         encrypted: true,
         backup_policy: BackupPolicy::Include,
         triggers_schedule_resync: false,

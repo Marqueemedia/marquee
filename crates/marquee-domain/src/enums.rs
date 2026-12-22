@@ -223,6 +223,9 @@ define_str_enum!(NotificationChannelType, "notification_channel_type" {
     Pushover => "pushover",
     Telegram => "telegram",
     Webhook => "webhook",
+    Apprise => "apprise",
+    CustomScript => "custom_script",
+    Email => "email",
 });
 
 define_str_enum!(PermissionEffect, "permission_effect" {
@@ -541,6 +544,9 @@ mod tests {
             NotificationChannelType::Pushover,
             NotificationChannelType::Telegram,
             NotificationChannelType::Webhook,
+            NotificationChannelType::Apprise,
+            NotificationChannelType::CustomScript,
+            NotificationChannelType::Email,
         ]);
         assert_roundtrip(&[PermissionEffect::Grant, PermissionEffect::Deny]);
         assert_roundtrip(&[QueueClass::DiskIo, QueueClass::ExternalApi, QueueClass::Fast]);

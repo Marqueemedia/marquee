@@ -19,6 +19,11 @@ export type TestJellyfinAuthBody = Schema<'TestJellyfinAuthBody'>;
 export type TestJellyfinAuthResponse = Schema<'TestJellyfinAuthResponse'>;
 export type AutomationSettingsDto = Schema<'AutomationSettingsDto'>;
 export type UpdateAutomationSettingsBody = Schema<'UpdateAutomationSettingsBody'>;
+export type SmtpEncryption = Schema<'SmtpEncryption'>;
+export type EmailSettingsResponse = Schema<'EmailSettingsResponse'>;
+export type UpdateEmailSettingsBody = Schema<'UpdateEmailSettingsBody'>;
+export type TestEmailSettingsBody = Schema<'TestEmailSettingsBody'>;
+export type TestEmailSettingsResponse = Schema<'TestEmailSettingsResponse'>;
 export type MetadataSettingsResponse = Schema<'MetadataSettingsResponse'>;
 export type UpdateMetadataSettingsBody = Schema<'UpdateMetadataSettingsBody'>;
 export type TestTmdbBody = Schema<'TestTmdbBody'>;
@@ -104,6 +109,18 @@ export function getAutomationSettings(): Promise<AutomationSettingsDto> {
 
 export function putAutomationSettings(body: UpdateAutomationSettingsBody): Promise<AutomationSettingsDto> {
   return api.put('/api/v1/settings/automation', { body });
+}
+
+export function getEmailSettings(): Promise<EmailSettingsResponse> {
+  return api.get('/api/v1/settings/email');
+}
+
+export function putEmailSettings(body: UpdateEmailSettingsBody): Promise<EmailSettingsResponse> {
+  return api.put('/api/v1/settings/email', { body });
+}
+
+export function testEmailSettings(body: TestEmailSettingsBody): Promise<TestEmailSettingsResponse> {
+  return api.post('/api/v1/settings/email/test', { body });
 }
 
 export function getMetadataSettings(): Promise<MetadataSettingsResponse> {

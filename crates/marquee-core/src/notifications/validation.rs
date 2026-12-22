@@ -4,10 +4,14 @@
 //! binding, and redacted URL round-trip detection when editing existing notification channels.
 //! Does *not* own DB access (`service.rs`) or outbound HTTP delivery (`marquee-integrations`).
 
+use std::path::PathBuf;
+
 use marquee_domain::NotificationChannelType;
 use marquee_integrations::http::{redact_url_secrets, same_url_origin};
 use marquee_integrations::notifications::{
-    ChannelPublicConfig, ChannelSecretConfig, notification_channel_capabilities,
+    ChannelPublicConfig, ChannelSecretConfig, MAX_SCRIPT_TIMEOUT_SECS, MIN_SCRIPT_TIMEOUT_SECS,
+    notification_channel_capabilities, parse_apprise_urls, validate_apprise_config_key,
+    validate_custom_script_path, validate_email_recipients, validate_script_args,
 };
 
 use crate::error::CoreError;
@@ -88,11 +92,149 @@ pub(super) fn validate_channel_input(
             Some("config.chat_id"),
         ));
     }
+    if caps.supports_apprise_tags
+        && let Some(tags) = input.config.apprise_tags.as_deref()
+    {
+        if tags.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "Apprise tags must not contain control characters",
+                Some("config.apprise_tags"),
+            ));
+        }
+        if tags.chars().count() > 512 {
+            return Err(CoreError::validation(
+                "Apprise tags must be at most 512 characters",
+                Some("config.apprise_tags"),
+            ));
+        }
+    }
+    if input.channel_type == NotificationChannelType::Apprise {
+        if let Some(fmt) = input
+            .config
+            .apprise_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(fmt.to_ascii_lowercase().as_str(), "text" | "markdown")
+        {
+            return Err(CoreError::validation(
+                "Apprise format must be 'text' or 'markdown'",
+                Some("config.apprise_format"),
+            ));
+        }
+        if let Some(urls) = input
+            .secrets
+            .as_ref()
+            .and_then(|s| s.apprise_urls.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if urls.contains('\0') {
+                return Err(CoreError::validation(
+                    "Apprise URLs must not contain NUL bytes",
+                    Some("secrets.apprise_urls"),
+                ));
+            }
+            if urls.chars().count() > 16_384 {
+                return Err(CoreError::validation(
+                    "Apprise URLs must be at most 16384 characters",
+                    Some("secrets.apprise_urls"),
+                ));
+            }
+        }
+        if let Some(key) = input
+            .secrets
+            .as_ref()
+            .and_then(|s| s.apprise_config_key.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_apprise_config_key(key)
+                .map_err(|msg| CoreError::validation(msg, Some("secrets.apprise_config_key")))?;
+        }
+    }
+    if caps.requires_script_path
+        && input
+            .config
+            .script_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(CoreError::validation(
+            "Custom script path is required",
+            Some("config.script_path"),
+        ));
+    }
+    if caps.supports_script_args
+        && let Some(args) = input.config.script_args.as_deref()
+    {
+        validate_script_args(args)
+            .map_err(|msg| CoreError::validation(msg, Some("config.script_args")))?;
+    }
+    if caps.supports_script_timeout
+        && let Some(timeout) = input.config.timeout_secs
+        && !(MIN_SCRIPT_TIMEOUT_SECS..=MAX_SCRIPT_TIMEOUT_SECS).contains(&timeout)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "Script timeout must be between {MIN_SCRIPT_TIMEOUT_SECS} and {MAX_SCRIPT_TIMEOUT_SECS} seconds"
+            ),
+            Some("config.timeout_secs"),
+        ));
+    }
+    if caps.requires_recipients {
+        let raw = input.config.recipients.as_deref().unwrap_or(&[]);
+        validate_email_recipients(raw)
+            .map_err(|msg| CoreError::validation(msg, Some("config.recipients")))?;
+    }
     Ok(name)
 }
 
+/// Normalizes (`trim` + case-insensitive dedupe) `config.recipients` in place for Email channels.
+pub(super) fn normalize_email_recipients_in_config(
+    channel_type: NotificationChannelType,
+    config: &mut ChannelPublicConfig,
+) -> Result<(), CoreError> {
+    if notification_channel_capabilities(channel_type).requires_recipients {
+        let raw = config.recipients.as_deref().unwrap_or(&[]);
+        let normalized = validate_email_recipients(raw)
+            .map_err(|msg| CoreError::validation(msg, Some("config.recipients")))?;
+        config.recipients = Some(normalized);
+    }
+    Ok(())
+}
+
+/// Offloads blocking filesystem metadata/canonicalization checks for Custom Script paths onto
+/// `tokio::task::spawn_blocking` so async worker threads never block on disk I/O.
+pub(super) async fn validate_custom_script_path_async(
+    channel_type: NotificationChannelType,
+    config: &ChannelPublicConfig,
+    data_dir: Option<PathBuf>,
+) -> Result<(), CoreError> {
+    if !notification_channel_capabilities(channel_type).requires_script_path {
+        return Ok(());
+    }
+    let script_path = config
+        .script_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::validation("Custom script path is required", Some("config.script_path"))
+        })?
+        .to_string();
+    tokio::task::spawn_blocking(move || {
+        validate_custom_script_path(&script_path, data_dir.as_deref())
+    })
+    .await
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("Script path validation task failed: {e}")))?
+    .map_err(|msg| CoreError::validation(msg, Some("config.script_path")))?;
+    Ok(())
+}
+
 /// Verifies that all delivery-required fields for `channel_type` are populated and well-formed
-/// before attempting a live test notification (preventing misconfigured channels from returning
+/// before saving/testing a notification channel (preventing misconfigured channels from returning
 /// `503 Service Unavailable`).
 pub(super) fn validate_channel_ready_for_delivery(
     channel_type: NotificationChannelType,
@@ -106,6 +248,7 @@ pub(super) fn validate_channel_ready_for_delivery(
             let msg = match channel_type {
                 NotificationChannelType::Ntfy => "ntfy topic URL is required",
                 NotificationChannelType::Gotify => "Gotify server URL is required",
+                NotificationChannelType::Apprise => "Apprise API server URL is required",
                 _ => "Webhook URL is required",
             };
             return Err(CoreError::validation(msg, Some("config.url")));
@@ -183,6 +326,62 @@ pub(super) fn validate_channel_ready_for_delivery(
         ));
     }
 
+    if channel_type == NotificationChannelType::Apprise {
+        let has_urls = secrets
+            .apprise_urls
+            .as_deref()
+            .is_some_and(|raw| !parse_apprise_urls(raw).is_empty());
+        let config_key = secrets
+            .apprise_config_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(key) = config_key {
+            validate_apprise_config_key(key)
+                .map_err(|msg| CoreError::validation(msg, Some("secrets.apprise_config_key")))?;
+        }
+        if !has_urls && config_key.is_none() {
+            return Err(CoreError::validation(
+                "Apprise requires either Notification URLs (stateless) or a Config Key (stateful)",
+                Some("secrets.apprise_urls"),
+            ));
+        }
+    }
+
+    if caps.requires_script_path {
+        if config
+            .script_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(CoreError::validation(
+                "Custom script path is required",
+                Some("config.script_path"),
+            ));
+        }
+        if let Some(args) = config.script_args.as_deref() {
+            validate_script_args(args)
+                .map_err(|msg| CoreError::validation(msg, Some("config.script_args")))?;
+        }
+        if let Some(timeout) = config.timeout_secs
+            && !(MIN_SCRIPT_TIMEOUT_SECS..=MAX_SCRIPT_TIMEOUT_SECS).contains(&timeout)
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Script timeout must be between {MIN_SCRIPT_TIMEOUT_SECS} and {MAX_SCRIPT_TIMEOUT_SECS} seconds"
+                ),
+                Some("config.timeout_secs"),
+            ));
+        }
+    }
+
+    if caps.requires_recipients {
+        let raw = config.recipients.as_deref().unwrap_or(&[]);
+        validate_email_recipients(raw)
+            .map_err(|msg| CoreError::validation(msg, Some("config.recipients")))?;
+    }
+
     Ok(())
 }
 
@@ -234,6 +433,11 @@ pub(super) fn preserves_stored_channel_credentials(
     preserved(&existing.token, incoming.map(|i| &i.token))
         || preserved(&existing.user_key, incoming.map(|i| &i.user_key))
         || preserved(&existing.signing_secret, incoming.map(|i| &i.signing_secret))
+        || preserved(&existing.apprise_urls, incoming.map(|i| &i.apprise_urls))
+        || preserved(
+            &existing.apprise_config_key,
+            incoming.map(|i| &i.apprise_config_key),
+        )
 }
 
 pub(super) fn preserves_any_stored_channel_credentials(

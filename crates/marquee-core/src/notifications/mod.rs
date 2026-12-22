@@ -8,11 +8,13 @@
 //! are persisted in a single batched `write_tx`; changing channel type, URL origin, or enabling
 //! `allow_insecure_tls` requires re-entering or clearing stored credentials.
 
+mod email_outbox;
 mod outbox;
 mod service;
 mod types;
 mod validation;
 
+pub use email_outbox::EmailOutboxHandler;
 pub use outbox::NotificationOutboxHandler;
 pub use service::NotificationService;
 pub use types::{

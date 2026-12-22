@@ -34,7 +34,8 @@ use crate::middleware::{AuthUser, ServerState};
 use crate::proxy::RequestContext;
 
 pub use self::backups::{
-    BackupEntryResponse, BackupRestoreResponse, CreateBackupBody, RestoreBackupUploadBody,
+    BackupEntryResponse, BackupKindDto, BackupRestoreResponse, CreateBackupBody,
+    RestoreBackupUploadBody, StagedDbRestoreResponse,
 };
 pub use self::logs::{LogFileResponse, LogTailQuery, LogTailResponse};
 pub use self::updates::{
@@ -470,9 +471,14 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(dismiss_dead_outbox))
         .routes(routes!(browse_fs))
         .routes(routes!(backups::list_backups, backups::trigger_backup))
+        .routes(routes!(
+            backups::get_staged_db_restore,
+            backups::cancel_staged_db_restore
+        ))
         .merge(restore_upload_router)
         .routes(routes!(backups::download_backup))
         .routes(routes!(backups::restore_backup))
+        .routes(routes!(backups::stage_db_restore))
         .routes(routes!(backups::delete_backup))
         .routes(routes!(logs::list_log_files))
         .routes(routes!(logs::download_log_file))

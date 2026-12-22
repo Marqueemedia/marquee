@@ -21,6 +21,7 @@ import type { QualityProfileResponse } from '@/api/quality';
 import type { ExternalServerUserResponse } from '@/api/settings';
 import {
   createInvite,
+  getInviteEmailStatus,
   listInvites,
   revokeInvite,
   type RoleRequestPolicyResponse,
@@ -61,6 +62,23 @@ const copiedId = ref<string | null>(null);
 const invites = ref<UserInviteResponse[]>([]);
 const plexAuthEnabled = ref(true);
 const localAuthEnabled = ref(true);
+const smtpConfigured = ref(false);
+const publicUrlConfigured = ref(false);
+const emailStatusChecked = ref(false);
+
+const canSendInviteEmail = computed(
+  () => smtpConfigured.value && publicUrlConfigured.value,
+);
+const inviteEmailDisabledReason = computed(() => {
+  if (!emailStatusChecked.value) return 'Checking outbound email availability…';
+  if (!smtpConfigured.value) {
+    return 'Enable and configure Outbound Email (SMTP) in Settings → Notifications to send invite emails.';
+  }
+  if (!publicUrlConfigured.value) {
+    return 'Configure Public URL in Settings → General to send invite emails.';
+  }
+  return undefined;
+});
 
 const draft = reactive({
   label: '',
@@ -77,6 +95,8 @@ const draft = reactive({
   tv_window_days: '' as string | number,
   plex_auto_request_movies: false,
   plex_auto_request_tv: false,
+  send_email: false,
+  email: '',
 });
 
 const selectedTargetPlexUser = computed(
@@ -93,6 +113,9 @@ function onTargetPlexChange(): void {
     draft.max_uses = '1';
     if (!draft.label.trim()) {
       draft.label = target.username;
+    }
+    if (target.email && !draft.email.trim()) {
+      draft.email = target.email;
     }
   }
 }
@@ -175,6 +198,8 @@ async function handleCreate(): Promise<void> {
       target_plex_id: target?.external_id ?? null,
       target_plex_username: target?.username ?? null,
       target_plex_email: target?.email ?? null,
+      email: draft.send_email ? draft.email.trim() || target?.email || null : null,
+      send_email: draft.send_email,
     });
     draft.label = '';
     draft.targetPlexId = '';
@@ -183,6 +208,8 @@ async function handleCreate(): Promise<void> {
     draft.movie_window_days = '';
     draft.tv_limit = '';
     draft.tv_window_days = '';
+    draft.send_email = false;
+    draft.email = '';
     await loadInvites();
     if (created.code) {
       await copyInvite(created);
@@ -228,9 +255,14 @@ watch(
         draft.targetPlexId = initialTarget.external_id;
         draft.label = initialTarget.username;
         draft.max_uses = '1';
+        if (initialTarget.email) {
+          draft.email = initialTarget.email;
+        }
       } else {
         draft.targetPlexId = '';
+        draft.email = '';
       }
+      draft.send_email = false;
       if (!draft.roleId) {
         const reqRole =
           props.rolePolicies.find((r) => r.role_name === 'Requester') ?? props.rolePolicies[0];
@@ -246,6 +278,17 @@ watch(
         })
         .catch(() => {
           // non-fatal
+        });
+      void getInviteEmailStatus()
+        .then((cfg) => {
+          smtpConfigured.value = cfg.smtp_configured;
+          publicUrlConfigured.value = cfg.public_url_configured;
+          emailStatusChecked.value = true;
+        })
+        .catch(() => {
+          smtpConfigured.value = false;
+          publicUrlConfigured.value = false;
+          emailStatusChecked.value = true;
         });
       void loadPublicUrl();
       void loadInvites();
@@ -420,10 +463,45 @@ watch(
               <span>Auto-request TV</span>
             </label>
           </div>
+        </div>
+
+        <div class="pt-2 border-t border-border space-y-2">
+          <label
+            class="inline-flex items-center gap-2 text-xs"
+            :class="canSendInviteEmail ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
+            :title="inviteEmailDisabledReason"
+          >
+            <input
+              v-model="draft.send_email"
+              type="checkbox"
+              class="h-4 w-4 accent-accent"
+              :disabled="!canSendInviteEmail"
+            />
+            <span>Send invitation email</span>
+          </label>
+          <div v-if="draft.send_email" class="space-y-1">
+            <label class="text-[11px] text-muted" for="invite-recipient-email">
+              Recipient Email Address
+            </label>
+            <input
+              id="invite-recipient-email"
+              v-model="draft.email"
+              type="email"
+              required
+              placeholder="friend@example.com"
+              class="field w-full text-base sm:text-sm"
+            />
+          </div>
+          <p v-else-if="inviteEmailDisabledReason" class="text-[11px] text-muted">
+            {{ inviteEmailDisabledReason }}
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-end gap-3 pt-1">
           <button type="submit" class="btn btn-primary btn-sm" :disabled="creating">
             <Loader2 v-if="creating" class="h-3.5 w-3.5 animate-spin" />
             <Plus v-else class="h-3.5 w-3.5" />
-            <span>Create &amp; Copy Link</span>
+            <span>{{ draft.send_email ? 'Create & Send Invite' : 'Create & Copy Link' }}</span>
           </button>
         </div>
       </form>

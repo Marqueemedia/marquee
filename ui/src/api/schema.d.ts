@@ -1636,6 +1636,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/invites/email-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_invite_email_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/invites/{id}": {
         parameters: {
             query?: never;
@@ -3524,6 +3540,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/email": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_email"];
+        put: operations["update_email"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/email/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_email"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/general": {
         parameters: {
             query?: never;
@@ -3748,6 +3796,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/backups/staged-db-restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_staged_db_restore"];
+        put?: never;
+        post?: never;
+        delete: operations["cancel_staged_db_restore"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/backups/{filename}": {
         parameters: {
             query?: never;
@@ -3790,6 +3854,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["restore_backup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/backups/{filename}/stage-db-restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["stage_db_restore"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4403,9 +4483,12 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             filename: string;
+            kind: components["schemas"]["BackupKindDto"];
             /** Format: int64 */
             size_bytes: number;
         };
+        /** @enum {string} */
+        BackupKindDto: "config_json" | "sqlite_database";
         BackupRestoreResponse: {
             filename: string;
             settings_restored: number;
@@ -4627,6 +4710,10 @@ export interface components {
         };
         /** @description Non-sensitive per-channel configuration stored in `config_json`. */
         ChannelPublicConfig: {
+            /** @description Optional Apprise message format (`text` or `markdown`). */
+            apprise_format?: string | null;
+            /** @description Optional Apprise tag filter for stateful `/notify/{key}` requests. */
+            apprise_tags?: string | null;
             /** @description Telegram chat ID (e.g. `-1001234567890`). */
             chat_id?: string | null;
             /**
@@ -4634,12 +4721,25 @@ export interface components {
              * @description Optional ntfy/Gotify/Pushover priority.
              */
             priority?: number | null;
-            /** @description Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`. */
+            /** @description Recipient email addresses for `email` notification channels. */
+            recipients?: string[] | null;
+            /** @description Optional positional arguments passed directly to `custom_script` executable. */
+            script_args?: string[] | null;
+            /** @description Absolute path to local executable for `custom_script` channels. */
+            script_path?: string | null;
+            /**
+             * Format: int64
+             * @description Optional execution timeout in seconds for `custom_script` (default 30, clamped 1–120).
+             */
+            timeout_secs?: number | null;
+            /** @description Target URL for `ntfy`, `gotify`, `webhook`, `apprise`, or optional API base override for `pushover`/`telegram`. */
             url?: string | null;
-            /** @description Optional Discord display username override or ntfy Basic Auth username (when paired with `token`). */
+            /** @description Optional Discord display username override or ntfy/Apprise Basic Auth username (when paired with `token`). */
             username?: string | null;
         };
         ChannelSecretBody: {
+            apprise_config_key?: string | null;
+            apprise_urls?: string | null;
             signing_secret?: string | null;
             token?: string | null;
             user_key?: string | null;
@@ -4724,6 +4824,7 @@ export interface components {
             scopes?: string[] | null;
         };
         CreateBackupBody: {
+            kind?: components["schemas"]["BackupKindDto"] | null;
             label?: string | null;
         };
         CreateImportListBody: {
@@ -4757,6 +4858,8 @@ export interface components {
         CreateInviteBody: {
             allow_local?: boolean;
             allow_plex?: boolean;
+            /** @description Optional recipient email address when `send_email` is enabled. */
+            email?: string | null;
             /** Format: int64 */
             expires_in_hours?: number | null;
             label?: string | null;
@@ -4767,6 +4870,8 @@ export interface components {
             profile_overrides?: components["schemas"]["UserProfileGrantOverrideSpec"][];
             quota_override?: components["schemas"]["QuotaOverrideSpec"];
             role_id?: components["schemas"]["RoleId"] | null;
+            /** @description Send an invitation email via the configured outbound SMTP relay. */
+            send_email?: boolean;
             target_plex_email?: string | null;
             target_plex_id?: string | null;
             target_plex_username?: string | null;
@@ -5124,6 +5229,21 @@ export interface components {
             qualities?: components["schemas"]["QualityTierConfig"][];
             simple_config?: components["schemas"]["SimpleProfileConfig"] | null;
             upgrade_allowed?: boolean;
+        };
+        EmailSettingsResponse: {
+            allow_insecure_tls: boolean;
+            enabled: boolean;
+            encryption: components["schemas"]["SmtpEncryption"];
+            from_address: string;
+            from_name: string;
+            has_password: boolean;
+            has_username: boolean;
+            host: string;
+            is_configured: boolean;
+            /** Format: int32 */
+            port: number;
+            public_url_configured: boolean;
+            reply_to?: string | null;
         };
         EpisodeDetailResponse: {
             /** Format: int32 */
@@ -5692,6 +5812,10 @@ export interface components {
             latency_ms: number;
             result_count: number;
             status: string;
+        };
+        InviteEmailStatusResponse: {
+            public_url_configured: boolean;
+            smtp_configured: boolean;
         };
         /** @enum {string} */
         InviteStatusDto: "active" | "used_up" | "expired" | "revoked";
@@ -6313,6 +6437,8 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             enabled: boolean;
+            has_apprise_config_key: boolean;
+            has_apprise_urls: boolean;
             has_signing_secret: boolean;
             has_token: boolean;
             has_user_key: boolean;
@@ -6329,12 +6455,16 @@ export interface components {
             on_health_issue: boolean;
             on_import: boolean;
             on_rename: boolean;
+            on_request_approved: boolean;
+            on_request_available: boolean;
+            on_request_declined: boolean;
+            on_request_pending: boolean;
             on_upgrade: boolean;
             /** Format: date-time */
             updated_at: string;
         };
         /** @enum {string} */
-        NotificationChannelType: "discord" | "ntfy" | "gotify" | "pushover" | "telegram" | "webhook";
+        NotificationChannelType: "discord" | "ntfy" | "gotify" | "pushover" | "telegram" | "webhook" | "apprise" | "custom_script" | "email";
         ObservedProxyHeadersDto: {
             cf_connecting_ip?: string | null;
             host?: string | null;
@@ -7716,6 +7846,10 @@ export interface components {
             on_health_issue?: boolean;
             on_import?: boolean;
             on_rename?: boolean;
+            on_request_approved?: boolean;
+            on_request_available?: boolean;
+            on_request_declined?: boolean;
+            on_request_pending?: boolean;
             on_upgrade?: boolean;
             secrets?: components["schemas"]["ChannelSecretBody"] | null;
         };
@@ -7982,8 +8116,18 @@ export interface components {
             releases: components["schemas"]["SimulatedReleaseVerdict"][];
             summary: components["schemas"]["ProfileOutcomeSummary"];
         };
+        /**
+         * @description Outbound SMTP TLS mode.
+         * @enum {string}
+         */
+        SmtpEncryption: "start_tls" | "implicit_tls" | "none";
         /** @enum {string} */
         SourceKind: "manual" | "scan" | "collection" | "arr_api";
+        StagedDbRestoreResponse: {
+            source_filename: string;
+            /** Format: date-time */
+            staged_at: string;
+        };
         SyncEpisodesBody: {
             seasons: components["schemas"]["UpsertSeasonBody"][];
         };
@@ -8078,6 +8222,17 @@ export interface components {
             ignore_tls_errors?: boolean;
             secret?: string | null;
             username?: string | null;
+        };
+        TestEmailSettingsBody: {
+            overrides?: components["schemas"]["UpdateEmailSettingsBody"] | null;
+            /** @description Destination email address that will receive the test message. */
+            recipient_email: string;
+        };
+        TestEmailSettingsResponse: {
+            /** Format: int64 */
+            latency_ms: number;
+            message: string;
+            ok: boolean;
         };
         TestImportListBody: {
             config: unknown;
@@ -8409,6 +8564,21 @@ export interface components {
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
             search_on_add?: boolean | null;
+        };
+        UpdateEmailSettingsBody: {
+            allow_insecure_tls?: boolean;
+            enabled?: boolean;
+            encryption?: components["schemas"]["SmtpEncryption"];
+            from_address?: string;
+            from_name?: string;
+            host?: string;
+            /** @description `None` preserves existing SMTP password; `Some("")` clears it. */
+            password?: string | null;
+            /** Format: int32 */
+            port?: number;
+            reply_to?: string | null;
+            /** @description `None` preserves existing SMTP username; `Some("")` clears it. */
+            username?: string | null;
         };
         UpdateGeneralSettingsBody: {
             analytics_enabled: boolean;
@@ -13222,6 +13392,35 @@ export interface operations {
             };
         };
     };
+    get_invite_email_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether outbound SMTP and Public URL are configured for invite emails */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InviteEmailStatusResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     revoke_invite: {
         parameters: {
             query?: never;
@@ -17969,6 +18168,92 @@ export interface operations {
             };
         };
     };
+    get_email: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Outbound SMTP email settings (secrets redacted) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_email: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEmailSettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Outbound SMTP email settings updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailSettingsResponse"];
+                };
+            };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_email: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestEmailSettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Outbound SMTP test email result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestEmailSettingsResponse"];
+                };
+            };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_general: {
         parameters: {
             query?: never;
@@ -18446,6 +18731,62 @@ export interface operations {
             };
         };
     };
+    get_staged_db_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Currently staged SQLite database restore awaiting restart, if any */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StagedDbRestoreResponse"] | null;
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    cancel_staged_db_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Staged SQLite database restore cancelled */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requires interactive Admin session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     delete_backup: {
         parameters: {
             query?: never;
@@ -18472,20 +18813,20 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Backup snapshot filename */
+                /** @description Backup snapshot filename (.json or .sqlite) */
                 filename: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Download backup JSON file */
+            /** @description Stream backup JSON or SQLite snapshot file */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/octet-stream": number[];
                 };
             };
             /** @description Invalid backup filename */
@@ -18539,6 +18880,56 @@ export interface operations {
                 };
             };
             /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    stage_db_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description SQLite database snapshot filename (.sqlite) */
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SQLite database snapshot validated and staged for next restart */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StagedDbRestoreResponse"];
+                };
+            };
+            /** @description Invalid snapshot or unsupported database backend */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive Admin session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Backup snapshot not found */
             404: {
                 headers: {
                     [name: string]: unknown;

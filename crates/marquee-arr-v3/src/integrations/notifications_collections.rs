@@ -14,6 +14,11 @@ fn notification_type_to_arr(ct: NotificationChannelType) -> (&'static str, &'sta
         NotificationChannelType::Pushover => ("Pushover", "Pushover", "PushoverSettings"),
         NotificationChannelType::Telegram => ("Telegram", "Telegram", "TelegramSettings"),
         NotificationChannelType::Webhook => ("Webhook", "Webhook", "WebhookSettings"),
+        NotificationChannelType::Apprise => ("Apprise", "Apprise", "AppriseSettings"),
+        NotificationChannelType::CustomScript => {
+            ("CustomScript", "Custom Script", "CustomScriptSettings")
+        }
+        NotificationChannelType::Email => ("Email", "Email", "EmailSettings"),
     }
 }
 
@@ -31,6 +36,24 @@ fn notification_to_arr_json(n: &NotificationChannelView) -> Value {
     }
     if let Some(priority) = n.config.priority {
         fields.push(arr_field("priority", json!(priority)));
+    }
+    if let Some(ref tags) = n.config.apprise_tags {
+        fields.push(arr_field("tags", json!(tags)));
+    }
+    if let Some(ref format) = n.config.apprise_format {
+        fields.push(arr_field("format", json!(format)));
+    }
+    if let Some(ref path) = n.config.script_path {
+        fields.push(arr_field("path", json!(path)));
+    }
+    if let Some(ref args) = n.config.script_args {
+        fields.push(arr_field("arguments", json!(args.join(" "))));
+    }
+    if let Some(timeout) = n.config.timeout_secs {
+        fields.push(arr_field("timeoutSecs", json!(timeout)));
+    }
+    if let Some(ref recipients) = n.config.recipients {
+        fields.push(arr_field("to", json!(recipients.join(","))));
     }
     json!({
         "id": n.id.as_i64(),
@@ -76,15 +99,48 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         NotificationChannelType::Pushover
     } else if impl_lower.contains("telegram") {
         NotificationChannelType::Telegram
+    } else if impl_lower.contains("apprise") {
+        NotificationChannelType::Apprise
+    } else if impl_lower.contains("customscript") || impl_lower.contains("custom_script") {
+        NotificationChannelType::CustomScript
+    } else if impl_lower.contains("email") || impl_lower.contains("smtp") {
+        NotificationChannelType::Email
     } else {
         NotificationChannelType::Webhook
     };
+
+    let script_args = field_str(obj, "arguments")
+        .or_else(|| field_str(obj, "scriptArgs"))
+        .map(|raw| {
+            raw.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    let recipients = field_str(obj, "to")
+        .or_else(|| field_str(obj, "recipients"))
+        .map(|raw| {
+            raw.split([',', ';', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
 
     let config = ChannelPublicConfig {
         url: field_str(obj, "url").or_else(|| field_str(obj, "serverUrl")),
         username: field_str(obj, "username"),
         chat_id: field_str(obj, "chatId"),
         priority: field_i32(obj, "priority"),
+        apprise_tags: field_str(obj, "tags").or_else(|| field_str(obj, "appriseTags")),
+        apprise_format: field_str(obj, "format").or_else(|| field_str(obj, "appriseFormat")),
+        script_path: field_str(obj, "path").or_else(|| field_str(obj, "scriptPath")),
+        script_args,
+        timeout_secs: field_i32(obj, "timeoutSecs")
+            .and_then(|v| u64::try_from(v).ok()),
+        recipients,
     };
     let webhook_url = field_str(obj, "webHookUrl")
         .or_else(|| field_str(obj, "webhookUrl"))
@@ -98,8 +154,20 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
     let signing_secret = field_str(obj, "signingSecret")
         .or_else(|| field_str(obj, "password"))
         .filter(|s| !s.chars().all(|c| c == '*'));
-    let has_secrets =
-        webhook_url.is_some() || token.is_some() || user_key.is_some() || signing_secret.is_some();
+    let apprise_urls = field_str(obj, "statelessUrls")
+        .or_else(|| field_str(obj, "appriseUrls"))
+        .or_else(|| field_str(obj, "urls"))
+        .filter(|s| !s.chars().all(|c| c == '*'));
+    let apprise_config_key = field_str(obj, "configurationKey")
+        .or_else(|| field_str(obj, "configKey"))
+        .or_else(|| field_str(obj, "appriseConfigKey"))
+        .filter(|s| !s.chars().all(|c| c == '*'));
+    let has_secrets = webhook_url.is_some()
+        || token.is_some()
+        || user_key.is_some()
+        || signing_secret.is_some()
+        || apprise_urls.is_some()
+        || apprise_config_key.is_some();
 
     let on_delete = obj
         .get("onMovieDelete")
@@ -132,14 +200,40 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
             .get("onHealthIssue")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        on_request_pending: false,
+        on_request_approved: false,
+        on_request_declined: false,
+        on_request_available: false,
         config,
         secrets: has_secrets.then_some(ChannelSecretConfig {
             webhook_url,
             token,
             user_key,
             signing_secret,
+            apprise_urls,
+            apprise_config_key,
         }),
     })
+}
+
+async fn enforce_arr_custom_script_gate(
+    runtime: &AppRuntime,
+    principal: &marquee_core::AuthPrincipal,
+    incoming_type: Option<NotificationChannelType>,
+    existing_id: Option<NotificationChannelId>,
+) -> Result<(), ArrError> {
+    let mut requires_admin_session = incoming_type == Some(NotificationChannelType::CustomScript);
+    if !requires_admin_session
+        && let Some(id) = existing_id
+        && runtime.notifications.get_channel_type(id).await?
+            == Some(NotificationChannelType::CustomScript)
+    {
+        requires_admin_session = true;
+    }
+    if requires_admin_session {
+        principal.require_admin_session()?;
+    }
+    Ok(())
 }
 
 pub async fn list_notifications(
@@ -173,6 +267,7 @@ pub async fn create_notification(
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("system.settings")?;
     let input = parse_arr_notification_input(&body)?;
+    enforce_arr_custom_script_gate(&runtime, &principal, Some(input.channel_type), None).await?;
     let saved = runtime.notifications.create(input).await?;
     Ok((StatusCode::CREATED, Json(notification_to_arr_json(&saved))))
 }
@@ -185,10 +280,15 @@ pub async fn update_notification(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
     let input = parse_arr_notification_input(&body)?;
-    let saved = runtime
-        .notifications
-        .update(NotificationChannelId::new(id), input)
-        .await?;
+    let channel_id = NotificationChannelId::new(id);
+    enforce_arr_custom_script_gate(
+        &runtime,
+        &principal,
+        Some(input.channel_type),
+        Some(channel_id),
+    )
+    .await?;
+    let saved = runtime.notifications.update(channel_id, input).await?;
     Ok(Json(notification_to_arr_json(&saved)))
 }
 
@@ -198,10 +298,9 @@ pub async fn delete_notification(
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("system.settings")?;
-    runtime
-        .notifications
-        .delete(NotificationChannelId::new(id))
-        .await?;
+    let channel_id = NotificationChannelId::new(id);
+    enforce_arr_custom_script_gate(&runtime, &principal, None, Some(channel_id)).await?;
+    runtime.notifications.delete(channel_id).await?;
     Ok(StatusCode::OK)
 }
 
@@ -217,9 +316,12 @@ pub async fn test_notification(
         .filter(|&id| id > 0)
         .map(NotificationChannelId::new);
     if let Some(id) = existing_id {
+        enforce_arr_custom_script_gate(&runtime, &principal, None, Some(id)).await?;
         runtime.notifications.test_channel(id).await?;
     } else {
         let input = parse_arr_notification_input(&body)?;
+        enforce_arr_custom_script_gate(&runtime, &principal, Some(input.channel_type), None)
+            .await?;
         runtime.notifications.test_unsaved(input, None).await?;
     }
     Ok(Json(json!({})))
@@ -236,6 +338,9 @@ pub async fn notification_schema(
         NotificationChannelType::Gotify,
         NotificationChannelType::Pushover,
         NotificationChannelType::Telegram,
+        NotificationChannelType::Apprise,
+        NotificationChannelType::CustomScript,
+        NotificationChannelType::Email,
     ];
     let items: Vec<Value> = all
         .into_iter()

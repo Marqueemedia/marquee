@@ -4,6 +4,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
+use http_body_util::BodyExt;
 use serde_json::json;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -504,6 +505,190 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
         .await
         .unwrap();
     assert_eq!(res_admin_upload.status(), StatusCode::OK);
+
+    // 3b. SQLite database snapshot streaming download, live-restore rejection, and staged-restore RBAC.
+    let db_snap = runtime
+        .system
+        .create_database_backup(Some("http-check"))
+        .await
+        .expect("create sqlite snapshot");
+
+    // Streaming download returns application/vnd.sqlite3 + Content-Length + valid SQLite header.
+    let res_dl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/system/backups/{}/download", db_snap.filename))
+                .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_dl.status(), StatusCode::OK);
+    assert_eq!(
+        res_dl
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.sqlite3")
+    );
+    assert_eq!(
+        res_dl
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(db_snap.size_bytes.to_string().as_str())
+    );
+    let dl_bytes = res_dl.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(dl_bytes.len() as u64, db_snap.size_bytes);
+    assert!(dl_bytes.starts_with(b"SQLite format 3\0"));
+
+    // Live JSON restore endpoint rejects .sqlite snapshots with 400.
+    let res_live_sqlite = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/system/backups/{}/restore", db_snap.filename))
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_live_sqlite.status(), StatusCode::BAD_REQUEST);
+
+    // Admin API key and SettingsOnly (non-Admin) session are rejected with 403 on stage/cancel.
+    for (method, uri) in [
+        (
+            Method::POST,
+            format!("/api/v1/system/backups/{}/stage-db-restore", db_snap.filename),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/system/backups/staged-db-restore".to_string(),
+        ),
+    ] {
+        let res_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(&uri)
+                    .header("X-Api-Key", &admin_api_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_key.status(), StatusCode::FORBIDDEN);
+
+        let res_op = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("X-Requested-With", "Marquee")
+                    .header(header::COOKIE, format!("marquee_v2_session={op_session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_op.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Interactive Admin session stages, reads, and cancels pending SQLite restore.
+    let res_stage = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/system/backups/{}/stage-db-restore",
+                    db_snap.filename
+                ))
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_stage.status(), StatusCode::OK);
+    let staged_body: serde_json::Value =
+        serde_json::from_slice(&res_stage.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(staged_body["source_filename"], db_snap.filename);
+
+    let res_get_staged = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/system/backups/staged-db-restore")
+                .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_get_staged.status(), StatusCode::OK);
+    let get_staged_body: serde_json::Value =
+        serde_json::from_slice(&res_get_staged.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(get_staged_body["source_filename"], db_snap.filename);
+
+    let res_cancel = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/system/backups/staged-db-restore")
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cancel.status(), StatusCode::NO_CONTENT);
+
+    let res_get_cleared = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/system/backups/staged-db-restore")
+                .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_get_cleared.status(), StatusCode::OK);
+    let cleared_body: serde_json::Value =
+        serde_json::from_slice(&res_get_cleared.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(cleared_body.is_null());
+
+    // Delete .sqlite snapshot via HTTP DELETE.
+    let res_del_sqlite = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/system/backups/{}", db_snap.filename))
+                .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_del_sqlite.status(), StatusCode::NO_CONTENT);
 
     // 4. POST /api/v1/media-management/import blocks symlink confinement bypass for non-system.settings callers.
     #[cfg(unix)]

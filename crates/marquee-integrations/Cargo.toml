@@ -20,6 +20,7 @@ futures.workspace = true
 governor.workspace = true
 hex.workspace = true
 hmac.workspace = true
+lettre.workspace = true
 moka.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
@@ -37,6 +38,7 @@ tracing.workspace = true
 url.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

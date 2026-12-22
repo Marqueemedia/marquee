@@ -1,13 +1,14 @@
 <script setup lang="ts">
 /**
- * Settings view managing notification channel targets (Discord, ntfy, Gotify, Pushover, Telegram, Webhook).
+ * Settings view managing notification channel targets (Discord, Email, ntfy, Gotify, Pushover, Telegram, Apprise, Webhook, Custom Script).
  * Owns list loading, enable/disable toggles, quick tests, and delete confirmation;
  * delegates create/edit forms and unsaved testing to `NotificationChannelModal.vue`.
  */
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, Power, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import NotificationChannelModal from '@/components/settings/NotificationChannelModal.vue';
+import SmtpSettingsCard from '@/components/settings/SmtpSettingsCard.vue';
 import {
   deleteNotificationChannel,
   listNotificationChannels,
@@ -18,6 +19,14 @@ import {
 import { ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { NOTIFICATION_CHANNEL_PROVIDERS } from '@/lib/integrationDescriptors';
+import { useAuthStore } from '@/stores/auth';
+
+const auth = useAuthStore();
+const isAdmin = computed(() => Boolean(auth.principal?.roles.includes('Admin')));
+
+function canManageChannel(c: NotificationChannelResponse): boolean {
+  return c.channel_type !== 'custom_script' || isAdmin.value;
+}
 
 const loading = ref(true);
 const error = ref('');
@@ -102,6 +111,10 @@ async function toggleEnabled(c: NotificationChannelResponse): Promise<void> {
       on_delete: c.on_delete,
       on_download_failed: c.on_download_failed,
       on_health_issue: c.on_health_issue,
+      on_request_pending: c.on_request_pending,
+      on_request_approved: c.on_request_approved,
+      on_request_declined: c.on_request_declined,
+      on_request_available: c.on_request_available,
       config: c.config,
       secrets: null,
     });
@@ -138,6 +151,10 @@ function activeTriggerCount(c: NotificationChannelResponse): number {
     c.on_delete,
     c.on_download_failed,
     c.on_health_issue,
+    c.on_request_pending,
+    c.on_request_approved,
+    c.on_request_declined,
+    c.on_request_available,
   ].filter(Boolean).length;
 }
 
@@ -145,10 +162,13 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 min-w-0">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+  <div class="space-y-6 min-w-0">
+    <SmtpSettingsCard />
+
+    <div class="space-y-4 min-w-0">
+      <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
-        Send alerts to Discord, ntfy, Gotify, Pushover, Telegram, or custom HTTP webhooks on acquisition and health events.
+        Send alerts to Discord, Email, ntfy, Gotify, Pushover, Telegram, Apprise, custom HTTP webhooks, or local scripts on acquisition, request, and health events.
       </p>
       <button type="button" class="btn btn-primary shrink-0" @click="openCreate">
         <Plus class="h-3.5 w-3.5" />
@@ -187,6 +207,12 @@ onMounted(() => void load());
               {{ NOTIFICATION_CHANNEL_PROVIDERS[c.channel_type]?.label ?? c.channel_type }}
             </span>
             <span
+              v-if="c.channel_type === 'custom_script'"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-warn/40 bg-warn-soft text-warn rounded-chip"
+            >
+              Admin only
+            </span>
+            <span
               class="px-1.5 py-0.5 font-mono text-[10px] uppercase rounded-chip"
               :class="c.enabled ? 'bg-ok-soft text-ok' : 'bg-obi text-muted border border-border'"
             >
@@ -208,12 +234,17 @@ onMounted(() => void load());
             class="btn btn-sm"
             :aria-label="c.enabled ? 'Disable channel' : 'Enable channel'"
             :title="c.enabled ? 'Disable channel' : 'Enable channel'"
-            :disabled="togglingId === String(c.id)"
+            :disabled="togglingId === String(c.id) || !canManageChannel(c)"
             @click="toggleEnabled(c)"
           >
             <Power class="h-3.5 w-3.5" :class="c.enabled ? 'text-ok' : 'text-muted'" />
           </button>
-          <button type="button" class="btn btn-sm" :disabled="testingId === String(c.id)" @click="handleTest(c)">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="testingId === String(c.id) || !canManageChannel(c)"
+            @click="handleTest(c)"
+          >
             <Loader2 v-if="testingId === String(c.id)" class="h-3.5 w-3.5 animate-spin" />
             <FlaskConical v-else class="h-3.5 w-3.5" />
             <span>Test</span>
@@ -223,6 +254,7 @@ onMounted(() => void load());
             class="btn btn-sm"
             :aria-label="`Edit notification channel ${c.name}`"
             title="Edit channel"
+            :disabled="!canManageChannel(c)"
             @click="openEdit(c)"
           >
             <Pencil class="h-3.5 w-3.5" />
@@ -232,6 +264,7 @@ onMounted(() => void load());
             class="btn btn-sm text-err"
             :aria-label="`Delete notification channel ${c.name}`"
             title="Delete channel"
+            :disabled="!canManageChannel(c)"
             @click="requestDelete(c)"
           >
             <Trash2 class="h-3.5 w-3.5" />
@@ -258,5 +291,6 @@ onMounted(() => void load());
       @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
+    </div>
   </div>
 </template>

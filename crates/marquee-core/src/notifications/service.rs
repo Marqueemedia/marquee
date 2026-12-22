@@ -5,6 +5,7 @@
 //! bounded concurrency, and persists delivery statuses in a single batched `write_tx`.
 //! Does *not* own outbox topic routing (`outbox.rs`) or pure input validation (`validation.rs`).
 
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -19,21 +20,23 @@ use marquee_db::{DbPools, entities::notification_channels};
 use marquee_domain::{NotificationChannelId, NotificationChannelType};
 use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text};
 use marquee_integrations::notifications::{
-    ChannelPublicConfig, ChannelSecretConfig, NotificationChannel, NotificationChannelCapabilities,
-    NotificationEvent, NotificationPayload, build_notification_channel,
-    notification_channel_capabilities,
+    ChannelPublicConfig, ChannelSecretConfig, EmailChannel, NotificationChannel,
+    NotificationChannelCapabilities, NotificationEvent, NotificationPayload,
+    build_notification_channel_with_data_dir, notification_channel_capabilities,
 };
 
 use crate::error::{CoreError, is_unique_violation};
+use crate::settings::SettingsService;
 
 use super::types::{
     DetailedNotificationOutcome, NotificationChannelView, NotificationDispatchOutcome,
     SaveNotificationChannelInput, classify_notification_error,
 };
 use super::validation::{
-    notification_url_origin_changed, preserves_any_stored_channel_credentials,
-    preserves_stored_channel_credentials, redact_display_url, resolve_effective_public_config,
-    url_contains_secrets, validate_channel_input, validate_channel_ready_for_delivery,
+    normalize_email_recipients_in_config, notification_url_origin_changed,
+    preserves_any_stored_channel_credentials, preserves_stored_channel_credentials,
+    redact_display_url, resolve_effective_public_config, url_contains_secrets,
+    validate_channel_input, validate_channel_ready_for_delivery, validate_custom_script_path_async,
 };
 
 const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
@@ -45,6 +48,8 @@ pub struct NotificationService {
     pub(super) db: DbPools,
     secret_key: Arc<crate::crypto::SecretKey>,
     http: HttpClientFactory,
+    data_dir: Option<PathBuf>,
+    settings: Option<SettingsService>,
 }
 
 impl NotificationService {
@@ -57,7 +62,50 @@ impl NotificationService {
             db,
             secret_key,
             http,
+            data_dir: None,
+            settings: None,
         }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    pub fn with_settings(mut self, settings: SettingsService) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    fn ensure_custom_script_allowed(channel_type: NotificationChannelType) -> Result<(), CoreError> {
+        if channel_type == NotificationChannelType::CustomScript
+            && crate::media_fs::is_read_only_env_locked()
+        {
+            return Err(CoreError::Forbidden(
+                "Custom Script notifications are disabled while MARQUEE_READ_ONLY is active"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_email_smtp_ready(
+        &self,
+        channel_type: NotificationChannelType,
+    ) -> Result<(), CoreError> {
+        if channel_type == NotificationChannelType::Email {
+            let ready = match self.settings.as_ref() {
+                Some(settings) => settings.build_smtp_client().await?.is_some(),
+                None => false,
+            };
+            if !ready {
+                return Err(CoreError::validation(
+                    "Outbound SMTP email is not enabled or configured in Settings → Notifications",
+                    Some("channel_type"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Returns static declarative capabilities for a notification channel type.
@@ -205,6 +253,10 @@ impl NotificationService {
             on_delete: row.on_delete,
             on_download_failed: row.on_download_failed,
             on_health_issue: row.on_health_issue,
+            on_request_pending: row.on_request_pending,
+            on_request_approved: row.on_request_approved,
+            on_request_declined: row.on_request_declined,
+            on_request_available: row.on_request_available,
             config,
             has_webhook_url: secrets
                 .webhook_url
@@ -222,6 +274,14 @@ impl NotificationService {
                 .signing_secret
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
+            has_apprise_urls: secrets
+                .apprise_urls
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_apprise_config_key: secrets
+                .apprise_config_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
             last_status: row.last_status,
             last_error: row.last_error,
             last_sent_at: row.last_sent_at.map(|ts| ts.with_timezone(&Utc)),
@@ -230,21 +290,69 @@ impl NotificationService {
         })
     }
 
-    fn build_channel(
+    async fn build_channel_for_type(
+        &self,
+        channel_type: NotificationChannelType,
+        public_config: ChannelPublicConfig,
+        secret_config: ChannelSecretConfig,
+        allow_insecure_tls: bool,
+    ) -> Result<Box<dyn NotificationChannel>, CoreError> {
+        if channel_type == NotificationChannelType::Email {
+            if let Some(ref settings) = self.settings
+                && let Some(smtp) = settings.build_smtp_client().await?
+            {
+                let general = settings.get_general().await?;
+                return Ok(Box::new(EmailChannel::new(
+                    smtp,
+                    general.instance_name,
+                    public_config,
+                )));
+            }
+            return Ok(Box::new(EmailChannel::unconfigured(public_config)));
+        }
+        Ok(build_notification_channel_with_data_dir(
+            self.http.clone(),
+            channel_type,
+            public_config,
+            secret_config,
+            allow_insecure_tls,
+            self.data_dir.clone(),
+        ))
+    }
+
+    async fn build_channel(
         &self,
         row: &notification_channels::Model,
     ) -> Result<Box<dyn NotificationChannel>, CoreError> {
         let channel_type = NotificationChannelType::from_str(&row.channel_type)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
+        Self::ensure_custom_script_allowed(channel_type)?;
+        self.ensure_email_smtp_ready(channel_type).await?;
         let public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
         let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
-        Ok(build_notification_channel(
-            self.http.clone(),
+        self.build_channel_for_type(
             channel_type,
             public_config,
             secret_config,
             row.allow_insecure_tls,
-        ))
+        )
+        .await
+    }
+
+    /// Lightweight read-only lookup of a channel's [`NotificationChannelType`] for route RBAC checks.
+    pub async fn get_channel_type(
+        &self,
+        id: NotificationChannelId,
+    ) -> Result<Option<NotificationChannelType>, CoreError> {
+        let row = notification_channels::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let ct = NotificationChannelType::from_str(&row.channel_type)
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
+        Ok(Some(ct))
     }
 
     pub async fn list(&self) -> Result<Vec<NotificationChannelView>, CoreError> {
@@ -265,9 +373,25 @@ impl NotificationService {
 
     pub async fn create(
         &self,
-        input: SaveNotificationChannelInput,
+        mut input: SaveNotificationChannelInput,
     ) -> Result<NotificationChannelView, CoreError> {
+        Self::ensure_custom_script_allowed(input.channel_type)?;
         let name = validate_channel_input(&input)?;
+        validate_custom_script_path_async(
+            input.channel_type,
+            &input.config,
+            self.data_dir.clone(),
+        )
+        .await?;
+        normalize_email_recipients_in_config(input.channel_type, &mut input.config)?;
+        if input.channel_type == NotificationChannelType::Apprise {
+            let empty_secrets = ChannelSecretConfig::default();
+            validate_channel_ready_for_delivery(
+                input.channel_type,
+                &input.config,
+                input.secrets.as_ref().unwrap_or(&empty_secrets),
+            )?;
+        }
         let url_needs_enc = input
             .config
             .url
@@ -311,6 +435,10 @@ impl NotificationService {
                         on_delete: Set(input.on_delete),
                         on_download_failed: Set(input.on_download_failed),
                         on_health_issue: Set(input.on_health_issue),
+                        on_request_pending: Set(input.on_request_pending),
+                        on_request_approved: Set(input.on_request_approved),
+                        on_request_declined: Set(input.on_request_declined),
+                        on_request_available: Set(input.on_request_available),
                         config_json: Set(initial_config_json),
                         secret_config_enc: Set(None),
                         created_at: Set(now),
@@ -355,9 +483,17 @@ impl NotificationService {
     pub async fn update(
         &self,
         id: NotificationChannelId,
-        input: SaveNotificationChannelInput,
+        mut input: SaveNotificationChannelInput,
     ) -> Result<NotificationChannelView, CoreError> {
+        Self::ensure_custom_script_allowed(input.channel_type)?;
         let name = validate_channel_input(&input)?;
+        validate_custom_script_path_async(
+            input.channel_type,
+            &input.config,
+            self.data_dir.clone(),
+        )
+        .await?;
+        normalize_email_recipients_in_config(input.channel_type, &mut input.config)?;
         let now = Utc::now().fixed_offset();
         let incoming_config = input.config.clone();
         let incoming_secrets = input.secrets.clone();
@@ -419,12 +555,22 @@ impl NotificationService {
                         ));
                     }
 
+                    let mut effective_secrets = current_secrets;
+                    if let Some(ref incoming) = incoming_secrets {
+                        effective_secrets.merge_from(incoming);
+                    }
+                    if input.channel_type == NotificationChannelType::Apprise {
+                        validate_channel_ready_for_delivery(
+                            input.channel_type,
+                            &effective_config,
+                            &effective_secrets,
+                        )?;
+                    }
+
                     let config_json =
                         svc.serialize_public_config_for_id(existing.id, &effective_config)?;
-                    let merged_secret_enc = if let Some(ref incoming) = incoming_secrets {
-                        let mut current = current_secrets;
-                        current.merge_from(incoming);
-                        svc.encrypt_secrets_for_id(existing.id, &current)?
+                    let merged_secret_enc = if incoming_secrets.is_some() {
+                        svc.encrypt_secrets_for_id(existing.id, &effective_secrets)?
                     } else {
                         existing.secret_config_enc.clone()
                     };
@@ -441,6 +587,10 @@ impl NotificationService {
                     am.on_delete = Set(input.on_delete);
                     am.on_download_failed = Set(input.on_download_failed);
                     am.on_health_issue = Set(input.on_health_issue);
+                    am.on_request_pending = Set(input.on_request_pending);
+                    am.on_request_approved = Set(input.on_request_approved);
+                    am.on_request_declined = Set(input.on_request_declined);
+                    am.on_request_available = Set(input.on_request_available);
                     am.config_json = Set(config_json);
                     am.secret_config_enc = Set(merged_secret_enc);
                     am.updated_at = Set(now);
@@ -489,9 +639,13 @@ impl NotificationService {
             .ok_or_else(|| CoreError::NotFound(format!("Notification channel {id} not found")))?;
         let channel_type = NotificationChannelType::from_str(&row.channel_type)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
+        Self::ensure_custom_script_allowed(channel_type)?;
+        self.ensure_email_smtp_ready(channel_type).await?;
         let public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
         let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
         validate_channel_ready_for_delivery(channel_type, &public_config, &secret_config)?;
+        validate_custom_script_path_async(channel_type, &public_config, self.data_dir.clone())
+            .await?;
         let payload = NotificationPayload::new(
             NotificationEvent::Test,
             "Marquee Test Notification",
@@ -518,6 +672,8 @@ impl NotificationService {
         input: SaveNotificationChannelInput,
         existing_id: Option<NotificationChannelId>,
     ) -> Result<(), CoreError> {
+        Self::ensure_custom_script_allowed(input.channel_type)?;
+        self.ensure_email_smtp_ready(input.channel_type).await?;
         let _name = validate_channel_input(&input)?;
         let (effective_config, secret_config) = if let Some(id) = existing_id {
             let existing = notification_channels::Entity::find_by_id(id.as_i64())
@@ -567,15 +723,26 @@ impl NotificationService {
             (input.config, input.secrets.unwrap_or_default())
         };
 
-        validate_channel_ready_for_delivery(input.channel_type, &effective_config, &secret_config)?;
-
-        let channel = build_notification_channel(
-            self.http.clone(),
+        validate_channel_ready_for_delivery(
             input.channel_type,
-            effective_config,
-            secret_config,
-            input.allow_insecure_tls,
-        );
+            &effective_config,
+            &secret_config,
+        )?;
+        validate_custom_script_path_async(
+            input.channel_type,
+            &effective_config,
+            self.data_dir.clone(),
+        )
+        .await?;
+
+        let channel = self
+            .build_channel_for_type(
+                input.channel_type,
+                effective_config,
+                secret_config,
+                input.allow_insecure_tls,
+            )
+            .await?;
         let payload = NotificationPayload::new(
             NotificationEvent::Test,
             "Marquee Test Notification",
@@ -657,10 +824,10 @@ impl NotificationService {
             NotificationEvent::Delete => row.on_delete,
             NotificationEvent::DownloadFailed => row.on_download_failed,
             NotificationEvent::HealthIssue => row.on_health_issue,
-            NotificationEvent::RequestPending
-            | NotificationEvent::RequestApproved
-            | NotificationEvent::RequestDeclined => row.on_grab || row.on_import,
-            NotificationEvent::RequestAvailable => row.on_import,
+            NotificationEvent::RequestPending => row.on_request_pending,
+            NotificationEvent::RequestApproved => row.on_request_approved,
+            NotificationEvent::RequestDeclined => row.on_request_declined,
+            NotificationEvent::RequestAvailable => row.on_request_available,
             NotificationEvent::Test => true,
         }
     }
@@ -685,7 +852,7 @@ impl NotificationService {
                 retry_after: None,
             };
         }
-        let channel = match self.build_channel(row) {
+        let channel = match self.build_channel(row).await {
             Ok(c) => c,
             Err(err) => {
                 let safe_err = redact_urls_in_text(&err.to_string());
@@ -839,6 +1006,10 @@ mod tests {
                 on_delete: true,
                 on_download_failed: true,
                 on_health_issue: true,
+                on_request_pending: false,
+                on_request_approved: false,
+                on_request_declined: false,
+                on_request_available: false,
                 config: ChannelPublicConfig {
                     url: Some("https://hooks.example.test/1".to_string()),
                     ..Default::default()
@@ -860,6 +1031,10 @@ mod tests {
                 on_delete: true,
                 on_download_failed: true,
                 on_health_issue: true,
+                on_request_pending: false,
+                on_request_approved: false,
+                on_request_declined: false,
+                on_request_available: false,
                 config: ChannelPublicConfig {
                     url: Some("https://hooks.example.test/2".to_string()),
                     ..Default::default()
@@ -910,5 +1085,110 @@ mod tests {
             classify_notification_error(&trans),
             (false, Some(StdDuration::from_secs(12)))
         );
+    }
+
+    #[tokio::test]
+    async fn email_channel_crud_and_dedicated_request_event_subscriptions() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("notif_email.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let svc = NotificationService::new(pools.clone(), key, HttpClientFactory::new_default());
+
+        // Missing recipients must fail validation.
+        assert!(
+            svc.create(SaveNotificationChannelInput {
+                name: "Bad Email".to_string(),
+                channel_type: NotificationChannelType::Email,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: false,
+                on_import: false,
+                on_upgrade: false,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: false,
+                on_health_issue: false,
+                on_request_pending: true,
+                on_request_approved: false,
+                on_request_declined: false,
+                on_request_available: true,
+                config: ChannelPublicConfig::default(),
+                secrets: None,
+            })
+            .await
+            .is_err()
+        );
+
+        let created = svc
+            .create(SaveNotificationChannelInput {
+                name: "Admin Email".to_string(),
+                channel_type: NotificationChannelType::Email,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: false,
+                on_import: false,
+                on_upgrade: false,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: false,
+                on_health_issue: false,
+                on_request_pending: true,
+                on_request_approved: false,
+                on_request_declined: false,
+                on_request_available: true,
+                config: ChannelPublicConfig {
+                    recipients: Some(vec![
+                        "  Admin@Example.com ".to_string(),
+                        "admin@example.com".to_string(),
+                        "   ".to_string(),
+                    ]),
+                    ..Default::default()
+                },
+                secrets: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.channel_type, NotificationChannelType::Email);
+        assert_eq!(
+            created.config.recipients.as_deref(),
+            Some(&["Admin@Example.com".to_string()][..])
+        );
+        assert!(matches!(
+            svc.test_channel(created.id).await,
+            Err(CoreError::Validation { .. })
+        ));
+        assert!(created.on_request_pending);
+        assert!(!created.on_request_approved);
+        assert!(created.on_request_available);
+
+        let row = notification_channels::Entity::find_by_id(created.id.as_i64())
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(NotificationService::is_subscribed(
+            &row,
+            NotificationEvent::RequestPending
+        ));
+        assert!(!NotificationService::is_subscribed(
+            &row,
+            NotificationEvent::RequestApproved
+        ));
+        assert!(!NotificationService::is_subscribed(
+            &row,
+            NotificationEvent::RequestDeclined
+        ));
+        assert!(NotificationService::is_subscribed(
+            &row,
+            NotificationEvent::RequestAvailable
+        ));
+        assert!(!NotificationService::is_subscribed(
+            &row,
+            NotificationEvent::Import
+        ));
     }
 }

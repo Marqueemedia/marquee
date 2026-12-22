@@ -10,6 +10,7 @@
 pub mod auth_providers;
 pub mod cross_seed;
 pub mod downloads;
+pub mod email;
 pub mod http;
 pub mod indexers;
 pub mod lists;
@@ -33,6 +34,11 @@ pub use downloads::{
     client_capabilities, client_external_ids_match, client_protocol, extract_magnet_infohash,
     is_blackhole, looks_like_nzb_xml, normalize_client_tags, resolve_nzb_payload_with_proxy,
     resolve_torrent_payload, resolve_torrent_payload_with_proxy,
+};
+pub use email::{
+    EmailMessage, InviteEmailParams, RenderedEmail, SmtpClient, SmtpConfig, SmtpEncryption,
+    SmtpError, SmtpSecrets, escape_html, render_invite_email, render_notification_email,
+    render_test_email, sanitize_header_value, validate_email_address, validate_smtp_host,
 };
 pub use http::{
     HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,
@@ -90,10 +96,12 @@ pub use metadata::{
     normalize_episode_ordering,
 };
 pub use notifications::{
-    ChannelPublicConfig, ChannelSecretConfig, DiscordChannel, GotifyChannel,
-    HttpNotificationChannel, NotificationChannel, NotificationChannelCapabilities,
-    NotificationEvent, NotificationPayload, NtfyChannel, PushoverChannel, TelegramChannel,
-    WebhookChannel, build_notification_channel, hmac_sha256_hex, notification_channel_capabilities,
+    AppriseChannel, ChannelPublicConfig, ChannelSecretConfig, CustomScriptChannel, DiscordChannel,
+    EmailChannel, GotifyChannel, HttpNotificationChannel, MAX_EMAIL_RECIPIENTS, NotificationChannel,
+    NotificationChannelCapabilities, NotificationEvent, NotificationPayload, NtfyChannel,
+    PushoverChannel, TelegramChannel, WebhookChannel, build_notification_channel,
+    build_notification_channel_with_data_dir, hmac_sha256_hex, notification_channel_capabilities,
+    validate_email_recipients,
 };
 pub use quality_sync::{
     BadGroupsFeedOverrides, BadGroupsFetchResult, CatalogKind, CatalogProfileEntry,
