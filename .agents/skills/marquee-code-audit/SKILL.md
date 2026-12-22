@@ -51,6 +51,7 @@ Inspect the diff `$BASE..HEAD` across only the touched crates/areas:
    - Core Kernel never imports Sidecars (`requests/`, `invites/`, `watchlist/`, `import_lists/`); Sidecars never touch core IAM/auth/settings tables directly.
    - Zero `reqwest` in `marquee-core` or `marquee-server`; zero `OnceLock` mutable globals; zero `openssl-sys`/`native-tls`.
    - Every non-generated Rust module has a `//!` header; every touched UI view/composable/api/store/reusable component has a `/** ... */` JSDoc header.
+   - New modules/submodules, pluggable targets, shared helpers, and guard tests are reflected in `docs/CODEBASE_MAP.md` (and new external API endpoints in `docs/EXTERNAL_API_REFERENCE.md`).
 2. **Database & Transaction Discipline**
    - Migrations preserve dual SQLite + PostgreSQL parity (indexes, unique indexes, FKs recreated in `sqlite_rebuild.rs`, CHECK constraints, clean `down`).
    - Zero DB write transactions held across external HTTP calls, Argon2 hashing, or disk/process I/O.

@@ -71,7 +71,8 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
    - Do not append unrelated features, endpoints, or helpers onto an existing file just because it is open. If a file is growing past ~800 lines, check whether it has absorbed multiple responsibilities and extract a cohesive domain/feature submodule (or promote `foo.rs` → `foo/{mod.rs, ...}`) rather than creating generic `helpers.rs` / `utils.rs` dumping grounds.
    - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
 4. **Codebase Map, Workspace Skills & Living Architecture Docs:**
-   - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, and architectural guard test map.
+   - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, shared helpers, and architectural guard test map.
+   - **Keep Living Docs in Sync:** Whenever you add or split a module/submodule, pluggable target/provider, reusable shared helper (Rule of Two), or architectural guard test, update [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) (and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) for new external API endpoints) in the same commit.
    - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs), and `marquee-code-audit` (incremental code audits & pre-feature audit gate).
    - Reference [`docs/V2_DESIGN.md`](./docs/V2_DESIGN.md) (system architecture & 82-table schema overview) and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) (external API endpoints & **Never Use** rules).
 5. **File/Module Headers (Required & CI-Enforced):**
