@@ -101,8 +101,8 @@ async function confirmDelete(): Promise<void> {
 </script>
 
 <template>
-  <div class="border border-border rounded-ui bg-bg overflow-hidden">
-    <div class="px-3 py-1.5 border-b border-border bg-obi flex items-center justify-between gap-2">
+  <div class="border-t border-border bg-bg/40 min-w-0">
+    <div class="px-3.5 sm:px-4 pl-4 sm:pl-5 py-2 border-b border-border/70 bg-obi/40 flex items-center justify-between gap-2">
       <span class="micro-label">{{ heading }}</span>
       <span class="font-mono text-[11px] tabular-nums text-muted">
         {{ files.length }} {{ files.length === 1 ? 'file' : 'files' }}
@@ -111,7 +111,7 @@ async function confirmDelete(): Promise<void> {
 
     <div
       v-if="files.length === 0"
-      class="px-3 py-3.5 text-xs font-mono text-muted"
+      class="px-3.5 sm:px-4 pl-4 sm:pl-5 py-3.5 text-xs font-mono text-muted"
     >
       No media files on disk for this version yet.
     </div>
@@ -120,14 +120,14 @@ async function confirmDelete(): Promise<void> {
       <div
         v-for="file in files"
         :key="String(file.id)"
-        class="px-3 py-2.5 space-y-1.5 min-w-0"
+        class="px-3.5 sm:px-4 pl-4 sm:pl-5 py-3 space-y-2 min-w-0"
       >
-        <div class="flex flex-wrap items-start justify-between gap-2.5 min-w-0">
-          <!-- Left: Filename + Group / CF Score sub-line -->
+        <!-- Row 1: Full-width filename on mobile, inline with badges/actions on sm+ -->
+        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2 min-w-0">
           <div class="flex items-start gap-2 min-w-0 flex-1">
             <FileVideo class="h-4 w-4 shrink-0 text-subtle mt-0.5" aria-hidden="true" />
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="font-mono text-xs text-fg break-all leading-snug">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="font-mono text-xs font-medium text-fg break-all leading-snug">
                 {{ file.relative_path }}
               </div>
 
@@ -170,58 +170,62 @@ async function confirmDelete(): Promise<void> {
             </div>
           </div>
 
-          <!-- Right: Quality tier + Size (shown once) + Action icons -->
-          <div class="flex items-center gap-2 shrink-0">
-            <span
-              v-if="qualityLabel(file)"
-              class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-fg rounded-chip"
-            >
-              {{ qualityLabel(file) }}
-            </span>
+          <!-- Row 2 on mobile / Right column on sm+: Quality tier + Size + Action icons -->
+          <div class="flex items-center justify-between sm:justify-end gap-2 pl-6 sm:pl-0 shrink-0">
+            <div class="flex items-center gap-2">
+              <span
+                v-if="qualityLabel(file)"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-card text-fg rounded-chip"
+              >
+                {{ qualityLabel(file) }}
+              </span>
 
-            <span class="font-mono text-xs font-medium tabular-nums text-fg whitespace-nowrap">
-              {{ formatBytes(file.size_bytes) }}
-            </span>
+              <span class="font-mono text-xs font-medium tabular-nums text-fg whitespace-nowrap">
+                {{ formatBytes(file.size_bytes) }}
+              </span>
+            </div>
 
-            <button
-              v-if="file.media_info_json"
-              type="button"
-              class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border rounded-ui transition-colors cursor-pointer"
-              :class="
-                expandedInfoIds[String(file.id)]
-                  ? 'border-accent bg-accent-soft text-accent'
-                  : 'border-border bg-card text-muted hover:text-fg hover:bg-chip'
-              "
-              title="Inspect full MediaInfo tracks"
-              aria-label="Inspect full MediaInfo tracks"
-              :aria-expanded="Boolean(expandedInfoIds[String(file.id)])"
-              @click="toggleMediaInfo(String(file.id))"
-            >
-              <Info class="h-3.5 w-3.5" />
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-if="file.media_info_json"
+                type="button"
+                class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border rounded-ui transition-colors cursor-pointer"
+                :class="
+                  expandedInfoIds[String(file.id)]
+                    ? 'border-accent bg-accent-soft text-accent'
+                    : 'border-border bg-card text-muted hover:text-fg hover:bg-chip'
+                "
+                title="Inspect full MediaInfo tracks"
+                aria-label="Inspect full MediaInfo tracks"
+                :aria-expanded="Boolean(expandedInfoIds[String(file.id)])"
+                @click="toggleMediaInfo(String(file.id))"
+              >
+                <Info class="h-3.5 w-3.5" />
+              </button>
 
-            <button
-              v-if="canAssign"
-              type="button"
-              class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-card text-muted hover:text-fg hover:bg-chip rounded-ui transition-colors cursor-pointer"
-              title="Assign file to episode"
-              aria-label="Assign file to episode"
-              @click="emit('assign', file)"
-            >
-              <Link2 class="h-3.5 w-3.5" />
-            </button>
+              <button
+                v-if="canAssign"
+                type="button"
+                class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-card text-muted hover:text-fg hover:bg-chip rounded-ui transition-colors cursor-pointer"
+                title="Assign file to episode"
+                aria-label="Assign file to episode"
+                @click="emit('assign', file)"
+              >
+                <Link2 class="h-3.5 w-3.5" />
+              </button>
 
-            <button
-              v-if="effectiveCanDelete"
-              type="button"
-              class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-card text-muted hover:text-err hover:border-err/40 hover:bg-err-soft rounded-ui transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              :disabled="readOnlyMode"
-              :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Delete file'"
-              aria-label="Delete file"
-              @click="requestDelete(file)"
-            >
-              <Trash2 class="h-3.5 w-3.5" />
-            </button>
+              <button
+                v-if="effectiveCanDelete"
+                type="button"
+                class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-card text-muted hover:text-err hover:border-err/40 hover:bg-err-soft rounded-ui transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                :disabled="readOnlyMode"
+                :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Delete file'"
+                aria-label="Delete file"
+                @click="requestDelete(file)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 

@@ -26,7 +26,6 @@ import DashboardWidgetFrame from '@/components/dashboard/DashboardWidgetFrame.vu
 import RequesterDashboardView from '@/components/dashboard/RequesterDashboardView.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
-import CommandBar from '@/components/primitives/CommandBar.vue';
 import type { DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import type { WatchlistItemResponse } from '@/api/watchlist';
@@ -191,52 +190,73 @@ function handleWatchlistSelect(item: WatchlistItemResponse): void {
 <template>
   <RequesterDashboardView v-if="auth.isRequesterMode" />
 
-  <div v-else class="space-y-5 min-w-0">
-    <CommandBar
-      :metrics="
-        dashboard
-          ? [
-              { label: `${dashboard.total_targets} targets` },
-              { label: `${dashboard.active_downloads} active`, tone: dashboard.active_downloads > 0 ? 'accent' : 'muted' },
-            ]
-          : []
-      "
-    >
-      <template #actions>
-        <button
-          v-if="canManageLibrary"
-          type="button"
-          class="btn"
-          :disabled="scanningAll"
-          @click="handleScanAll"
+  <div v-else class="space-y-4 sm:space-y-5 min-w-0">
+    <!-- Standard Structured Dashboard Toolbar (Desktop & Mobile) -->
+    <section class="border-b border-border pb-3 space-y-2.5 min-w-0">
+      <div class="flex items-center justify-between gap-2.5 min-w-0">
+        <!-- Left: Clean Typographic Metrics -->
+        <div
+          v-if="dashboard"
+          class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] sm:text-xs tabular-nums text-muted min-w-0"
         >
-          <Loader2 v-if="scanningAll" class="h-3.5 w-3.5 animate-spin" />
-          <RefreshCw v-else class="h-3.5 w-3.5" />
-          <span>Scan All</span>
-        </button>
+          <span>{{ dashboard.total_targets }} targets</span>
+          <span class="text-border-strong" aria-hidden="true">·</span>
+          <span class="inline-flex items-center gap-1.5">
+            <span
+              class="h-1.5 w-1.5 rounded-full shrink-0"
+              :class="dashboard.active_downloads > 0 ? 'bg-accent' : 'bg-muted/60'"
+            />
+            <span>{{ dashboard.active_downloads }} active</span>
+          </span>
+        </div>
+        <div v-else class="min-w-0" />
 
-        <button
-          v-if="canManageLibrary"
-          type="button"
-          class="btn btn-primary"
-          @click="openAddTitle()"
-        >
-          <Plus class="h-3.5 w-3.5" />
-          <span>Add Title</span>
-        </button>
+        <!-- Right: Compact Action Group -->
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            v-if="canManageLibrary"
+            type="button"
+            class="inline-flex h-9 sm:h-8 items-center gap-1.5 border border-border bg-card px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui transition-colors cursor-pointer disabled:opacity-50"
+            aria-label="Scan All Libraries"
+            title="Scan All Libraries"
+            :disabled="scanningAll"
+            @click="handleScanAll"
+          >
+            <Loader2 v-if="scanningAll" class="h-3.5 w-3.5 animate-spin" />
+            <RefreshCw v-else class="h-3.5 w-3.5" />
+            <span class="hidden sm:inline">Scan All</span>
+          </button>
 
-        <button
-          type="button"
-          class="btn"
-          :class="dashStore.customizeMode ? 'border-accent bg-obi text-fg' : ''"
-          @click="dashStore.customizeMode = !dashStore.customizeMode"
-        >
-          <SlidersHorizontal class="h-3.5 w-3.5" />
-          <span>{{ dashStore.customizeMode ? 'Done' : 'Customize' }}</span>
-        </button>
-      </template>
+          <button
+            type="button"
+            class="inline-flex h-9 sm:h-8 items-center gap-1.5 border px-2.5 text-xs font-medium rounded-ui transition-colors cursor-pointer"
+            :class="
+              dashStore.customizeMode
+                ? 'border-accent bg-accent-soft text-accent'
+                : 'border-border bg-card text-fg hover:border-border-strong'
+            "
+            @click="dashStore.setCustomizeMode(!dashStore.customizeMode)"
+          >
+            <SlidersHorizontal class="h-3.5 w-3.5" />
+            <span>{{ dashStore.customizeMode ? 'Done' : 'Customize' }}</span>
+          </button>
 
-      <template v-if="jobs.activeScans.length > 0" #banner>
+          <button
+            v-if="canManageLibrary"
+            type="button"
+            class="inline-flex h-9 sm:h-8 items-center gap-1.5 bg-accent px-2.5 sm:px-3 text-xs font-semibold text-accent-fg rounded-ui hover:opacity-95 transition-opacity cursor-pointer"
+            aria-label="Add Title"
+            title="Add Title"
+            @click="openAddTitle()"
+          >
+            <Plus class="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+            <span class="hidden sm:inline">Add Title</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Active Library Scan Progress Banner -->
+      <div v-if="jobs.activeScans.length > 0" class="space-y-2">
         <div
           v-for="scan in jobs.activeScans"
           :key="scan.jobId"
@@ -255,8 +275,8 @@ function handleWatchlistSelect(item: WatchlistItemResponse): void {
             />
           </div>
         </div>
-      </template>
-    </CommandBar>
+      </div>
+    </section>
 
     <div
       v-if="actionError"

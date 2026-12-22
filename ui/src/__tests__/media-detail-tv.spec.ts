@@ -434,7 +434,7 @@ describe('MediaDetailView — TV & Episodes', () => {
     const { wrapper } = await mountDetail();
 
     // Season 1 starts collapsed by default, showing on-disk ratio on the header
-    expect(wrapper.text()).toContain('1 / 2 on disk');
+    expect(wrapper.text()).toContain('1/2 on disk');
     expect(wrapper.text()).not.toContain('S01E01');
     const season1Toggle = wrapper
       .findAll('button[aria-expanded]')

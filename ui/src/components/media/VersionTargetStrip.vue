@@ -310,10 +310,13 @@ async function toggleActiveMonitor(): Promise<void> {
     </div>
 
     <!-- Header: Compact Version Tabs (when 2+ versions) or VERSION label + Add Version -->
-    <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2 rounded-t-ui">
+    <header
+      class="flex items-center justify-between gap-2 border-b border-border bg-obi/50 px-3 sm:px-4 rounded-t-ui"
+      :class="targets.length > 1 ? 'pt-1' : 'py-2'"
+    >
       <div
         v-if="targets.length > 1"
-        class="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap py-0.5 min-w-0"
+        class="flex items-center gap-1 overflow-x-auto whitespace-nowrap min-w-0 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
         aria-label="Version targets"
       >
@@ -323,11 +326,11 @@ async function toggleActiveMonitor(): Promise<void> {
           type="button"
           role="tab"
           :aria-selected="String(target.summary.id) === String(activeTarget?.summary.id)"
-          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-ui text-xs font-medium border transition-colors cursor-pointer shrink-0"
+          class="inline-flex items-center gap-1.5 px-2.5 py-2 border-b-2 text-xs font-medium transition-colors cursor-pointer shrink-0"
           :class="
             String(target.summary.id) === String(activeTarget?.summary.id)
-              ? 'border-accent bg-card text-fg'
-              : 'border-transparent bg-transparent text-muted hover:text-fg hover:bg-card/50'
+              ? 'border-accent text-fg font-semibold'
+              : 'border-transparent text-muted hover:text-fg'
           "
           @click="selectTarget(String(target.summary.id))"
         >
@@ -349,11 +352,14 @@ async function toggleActiveMonitor(): Promise<void> {
       <button
         v-if="canManage"
         type="button"
-        class="btn btn-sm shrink-0"
+        class="inline-flex h-7 items-center gap-1 rounded-ui border border-border bg-card px-2 text-xs font-medium text-fg hover:border-border-strong transition-colors cursor-pointer shrink-0"
+        :class="targets.length > 1 ? 'mb-1' : ''"
+        aria-label="Add Version"
+        title="Add Version"
         @click="openCreateModal"
       >
         <Plus class="h-3.5 w-3.5" />
-        <span>Add Version</span>
+        <span class="hidden sm:inline">Add Version</span>
       </button>
     </header>
 
@@ -365,253 +371,256 @@ async function toggleActiveMonitor(): Promise<void> {
       </button>
     </div>
 
-    <!-- Unified Active Version Card -->
-    <div v-else-if="activeTarget" class="relative p-4 pl-5 space-y-3">
+    <!-- Unified Flat Active Version Deck -->
+    <div v-else-if="activeTarget" class="relative min-w-0">
       <span
-        class="absolute inset-y-0 left-0 w-[3px] rounded-bl-ui"
+        class="absolute inset-y-0 left-0 w-[3px]"
         :style="{ backgroundColor: activeTargetColor }"
         aria-hidden="true"
       />
 
-      <!-- Row 1: Version Identity + Slim Scoped Actions -->
-      <div class="flex flex-wrap items-start justify-between gap-3 min-w-0">
-        <div class="space-y-1 min-w-0 flex-1">
-          <div class="flex flex-wrap items-center gap-2 min-w-0">
-            <h3 class="text-sm font-semibold text-fg truncate">
-              {{ activeTarget.summary.label }}
-            </h3>
-            <span
-              class="px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider border rounded-chip"
-              :style="{
-                color: activeTargetColor,
-                backgroundColor: activeTargetSoft,
-                borderColor: 'var(--border)',
-              }"
-            >
-              {{ activeTargetStatusLabel }}
-            </span>
-            <span
-              v-if="activeTargetLibraryName"
-              class="px-1.5 py-0.5 font-mono text-[10px] text-accent border border-accent/40 bg-accent-soft rounded-chip truncate max-w-[160px]"
-              :title="activeTargetLibraryName"
-            >
-              {{ activeTargetLibraryName }}
-            </span>
-            <span
-              v-if="activeTarget.summary.routing_mode === 'pinned'"
-              class="px-1.5 py-0.5 font-mono text-[10px] text-muted border border-border bg-obi rounded-chip"
-              title="Pinned to this library (routing rules skipped)"
-            >
-              Pinned
-            </span>
-          </div>
-
-          <div
-            v-if="activeTargetPath"
-            class="font-mono text-xs text-muted break-all"
-            :title="activeTargetPath"
-          >
-            {{ activeTargetPath }}
-          </div>
-        </div>
-
-        <!-- Slim Version Actions: Auto Search, Interactive, Monitored, ••• -->
-        <div v-if="canManage" class="flex flex-wrap items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            :disabled="Boolean(busyAction) || Boolean(activeSearchDisabledReason)"
-            :title="activeSearchDisabledReason"
-            @click="emit('autoSearchTarget', String(activeTarget.summary.id))"
-          >
-            <Loader2 v-if="busyAction === 'autoSearch'" class="h-3.5 w-3.5 animate-spin" />
-            <Zap v-else class="h-3.5 w-3.5" />
-            <span>Auto Search</span>
-          </button>
-
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="Boolean(busyAction)"
-            @click="emit('interactiveSearchTarget', String(activeTarget.summary.id))"
-          >
-            <Search class="h-3.5 w-3.5" />
-            <span>Interactive</span>
-          </button>
-
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="togglingMonitor"
-            @click="toggleActiveMonitor"
-          >
-            <Loader2 v-if="togglingMonitor" class="h-3.5 w-3.5 animate-spin" />
-            <Eye v-else-if="activeTarget.summary.monitored" class="h-3.5 w-3.5 text-ok" />
-            <EyeOff v-else class="h-3.5 w-3.5 text-subtle" />
-            <span>{{ activeTarget.summary.monitored ? 'Monitored' : 'Unmonitored' }}</span>
-          </button>
-
-          <div ref="menuContainerRef" class="relative">
-            <button
-              type="button"
-              class="btn btn-sm px-2"
-              aria-label="More version actions"
-              title="More version actions"
-              aria-haspopup="menu"
-              :aria-expanded="menuOpen"
-              @click.stop="menuOpen = !menuOpen"
-            >
-              <MoreHorizontal class="h-3.5 w-3.5" />
-            </button>
+      <div class="p-3.5 sm:p-4 pl-4 sm:pl-5 space-y-3 min-w-0">
+        <!-- Row 1: Version Identity + Compact Scoped Actions -->
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+              <h3 class="text-sm font-semibold text-fg truncate">
+                {{ activeTarget.summary.label }}
+              </h3>
+              <span
+                class="px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider border rounded-chip shrink-0"
+                :style="{
+                  color: activeTargetColor,
+                  backgroundColor: activeTargetSoft,
+                  borderColor: 'var(--border)',
+                }"
+              >
+                {{ activeTargetStatusLabel }}
+              </span>
+              <span
+                v-if="activeTargetLibraryName"
+                class="font-mono text-[11px] text-muted truncate max-w-[160px]"
+                :title="activeTargetLibraryName"
+              >
+                {{ activeTargetLibraryName }}
+              </span>
+              <span
+                v-if="activeTarget.summary.routing_mode === 'pinned'"
+                class="px-1.5 py-0.5 font-mono text-[10px] text-muted border border-border bg-obi rounded-chip shrink-0"
+                title="Pinned to this library (routing rules skipped)"
+              >
+                Pinned
+              </span>
+            </div>
 
             <div
-              v-if="menuOpen"
-              role="menu"
-              aria-label="Version actions"
-              class="absolute right-0 mt-1.5 w-52 border border-border-strong bg-card rounded-ui shadow-lg py-1 z-30 text-xs"
+              v-if="activeTargetPath"
+              class="font-mono text-[11px] text-muted truncate"
+              :title="activeTargetPath"
             >
+              {{ activeTargetPath }}
+            </div>
+          </div>
+
+          <!-- Compact 1-Row Version Actions: Auto Search, Interactive, Monitored, ••• -->
+          <div v-if="canManage" class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="inline-flex h-8 items-center gap-1.5 bg-accent px-2.5 text-xs font-semibold text-accent-fg rounded-ui hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-50"
+              :disabled="Boolean(busyAction) || Boolean(activeSearchDisabledReason)"
+              :title="activeSearchDisabledReason || 'Auto Search'"
+              @click="emit('autoSearchTarget', String(activeTarget.summary.id))"
+            >
+              <Loader2 v-if="busyAction === 'autoSearch'" class="h-3.5 w-3.5 animate-spin" />
+              <Zap v-else class="h-3.5 w-3.5" />
+              <span>Auto Search</span>
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex h-8 items-center gap-1.5 border border-border bg-bg px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui transition-colors cursor-pointer disabled:opacity-50"
+              :disabled="Boolean(busyAction)"
+              @click="emit('interactiveSearchTarget', String(activeTarget.summary.id))"
+            >
+              <Search class="h-3.5 w-3.5" />
+              <span>Interactive</span>
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex h-8 items-center justify-center gap-1.5 border border-border bg-bg px-2 sm:px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui transition-colors cursor-pointer disabled:opacity-50"
+              :aria-label="activeTarget.summary.monitored ? 'Monitored' : 'Unmonitored'"
+              :title="activeTarget.summary.monitored ? 'Monitored' : 'Unmonitored'"
+              :disabled="togglingMonitor"
+              @click="toggleActiveMonitor"
+            >
+              <Loader2 v-if="togglingMonitor" class="h-3.5 w-3.5 animate-spin" />
+              <Eye v-else-if="activeTarget.summary.monitored" class="h-3.5 w-3.5 text-ok" />
+              <EyeOff v-else class="h-3.5 w-3.5 text-subtle" />
+              <span class="hidden sm:inline">{{ activeTarget.summary.monitored ? 'Monitored' : 'Unmonitored' }}</span>
+            </button>
+
+            <div ref="menuContainerRef" class="relative">
               <button
                 type="button"
-                role="menuitem"
-                class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
-                @click="triggerMenuAction(() => emit('organizeTarget', String(activeTarget!.summary.id)))"
+                class="inline-flex h-8 w-8 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:border-border-strong rounded-ui transition-colors cursor-pointer"
+                aria-label="More version actions"
+                title="More version actions"
+                aria-haspopup="menu"
+                :aria-expanded="menuOpen"
+                @click.stop="menuOpen = !menuOpen"
               >
-                <FolderSync class="h-3.5 w-3.5 text-muted shrink-0" />
-                <span>Organize / Rename</span>
+                <MoreHorizontal class="h-3.5 w-3.5" />
               </button>
 
-              <button
-                v-if="!readOnlyMode"
-                type="button"
-                role="menuitem"
-                class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
-                title="Manually import a file on disk into this version target"
-                @click="triggerMenuAction(() => emit('manualImportTarget', String(activeTarget!.summary.id)))"
+              <div
+                v-if="menuOpen"
+                role="menu"
+                aria-label="Version actions"
+                class="absolute right-0 mt-1.5 w-52 border border-border-strong bg-card rounded-ui shadow-lg py-1 z-30 text-xs"
               >
-                <FolderInput class="h-3.5 w-3.5 text-muted shrink-0" />
-                <span>Manual Import…</span>
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
-                @click="openEditModal(activeTarget!)"
-              >
-                <Pencil class="h-3.5 w-3.5 text-muted shrink-0" />
-                <span>Edit Version…</span>
-              </button>
-
-              <button
-                v-if="canMoveTarget"
-                type="button"
-                role="menuitem"
-                class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
-                :title="readOnlyMode ? 'Move version (DB-only in Read-Only Safe Mode)' : 'Move version to another library or root folder'"
-                @click="triggerMenuAction(() => emit('moveTarget', String(activeTarget!.summary.id)))"
-              >
-                <ArrowRightLeft class="h-3.5 w-3.5 text-muted shrink-0" />
-                <span>Move Version…</span>
-              </button>
-
-              <template v-if="targets.length > 1 && canDelete">
-                <div class="my-1 border-t border-border" />
                 <button
                   type="button"
                   role="menuitem"
-                  aria-label="Delete version"
-                  class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-err hover:bg-err-soft transition-colors cursor-pointer"
-                  :title="readOnlyMode ? 'Remove version from Marquee (DB-only in Read-Only Safe Mode)' : 'Delete version'"
-                  @click="triggerMenuAction(() => emit('removeTarget', String(activeTarget!.summary.id)))"
+                  class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
+                  @click="triggerMenuAction(() => emit('organizeTarget', String(activeTarget!.summary.id)))"
                 >
-                  <Trash2 class="h-3.5 w-3.5 shrink-0" />
-                  <span>Remove Version…</span>
+                  <FolderSync class="h-3.5 w-3.5 text-muted shrink-0" />
+                  <span>Organize / Rename</span>
                 </button>
-              </template>
+
+                <button
+                  v-if="!readOnlyMode"
+                  type="button"
+                  role="menuitem"
+                  class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
+                  title="Manually import a file on disk into this version target"
+                  @click="triggerMenuAction(() => emit('manualImportTarget', String(activeTarget!.summary.id)))"
+                >
+                  <FolderInput class="h-3.5 w-3.5 text-muted shrink-0" />
+                  <span>Manual Import…</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
+                  @click="openEditModal(activeTarget!)"
+                >
+                  <Pencil class="h-3.5 w-3.5 text-muted shrink-0" />
+                  <span>Edit Version…</span>
+                </button>
+
+                <button
+                  v-if="canMoveTarget"
+                  type="button"
+                  role="menuitem"
+                  class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-fg hover:bg-obi transition-colors cursor-pointer"
+                  :title="readOnlyMode ? 'Move version (DB-only in Read-Only Safe Mode)' : 'Move version to another library or root folder'"
+                  @click="triggerMenuAction(() => emit('moveTarget', String(activeTarget!.summary.id)))"
+                >
+                  <ArrowRightLeft class="h-3.5 w-3.5 text-muted shrink-0" />
+                  <span>Move Version…</span>
+                </button>
+
+                <template v-if="targets.length > 1 && canDelete">
+                  <div class="my-1 border-t border-border" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-label="Delete version"
+                    class="w-full flex items-center gap-2 px-3 py-1.5 text-left text-err hover:bg-err-soft transition-colors cursor-pointer"
+                    :title="readOnlyMode ? 'Remove version from Marquee (DB-only in Read-Only Safe Mode)' : 'Delete version'"
+                    @click="triggerMenuAction(() => emit('removeTarget', String(activeTarget!.summary.id)))"
+                  >
+                    <Trash2 class="h-3.5 w-3.5 shrink-0" />
+                    <span>Remove Version…</span>
+                  </button>
+                </template>
+              </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <!-- Row 2: Single-line Metadata Strip (Quality Profile + Video/Audio Specs inline) -->
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border text-xs">
-        <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-          <span
-            class="inline-flex items-center gap-1.5 font-medium"
-            :class="activeTargetProfileName ? 'text-fg' : 'text-warn'"
+        <!-- Row 2: Compact Profile + Video/Audio Specs Strip -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border text-xs">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+            <span
+              class="inline-flex items-center gap-1.5 rounded-chip border border-border bg-bg px-2 py-0.5 font-medium"
+              :class="activeTargetProfileName ? 'text-fg' : 'text-warn'"
+            >
+              <SlidersHorizontal
+                class="h-3 w-3 shrink-0"
+                :class="activeTargetProfileName ? 'text-accent' : 'text-warn'"
+                aria-hidden="true"
+              />
+              <span>{{ activeTargetProfileName || 'No Profile' }}</span>
+            </span>
+
+            <span v-if="activeTargetSpecs" class="font-mono text-[11px] text-muted">
+              {{ activeTargetSpecs }}
+            </span>
+
+            <template v-if="mediaType !== 'movie'">
+              <template v-if="activeTargetReleaseGroup">
+                <span class="text-subtle" aria-hidden="true">·</span>
+                <span class="font-mono text-[11px] text-muted">
+                  Group: <strong class="font-medium text-fg">{{ activeTargetReleaseGroup }}</strong>
+                </span>
+              </template>
+              <template v-if="formattedActiveCf">
+                <span class="text-subtle" aria-hidden="true">·</span>
+                <span class="font-mono text-[11px] tabular-nums text-muted">
+                  CF <strong class="font-medium text-fg">{{ formattedActiveCf }}</strong>
+                </span>
+              </template>
+              <template v-if="activeTarget.summary.total_size_bytes > 0">
+                <span class="text-subtle" aria-hidden="true">·</span>
+                <span class="font-mono text-[11px] tabular-nums text-muted">
+                  {{ formatBytes(activeTarget.summary.total_size_bytes) }}
+                </span>
+              </template>
+            </template>
+          </div>
+
+          <div
+            v-if="activeTarget.summary.edition || activeTarget.summary.preferred_language || activeTarget.summary.tag_ids.length > 0"
+            class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted"
           >
-            <SlidersHorizontal
-              class="h-3.5 w-3.5 shrink-0"
-              :class="activeTargetProfileName ? 'text-accent' : 'text-warn'"
-              aria-hidden="true"
-            />
-            <span>{{ activeTargetProfileName || 'No Profile' }}</span>
-          </span>
-
-          <template v-if="activeTargetSpecs">
-            <span class="text-subtle" aria-hidden="true">·</span>
-            <span class="font-mono text-muted">{{ activeTargetSpecs }}</span>
-          </template>
-
-          <template v-if="mediaType !== 'movie'">
-            <template v-if="activeTargetReleaseGroup">
-              <span class="text-subtle" aria-hidden="true">·</span>
-              <span class="font-mono text-muted">
-                Group: <strong class="font-medium text-fg">{{ activeTargetReleaseGroup }}</strong>
-              </span>
-            </template>
-            <template v-if="formattedActiveCf">
-              <span class="text-subtle" aria-hidden="true">·</span>
-              <span class="font-mono tabular-nums text-muted">
-                CF <strong class="font-medium text-fg">{{ formattedActiveCf }}</strong>
-              </span>
-            </template>
-            <template v-if="activeTarget.summary.total_size_bytes > 0">
-              <span class="text-subtle" aria-hidden="true">·</span>
-              <span class="font-mono tabular-nums text-muted">
-                {{ formatBytes(activeTarget.summary.total_size_bytes) }}
-              </span>
-            </template>
-          </template>
+            <span
+              v-if="activeTarget.summary.preferred_language"
+              class="px-1.5 py-0.5 border border-accent/40 bg-accent-soft text-accent rounded-chip"
+            >
+              Language: {{ activeTarget.summary.preferred_language }}
+            </span>
+            <span
+              v-if="activeTarget.summary.edition"
+              class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
+            >
+              Edition: {{ activeTarget.summary.edition }}
+            </span>
+            <span
+              v-for="tid in activeTarget.summary.tag_ids"
+              :key="String(tid)"
+              class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
+            >
+              #{{ tagNameMap[String(tid)] ?? tid }}
+            </span>
+          </div>
         </div>
 
-        <div
-          v-if="activeTarget.summary.edition || activeTarget.summary.preferred_language || activeTarget.summary.tag_ids.length > 0"
-          class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted"
-        >
-          <span
-            v-if="activeTarget.summary.preferred_language"
-            class="px-1.5 py-0.5 border border-accent/40 bg-accent-soft text-accent rounded-chip"
-          >
-            Language: {{ activeTarget.summary.preferred_language }}
-          </span>
-          <span
-            v-if="activeTarget.summary.edition"
-            class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
-          >
-            Edition: {{ activeTarget.summary.edition }}
-          </span>
-          <span
-            v-for="tid in activeTarget.summary.tag_ids"
-            :key="String(tid)"
-            class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
-          >
-            #{{ tagNameMap[String(tid)] ?? tid }}
-          </span>
-        </div>
+        <!-- Queue / Delayed Grabs -->
+        <TargetQueueStrip
+          :queue-entries="activeTargetQueueEntries"
+          :delayed-grabs="activeTargetDelayedGrabs"
+          :can-grab="canGrab"
+          @grab-delayed-now="emit('grabDelayedNow', $event)"
+          @cancel-delayed-grab="emit('cancelDelayedGrab', $event)"
+          @remove-queue-entry="emit('removeQueueEntry', $event)"
+        />
       </div>
 
-      <!-- Queue / Delayed Grabs -->
-      <TargetQueueStrip
-        :queue-entries="activeTargetQueueEntries"
-        :delayed-grabs="activeTargetDelayedGrabs"
-        :can-grab="canGrab"
-        @grab-delayed-now="emit('grabDelayedNow', $event)"
-        @cancel-delayed-grab="emit('cancelDelayedGrab', $event)"
-        @remove-queue-entry="emit('removeQueueEntry', $event)"
-      />
-
-      <!-- Owned Files Slot -->
+      <!-- Flush Owned Files Slot (zero nested card borders) -->
       <slot name="files" :target="activeTarget" :cf-cutoff="activeTargetCfCutoff" />
     </div>
 

@@ -23,12 +23,26 @@ export type DashboardWidgetId =
   | 'activity';
 
 export type DashboardPresetId = 'balanced' | 'focused' | 'discover' | 'complete';
+export type DashboardViewport = 'desktop' | 'mobile';
 
 export interface DashboardWidgetConfig {
   id: DashboardWidgetId;
   title: string;
   width: 'full' | 'half';
   enabled: boolean;
+}
+
+interface DashboardLayoutSlot {
+  preset: DashboardPresetId;
+  widgets: DashboardWidgetConfig[];
+  updatedAt: number;
+}
+
+interface PersistedDashboardDoc {
+  version: 2;
+  desktop: DashboardLayoutSlot;
+  mobile: DashboardLayoutSlot;
+  checklistDismissed: boolean;
 }
 
 const STORAGE_KEY = 'marquee.dashboard.v1';
@@ -161,81 +175,264 @@ function normalizeWidgets(raw: unknown): DashboardWidgetConfig[] | null {
   return out.length > 0 ? out : null;
 }
 
-function loadLocal(): { preset: DashboardPresetId; widgets: DashboardWidgetConfig[]; checklistDismissed: boolean } {
+function normalizePreset(raw: unknown): DashboardPresetId {
+  return raw === 'focused' || raw === 'discover' || raw === 'complete' ? raw : 'balanced';
+}
+
+function makeDefaultSlot(preset: DashboardPresetId = 'balanced'): DashboardLayoutSlot {
+  return {
+    preset,
+    widgets: makePreset(preset),
+    updatedAt: 0,
+  };
+}
+
+function normalizeSlot(raw: unknown): DashboardLayoutSlot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { preset?: unknown; widgets?: unknown; updatedAt?: unknown };
+  const widgets = normalizeWidgets(obj.widgets);
+  if (!widgets) return null;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+      ? obj.updatedAt
+      : 0;
+  return {
+    preset: normalizePreset(obj.preset),
+    widgets,
+    updatedAt,
+  };
+}
+
+function normalizePersistedDoc(raw: unknown): PersistedDashboardDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as {
+    version?: unknown;
+    desktop?: unknown;
+    mobile?: unknown;
+    preset?: unknown;
+    widgets?: unknown;
+    checklistDismissed?: unknown;
+    updatedAt?: unknown;
+  };
+
+  // v2 shape with independent desktop & mobile slots
+  const desktopSlot = normalizeSlot(obj.desktop);
+  const mobileSlot = normalizeSlot(obj.mobile);
+  if (desktopSlot || mobileSlot) {
+    return {
+      version: 2,
+      desktop: desktopSlot ?? makeDefaultSlot('balanced'),
+      mobile: mobileSlot ?? makeDefaultSlot('balanced'),
+      checklistDismissed: Boolean(obj.checklistDismissed),
+    };
+  }
+
+  // Legacy v1 flat shape -> migrate cleanly into both desktop and mobile slots
+  const legacySlot = normalizeSlot(obj);
+  if (legacySlot) {
+    return {
+      version: 2,
+      desktop: { ...legacySlot, widgets: legacySlot.widgets.map((w) => ({ ...w })) },
+      mobile: { ...legacySlot, widgets: legacySlot.widgets.map((w) => ({ ...w })) },
+      checklistDismissed: Boolean(obj.checklistDismissed),
+    };
+  }
+
+  return null;
+}
+
+function detectViewport(): DashboardViewport {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(max-width: 767px)').matches ? 'mobile' : 'desktop';
+  }
+  return 'desktop';
+}
+
+function loadLocal(): PersistedDashboardDoc {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { preset: 'balanced', widgets: makePreset('balanced'), checklistDismissed: false };
-    const parsed = JSON.parse(raw) as {
-      preset?: DashboardPresetId;
-      widgets?: unknown;
-      checklistDismissed?: boolean;
-    };
-    const widgets = normalizeWidgets(parsed.widgets) ?? makePreset('balanced');
-    const preset: DashboardPresetId =
-      parsed.preset === 'focused' || parsed.preset === 'discover' || parsed.preset === 'complete'
-        ? parsed.preset
-        : 'balanced';
-    return { preset, widgets, checklistDismissed: Boolean(parsed.checklistDismissed) };
+    if (!raw) {
+      return {
+        version: 2,
+        desktop: makeDefaultSlot('balanced'),
+        mobile: makeDefaultSlot('balanced'),
+        checklistDismissed: false,
+      };
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    return (
+      normalizePersistedDoc(parsed) ?? {
+        version: 2,
+        desktop: makeDefaultSlot('balanced'),
+        mobile: makeDefaultSlot('balanced'),
+        checklistDismissed: false,
+      }
+    );
   } catch {
-    return { preset: 'balanced', widgets: makePreset('balanced'), checklistDismissed: false };
+    return {
+      version: 2,
+      desktop: makeDefaultSlot('balanced'),
+      mobile: makeDefaultSlot('balanced'),
+      checklistDismissed: false,
+    };
   }
+}
+
+function serializeSlot(slot: DashboardLayoutSlot): {
+  preset: DashboardPresetId;
+  widgets: Array<{ id: DashboardWidgetId; width: 'full' | 'half'; enabled: boolean }>;
+  updatedAt: number;
+} {
+  return {
+    preset: slot.preset,
+    widgets: slot.widgets.map((w) => ({ id: w.id, width: w.width, enabled: w.enabled })),
+    updatedAt: slot.updatedAt,
+  };
 }
 
 export const useDashboardStore = defineStore('dashboard', () => {
   const initial = loadLocal();
-  const preset = ref<DashboardPresetId>(initial.preset);
-  const widgets = ref<DashboardWidgetConfig[]>(initial.widgets);
+  const layouts = ref<Record<DashboardViewport, DashboardLayoutSlot>>({
+    desktop: initial.desktop,
+    mobile: initial.mobile,
+  });
   const checklistDismissed = ref<boolean>(initial.checklistDismissed);
   const customizeMode = ref<boolean>(false);
+
+  const detectedViewport = ref<DashboardViewport>(detectViewport());
+  const editingViewportOverride = ref<DashboardViewport | null>(null);
+
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onMqChange = (ev: MediaQueryListEvent) => {
+      detectedViewport.value = ev.matches ? 'mobile' : 'desktop';
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onMqChange);
+    }
+  }
+
+  const activeViewport = computed<DashboardViewport>(() =>
+    customizeMode.value && editingViewportOverride.value
+      ? editingViewportOverride.value
+      : detectedViewport.value,
+  );
+
+  const activeSlot = computed<DashboardLayoutSlot>(() => layouts.value[activeViewport.value]);
+  const preset = computed<DashboardPresetId>(() => activeSlot.value.preset);
+  const widgets = computed<DashboardWidgetConfig[]>({
+    get: () => activeSlot.value.widgets,
+    set: (next) => {
+      const vp = activeViewport.value;
+      layouts.value = {
+        ...layouts.value,
+        [vp]: {
+          ...layouts.value[vp],
+          widgets: next,
+          updatedAt: Date.now(),
+        },
+      };
+    },
+  });
 
   const preferences = usePreferencesStore();
   let hydrated = false;
 
-  function persist(): void {
-    const payload = {
-      preset: preset.value,
-      widgets: widgets.value.map((w) => ({ id: w.id, width: w.width, enabled: w.enabled })),
+  function buildPayload() {
+    return {
+      version: 2 as const,
+      desktop: serializeSlot(layouts.value.desktop),
+      mobile: serializeSlot(layouts.value.mobile),
       checklistDismissed: checklistDismissed.value,
     };
+  }
+
+  function writeLocal(payload: ReturnType<typeof buildPayload>): void {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
-    void preferences.setSection('dashboard', payload);
+  }
+
+  function persist(immediate = true): void {
+    const payload = buildPayload();
+    writeLocal(payload);
+    void preferences.setSection('dashboard', payload, immediate);
   }
 
   function hydrateFromPreferences(): void {
     if (hydrated) return;
     hydrated = true;
     preferences.onLoaded((doc) => {
-      const section = doc.dashboard as
-        | { preset?: DashboardPresetId; widgets?: unknown; checklistDismissed?: boolean }
-        | undefined;
-      if (!section) return;
-      const normalized = normalizeWidgets(section.widgets);
-      if (normalized) widgets.value = normalized;
-      if (
-        section.preset === 'balanced' ||
-        section.preset === 'focused' ||
-        section.preset === 'discover' ||
-        section.preset === 'complete'
-      ) {
-        preset.value = section.preset;
+      const serverDoc = normalizePersistedDoc(doc.dashboard);
+      if (!serverDoc) {
+        // If user already has local customizations not yet on the server, push them up.
+        if (layouts.value.desktop.updatedAt > 0 || layouts.value.mobile.updatedAt > 0) {
+          void preferences.setSection('dashboard', buildPayload(), true);
+        }
+        return;
       }
-      if (typeof section.checklistDismissed === 'boolean') {
-        checklistDismissed.value = section.checklistDismissed;
+
+      let localWasNewer = false;
+      const mergedDesktop =
+        serverDoc.desktop.updatedAt >= layouts.value.desktop.updatedAt
+          ? serverDoc.desktop
+          : ((localWasNewer = true), layouts.value.desktop);
+      const mergedMobile =
+        serverDoc.mobile.updatedAt >= layouts.value.mobile.updatedAt
+          ? serverDoc.mobile
+          : ((localWasNewer = true), layouts.value.mobile);
+
+      layouts.value = {
+        desktop: mergedDesktop,
+        mobile: mergedMobile,
+      };
+      if (serverDoc.checklistDismissed) {
+        checklistDismissed.value = true;
+      }
+
+      const payload = buildPayload();
+      writeLocal(payload);
+      if (localWasNewer) {
+        void preferences.setSection('dashboard', payload, true);
       }
     });
   }
 
-  const enabledWidgets = computed(() => widgets.value.filter((w) => w.enabled));
-  const hiddenWidgets = computed(() => widgets.value.filter((w) => !w.enabled));
+  const enabledWidgets = computed(() => activeSlot.value.widgets.filter((w) => w.enabled));
+  const hiddenWidgets = computed(() => activeSlot.value.widgets.filter((w) => !w.enabled));
+
+  function updateActiveSlot(patch: Partial<DashboardLayoutSlot>): void {
+    const vp = activeViewport.value;
+    layouts.value = {
+      ...layouts.value,
+      [vp]: {
+        ...layouts.value[vp],
+        ...patch,
+        updatedAt: Date.now(),
+      },
+    };
+    persist(true);
+  }
+
+  function setCustomizeMode(next: boolean): void {
+    customizeMode.value = next;
+    if (!next) {
+      editingViewportOverride.value = null;
+      void preferences.flush();
+    }
+  }
+
+  function setEditingViewport(vp: DashboardViewport): void {
+    editingViewportOverride.value = vp;
+  }
 
   function applyPreset(next: DashboardPresetId): void {
-    preset.value = next;
-    widgets.value = makePreset(next);
-    persist();
+    updateActiveSlot({
+      preset: next,
+      widgets: makePreset(next),
+    });
   }
 
   function resetDefaults(): void {
@@ -243,42 +440,48 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   function setEnabled(id: DashboardWidgetId, enabled: boolean): void {
-    widgets.value = widgets.value.map((w) => (w.id === id ? { ...w, enabled } : w));
-    persist();
+    updateActiveSlot({
+      widgets: activeSlot.value.widgets.map((w) => (w.id === id ? { ...w, enabled } : w)),
+    });
   }
 
   function toggleWidth(id: DashboardWidgetId): void {
-    widgets.value = widgets.value.map((w) =>
-      w.id === id ? { ...w, width: w.width === 'full' ? 'half' : 'full' } : w,
-    );
-    persist();
+    updateActiveSlot({
+      widgets: activeSlot.value.widgets.map((w) =>
+        w.id === id ? { ...w, width: w.width === 'full' ? 'half' : 'full' } : w,
+      ),
+    });
   }
 
   function moveWidget(id: DashboardWidgetId, direction: -1 | 1): void {
-    const visible = widgets.value.filter((w) => w.enabled);
+    const current = activeSlot.value.widgets;
+    const visible = current.filter((w) => w.enabled);
     const idx = visible.findIndex((w) => w.id === id);
     const swapIdx = idx + direction;
     if (idx < 0 || swapIdx < 0 || swapIdx >= visible.length) return;
     const targetId = visible[swapIdx].id;
-    const next = [...widgets.value];
+    const next = [...current];
     const fullIdxA = next.findIndex((w) => w.id === id);
     const fullIdxB = next.findIndex((w) => w.id === targetId);
     if (fullIdxA < 0 || fullIdxB < 0) return;
     [next[fullIdxA], next[fullIdxB]] = [next[fullIdxB], next[fullIdxA]];
-    widgets.value = next;
-    persist();
+    updateActiveSlot({ widgets: next });
   }
 
   function dismissChecklist(): void {
     checklistDismissed.value = true;
-    persist();
+    persist(true);
   }
 
   function reset(): void {
-    preset.value = 'balanced';
-    widgets.value = makePreset('balanced');
+    layouts.value = {
+      desktop: makeDefaultSlot('balanced'),
+      mobile: makeDefaultSlot('balanced'),
+    };
     checklistDismissed.value = false;
     customizeMode.value = false;
+    editingViewportOverride.value = null;
+    hydrated = false;
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -287,6 +490,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   return {
+    activeViewport,
     preset,
     widgets,
     enabledWidgets,
@@ -294,6 +498,8 @@ export const useDashboardStore = defineStore('dashboard', () => {
     checklistDismissed,
     customizeMode,
     hydrateFromPreferences,
+    setCustomizeMode,
+    setEditingViewport,
     applyPreset,
     resetDefaults,
     setEnabled,

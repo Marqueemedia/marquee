@@ -275,4 +275,33 @@ describe('Dashboard & Activity views', () => {
     expect(wrapper.text()).toContain('Interstellar');
     expect(wrapper.text()).toContain('Search Selected (0)');
   });
+
+  it('persists separate Desktop and Mobile dashboard layouts across refresh without clobbering', async () => {
+    const dash = useDashboardStore();
+    dash.reset();
+
+    // Customize Desktop layout: move 'watchlist' above 'kpi' and hide 'services'
+    dash.setCustomizeMode(true);
+    dash.setEditingViewport('desktop');
+    dash.moveWidget('watchlist', -1);
+    dash.setEnabled('services', false);
+
+    // Customize Mobile layout independently: apply 'focused' preset
+    dash.setEditingViewport('mobile');
+    dash.applyPreset('focused');
+    dash.setCustomizeMode(false);
+
+    // Simulate page reload by creating a fresh Pinia instance reading from localStorage
+    setActivePinia(createPinia());
+    const reloaded = useDashboardStore();
+    reloaded.setCustomizeMode(true);
+    reloaded.setEditingViewport('desktop');
+    expect(reloaded.enabledWidgets[0]?.id).toBe('watchlist');
+    expect(reloaded.hiddenWidgets.some((w) => w.id === 'services')).toBe(true);
+
+    reloaded.setEditingViewport('mobile');
+    expect(reloaded.preset).toBe('focused');
+    expect(reloaded.enabledWidgets[0]?.id).toBe('kpi');
+    expect(reloaded.hiddenWidgets.some((w) => w.id === 'watchlist')).toBe(true);
+  });
 });

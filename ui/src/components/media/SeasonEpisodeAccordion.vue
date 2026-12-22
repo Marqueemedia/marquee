@@ -405,14 +405,42 @@ async function confirmDeleteFile(): Promise<void> {
       class="border border-border bg-card rounded-ui overflow-hidden"
     >
       <div
-        class="flex flex-wrap items-center justify-between gap-2 bg-obi px-4 py-3 sm:px-5 sm:py-3"
+        class="flex items-center justify-between gap-2 bg-obi/70 px-3.5 py-2.5 sm:px-4 sm:py-3"
         :class="{ 'border-b border-border': expandedSeasons[season.season_number] }"
       >
         <div class="flex min-w-0 flex-1 items-center gap-1.5">
           <button
+            type="button"
+            :aria-expanded="Boolean(expandedSeasons[season.season_number])"
+            class="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left text-sm sm:text-base font-semibold text-fg hover:text-accent transition-colors cursor-pointer"
+            @click="toggleSeason(season.season_number)"
+          >
+            <ChevronDown
+              v-if="expandedSeasons[season.season_number]"
+              class="h-4 w-4 shrink-0 text-muted"
+            />
+            <ChevronRight v-else class="h-4 w-4 shrink-0 text-muted" />
+            <span class="whitespace-nowrap truncate">{{ seasonLabel(season) }}</span>
+            <span
+              v-if="seasonYear(season)"
+              class="font-mono text-xs font-normal tabular-nums text-muted shrink-0"
+            >
+              {{ seasonYear(season) }}
+            </span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          <span
+            class="px-2 py-0.5 font-mono text-[11px] sm:text-xs tabular-nums border border-border bg-card text-fg rounded-chip whitespace-nowrap"
+          >
+            {{ seasonStats(season).owned }}/{{ seasonStats(season).total }}<span class="hidden sm:inline">{{ canManage ? ' on disk' : ' available' }}</span>
+          </span>
+
+          <button
             v-if="canManage && activeTarget"
             type="button"
-            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+            class="inline-flex h-8 w-8 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
             :disabled="busyKeys.has(`season-${season.season_number}`)"
             :title="seasonStats(season).allMonitored ? 'Unmonitor season' : 'Monitor season'"
             :aria-label="
@@ -436,35 +464,6 @@ async function confirmDeleteFile(): Promise<void> {
           </button>
 
           <button
-            type="button"
-            :aria-expanded="Boolean(expandedSeasons[season.season_number])"
-            class="flex min-w-0 flex-1 items-center gap-1.5 text-left text-base font-semibold text-fg hover:text-accent transition-colors cursor-pointer"
-            @click="toggleSeason(season.season_number)"
-          >
-            <ChevronDown
-              v-if="expandedSeasons[season.season_number]"
-              class="h-4 w-4 shrink-0 text-muted"
-            />
-            <ChevronRight v-else class="h-4 w-4 shrink-0 text-muted" />
-            <span class="truncate">{{ seasonLabel(season) }}</span>
-            <span
-              v-if="seasonYear(season)"
-              class="font-mono text-xs font-normal tabular-nums text-muted shrink-0"
-            >
-              {{ seasonYear(season) }}
-            </span>
-          </button>
-        </div>
-
-        <div class="flex items-center gap-1.5 shrink-0">
-          <span
-            class="px-2 py-0.5 font-mono text-xs tabular-nums border border-border bg-card text-fg rounded-chip"
-          >
-            {{ seasonStats(season).owned }} / {{ seasonStats(season).total }}
-            {{ canManage ? 'on disk' : 'available' }}
-          </span>
-
-          <button
             v-if="canRequest && !canManage && seasonStats(season).owned < seasonStats(season).total"
             type="button"
             class="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-[11px] font-medium text-accent-fg hover:opacity-90 transition-opacity cursor-pointer"
@@ -476,7 +475,7 @@ async function confirmDeleteFile(): Promise<void> {
           <button
             v-if="canManage && activeTarget"
             type="button"
-            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            class="inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             :disabled="Boolean(busyAction) || Boolean(autoSearchDisabledReason)"
             :title="autoSearchDisabledReason ?? `Auto search ${seasonLabel(season)}`"
             :aria-label="`Auto search ${seasonLabel(season)}`"
@@ -493,7 +492,7 @@ async function confirmDeleteFile(): Promise<void> {
           <button
             v-if="canManage && activeTarget"
             type="button"
-            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+            class="inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
             :disabled="Boolean(busyAction)"
             :title="`Interactive search ${seasonLabel(season)}`"
             :aria-label="`Interactive search ${seasonLabel(season)}`"
