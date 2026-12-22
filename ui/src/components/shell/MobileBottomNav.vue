@@ -8,7 +8,6 @@
  */
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { onKeyStroke } from '@vueuse/core';
 import {
   BookOpen,
   Check,
@@ -28,6 +27,8 @@ import {
 } from 'lucide-vue-next';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
+import { useFocusTrap } from '@/composables/useFocusTrap';
+import { useOverlayStack } from '@/composables/useOverlayStack';
 
 const route = useRoute();
 const router = useRouter();
@@ -35,6 +36,7 @@ const auth = useAuthStore();
 const shell = useShellStore();
 
 const librarySheetOpen = ref(false);
+const librarySheetPanelRef = ref<HTMLElement | null>(null);
 
 const enabledVirtualLibraries = computed(() =>
   shell.virtualLibraries.filter((v) => v.enabled),
@@ -132,10 +134,12 @@ watch(
   },
 );
 
-onKeyStroke('Escape', () => {
-  if (librarySheetOpen.value) {
+useFocusTrap(librarySheetPanelRef, librarySheetOpen);
+useOverlayStack(librarySheetOpen, {
+  lockScroll: true,
+  onEscape: () => {
     librarySheetOpen.value = false;
-  }
+  },
 });
 </script>
 
@@ -154,6 +158,7 @@ onKeyStroke('Escape', () => {
       @click="librarySheetOpen = false"
     />
     <div
+      ref="librarySheetPanelRef"
       class="absolute inset-x-0 bottom-14 max-h-[65dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]"
     >
       <div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-bg/95 px-4 py-3 backdrop-blur-xs">

@@ -147,6 +147,15 @@ pub struct FsBrowseResult {
     pub entries: Vec<FsEntryView>,
 }
 
+const MAX_UPDATE_CACHE_ENTRIES: usize = 16;
+
+#[derive(Clone)]
+struct CachedUpdateCheck {
+    view: UpdateCheckView,
+    etag: Option<String>,
+    checked_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct SystemService {
     db: DbPools,
@@ -159,7 +168,7 @@ pub struct SystemService {
     log_dir: PathBuf,
     http_factory: marquee_integrations::HttpClientFactory,
     ffprobe_cache: Arc<RwLock<Option<(bool, Instant)>>>,
-    update_cache: Arc<RwLock<std::collections::HashMap<String, (UpdateCheckView, Instant)>>>,
+    update_cache: Arc<RwLock<std::collections::HashMap<String, CachedUpdateCheck>>>,
     last_health_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
@@ -288,30 +297,60 @@ impl SystemService {
             None => self.settings.get_general().await?.update_branch,
         };
 
-        if !force_refresh {
+        let cached_entry = {
             let guard = self.update_cache.read().await;
-            if let Some((cached, checked_at)) = guard.get(&branch)
-                && checked_at.elapsed() < UPDATE_CHECK_CACHE_TTL
-            {
-                return Ok(cached.clone());
-            }
+            guard.get(&branch).cloned()
+        };
+
+        if !force_refresh
+            && let Some(ref cached) = cached_entry
+            && cached.checked_at.elapsed() < UPDATE_CHECK_CACHE_TTL
+        {
+            return Ok(cached.view.clone());
         }
 
         let current_version = env!("CARGO_PKG_VERSION").to_string();
         let current_sha = option_env!("MARQUEE_BUILD_GIT_SHA").map(str::to_string);
         let now = Utc::now();
+        let if_none_match = cached_entry.as_ref().and_then(|c| c.etag.as_deref());
 
-        let view = match marquee_integrations::check_github_branch_update(
+        let (view, new_etag) = match marquee_integrations::check_github_branch_update(
             &self.http_factory,
             api_base,
             raw_base,
             marquee_integrations::DEFAULT_UPDATE_REPO_OWNER,
             marquee_integrations::DEFAULT_UPDATE_REPO_NAME,
             &branch,
+            if_none_match,
         )
         .await
         {
-            Ok(info) => {
+            Ok(marquee_integrations::BranchUpdateFetchResult::NotModified { etag }) => {
+                if let Some(mut cached) = cached_entry {
+                    cached.view.checked_at = now;
+                    (cached.view, etag.or(cached.etag))
+                } else {
+                    (
+                        UpdateCheckView {
+                            branch: branch.clone(),
+                            current_version,
+                            current_sha,
+                            latest_version: None,
+                            latest_sha: None,
+                            latest_commit_message: None,
+                            latest_commit_date: None,
+                            commit_url: None,
+                            latest_changelog: None,
+                            update_available: false,
+                            checked_at: now,
+                            error: Some("GitHub returned 304 Not Modified without cached state".to_string()),
+                        },
+                        None,
+                    )
+                }
+            }
+            Ok(marquee_integrations::BranchUpdateFetchResult::Updated(info)) => {
+                let info = *info;
                 let update_available = match (&current_sha, info.latest_version.as_deref()) {
                     (Some(local_sha), _) => {
                         let a = local_sha.to_ascii_lowercase();
@@ -321,40 +360,62 @@ impl SystemService {
                     (None, Some(remote_ver)) => remote_ver.trim() != current_version.trim(),
                     (None, None) => false,
                 };
+                (
+                    UpdateCheckView {
+                        branch: info.branch,
+                        current_version,
+                        current_sha,
+                        latest_version: info.latest_version,
+                        latest_sha: Some(info.latest_sha),
+                        latest_commit_message: info.latest_commit_message,
+                        latest_commit_date: info.latest_commit_date,
+                        commit_url: info.commit_url,
+                        latest_changelog: info.latest_changelog.map(Into::into),
+                        update_available,
+                        checked_at: now,
+                        error: None,
+                    },
+                    info.etag,
+                )
+            }
+            Err(err) => (
                 UpdateCheckView {
-                    branch: info.branch,
+                    branch: branch.clone(),
                     current_version,
                     current_sha,
-                    latest_version: info.latest_version,
-                    latest_sha: Some(info.latest_sha),
-                    latest_commit_message: info.latest_commit_message,
-                    latest_commit_date: info.latest_commit_date,
-                    commit_url: info.commit_url,
-                    latest_changelog: info.latest_changelog.map(Into::into),
-                    update_available,
+                    latest_version: None,
+                    latest_sha: None,
+                    latest_commit_message: None,
+                    latest_commit_date: None,
+                    commit_url: None,
+                    latest_changelog: None,
+                    update_available: false,
                     checked_at: now,
-                    error: None,
-                }
-            }
-            Err(err) => UpdateCheckView {
-                branch: branch.clone(),
-                current_version,
-                current_sha,
-                latest_version: None,
-                latest_sha: None,
-                latest_commit_message: None,
-                latest_commit_date: None,
-                commit_url: None,
-                latest_changelog: None,
-                update_available: false,
-                checked_at: now,
-                error: Some(err),
-            },
+                    error: Some(err),
+                },
+                None,
+            ),
         };
 
         if view.error.is_none() {
             let mut guard = self.update_cache.write().await;
-            guard.insert(branch, (view.clone(), Instant::now()));
+            if guard.len() >= MAX_UPDATE_CACHE_ENTRIES
+                && !guard.contains_key(&branch)
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.checked_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+            guard.insert(
+                branch,
+                CachedUpdateCheck {
+                    view: view.clone(),
+                    etag: new_etag,
+                    checked_at: Instant::now(),
+                },
+            );
         }
 
         Ok(view)

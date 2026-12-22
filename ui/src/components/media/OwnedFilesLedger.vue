@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Technical ledger of on-disk `MediaFileResponse` records for a movie or episode.
+ *
+ * Displays codec/resolution/HDR/audio specs, hardlink counts, and permission-gated file deletion
+ * with `ConfirmModal` confirmation.
+ */
 import { computed, ref } from 'vue';
 import { FileVideo, Info, Link2, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Expandable TV season and episode list for Media Detail.
+ *
+ * Renders per-season progress, episode status/air-date badges, technical spec strips, and
+ * permission-gated monitoring/search actions delegated upward via emits.
+ */
 import { computed, ref, watch } from 'vue';
 import {
   Bookmark,

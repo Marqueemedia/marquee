@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Fixed toast notification viewport rendering ephemeral status and action toasts from `useToastStore`.
+ */
 import { useRouter } from 'vue-router';
 import {
   AlertCircle,

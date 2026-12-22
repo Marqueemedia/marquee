@@ -106,7 +106,7 @@ const emit = defineEmits<{
           v-if="commitUrl"
           :href="commitUrl"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
           class="btn btn-sm"
         >
           <ExternalLink class="h-3.5 w-3.5" />

@@ -355,10 +355,10 @@ fn v1_sse_openapi_router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(routes::events::sse_events))
 }
 
-/// Builds the complete OpenAPI 3.1 document for `/api/v1/*` (paths prefixed with `/api/v1`).
+/// Builds the complete internal OpenAPI 3.1 document for `/api/v1/*` (paths prefixed with `/api/v1`).
 ///
-/// Used by `GET /api/v1/openapi.json` and the `marquee openapi` CLI export that feeds
-/// `ui/src/api/schema.d.ts` generation.
+/// Used by the `marquee openapi` CLI export that feeds `ui/src/api/schema.d.ts` generation.
+/// (`GET /api/v1/openapi.json` serves the curated subset built by [`crate::openapi_public::public_openapi_document`].)
 pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())

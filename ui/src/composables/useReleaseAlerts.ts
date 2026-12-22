@@ -2,7 +2,7 @@
  * Coordinates the admin Update-Available shell banner and per-user "What's New" modal.
  *
  * Uses `usePreferencesStore` (`release.last_seen_version`) to show structured `New / Improved / Fixed`
- * release notes once on first login after an update, and polls `GET /api/v1/system/update-check`
+ * release notes once on first login after an update, and fetches `GET /api/v1/system/update-check`
  * (admin-only `system.settings`) to display a dismissible banner when a newer build is available.
  */
 import { computed, ref, watch } from 'vue';
@@ -131,6 +131,7 @@ export function useReleaseAlerts() {
     // 1. Check embedded changelog vs per-user last_seen_version.
     try {
       const [, cl] = await Promise.all([prefs.load(), getChangelog()]);
+      if (auth.principal?.user_id !== userId) return;
       currentVersion.value = cl.current_version;
       changelogEntries.value = cl.entries;
 
@@ -150,10 +151,14 @@ export function useReleaseAlerts() {
       // Non-critical: never block app shell rendering.
     }
 
+    if (auth.principal?.user_id !== userId) return;
+
     // 2. For admins (`system.settings`), check tracked GitHub branch for updates.
     if (auth.hasPermission('system.settings')) {
       try {
-        updateInfo.value = await getUpdateCheck();
+        const result = await getUpdateCheck();
+        if (auth.principal?.user_id !== userId) return;
+        updateInfo.value = result;
       } catch {
         // Offline / unreachable GitHub degrades silently.
       }

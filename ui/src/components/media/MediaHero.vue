@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Media Detail hero banner with backdrop, poster plate, ratings, and primary action controls.
+ *
+ * Renders permission-gated actions (monitor, search, refresh, edit, delete, watchlist/request)
+ * and emits user intent to `MediaDetailView` / `useMediaActions`.
+ */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import {

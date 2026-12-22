@@ -5,7 +5,7 @@
  * Uses `useConnectionOrigin` to render copyable Radarr/Sonarr/per-library Arr v3 endpoints,
  * Cross-Seed webhook snippets, and native OpenAPI docs links. Route requires `system.settings`.
  */
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import {
   Check,
   CheckCircle2,
@@ -102,15 +102,26 @@ const homepageYaml = computed(
       key: YOUR_SCOPED_API_KEY`,
 );
 
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
 async function copyText(key: string, text: string): Promise<void> {
   const ok = await copyToClipboard(text);
   if (ok) {
     copiedKey.value = key;
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null;
+      copyTimer = null;
     }, 2000);
   }
 }
+
+onUnmounted(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer);
+    copyTimer = null;
+  }
+});
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -385,7 +396,7 @@ onMounted(() => void load());
           <a
             :href="`${origin}/api/docs`"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="btn btn-sm btn-primary shrink-0"
           >
             <ExternalLink class="h-3.5 w-3.5" />

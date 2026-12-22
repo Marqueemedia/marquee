@@ -1240,7 +1240,18 @@ impl SystemService {
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir_for_mkdir).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed creating backup dir: {e}"))
-            })
+            })?;
+            // Tighten backup_dir to 0700 before SQLite writes the snapshot so no other local
+            // user can read the temporary database file during VACUUM INTO.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &dir_for_mkdir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+            Ok::<(), CoreError>(())
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("create_database_backup join failed: {e}")))??;

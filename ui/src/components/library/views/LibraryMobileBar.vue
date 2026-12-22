@@ -7,7 +7,6 @@
  * poster artwork starts immediately above the fold.
  */
 import { computed, ref } from 'vue';
-import { onKeyStroke } from '@vueuse/core';
 import {
   ArrowDown,
   ArrowUp,
@@ -39,6 +38,8 @@ import type {
 } from '@/lib/libraryCard';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 import type { TrackedJob } from '@/stores/jobs';
+import { useFocusTrap } from '@/composables/useFocusTrap';
+import { useOverlayStack } from '@/composables/useOverlayStack';
 
 const props = defineProps<{
   metrics: CommandMetric[];
@@ -132,8 +133,19 @@ const metricsCaption = computed(() =>
     .join(' · '),
 );
 
-onKeyStroke('Escape', () => {
-  if (activeSheet.value) activeSheet.value = null;
+const filterSheetPanelRef = ref<HTMLElement | null>(null);
+const actionsSheetPanelRef = ref<HTMLElement | null>(null);
+const filtersSheetOpen = computed(() => activeSheet.value === 'filters');
+const actionsSheetOpen = computed(() => activeSheet.value === 'actions');
+const anySheetOpen = computed(() => activeSheet.value !== null);
+
+useFocusTrap(filterSheetPanelRef, filtersSheetOpen);
+useFocusTrap(actionsSheetPanelRef, actionsSheetOpen);
+useOverlayStack(anySheetOpen, {
+  lockScroll: true,
+  onEscape: () => {
+    activeSheet.value = null;
+  },
 });
 </script>
 
@@ -309,7 +321,10 @@ onKeyStroke('Escape', () => {
       aria-label="Sort and filters"
     >
       <div class="absolute inset-0 bg-black/55 backdrop-blur-[1px]" @click="activeSheet = null" />
-      <div class="absolute inset-x-0 bottom-14 max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]">
+      <div
+        ref="filterSheetPanelRef"
+        class="absolute inset-x-0 bottom-14 max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]"
+      >
         <div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-bg/95 px-4 py-3 backdrop-blur-xs">
           <span class="font-mono text-xs font-semibold uppercase tracking-wider text-muted">
             Sort &amp; Filters
@@ -411,10 +426,17 @@ onKeyStroke('Escape', () => {
               <label class="block micro-label">Content Rating</label>
               <select
                 :value="filterContentRating ?? ''"
+                aria-label="Filter by content rating"
                 class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
                 @change="emit('update:filterContentRating', ($event.target as HTMLSelectElement).value)"
               >
                 <option value="">Any Rating</option>
+                <option
+                  v-if="filterContentRating && !(facets?.content_ratings ?? []).some((b) => b.value.toLowerCase() === (filterContentRating ?? '').toLowerCase())"
+                  :value="filterContentRating"
+                >
+                  {{ filterContentRating }}
+                </option>
                 <option v-for="b in facets?.content_ratings ?? []" :key="b.value" :value="b.value">
                   {{ b.value }} ({{ b.count }})
                 </option>
@@ -492,6 +514,27 @@ onKeyStroke('Escape', () => {
             </div>
 
             <div class="space-y-1">
+              <label class="block micro-label">Version Label</label>
+              <select
+                :value="filterLabel ?? ''"
+                aria-label="Filter by version label"
+                class="h-10 w-full border border-border bg-card px-2 text-base text-fg rounded-ui"
+                @change="emit('update:filterLabel', ($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">All Versions</option>
+                <option
+                  v-if="filterLabel && !(facets?.labels ?? []).some((b) => b.value.toLowerCase() === (filterLabel ?? '').toLowerCase())"
+                  :value="filterLabel"
+                >
+                  {{ filterLabel }}
+                </option>
+                <option v-for="b in facets?.labels ?? []" :key="b.value" :value="b.value">
+                  {{ b.value }} ({{ b.count }})
+                </option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
               <label class="block micro-label">Versions</label>
               <select
                 :value="filterVersions ?? ''"
@@ -543,7 +586,10 @@ onKeyStroke('Escape', () => {
       aria-label="View and library actions"
     >
       <div class="absolute inset-0 bg-black/55 backdrop-blur-[1px]" @click="activeSheet = null" />
-      <div class="absolute inset-x-0 bottom-14 max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]">
+      <div
+        ref="actionsSheetPanelRef"
+        class="absolute inset-x-0 bottom-14 max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]"
+      >
         <div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-bg/95 px-4 py-3 backdrop-blur-xs">
           <span class="font-mono text-xs font-semibold uppercase tracking-wider text-muted">
             View &amp; Actions

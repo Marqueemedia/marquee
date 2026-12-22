@@ -105,7 +105,7 @@ pub use quality_sync::{
 };
 pub use resilience::{HttpResilience, TransientError, is_transient_status};
 pub use update_check::{
-    BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE, DEFAULT_UPDATE_REPO_NAME,
-    DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry, check_github_branch_update,
-    parse_workspace_cargo_version, validate_update_branch,
+    BranchUpdateFetchResult, BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE,
+    DEFAULT_UPDATE_REPO_NAME, DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry,
+    check_github_branch_update, parse_workspace_cargo_version, validate_update_branch,
 };

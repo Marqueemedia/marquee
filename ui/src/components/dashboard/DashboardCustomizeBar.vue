@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Dashboard customization toolbar and setup checklist strip.
+ *
+ * Reads/mutates `useDashboardStore` for preset selection, per-viewport (desktop/mobile) layout
+ * switching, widget visibility toggles, and layout reset.
+ */
 import { ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import {

@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Authenticated application shell chrome (desktop rail, mobile drawer/bottom nav, topbar, release alerts, toasts).
+ *
+ * Coordinates `useShellStore`, `useAuthStore`, `useReleaseAlerts`, global Quick Add, and SSE/job status menus.
+ */
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { onClickOutside, onKeyStroke } from '@vueuse/core';

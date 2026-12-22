@@ -79,8 +79,8 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | **HTTP / SSRF / Redaction** | `marquee-integrations/src/http/{mod,ssrf,redact}.rs` | `HttpClientFactory::get_or_build_no_redirects`, `read_limited_{bytes,text,json}`, `validate_base_url`, `same_url_origin`, `reject_cloud_metadata_url`, `redact_secrets_in_text`, `redact_url_secrets`, `cached_long_session_*` |
 | **Resilience & Rate Limits** | `marquee-integrations/src/resilience.rs` | `HttpResilience::{send_with_retry, send_with_retry_gated, acquire_rate_limit, check_rate_limit, parse_retry_after}` |
 | **Metadata Protocol** | `marquee-integrations/src/metadata/mod.rs` | `ConditionalFetch<T>`, `send_with_resilience`, `strip_bearer_prefix`, `extract_etag_header`, `validate_relay_base_url`, `normalize_search_query` |
-| **Core Catalog & Cache** | `marquee-core/src/{catalog,http_cache,crypto}.rs` | `catalog::load_known_catalog_posters`, `catalog::refresh::series::persist_refreshed_series`, `http_cache::{load_cached_etag, store_cached_etag}`, `SecretKey::{encrypt_with_aad, decrypt_with_aad}` |
-| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `composables/useTraktDeviceAuth.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/ConfirmModal.vue` |
+| **Core Catalog, FS & Cache** | `marquee-core/src/{catalog,media_fs,http_cache,crypto}.rs` | `catalog::load_known_catalog_posters`, `catalog::refresh::series::persist_refreshed_series`, `media_fs::{rename_noreplace, open_regular_file_nofollow, sync_parent_dir}`, `http_cache::{load_cached_etag, store_cached_etag}`, `SecretKey::{encrypt_with_aad, decrypt_with_aad}` |
+| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `composables/{useTraktDeviceAuth,useReleaseAlerts}.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/{ConfirmModal,WhatsNewModal,DataAttributionsCard}.vue` |
 
 ---
 
@@ -95,6 +95,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |
 | Proxy trust, Forward-Auth, CSRF, session revocation | `crates/marquee-server/tests/integration/{auth_and_session_security,proxy_and_forward_auth,audit_logging}.rs` |
 | Scale import & multi-library routing invariants (plus ignored 3k-movie soak) | `crates/marquee-core/tests/integration/scale_import_and_routing/` |
+| Property-based fuzzing for release/RSS/Torznab/naming parsers | `crates/{marquee-domain,marquee-integrations}/tests/proptest_parsers.rs` |
 
 ---
 

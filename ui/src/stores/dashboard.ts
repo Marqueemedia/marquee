@@ -4,7 +4,7 @@
  * Persists layout configuration to `localStorage` and synchronizes the `dashboard` namespace
  * with `usePreferencesStore`, normalizing unknown or newly introduced widget IDs on hydration.
  */
-import { computed, ref } from 'vue';
+import { computed, onScopeDispose, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { usePreferencesStore } from './preferences';
 
@@ -309,6 +309,9 @@ export const useDashboardStore = defineStore('dashboard', () => {
     };
     if (typeof mq.addEventListener === 'function') {
       mq.addEventListener('change', onMqChange);
+      onScopeDispose(() => {
+        mq.removeEventListener('change', onMqChange);
+      });
     }
   }
 

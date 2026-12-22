@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Reusable accessible dialog primitive with focus trapping, overlay stack Escape handling, and scroll lock.
+ *
+ * Supports responsive mobile bottom-sheet / desktop centered layouts via `dvh` sizing and `#header`/`#footer` slots.
+ */
 import { computed, ref } from 'vue';
 import { X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';

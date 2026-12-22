@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Responsive Library command bar coordinating desktop filters/sort/view controls and `LibraryMobileBar`.
+ *
+ * Owns only local secondary-filter drawer toggle state; all filter, sort, and action mutations
+ * emit upward to `LibraryView` / `useLibraryFilters`.
+ */
 import { ref } from 'vue';
 import {
   ArrowDown,
@@ -220,7 +226,7 @@ const secondaryOpen = ref(false);
             :value="searchText"
             type="search"
             placeholder="Filter titles..."
-            class="h-8 w-full border border-border bg-bg pl-8 pr-2.5 text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+            class="h-8 w-full border border-border bg-bg pl-8 pr-2.5 text-base lg:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
             @input="emit('update:searchText', ($event.target as HTMLInputElement).value)"
           />
         </div>
@@ -250,7 +256,7 @@ const secondaryOpen = ref(false);
           <select
             :value="sortBy"
             aria-label="Sort by"
-            class="h-8 border border-border bg-bg px-2 text-xs text-fg rounded-l-ui"
+            class="h-8 border border-border bg-bg px-2 text-base lg:text-xs text-fg rounded-l-ui"
             @change="emit('update:sortBy', ($event.target as HTMLSelectElement).value as LibrarySortBy)"
           >
             <option value="sort_title">Title</option>

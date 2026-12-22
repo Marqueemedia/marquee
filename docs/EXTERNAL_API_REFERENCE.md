@@ -404,11 +404,12 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - SeaDex: https://releases.moe/ (PocketBase REST API)
   - GitHub REST API: https://docs.github.com/en/rest
   - TRaSH Guides: https://trash-guides.info/
-- **Code Locations:** `crates/marquee-integrations/src/quality_sync/{seadex,bad_groups,sync/fetch}.rs`
+- **Code Locations:** `crates/marquee-integrations/src/quality_sync/{seadex,bad_groups,sync/fetch}.rs`, `crates/marquee-integrations/src/update_check.rs`
 
 #### Current Usage
 - **SeaDex:** `GET https://releases.moe/api/collections/entries/records?filter=(alID={anilist_id})&expand=trs` (Moka 6h cache, 6s timeout, `HttpResilience`).
 - **GitHub / Quality Sync:** `GET https://api.github.com/repos/{owner}/{repo}/commits/{branch}` (ETag), `GET .../contents/{dir}?ref={branch}`, raw file downloads (concurrency 8), or custom `{base}/manifest.json`. Optional `Authorization: Bearer <github_token>` restricted to GitHub HTTPS hosts.
+- **GitHub / Branch Update Checker (`update_check.rs`):** `GET https://api.github.com/repos/Marqueemedia/marquee/commits/{branch}` with `If-None-Match` ETag revalidation (`304 Not Modified` reuses cached `UpdateCheckView` without burning quota), plus best-effort concurrent `GET https://raw.githubusercontent.com/Marqueemedia/marquee/{branch}/{Cargo.toml,changelog.json}` (10s timeout, bounded reads, `https`/`http` scheme check on `html_url`, 5m per-branch instance cache capped at 16 entries).
 - **Bad Groups:** Direct `GET` to TRaSH JSON + Dictionarry YAML + optional custom URL.
 - **Known Gaps:** `check_or_fetch_github_head_etag` swallows non-2xx/304 (e.g., `403` rate limit) instead of short-circuiting; `bad_groups.rs` has no ETag caching.
 

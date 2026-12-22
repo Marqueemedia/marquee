@@ -368,7 +368,7 @@ onMounted(() => {
               v-model="searchQuery"
               type="search"
               aria-label="Filter collections or movies"
-              class="h-8 w-full border border-border bg-card pl-8 pr-2.5 text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+              class="h-8 w-full border border-border bg-card pl-8 pr-2.5 text-base lg:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
               placeholder="Filter collections or movies…"
             />
           </div>

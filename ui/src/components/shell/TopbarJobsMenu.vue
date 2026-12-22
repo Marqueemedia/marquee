@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Topbar background-jobs popover displaying active and recent jobs from `useJobsStore`.
+ *
+ * Uses `onClickOutside` and `Escape` dismissal and links to System Tasks for full job management.
+ */
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { onClickOutside, onKeyStroke } from '@vueuse/core';

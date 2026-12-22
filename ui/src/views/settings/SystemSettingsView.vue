@@ -653,7 +653,7 @@ onUnmounted(() => {
                     v-if="updateInfo.commit_url"
                     :href="updateInfo.commit_url"
                     target="_blank"
-                    rel="noopener"
+                    rel="noopener noreferrer"
                     class="btn btn-sm shrink-0"
                   >
                     <ExternalLink class="h-3.5 w-3.5" />

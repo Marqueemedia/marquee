@@ -45,6 +45,13 @@ pub struct BranchUpdateInfo {
     pub latest_commit_date: Option<DateTime<Utc>>,
     pub commit_url: Option<String>,
     pub latest_changelog: Option<RemoteChangelogEntry>,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchUpdateFetchResult {
+    NotModified { etag: Option<String> },
+    Updated(Box<BranchUpdateInfo>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,7 +141,19 @@ fn encode_branch_segments(branch: &str) -> String {
         .join("/")
 }
 
+fn sanitize_commit_url(raw: Option<String>) -> Option<String> {
+    let candidate = raw?.trim().to_string();
+    let parsed = url::Url::parse(&candidate).ok()?;
+    match parsed.scheme() {
+        "https" | "http" => Some(candidate),
+        _ => None,
+    }
+}
+
 /// Fetches the latest commit metadata and Cargo workspace version for `branch` from GitHub.
+///
+/// When `if_none_match` is provided, sends `If-None-Match` so GitHub `304 Not Modified`
+/// responses do not consume the unauthenticated 60 req/hr rate limit.
 pub async fn check_github_branch_update(
     http: &HttpClientFactory,
     api_base: &str,
@@ -142,7 +161,8 @@ pub async fn check_github_branch_update(
     owner: &str,
     repo: &str,
     branch: &str,
-) -> Result<BranchUpdateInfo, String> {
+    if_none_match: Option<&str>,
+) -> Result<BranchUpdateFetchResult, String> {
     let branch = validate_update_branch(branch)?;
     let encoded_branch = encode_branch_segments(&branch);
     let client = http
@@ -153,16 +173,33 @@ pub async fn check_github_branch_update(
         "{}/repos/{owner}/{repo}/commits/{encoded_branch}",
         api_base.trim_end_matches('/')
     );
-    let resp = client
+    let mut req = client
         .get(&commit_url)
         .timeout(UPDATE_CHECK_TIMEOUT)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| format!("GitHub request failed: {e}"))?;
+        .map_err(|e| format!("GitHub request failed: {}", e.without_url()))?;
+
+    let response_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(BranchUpdateFetchResult::NotModified {
+            etag: response_etag.or_else(|| if_none_match.map(str::to_string)),
+        });
+    }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(format!("Branch '{branch}' was not found on {owner}/{repo}"));
     }
@@ -194,48 +231,54 @@ pub async fn check_github_branch_update(
             .or_else(|| c.author.as_ref().and_then(|a| a.date))
     });
 
-    // Best-effort fetch of Cargo.toml to display the remote workspace version alongside the SHA.
+    // Best-effort concurrent fetch of Cargo.toml (workspace version) and changelog.json (notes).
     let raw_url = format!(
         "{}/{owner}/{repo}/{encoded_branch}/Cargo.toml",
         raw_base.trim_end_matches('/')
     );
-    let latest_version = match client.get(&raw_url).timeout(UPDATE_CHECK_TIMEOUT).send().await {
-        Ok(r) if r.status().is_success() => read_limited_text(r, MAX_CARGO_TOML_BYTES)
-            .await
-            .ok()
-            .and_then(|txt| parse_workspace_cargo_version(&txt)),
-        _ => None,
-    };
-
-    // Best-effort fetch of changelog.json to preview incoming New/Improved/Fixed notes.
     let changelog_url = format!(
         "{}/{owner}/{repo}/{encoded_branch}/changelog.json",
         raw_base.trim_end_matches('/')
     );
-    let latest_changelog = match client
-        .get(&changelog_url)
-        .timeout(UPDATE_CHECK_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {
-            read_limited_json::<Vec<RemoteChangelogEntry>>(r, MAX_CARGO_TOML_BYTES)
+    let cargo_fut = async {
+        match client.get(&raw_url).timeout(UPDATE_CHECK_TIMEOUT).send().await {
+            Ok(r) if r.status().is_success() => read_limited_text(r, MAX_CARGO_TOML_BYTES)
                 .await
                 .ok()
-                .and_then(|mut entries| entries.drain(..).next())
+                .and_then(|txt| parse_workspace_cargo_version(&txt)),
+            _ => None,
         }
-        _ => None,
     };
+    let changelog_fut = async {
+        match client
+            .get(&changelog_url)
+            .timeout(UPDATE_CHECK_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                read_limited_json::<Vec<RemoteChangelogEntry>>(r, MAX_CARGO_TOML_BYTES)
+                    .await
+                    .ok()
+                    .and_then(|mut entries| entries.drain(..).next())
+            }
+            _ => None,
+        }
+    };
+    let (latest_version, latest_changelog) = tokio::join!(cargo_fut, changelog_fut);
 
-    Ok(BranchUpdateInfo {
-        branch,
-        latest_version,
-        latest_sha: short_sha,
-        latest_commit_message,
-        latest_commit_date,
-        commit_url: commit_data.html_url,
-        latest_changelog,
-    })
+    Ok(BranchUpdateFetchResult::Updated(Box::new(
+        BranchUpdateInfo {
+            branch,
+            latest_version,
+            latest_sha: short_sha,
+            latest_commit_message,
+            latest_commit_date,
+            commit_url: sanitize_commit_url(commit_data.html_url),
+            latest_changelog,
+            etag: response_etag,
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -270,5 +313,29 @@ edition = "2024"
             parse_workspace_cargo_version(sample).as_deref(),
             Some("2.1.0-rc.2")
         );
+    }
+
+    #[test]
+    fn sanitizes_commit_url_scheme() {
+        assert_eq!(
+            sanitize_commit_url(Some(
+                "https://github.com/Marqueemedia/marquee/commit/abc".into()
+            ))
+            .as_deref(),
+            Some("https://github.com/Marqueemedia/marquee/commit/abc")
+        );
+        assert_eq!(
+            sanitize_commit_url(Some("http://127.0.0.1:8080/commit/abc".into())).as_deref(),
+            Some("http://127.0.0.1:8080/commit/abc")
+        );
+        assert_eq!(
+            sanitize_commit_url(Some("javascript:alert(1)".into())),
+            None
+        );
+        assert_eq!(
+            sanitize_commit_url(Some("data:text/html,hi".into())),
+            None
+        );
+        assert_eq!(sanitize_commit_url(Some("not-a-url".into())), None);
     }
 }

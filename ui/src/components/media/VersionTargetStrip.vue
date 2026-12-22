@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Flat tabbed version-target deck for multi-version media items (e.g. 4K DV + 1080p).
+ *
+ * Displays quality profile, target status, file specs, and permission-gated search, monitor,
+ * profile change, relocation, and target removal actions via emits.
+ */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   ArrowRightLeft,

@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Expandable TMDB collection card showing owned/missing progress, poster parts, and monitoring controls.
+ *
+ * Delegates collection sync, bulk-add, and settings mutations to parent `CollectionsView` via emits.
+ */
 import { computed, reactive, watch } from 'vue';
 import { Eye, EyeOff, Loader2, Plus, RefreshCw, Settings2 } from 'lucide-vue-next';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';

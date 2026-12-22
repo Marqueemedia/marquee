@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Signature poster plate primitive with obi strip, lifecycle status tone, version chips, and bulk-selection overlay.
+ *
+ * Pure presentational component shared across Library, Collections, Discover, and Dashboard cards.
+ */
 import { computed } from 'vue';
 import { Check, Eye, EyeOff } from 'lucide-vue-next';
 import { type LifecycleTone, type ObiVersionChip, toneColorVar } from './types';

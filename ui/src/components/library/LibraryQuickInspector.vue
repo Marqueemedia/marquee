@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Slide-over quick-inspector drawer for a selected library title.
+ *
+ * Displays metadata summary, version targets, and quick monitoring/search actions without
+ * leaving the Library view; mutations require caller-gated write permissions.
+ */
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
