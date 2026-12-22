@@ -11,12 +11,14 @@ const props = withDefaults(
     title: string;
     subtitle?: string | null;
     size?: 'sm' | 'md' | 'lg' | 'xl' | 'full';
+    align?: 'top' | 'center';
     busy?: boolean;
     closeOnEscape?: boolean;
   }>(),
   {
     subtitle: null,
     size: 'md',
+    align: 'top',
     busy: false,
     closeOnEscape: true,
   },
@@ -68,7 +70,12 @@ function requestClose(): void {
     <Transition name="modal">
       <div
         v-if="open"
-        class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6"
+        class="fixed inset-0 z-50 flex justify-center"
+        :class="
+          align === 'center'
+            ? 'items-center p-3 sm:p-6'
+            : 'items-start px-3 py-4 sm:px-6 sm:pt-[8dvh] sm:pb-6'
+        "
         role="dialog"
         aria-modal="true"
         :aria-label="title"
@@ -84,8 +91,11 @@ function requestClose(): void {
           ref="dialogPanelRef"
           data-modal-panel
           tabindex="-1"
-          class="relative z-10 flex w-full max-h-[90dvh] flex-col rounded-xl border border-border bg-card shadow-xl overflow-hidden outline-none"
-          :class="widthClass"
+          class="relative z-10 flex w-full flex-col rounded-xl border border-border bg-card shadow-xl overflow-hidden outline-none"
+          :class="[
+            widthClass,
+            align === 'center' ? 'max-h-[90dvh]' : 'max-h-[calc(100dvh-2rem)] sm:max-h-[86dvh]',
+          ]"
         >
           <header class="flex items-start justify-between gap-3 border-b border-border px-5 py-4 shrink-0">
             <div class="min-w-0">

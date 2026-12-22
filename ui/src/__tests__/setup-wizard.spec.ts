@@ -3,8 +3,15 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
+import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import SetupView from '@/views/auth/SetupView.vue';
 import { useAuthStore } from '@/stores/auth';
+
+const browseFilesystemMock = vi.fn();
+
+vi.mock('@/api/system', () => ({
+  browseFilesystem: (...args: unknown[]) => browseFilesystemMock(...args),
+}));
 
 vi.mock('@/api/settings', () => ({
   getMetadataSettings: vi.fn().mockResolvedValue({
@@ -165,5 +172,39 @@ describe('SetupView guided wizard', () => {
 
     expect(wrapper.text()).toContain('Media Libraries & Root Folders');
     expect(wrapper.text()).toContain('Add Movies');
+
+    // Clicking a library preset should NOT pre-fill nonexistent /media/movies paths
+    const addMoviesBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Movies'));
+    await addMoviesBtn!.trigger('click');
+    await flushPromises();
+
+    expect(document.body.textContent).not.toContain('/media/movies');
+    wrapper.unmount();
+  });
+
+  it('FolderBrowser falls back to nearest readable parent directory when initialPath does not exist', async () => {
+    browseFilesystemMock.mockReset();
+    browseFilesystemMock.mockImplementation(async ({ path }: { path: string }) => {
+      if (path === '/media/movies' || path === '/media') {
+        throw new Error(`Cannot access path '${path}': No such file or directory (os error 2)`);
+      }
+      return {
+        path: '/',
+        parent: null,
+        entries: [{ name: 'mnt', path: '/mnt', is_dir: true, size_bytes: null }],
+      };
+    });
+
+    const browser = mount(FolderBrowser, {
+      props: { initialPath: '/media/movies' },
+    });
+    await flushPromises();
+
+    expect(browseFilesystemMock).toHaveBeenCalledWith({ path: '/media/movies', include_files: false });
+    expect(browseFilesystemMock).toHaveBeenCalledWith({ path: '/media', include_files: false });
+    expect(browseFilesystemMock).toHaveBeenCalledWith({ path: '/', include_files: false });
+    expect(browser.find('[role="alert"]').exists()).toBe(false);
+    expect(browser.text()).toContain('mnt');
+    browser.unmount();
   });
 });

@@ -314,7 +314,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
       Manage physical media libraries, root storage folders, and smart virtual libraries.
     </p>

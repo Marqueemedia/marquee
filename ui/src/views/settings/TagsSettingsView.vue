@@ -76,7 +76,7 @@ onMounted(() => void loadTags());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
       Create and manage cross-cutting tags used by libraries, routing rules, indexers, download clients, delay profiles, and individual titles.
     </p>

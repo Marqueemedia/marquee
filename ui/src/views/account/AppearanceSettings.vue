@@ -115,7 +115,7 @@ function handleRadiusKeydown(event: KeyboardEvent, index: number): void {
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl space-y-6">
+  <div class="space-y-6 min-w-0">
     <!-- Language -->
     <section class="plate">
       <header class="plate-header flex-col items-start gap-1 sm:flex-row sm:items-center">

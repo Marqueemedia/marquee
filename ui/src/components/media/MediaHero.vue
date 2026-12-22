@@ -22,6 +22,8 @@ import {
 } from 'lucide-vue-next';
 import { type LifecycleTone, toneColorVar, toneSoftVar } from '@/components/primitives/types';
 import type { MediaCreditResponse, MediaItemDetailResponse } from '@/api/media';
+import tmdbLogo from '@/assets/attributions/tmdb-blue-short.svg';
+import tvdbLogo from '@/assets/attributions/tvdb.svg';
 import { formatRuntime } from '@/lib/format';
 
 const props = withDefaults(
@@ -134,6 +136,29 @@ const imdbExternalUrl = computed(() => {
   if (!id) return null;
   return `https://www.imdb.com/title/${encodeURIComponent(id)}/`;
 });
+
+const hasTvdbId = computed(() =>
+  props.media.external_ids.some((e) => e.provider === 'tvdb' && Number(e.external_id) > 0),
+);
+
+const hasTmdbId = computed(() => {
+  const provider = props.media.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';
+  return props.media.external_ids.some((e) => e.provider === provider && Number(e.external_id) > 0);
+});
+
+const hasTvmazeId = computed(() =>
+  props.media.external_ids.some((e) => e.provider === 'tvmaze' && Number(e.external_id) > 0),
+);
+
+const showTvdbAttribution = computed(
+  () => props.media.media_type !== 'movie' && hasTvdbId.value,
+);
+
+const showTmdbAttribution = computed(() => hasTmdbId.value);
+
+const showMetadataAttribution = computed(
+  () => showTvdbAttribution.value || showTmdbAttribution.value || hasTvmazeId.value,
+);
 
 function formatVoteCount(votes: number | null | undefined): string {
   if (typeof votes !== 'number' || votes <= 0) return '';
@@ -611,6 +636,57 @@ function triggerMenuAction(action: () => void): void {
                 {{ person.name }}
               </RouterLink>
             </template>
+          </div>
+
+          <!-- End-User Metadata Provider Attribution (TheTVDB / TMDB / TVMaze) -->
+          <div
+            v-if="showMetadataAttribution"
+            data-hero-attribution
+            class="pt-1 text-[11px] text-muted flex flex-wrap items-center gap-x-2 gap-y-1"
+          >
+            <span>Metadata provided by</span>
+            <a
+              v-if="showTvdbAttribution"
+              href="https://thetvdb.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 text-fg/90 hover:text-fg hover:underline transition-colors"
+              title="Metadata provided by TheTVDB.com — please consider adding missing information or subscribing"
+            >
+              <img :src="tvdbLogo" alt="" class="h-3.5 w-3.5 rounded-[2px] shrink-0" aria-hidden="true" />
+              <span>TheTVDB.com</span>
+            </a>
+            <span
+              v-if="showTvdbAttribution && showTmdbAttribution"
+              class="text-subtle"
+              aria-hidden="true"
+            >·</span>
+            <a
+              v-if="showTmdbAttribution"
+              href="https://www.themoviedb.org/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 text-fg/90 hover:text-fg hover:underline transition-colors"
+              title="This product uses the TMDB API but is not endorsed or certified by TMDB"
+              aria-label="TMDB"
+            >
+              <img :src="tmdbLogo" alt="TMDB" class="h-2.5 w-auto shrink-0" />
+            </a>
+            <span
+              v-if="(showTvdbAttribution || showTmdbAttribution) && hasTvmazeId"
+              class="text-subtle"
+              aria-hidden="true"
+            >·</span>
+            <a
+              v-if="hasTvmazeId"
+              href="https://www.tvmaze.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center text-fg/90 hover:text-fg hover:underline transition-colors"
+              title="Schedule and network metadata provided by TVMaze under CC BY-SA 4.0"
+            >
+              TVMaze
+            </a>
           </div>
         </div>
       </div>

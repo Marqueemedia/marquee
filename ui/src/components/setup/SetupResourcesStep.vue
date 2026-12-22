@@ -28,7 +28,7 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  openLibraryPreset: [name: string, mediaType: MediaType, rootFolder: string];
+  openLibraryPreset: [name: string, mediaType: MediaType];
   openClientPreset: [type: DownloadClientType];
   openIndexerModal: [];
   openServerPreset: [type: MediaServerType];
@@ -47,15 +47,15 @@ const emit = defineEmits<{
     </div>
 
     <div class="flex flex-wrap gap-2">
-      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Movies', 'movie', '/media/movies')">
+      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Movies', 'movie')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Movies</span>
       </button>
-      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'TV Shows', 'series', '/media/tv')">
+      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'TV Shows', 'series')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add TV Shows</span>
       </button>
-      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Anime', 'anime', '/media/anime')">
+      <button type="button" class="btn btn-sm" @click="emit('openLibraryPreset', 'Anime', 'anime')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Anime</span>
       </button>

@@ -145,7 +145,7 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
         Send alerts to Discord, ntfy, Gotify, Pushover, Telegram, or custom HTTP webhooks on acquisition and health events.

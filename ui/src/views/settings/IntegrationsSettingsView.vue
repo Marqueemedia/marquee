@@ -164,7 +164,7 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
       Connect Seerr / Jellyseerr, Bazarr, Recyclarr, Cross-Seed, Homepage, and custom scripts using Marquee's built-in
       <code>*arr v3</code> shims and native OpenAPI v1 endpoints.

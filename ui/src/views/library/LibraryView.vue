@@ -454,7 +454,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-[1600px] px-4 py-4 sm:px-6 space-y-4">
+  <div class="space-y-4 min-w-0">
     <LibraryFilterBar
       v-model:quick-status="quickStatus"
       v-model:filter-versions="filterVersions"

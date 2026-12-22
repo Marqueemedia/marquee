@@ -257,6 +257,15 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await toastEl.find('button[aria-label="Dismiss notification"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-toast-item]').exists()).toBe(false);
+
+    // Centered two-tier canvas width: wide on workspace routes, max-w-5xl on settings & account routes
+    const canvas = wrapper.find('[data-shell-canvas]');
+    expect(canvas.classes()).toContain('mx-auto');
+    expect(canvas.classes()).toContain('max-w-[1600px]');
+
+    await router.push('/account/appearance');
+    await flushPromises();
+    expect(canvas.classes()).toContain('max-w-5xl');
   });
 
   it('GlobalSearch command palette jumps to settings via > prefix and AppShell toggles mobile search + renders MobileBottomNav + Settings health dots', async () => {

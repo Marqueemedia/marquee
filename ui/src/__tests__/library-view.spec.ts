@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createRouter, createMemoryHistory } from 'vue-router';
 import { i18n } from '@/i18n';
 import LibraryView from '@/views/library/LibraryView.vue';
+import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import MediaHero from '@/components/media/MediaHero.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -820,7 +821,81 @@ describe('LibraryView', () => {
     expect(ratingsBlock.text()).toContain('TMDB');
     expect(ratingsBlock.text()).toContain('7.8');
     expect(ratingsBlock.text()).toContain('12.4K');
+    const movieAttr = hero.find('[data-hero-attribution]');
+    expect(movieAttr.exists()).toBe(true);
+    expect(movieAttr.find('a[href="https://www.themoviedb.org/"]').exists()).toBe(true);
+    expect(movieAttr.find('a[href="https://thetvdb.com/"]').exists()).toBe(false);
     hero.unmount();
+  });
+
+  it('renders TheTVDB, TMDB, and TVMaze attribution on MediaHero for TV shows and official logos in DataAttributionsCard', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: { template: '<div />' } }],
+    });
+    await router.push('/');
+    await router.isReady();
+
+    const hero = mount(MediaHero, {
+      props: {
+        media: {
+          id: '20',
+          media_type: 'series',
+          title: 'Severance',
+          sort_title: 'severance',
+          year: 2022,
+          overview: 'Work-life balance.',
+          status: 'continuing',
+          poster_url: null,
+          backdrop_url: null,
+          runtime_mins: 50,
+          content_rating: 'TV-MA',
+          tmdb_rating: 8.4,
+          tmdb_votes: 2_100,
+          imdb_rating: null,
+          imdb_votes: null,
+          original_language: 'en',
+          collection_id: null,
+          collection_name: null,
+          last_metadata_sync_at: null,
+          movie_details: null,
+          series_details: null,
+          external_ids: [
+            { provider: 'tvdb', external_id: '371980' },
+            { provider: 'tmdb_tv', external_id: '95396' },
+            { provider: 'tvmaze', external_id: '44933' },
+          ],
+          aliases: [],
+          genres: [],
+          credits: [],
+          seasons: [],
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        } as never,
+        lifecycleTone: 'ok',
+        lifecycleLabel: 'AVAILABLE',
+        canManage: false,
+      },
+      global: { plugins: [i18n, router] },
+    });
+
+    const attr = hero.find('[data-hero-attribution]');
+    expect(attr.exists()).toBe(true);
+    expect(attr.text()).toContain('Metadata provided by');
+    expect(attr.text()).toContain('TheTVDB.com');
+    expect(attr.find('a[href="https://thetvdb.com/"]').exists()).toBe(true);
+    expect(attr.find('a[href="https://www.themoviedb.org/"]').exists()).toBe(true);
+    expect(attr.find('a[href="https://www.tvmaze.com/"]').exists()).toBe(true);
+    hero.unmount();
+
+    const card = mount(DataAttributionsCard);
+    expect(card.find('img[alt="TMDB"]').exists()).toBe(true);
+    expect(card.find('img[alt="TheTVDB"]').exists()).toBe(true);
+    expect(card.find('img[alt="TVMaze"]').exists()).toBe(true);
+    expect(card.text()).toContain('not endorsed or certified by TMDB');
+    expect(card.text()).toContain('Metadata provided by TheTVDB.com');
+    expect(card.text()).toContain('CC BY-SA 4.0');
+    card.unmount();
   });
 
   it('displays content rating badges on library cards and filters by content rating', async () => {

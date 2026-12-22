@@ -83,6 +83,9 @@ useOverlayStack(mobileDrawerActive, {
 });
 
 const isSettingsRoute = computed(() => route.path.startsWith('/settings'));
+const isNarrowCanvas = computed(
+  () => isSettingsRoute.value || route.path.startsWith('/account'),
+);
 
 const desktopRailWidthClass = computed(() => {
   if (isSettingsRoute.value) return 'w-60';
@@ -391,7 +394,13 @@ async function handleSignOut(): Promise<void> {
         tabindex="-1"
         class="flex-1 min-w-0 px-4 pt-4 sm:px-6 sm:pt-6 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-6 outline-none"
       >
-        <slot />
+        <div
+          data-shell-canvas
+          class="mx-auto w-full min-w-0"
+          :class="isNarrowCanvas ? 'max-w-5xl' : 'max-w-[1600px]'"
+        >
+          <slot />
+        </div>
       </main>
     </div>
 

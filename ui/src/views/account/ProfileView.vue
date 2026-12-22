@@ -149,7 +149,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-6">
+  <div class="space-y-6 min-w-0">
     <div
       v-if="feedbackMsg"
       role="status"

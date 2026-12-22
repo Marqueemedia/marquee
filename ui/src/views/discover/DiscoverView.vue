@@ -18,6 +18,7 @@ import {
 } from 'lucide-vue-next';
 import DiscoverShelfSection from '@/components/discover/DiscoverShelfSection.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import tmdbLogo from '@/assets/attributions/tmdb-blue-short.svg';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import type { DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
@@ -340,6 +341,33 @@ watch(
         @sync-plex="handleSyncPlexWatchlist"
       />
     </div>
+
+    <footer
+      data-discover-attribution
+      class="pt-3 border-t border-border/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-muted"
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <a
+          href="https://www.themoviedb.org/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-sm"
+          aria-label="The Movie Database (TMDB)"
+        >
+          <img :src="tmdbLogo" alt="TMDB" class="h-3 w-auto" />
+        </a>
+        <span>
+          This product uses the
+          <a
+            href="https://www.themoviedb.org/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-fg underline decoration-border hover:decoration-fg"
+          >TMDB</a>
+          API but is not endorsed or certified by TMDB.
+        </span>
+      </div>
+    </footer>
 
     <AddMediaModal
       :open="addModalOpen"

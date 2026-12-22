@@ -118,7 +118,7 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-4xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-start justify-between gap-2">
       <p class="text-sm text-muted">
         Configure local login, OIDC SSO, Plex, Jellyfin / Emby, and Reverse Proxy Forward-Auth.

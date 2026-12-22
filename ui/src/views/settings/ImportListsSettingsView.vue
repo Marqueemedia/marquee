@@ -67,7 +67,7 @@ const {
 </script>
 
 <template>
-  <div class="space-y-4 max-w-4xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <p class="text-sm text-muted">
         Subscribe to MDBList and Trakt lists for automated library additions, delegated requests, or custom browseable shelves on Discover.

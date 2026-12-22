@@ -215,7 +215,7 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-4xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
       Manage TheTVDB (TV &amp; Anime), TMDB (Movies &amp; Discover), built-in Marquee Relay, enrichment sources, and global catalog metadata defaults. API keys are encrypted at rest and never returned in plaintext.
     </p>

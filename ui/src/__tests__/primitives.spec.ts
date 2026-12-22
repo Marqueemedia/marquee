@@ -152,6 +152,8 @@ describe('Phase 0 Architectural Primitives', () => {
 
     await wrapper.find('[data-modal-backdrop]').trigger('click');
     expect(wrapper.emitted('close')).toBeUndefined();
+    // Anchored at top by default so switching dynamic tabs/providers grows downward without jumping
+    expect(wrapper.find('[role="dialog"]').classes()).toContain('items-start');
 
     await wrapper.find('button[aria-label="Close"]').trigger('click');
     expect(wrapper.emitted('close')).toHaveLength(1);

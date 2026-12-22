@@ -277,7 +277,7 @@ watch(
 </script>
 
 <template>
-  <div class="mx-auto max-w-7xl space-y-5">
+  <div class="space-y-5 min-w-0">
     <!-- Full-Page Search Bar -->
     <form class="flex flex-col gap-2 sm:flex-row" @submit.prevent="submitSearch">
       <div class="relative flex-1">

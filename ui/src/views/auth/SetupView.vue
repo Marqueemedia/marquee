@@ -152,8 +152,8 @@ async function saveMetadataAndContinue(): Promise<void> {
   if (ok) nextStep();
 }
 
-function openLibraryPreset(name: string, media_type: MediaType, root_folder: string): void {
-  libPreset.value = { name, media_type, root_folder };
+function openLibraryPreset(name: string, media_type: MediaType, root_folder?: string): void {
+  libPreset.value = { name, media_type, ...(root_folder ? { root_folder } : {}) };
   libModalOpen.value = true;
 }
 

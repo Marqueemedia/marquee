@@ -143,7 +143,7 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
         Connect Plex, Jellyfin, Emby, or Silo servers to trigger targeted library refreshes on import, upgrade, rename, or delete.

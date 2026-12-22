@@ -2,10 +2,14 @@
 /**
  * Data source & attribution card rendered in metadata settings and system info views.
  *
- * Displays required third-party attributions for TheTVDB, TMDB, TVmaze, IMDb, MDBList, and Trakt
- * with optional open-source license notes when `showLicense` is enabled.
+ * Displays required third-party attributions and official brand marks for TMDB, TheTVDB,
+ * TVMaze, and community anime/guide sources, with optional open-source license notes when
+ * `showLicense` is enabled.
  */
 import { ExternalLink } from 'lucide-vue-next';
+import tmdbLogo from '@/assets/attributions/tmdb-blue-short.svg';
+import tvdbLogo from '@/assets/attributions/tvdb.svg';
+import tvmazeLogo from '@/assets/attributions/tvmaze.png';
 
 withDefaults(
   defineProps<{
@@ -28,44 +32,22 @@ withDefaults(
     </header>
 
     <div class="p-4 space-y-3 text-xs text-muted">
-      <!-- TMDB (Required Logo & Disclaimer per TMDB API Terms of Use) -->
-      <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 pb-3 border-b border-border">
+      <!-- TMDB (Required Official Logo & Disclaimer per TMDB API Terms of Use) -->
+      <div class="flex flex-col sm:flex-row sm:items-center gap-3 pb-3 border-b border-border">
         <a
           href="https://www.themoviedb.org/"
           target="_blank"
           rel="noopener noreferrer"
-          class="inline-flex items-center shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-sm"
+          class="inline-flex items-center sm:w-28 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-sm"
           aria-label="The Movie Database (TMDB)"
         >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 190 24"
-            class="h-4 w-auto"
-            role="img"
-            aria-label="TMDB"
-          >
-            <defs>
-              <linearGradient id="tmdb-grad" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#90cea1" />
-                <stop offset="56%" stop-color="#3cbec9" />
-                <stop offset="100%" stop-color="#00b3e5" />
-              </linearGradient>
-            </defs>
-            <text
-              x="0"
-              y="18"
-              fill="url(#tmdb-grad)"
-              font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
-              font-size="18"
-              font-weight="800"
-              letter-spacing="1.5"
-            >
-              TMDB
-            </text>
-            <rect x="70" y="5" width="44" height="14" rx="7" fill="url(#tmdb-grad)" />
-          </svg>
+          <img
+            :src="tmdbLogo"
+            alt="TMDB"
+            class="h-3.5 w-auto"
+          />
         </a>
-        <p class="leading-relaxed">
+        <p class="leading-relaxed min-w-0">
           This product uses the
           <a
             href="https://www.themoviedb.org/"
@@ -77,11 +59,24 @@ withDefaults(
         </p>
       </div>
 
-      <!-- TheTVDB (Required Attribution) -->
-      <div class="pb-3 border-b border-border space-y-1">
-        <div class="font-mono text-[11px] font-semibold text-fg">TheTVDB</div>
-        <p class="leading-relaxed">
-          TV series and anime metadata, episode schedules, and artwork provided by
+      <!-- TheTVDB (Required Attribution & Direct Link per TheTVDB API Terms) -->
+      <div class="flex flex-col sm:flex-row sm:items-center gap-3 pb-3 border-b border-border">
+        <a
+          href="https://thetvdb.com/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center gap-2 sm:w-28 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-sm"
+          aria-label="TheTVDB"
+        >
+          <img
+            :src="tvdbLogo"
+            alt="TheTVDB"
+            class="h-6 w-6 rounded-sm shrink-0"
+          />
+          <span class="font-mono text-[11px] font-semibold text-fg">TheTVDB</span>
+        </a>
+        <p class="leading-relaxed min-w-0">
+          Metadata provided by
           <a
             href="https://thetvdb.com/"
             target="_blank"
@@ -91,14 +86,26 @@ withDefaults(
             <span>TheTVDB.com</span>
             <ExternalLink class="h-2.5 w-2.5" />
           </a>
-          (TheTVDB v4 API).
+          (TheTVDB v4 API). Please consider adding missing information or subscribing.
         </p>
       </div>
 
-      <!-- TVMaze (Required Attribution) -->
-      <div class="pb-3 border-b border-border space-y-1">
-        <div class="font-mono text-[11px] font-semibold text-fg">TVMaze</div>
-        <p class="leading-relaxed">
+      <!-- TVMaze (Required CC BY-SA 4.0 Attribution) -->
+      <div class="flex flex-col sm:flex-row sm:items-center gap-3 pb-3 border-b border-border">
+        <a
+          href="https://www.tvmaze.com/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center sm:w-28 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-sm"
+          aria-label="TVMaze"
+        >
+          <img
+            :src="tvmazeLogo"
+            alt="TVMaze"
+            class="h-5 w-auto"
+          />
+        </a>
+        <p class="leading-relaxed min-w-0">
           Schedule and network metadata provided by
           <a
             href="https://www.tvmaze.com/"
