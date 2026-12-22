@@ -24,7 +24,8 @@ RUN apt-get update \
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
 FROM chef AS planner
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock* changelog.json ./
+COPY ui/package.json ./ui/package.json
 COPY crates ./crates
 RUN cargo chef prepare --recipe-path recipe.json
 
@@ -33,13 +34,18 @@ RUN cargo chef prepare --recipe-path recipe.json
 # -----------------------------------------------------------------------------
 FROM chef AS rust-builder
 ARG CARGO_PROFILE_RELEASE_LTO=thin
-ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
+ARG MARQUEE_GIT_SHA=""
+ARG MARQUEE_GIT_BRANCH=""
+ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO} \
+    MARQUEE_GIT_SHA=${MARQUEE_GIT_SHA} \
+    MARQUEE_GIT_BRANCH=${MARQUEE_GIT_BRANCH}
 COPY --from=planner /src/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo chef cook --release --locked --bin marquee --recipe-path recipe.json
 
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock* changelog.json ./
+COPY ui/package.json ./ui/package.json
 COPY crates ./crates
 COPY --from=ui-builder /src/ui/dist ./ui/dist
 

@@ -9,10 +9,12 @@ pub mod error;
 pub mod extractors;
 pub mod logging;
 pub mod middleware;
+pub mod openapi_public;
 pub mod proxy;
 pub mod router;
 pub mod routes;
 pub mod spa;
 
+pub use openapi_public::public_openapi_document;
 pub use proxy::ProxyConfig;
 pub use router::{build_router, openapi_document};

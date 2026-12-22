@@ -16,9 +16,9 @@ async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
 async fn openapi_spec_covers_all_v1_route_groups() {
     let (_dir, _rt, app) = test_env().await;
 
-    let (status, _, _, spec) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let paths = spec["paths"].as_object().expect("paths object");
+    // Full internal OpenAPI spec (used by `marquee openapi` CLI & UI codegen) covers all v1 route groups.
+    let full_spec = serde_json::to_value(marquee_server::openapi_document()).unwrap();
+    let paths = full_spec["paths"].as_object().expect("paths object");
 
     let expected_paths = [
         "/api/v1/health",
@@ -135,9 +135,24 @@ async fn openapi_spec_covers_all_v1_route_groups() {
     for p in expected_paths {
         assert!(
             paths.contains_key(p),
-            "OpenAPI spec is missing expected path '{p}'"
+            "Full OpenAPI spec is missing expected path '{p}'"
         );
     }
+
+    // Public runtime GET /api/v1/openapi.json serves the curated external integration spec
+    // and excludes internal auth/IAM/security/settings/cookie-only routes.
+    let (status, _, _, public_spec) =
+        send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let public_paths = public_spec["paths"].as_object().expect("public paths object");
+    assert!(public_paths.contains_key("/api/v1/health"));
+    assert!(public_paths.contains_key("/api/v1/media"));
+    assert!(public_paths.contains_key("/api/v1/requests"));
+    assert!(public_paths.contains_key("/api/v1/events"));
+    assert!(!public_paths.contains_key("/api/v1/auth/login"));
+    assert!(!public_paths.contains_key("/api/v1/iam/users"));
+    assert!(!public_paths.contains_key("/api/v1/security/api-keys"));
+    assert!(!public_paths.contains_key("/api/v1/settings/auth"));
 }
 
 #[tokio::test]
@@ -1310,12 +1325,10 @@ async fn schemathesis_regression_guards() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 5. OpenAPI schema for backup download is not a JSON string (accepts the streamed JSON object)
-    let (st, _, _, spec) = send(&app, Method::GET, "/api/v1/openapi.json", &hdrs, None).await;
-    assert_eq!(st, StatusCode::OK);
-    let dl_schema =
-        &spec["paths"]["/api/v1/system/backups/{filename}/download"]["get"]["responses"]["200"]["content"]
-            ["application/json"]["schema"];
+    // 5. Full OpenAPI schema for backup download is not a JSON string (accepts the streamed JSON object)
+    let full_spec = serde_json::to_value(marquee_server::openapi_document()).unwrap();
+    let dl_schema = &full_spec["paths"]["/api/v1/system/backups/{filename}/download"]["get"]
+        ["responses"]["200"]["content"]["application/json"]["schema"];
     assert_ne!(
         dl_schema.get("type").and_then(|v| v.as_str()),
         Some("string"),

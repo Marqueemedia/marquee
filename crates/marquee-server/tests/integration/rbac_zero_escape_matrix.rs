@@ -71,6 +71,7 @@ const SELF_SERVICE_V1_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/security/sessions"),
     ("POST", "/api/v1/security/sessions/revoke-others"),
     ("DELETE", "/api/v1/security/sessions/{id}"),
+    ("GET", "/api/v1/system/changelog"),
     ("GET", "/api/v1/events"),
 ];
 

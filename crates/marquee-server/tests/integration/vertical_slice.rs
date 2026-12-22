@@ -213,9 +213,9 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(job_detail["state"], "succeeded");
 
-    // 8. OpenAPI spec contains all Phase 1B endpoints + SSE + CookieAuth
-    let (status, _, openapi) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
-    assert_eq!(status, StatusCode::OK);
+    // 8. Full OpenAPI spec contains all Phase 1B endpoints + SSE + CookieAuth,
+    //    while public runtime GET /api/v1/openapi.json serves only curated integration endpoints.
+    let full_openapi = serde_json::to_value(marquee_server::openapi_document()).unwrap();
     for path in [
         "/api/v1/auth/status",
         "/api/v1/auth/setup",
@@ -230,13 +230,38 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
         "/api/v1/schedules",
     ] {
         assert!(
-            openapi["paths"].get(path).is_some(),
-            "OpenAPI spec missing path '{path}'"
+            full_openapi["paths"].get(path).is_some(),
+            "Full OpenAPI spec missing path '{path}'"
         );
     }
     assert!(
-        openapi["components"]["securitySchemes"]["CookieAuth"].is_object(),
-        "OpenAPI spec must declare CookieAuth"
+        full_openapi["components"]["securitySchemes"]["CookieAuth"].is_object(),
+        "Full OpenAPI spec must declare CookieAuth"
+    );
+
+    let (status, _, public_openapi) =
+        send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    for path in [
+        "/api/v1/events",
+        "/api/v1/tags",
+        "/api/v1/libraries",
+        "/api/v1/libraries/{id}/scan",
+        "/api/v1/jobs",
+        "/api/v1/schedules",
+    ] {
+        assert!(
+            public_openapi["paths"].get(path).is_some(),
+            "Public OpenAPI spec missing curated path '{path}'"
+        );
+    }
+    assert!(
+        public_openapi["components"]["securitySchemes"]["CookieAuth"].is_null(),
+        "Public OpenAPI spec must omit CookieAuth"
+    );
+    assert!(
+        public_openapi["components"]["securitySchemes"]["ApiKeyAuth"].is_object(),
+        "Public OpenAPI spec must declare ApiKeyAuth"
     );
 
     // 9. API keys (scoped or unrestricted) cannot manage API keys (session auth required)
@@ -540,8 +565,7 @@ async fn rbac_sse_arr_v3_and_openapi_id_hardening() {
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 5. OpenAPI path IDs emit schema type "string" across v1 endpoints.
-    let (st, _, openapi) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
-    assert_eq!(st, StatusCode::OK);
+    let full_openapi = serde_json::to_value(marquee_server::openapi_document()).unwrap();
     for (path, method) in [
         ("/api/v1/libraries/{id}", "get"),
         ("/api/v1/libraries/root-folders/{id}", "delete"),
@@ -549,7 +573,7 @@ async fn rbac_sse_arr_v3_and_openapi_id_hardening() {
         ("/api/v1/jobs/{id}", "get"),
         ("/api/v1/security/api-keys/{id}", "delete"),
     ] {
-        let schema = &openapi["paths"][path][method]["parameters"]
+        let schema = &full_openapi["paths"][path][method]["parameters"]
             .as_array()
             .unwrap()
             .iter()
@@ -559,7 +583,7 @@ async fn rbac_sse_arr_v3_and_openapi_id_hardening() {
             schema["$ref"]
                 .as_str()
                 .and_then(|r| r.strip_prefix("#/components/schemas/"))
-                .and_then(|name| openapi["components"]["schemas"][name]["type"].as_str())
+                .and_then(|name| full_openapi["components"]["schemas"][name]["type"].as_str())
         });
         assert_eq!(resolved_type, Some("string"), "{path} {method} id must resolve to string");
     }

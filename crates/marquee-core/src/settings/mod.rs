@@ -365,10 +365,28 @@ impl SettingsService {
                 ));
             }
         };
+        input.update_branch = if input.update_branch.trim().is_empty() {
+            GeneralSettings::default().update_branch
+        } else {
+            marquee_integrations::validate_update_branch(&input.update_branch)
+                .map_err(|msg| CoreError::validation(msg, Some("update_branch")))?
+        };
         self.config
             .set_json(CONFIG_KEY_GENERAL, &input, SCHEMA_VERSION)
             .await?;
         Ok(input)
+    }
+
+    /// Updates only the configured GitHub update-check branch in `GeneralSettings`.
+    pub async fn update_update_branch(&self, branch: &str) -> Result<String, CoreError> {
+        let normalized = marquee_integrations::validate_update_branch(branch)
+            .map_err(|msg| CoreError::validation(msg, Some("branch")))?;
+        let mut general = self.get_general().await?;
+        general.update_branch = normalized.clone();
+        self.config
+            .set_json(CONFIG_KEY_GENERAL, &general, SCHEMA_VERSION)
+            .await?;
+        Ok(normalized)
     }
 
     pub async fn get_auth_secrets(&self) -> Result<AuthSecrets, CoreError> {

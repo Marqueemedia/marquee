@@ -68,6 +68,7 @@ impl From<GeneralSettingsDto> for GeneralSettings {
             language: s.language,
             log_level: s.log_level,
             analytics_enabled: s.analytics_enabled,
+            ..Default::default()
         }
     }
 }
@@ -230,6 +231,7 @@ async fn update_general(
         language: body.language,
         log_level: body.log_level,
         analytics_enabled: body.analytics_enabled,
+        update_branch: existing_saved.update_branch,
     };
 
     // Security-sensitive network/framing fields (`trusted_proxies`, `public_url`,

@@ -3796,6 +3796,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/changelog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["system_changelog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/diagnostics": {
         parameters: {
             query?: never;
@@ -3916,6 +3932,38 @@ export interface paths {
             cookie?: never;
         };
         get: operations["system_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/update-branch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["save_update_branch"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/update-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["system_update_check"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4564,6 +4612,18 @@ export interface components {
         ChangePasswordBody: {
             current_password?: string | null;
             new_password: string;
+        };
+        ChangelogEntryDto: {
+            date: string;
+            fixed: string[];
+            improved: string[];
+            new: string[];
+            title?: string | null;
+            version: string;
+        };
+        ChangelogResponse: {
+            current_version: string;
+            entries: components["schemas"]["ChangelogEntryDto"][];
         };
         /** @description Non-sensitive per-channel configuration stored in `config_json`. */
         ChannelPublicConfig: {
@@ -7961,6 +8021,8 @@ export interface components {
             config_dir: string;
             database_backend: string;
             ffprobe_available: boolean;
+            git_branch?: string | null;
+            git_sha?: string | null;
             os: string;
             secret_key_source: string;
             /** Format: date-time */
@@ -8317,6 +8379,28 @@ export interface components {
             refresh?: boolean;
             /** @description `"trash"` | `"dictionarry"` | `"both"` | `"custom"` */
             source: string;
+        };
+        UpdateBranchRequest: {
+            branch: string;
+        };
+        UpdateBranchResponse: {
+            branch: string;
+        };
+        UpdateCheckResponse: {
+            branch: string;
+            /** Format: date-time */
+            checked_at: string;
+            commit_url?: string | null;
+            current_sha?: string | null;
+            current_version: string;
+            error?: string | null;
+            latest_changelog?: components["schemas"]["ChangelogEntryDto"] | null;
+            /** Format: date-time */
+            latest_commit_date?: string | null;
+            latest_commit_message?: string | null;
+            latest_sha?: string | null;
+            latest_version?: string | null;
+            update_available: boolean;
         };
         UpdateCollectionBody: {
             library_id?: components["schemas"]["LibraryId"] | null;
@@ -18465,6 +18549,35 @@ export interface operations {
             };
         };
     };
+    system_changelog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Embedded release changelog entries (newest first) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangelogResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     system_diagnostics: {
         parameters: {
             query?: never;
@@ -18666,6 +18779,109 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemStatusResponse"];
+                };
+            };
+        };
+    };
+    save_update_branch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateBranchRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved update check branch */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateBranchResponse"];
+                };
+            };
+            /** @description Invalid branch name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    system_update_check: {
+        parameters: {
+            query?: {
+                /** @description Optional branch override to check without saving (defaults to saved `update_branch`). */
+                branch?: string | null;
+                /** @description Bypass the 5-minute in-memory update check cache when true. */
+                refresh?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Version comparison against the configured GitHub branch */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateCheckResponse"];
+                };
+            };
+            /** @description Invalid branch name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

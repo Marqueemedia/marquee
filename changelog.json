@@ -1,0 +1,33 @@
+[
+  {
+    "version": "2.0.0-rc.2",
+    "date": "2026-12-21",
+    "title": "External Integration API, Branch Update Checker & What's New",
+    "new": [
+      "Curated external integration OpenAPI 3.1 spec at /api/v1/openapi.json (pruning internal auth, IAM, and cookie-only routes)",
+      "Upgraded self-contained /api/docs interactive API Explorer with $ref schema trees, example JSON generation, and copyable cURL snippets",
+      "Branch-tracked update checker in Settings → System with admin Update Available banner and incoming changelog preview",
+      "Structured What's New changelog modal (New, Improved, Fixed) shown automatically on first login after an update"
+    ],
+    "improved": [
+      "Settings → Integrations now links directly to the interactive API Explorer, curated OpenAPI spec, and SSE event stream",
+      "Build-time Git SHA and branch metadata are embedded into System Status for accurate commit-level update detection on develop"
+    ],
+    "fixed": [
+      "Settings → General updates now preserve the configured update-check branch"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.1",
+    "date": "2026-12-20",
+    "title": "Marquee v2.0 Release Candidate 1",
+    "new": [
+      "Unified self-contained Rust + Vue 3 media management platform with dual SQLite and PostgreSQL support",
+      "Multi-library routing, multi-version targets, TRaSH/Profilarr quality sync, and persistent background job engine",
+      "Wholly-owned RBAC & IAM with Plex, Jellyfin/Silo, OIDC, Forward-Auth, scoped API keys, and invite workflows",
+      "Integrated media requests, watchlists, import lists (MDBList & Trakt), and Radarr/Sonarr v3 compatibility shims"
+    ],
+    "improved": [],
+    "fixed": []
+  }
+]

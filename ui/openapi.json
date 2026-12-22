@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.1"
+    "version": "2.0.0-rc.2"
   },
   "paths": {
     "/api/v1/account/mdblist": {
@@ -15905,6 +15905,47 @@
         ]
       }
     },
+    "/api/v1/system/changelog": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "system_changelog",
+        "responses": {
+          "200": {
+            "description": "Embedded release changelog entries (newest first)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangelogResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/system/diagnostics": {
       "get": {
         "tags": [
@@ -16249,6 +16290,161 @@
           },
           {
             "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/update-branch": {
+      "put": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "save_update_branch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBranchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved update check branch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateBranchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid branch name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/update-check": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "system_update_check",
+        "parameters": [
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Optional branch override to check without saving (defaults to saved `update_branch`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "Bypass the 5-minute in-memory update check cache when true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version comparison against the configured GitHub branch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateCheckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid branch name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
           }
         ]
       }
@@ -19175,6 +19371,66 @@
           },
           "new_password": {
             "type": "string"
+          }
+        }
+      },
+      "ChangelogEntryDto": {
+        "type": "object",
+        "required": [
+          "version",
+          "date",
+          "new",
+          "improved",
+          "fixed"
+        ],
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "improved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "new": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "ChangelogResponse": {
+        "type": "object",
+        "required": [
+          "current_version",
+          "entries"
+        ],
+        "properties": {
+          "current_version": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangelogEntryDto"
+            }
           }
         }
       },
@@ -32649,6 +32905,18 @@
           "ffprobe_available": {
             "type": "boolean"
           },
+          "git_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "os": {
             "type": "string"
           },
@@ -34005,6 +34273,105 @@
           "source": {
             "type": "string",
             "description": "`\"trash\"` | `\"dictionarry\"` | `\"both\"` | `\"custom\"`"
+          }
+        }
+      },
+      "UpdateBranchRequest": {
+        "type": "object",
+        "required": [
+          "branch"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateBranchResponse": {
+        "type": "object",
+        "required": [
+          "branch"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateCheckResponse": {
+        "type": "object",
+        "required": [
+          "branch",
+          "current_version",
+          "update_available",
+          "checked_at"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "checked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "commit_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_version": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_changelog": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChangelogEntryDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latest_commit_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "latest_commit_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "update_available": {
+            "type": "boolean"
           }
         }
       },

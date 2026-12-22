@@ -29,6 +29,8 @@ pub struct GeneralSettings {
     pub log_level: String,
     #[serde(default)]
     pub analytics_enabled: bool,
+    #[serde(default = "default_update_branch")]
+    pub update_branch: String,
 }
 
 fn default_instance_name() -> String {
@@ -46,6 +48,12 @@ fn default_language() -> String {
 fn default_log_level() -> String {
     "info".to_string()
 }
+fn default_update_branch() -> String {
+    option_env!("MARQUEE_BUILD_GIT_BRANCH")
+        .filter(|b| !b.is_empty())
+        .unwrap_or("main")
+        .to_string()
+}
 
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -58,6 +66,7 @@ impl Default for GeneralSettings {
             language: default_language(),
             log_level: default_log_level(),
             analytics_enabled: false,
+            update_branch: default_update_branch(),
         }
     }
 }

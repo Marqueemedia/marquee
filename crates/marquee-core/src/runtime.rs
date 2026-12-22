@@ -275,7 +275,8 @@ impl AppRuntime {
             started_at,
             secret_key_source,
             data_dir,
-        );
+        )
+        .with_http_factory(http_factory.clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all

@@ -22,9 +22,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::jobs::DEDUP_CONFIG_BACKUP;
 use marquee_core::outbox::DeadOutboxEventView;
 use marquee_core::{
-    BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest, FsBrowseResult,
-    FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView, LogTailView,
-    SystemDiagnosticsView, SystemStatusView,
+    BackupEntryView, BackupRestoreSummary, ChangelogEntry, DiskSpaceView, EnqueueJobRequest,
+    FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView,
+    LogTailView, SystemDiagnosticsView, SystemStatusView, UpdateCheckView, embedded_changelog,
 };
 use marquee_domain::{OutboxEventId, QueueClass};
 
@@ -39,6 +39,8 @@ use crate::routes::jobs::AsyncJobAcceptedResponse;
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SystemStatusResponse {
     pub version: String,
+    pub git_sha: Option<String>,
+    pub git_branch: Option<String>,
     pub os: String,
     pub arch: String,
     pub database_backend: String,
@@ -53,6 +55,8 @@ impl From<SystemStatusView> for SystemStatusResponse {
     fn from(v: SystemStatusView) -> Self {
         Self {
             version: v.version,
+            git_sha: v.git_sha,
+            git_branch: v.git_branch,
             os: v.os,
             arch: v.arch,
             database_backend: v.database_backend,
@@ -63,6 +67,89 @@ impl From<SystemStatusView> for SystemStatusResponse {
             config_dir: v.config_dir,
         }
     }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct UpdateCheckQuery {
+    /// Optional branch override to check without saving (defaults to saved `update_branch`).
+    pub branch: Option<String>,
+    /// Bypass the 5-minute in-memory update check cache when true.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChangelogEntryDto {
+    pub version: String,
+    pub date: String,
+    pub title: Option<String>,
+    pub new: Vec<String>,
+    pub improved: Vec<String>,
+    pub fixed: Vec<String>,
+}
+
+impl From<ChangelogEntry> for ChangelogEntryDto {
+    fn from(v: ChangelogEntry) -> Self {
+        Self {
+            version: v.version,
+            date: v.date,
+            title: v.title,
+            new: v.new,
+            improved: v.improved,
+            fixed: v.fixed,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChangelogResponse {
+    pub current_version: String,
+    pub entries: Vec<ChangelogEntryDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UpdateCheckResponse {
+    pub branch: String,
+    pub current_version: String,
+    pub current_sha: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_sha: Option<String>,
+    pub latest_commit_message: Option<String>,
+    pub latest_commit_date: Option<DateTime<Utc>>,
+    pub commit_url: Option<String>,
+    pub latest_changelog: Option<ChangelogEntryDto>,
+    pub update_available: bool,
+    pub checked_at: DateTime<Utc>,
+    pub error: Option<String>,
+}
+
+impl From<UpdateCheckView> for UpdateCheckResponse {
+    fn from(v: UpdateCheckView) -> Self {
+        Self {
+            branch: v.branch,
+            current_version: v.current_version,
+            current_sha: v.current_sha,
+            latest_version: v.latest_version,
+            latest_sha: v.latest_sha,
+            latest_commit_message: v.latest_commit_message,
+            latest_commit_date: v.latest_commit_date,
+            commit_url: v.commit_url,
+            latest_changelog: v.latest_changelog.map(Into::into),
+            update_available: v.update_available,
+            checked_at: v.checked_at,
+            error: v.error,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateBranchRequest {
+    pub branch: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UpdateBranchResponse {
+    pub branch: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -835,6 +922,78 @@ async fn download_log_file(
     ))
 }
 
+#[utoipa::path(
+    get,
+    path = "/system/changelog",
+    tag = "System",
+    security(("CookieAuth" = []), ("ApiKeyAuth" = []), ("BearerAuth" = [])),
+    responses(
+        (status = 200, description = "Embedded release changelog entries (newest first)", body = ChangelogResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+    )
+)]
+async fn system_changelog(
+    AuthUser(_principal): AuthUser,
+) -> Result<Json<ChangelogResponse>, ApiError> {
+    let entries = embedded_changelog().into_iter().map(Into::into).collect();
+    Ok(Json(ChangelogResponse {
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        entries,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/update-check",
+    tag = "System",
+    params(UpdateCheckQuery),
+    security(("CookieAuth" = []), ("ApiKeyAuth" = []), ("BearerAuth" = [])),
+    responses(
+        (status = 200, description = "Version comparison against the configured GitHub branch", body = UpdateCheckResponse),
+        (status = 400, description = "Invalid branch name", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn system_update_check(
+    State(state): State<Arc<ServerState>>,
+    RequireSystemSettings(_principal): RequireSystemSettings,
+    Query(query): Query<UpdateCheckQuery>,
+) -> Result<Json<UpdateCheckResponse>, ApiError> {
+    let view = state
+        .runtime
+        .system
+        .check_for_updates(query.branch.as_deref(), query.refresh)
+        .await?;
+    Ok(Json(view.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/system/update-branch",
+    tag = "System",
+    request_body = UpdateBranchRequest,
+    security(("CookieAuth" = []), ("ApiKeyAuth" = []), ("BearerAuth" = [])),
+    responses(
+        (status = 200, description = "Saved update check branch", body = UpdateBranchResponse),
+        (status = 400, description = "Invalid branch name", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn save_update_branch(
+    State(state): State<Arc<ServerState>>,
+    RequireSystemSettings(_principal): RequireSystemSettings,
+    Json(body): Json<UpdateBranchRequest>,
+) -> Result<Json<UpdateBranchResponse>, ApiError> {
+    let branch = state
+        .runtime
+        .settings
+        .update_update_branch(&body.branch)
+        .await?;
+    Ok(Json(UpdateBranchResponse { branch }))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     // Allow up to 24 MiB JSON upload exclusively on the restore-upload endpoint
     // (16 MiB backup JSON + JSON-in-JSON escaping overhead).
@@ -847,6 +1006,9 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(system_health))
         .routes(routes!(system_diskspace))
         .routes(routes!(system_diagnostics))
+        .routes(routes!(system_changelog))
+        .routes(routes!(system_update_check))
+        .routes(routes!(save_update_branch))
         .routes(routes!(list_dead_outbox))
         .routes(routes!(replay_dead_outbox))
         .routes(routes!(dismiss_dead_outbox))

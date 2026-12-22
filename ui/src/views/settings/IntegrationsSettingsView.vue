@@ -10,6 +10,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -379,12 +380,40 @@ onMounted(() => void load());
     <!-- Tab 3: Native API & Homepage -->
     <section v-else class="space-y-4">
       <div class="border border-border bg-card rounded-ui overflow-hidden">
-        <header class="border-b border-border bg-obi px-4 py-2.5">
-          <span class="micro-label">NATIVE MARQUEE V1 API</span>
+        <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
+          <span class="micro-label">NATIVE MARQUEE V1 EXTERNAL API</span>
+          <a
+            :href="`${origin}/api/docs`"
+            target="_blank"
+            rel="noopener"
+            class="btn btn-sm btn-primary shrink-0"
+          >
+            <ExternalLink class="h-3.5 w-3.5" />
+            <span>Open API Explorer</span>
+          </a>
         </header>
         <div class="p-4 space-y-3 text-xs">
+          <p class="text-muted">
+            Curated external integration endpoints authenticated via <code class="font-mono text-fg">X-Api-Key</code>
+            or <code class="font-mono text-fg">Authorization: Bearer</code> headers.
+          </p>
+
           <div class="space-y-1">
-            <span class="micro-label">OpenAPI 3.1 Specification</span>
+            <span class="micro-label">Interactive API Explorer</span>
+            <div class="flex items-center gap-2">
+              <code class="flex-1 min-w-0 font-mono bg-bg border border-border rounded-ui px-2.5 py-1.5 break-all">
+                {{ origin }}/api/docs
+              </code>
+              <button type="button" class="btn btn-sm shrink-0" @click="copyText('docs', `${origin}/api/docs`)">
+                <Check v-if="copiedKey === 'docs'" class="h-3.5 w-3.5 text-ok" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span>{{ copiedKey === 'docs' ? 'Copied' : 'Copy' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-1">
+            <span class="micro-label">OpenAPI 3.1 Specification (Curated External API)</span>
             <div class="flex items-center gap-2">
               <code class="flex-1 min-w-0 font-mono bg-bg border border-border rounded-ui px-2.5 py-1.5 break-all">
                 {{ origin }}/api/v1/openapi.json
@@ -393,6 +422,20 @@ onMounted(() => void load());
                 <Check v-if="copiedKey === 'openapi'" class="h-3.5 w-3.5 text-ok" />
                 <Copy v-else class="h-3.5 w-3.5" />
                 <span>{{ copiedKey === 'openapi' ? 'Copied' : 'Copy' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-1">
+            <span class="micro-label">Real-Time Events Stream (SSE)</span>
+            <div class="flex items-center gap-2">
+              <code class="flex-1 min-w-0 font-mono bg-bg border border-border rounded-ui px-2.5 py-1.5 break-all">
+                {{ origin }}/api/v1/events
+              </code>
+              <button type="button" class="btn btn-sm shrink-0" @click="copyText('events', `${origin}/api/v1/events`)">
+                <Check v-if="copiedKey === 'events'" class="h-3.5 w-3.5 text-ok" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span>{{ copiedKey === 'events' ? 'Copied' : 'Copy' }}</span>
               </button>
             </div>
           </div>

@@ -17,6 +17,7 @@ pub mod metadata;
 pub mod notifications;
 pub mod quality_sync;
 pub mod resilience;
+pub mod update_check;
 
 pub use auth_providers::{
     OidcDiscoveryDoc, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
@@ -101,3 +102,8 @@ pub use quality_sync::{
     match_release_to_seadex, slug_from_url, slugify,
 };
 pub use resilience::{HttpResilience, TransientError, is_transient_status};
+pub use update_check::{
+    BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE, DEFAULT_UPDATE_REPO_NAME,
+    DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry, check_github_branch_update,
+    parse_workspace_cargo_version, validate_update_branch,
+};

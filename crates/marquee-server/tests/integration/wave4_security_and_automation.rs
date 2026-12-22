@@ -149,15 +149,27 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
         .await
         .unwrap();
 
-    // 1. OpenAPI document advertises both new calendar feed-token endpoints.
-    let (st, openapi) = get_json(&app, "/api/v1/openapi.json").await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(openapi["paths"].get("/api/v1/calendar/feed-token").is_some());
+    // 1. Full OpenAPI document advertises both cookie-only calendar feed-token endpoints,
+    //    while the curated public runtime spec intentionally omits them.
+    let full_openapi = serde_json::to_value(marquee_server::openapi_document()).unwrap();
     assert!(
-        openapi["paths"]
+        full_openapi["paths"]
+            .get("/api/v1/calendar/feed-token")
+            .is_some()
+    );
+    assert!(
+        full_openapi["paths"]
             .get("/api/v1/calendar/feed-token/rotate")
             .is_some()
     );
+    let (st, public_openapi) = get_json(&app, "/api/v1/openapi.json").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        public_openapi["paths"]
+            .get("/api/v1/calendar/feed-token")
+            .is_none()
+    );
+    assert!(public_openapi["paths"].get("/api/v1/calendar/feed.ics").is_some());
 
     // 2. Unauthenticated feed.ics is rejected with 401.
     let (st, _, _, _) =

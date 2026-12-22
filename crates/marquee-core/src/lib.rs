@@ -189,10 +189,11 @@ pub use settings::{
     UpdateMetadataSettingsInput,
 };
 pub use system::{
-    BackupEntryView, BackupPolicy, BackupRestoreSummary, DiskSpaceView, FsBrowseResult,
-    FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, KeyRotationSummary,
-    LogFileView, LogTailView, SettingDescriptor, SystemDiagnosticsView, SystemService,
-    SystemStatusView, find_setting_descriptor, rotate_database_secret_key, setting_descriptors,
+    BackupEntryView, BackupPolicy, BackupRestoreSummary, ChangelogEntry, DiskSpaceView,
+    FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP,
+    KeyRotationSummary, LogFileView, LogTailView, SettingDescriptor, SystemDiagnosticsView,
+    SystemService, SystemStatusView, UpdateCheckView, embedded_changelog, find_setting_descriptor,
+    rotate_database_secret_key, setting_descriptors,
 };
 pub use tags::{TagService, TagSummary};
 pub use targets::{

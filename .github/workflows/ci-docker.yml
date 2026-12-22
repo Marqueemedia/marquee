@@ -254,6 +254,8 @@ jobs:
           build-args: |
             RUNTIME_APT_CACHE_BUST=${{ steps.repo.outputs.apt_bust }}
             CARGO_PROFILE_RELEASE_LTO=${{ steps.repo.outputs.lto }}
+            MARQUEE_GIT_SHA=${{ github.sha }}
+            MARQUEE_GIT_BRANCH=${{ github.ref_name }}
           tags: marquee-scan:${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ steps.repo.outputs.cache_scope }}
@@ -279,6 +281,8 @@ jobs:
           build-args: |
             RUNTIME_APT_CACHE_BUST=${{ steps.repo.outputs.apt_bust }}
             CARGO_PROFILE_RELEASE_LTO=${{ steps.repo.outputs.lto }}
+            MARQUEE_GIT_SHA=${{ github.sha }}
+            MARQUEE_GIT_BRANCH=${{ github.ref_name }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ steps.repo.outputs.cache_scope }}

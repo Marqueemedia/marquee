@@ -131,6 +131,9 @@ Prevent giant rewrites by auditing incrementally **before** adding new features 
 
 ---
 
-## 6. Git & Remote Policy
+## 6. Versioning, Changelog & Git Remote Policy
 
+- **SemVer 2.0 (`MAJOR.MINOR.PATCH[-rc.N]`):** Keep root `Cargo.toml` (`[workspace.package]`), `ui/package.json`, and the top entry of root `changelog.json` strictly in sync (verified by `marquee-core` unit tests).
+  - Bump `PATCH` (or `-rc.N` while in release-candidate phase) for fixes/tweaks, `MINOR` for new features, and `MAJOR` for breaking releases.
+  - On user-facing changes (`feat`, `fix`, `perf`, UI/API improvements), add concise bullets under `new`, `improved`, or `fixed` in `changelog.json` (which powers the in-app **What's New** modal and **Update Available** preview). Finalize and group entries at each `chore(audit):` checkpoint before promoting to `main`.
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.

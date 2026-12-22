@@ -7,6 +7,7 @@
 //! or bounded caches with zero process-global state.
 
 mod backups;
+mod changelog;
 mod logs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,14 +51,18 @@ pub use self::backups::{
     JOB_CONFIG_BACKUP, KeyRotationSummary, SettingDescriptor, find_setting_descriptor,
     rotate_database_secret_key, setting_descriptors,
 };
+pub use self::changelog::{ChangelogEntry, embedded_changelog};
 pub use self::logs::{LogFileView, LogTailView};
 
 const MAX_FS_BROWSE_ENTRIES: usize = 2_000;
 const FFPROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatusView {
     pub version: String,
+    pub git_sha: Option<String>,
+    pub git_branch: Option<String>,
     pub os: String,
     pub arch: String,
     pub database_backend: String,
@@ -66,6 +71,22 @@ pub struct SystemStatusView {
     pub ffprobe_available: bool,
     pub secret_key_source: String,
     pub config_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckView {
+    pub branch: String,
+    pub current_version: String,
+    pub current_sha: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_sha: Option<String>,
+    pub latest_commit_message: Option<String>,
+    pub latest_commit_date: Option<DateTime<Utc>>,
+    pub commit_url: Option<String>,
+    pub latest_changelog: Option<ChangelogEntry>,
+    pub update_available: bool,
+    pub checked_at: DateTime<Utc>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,7 +157,9 @@ pub struct SystemService {
     data_dir: PathBuf,
     backup_dir: PathBuf,
     log_dir: PathBuf,
+    http_factory: marquee_integrations::HttpClientFactory,
     ffprobe_cache: Arc<RwLock<Option<(bool, Instant)>>>,
+    update_cache: Arc<RwLock<std::collections::HashMap<String, (UpdateCheckView, Instant)>>>,
     last_health_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
@@ -160,9 +183,16 @@ impl SystemService {
             data_dir,
             backup_dir,
             log_dir,
+            http_factory: marquee_integrations::HttpClientFactory::new_default(),
             ffprobe_cache: Arc::new(RwLock::new(None)),
+            update_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             last_health_fingerprint: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_http_factory(mut self, http_factory: marquee_integrations::HttpClientFactory) -> Self {
+        self.http_factory = http_factory;
+        self
     }
 
     pub async fn is_ffprobe_available(&self) -> bool {
@@ -214,6 +244,8 @@ impl SystemService {
         };
         SystemStatusView {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            git_sha: option_env!("MARQUEE_BUILD_GIT_SHA").map(str::to_string),
+            git_branch: option_env!("MARQUEE_BUILD_GIT_BRANCH").map(str::to_string),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             database_backend: self.backend_label().to_string(),
@@ -223,6 +255,109 @@ impl SystemService {
             secret_key_source: key_source.to_string(),
             config_dir: self.data_dir.display().to_string(),
         }
+    }
+
+    /// Checks whether a newer commit/version is available on the configured (or overridden)
+    /// GitHub branch of `Marqueemedia/marquee`. Results are cached per branch for 5 minutes
+    /// unless `force_refresh` is true. Never performs DB writes.
+    pub async fn check_for_updates(
+        &self,
+        branch_override: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<UpdateCheckView, CoreError> {
+        self.check_for_updates_against(
+            marquee_integrations::DEFAULT_GITHUB_API_BASE,
+            marquee_integrations::DEFAULT_GITHUB_RAW_BASE,
+            branch_override,
+            force_refresh,
+        )
+        .await
+    }
+
+    /// Checks for updates against custom GitHub API/raw base URLs (used by integration tests).
+    pub async fn check_for_updates_against(
+        &self,
+        api_base: &str,
+        raw_base: &str,
+        branch_override: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<UpdateCheckView, CoreError> {
+        let branch = match branch_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => marquee_integrations::validate_update_branch(raw)
+                .map_err(|msg| CoreError::validation(msg, Some("branch")))?,
+            None => self.settings.get_general().await?.update_branch,
+        };
+
+        if !force_refresh {
+            let guard = self.update_cache.read().await;
+            if let Some((cached, checked_at)) = guard.get(&branch)
+                && checked_at.elapsed() < UPDATE_CHECK_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
+        }
+
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        let current_sha = option_env!("MARQUEE_BUILD_GIT_SHA").map(str::to_string);
+        let now = Utc::now();
+
+        let view = match marquee_integrations::check_github_branch_update(
+            &self.http_factory,
+            api_base,
+            raw_base,
+            marquee_integrations::DEFAULT_UPDATE_REPO_OWNER,
+            marquee_integrations::DEFAULT_UPDATE_REPO_NAME,
+            &branch,
+        )
+        .await
+        {
+            Ok(info) => {
+                let update_available = match (&current_sha, info.latest_version.as_deref()) {
+                    (Some(local_sha), _) => {
+                        let a = local_sha.to_ascii_lowercase();
+                        let b = info.latest_sha.to_ascii_lowercase();
+                        !a.starts_with(&b) && !b.starts_with(&a)
+                    }
+                    (None, Some(remote_ver)) => remote_ver.trim() != current_version.trim(),
+                    (None, None) => false,
+                };
+                UpdateCheckView {
+                    branch: info.branch,
+                    current_version,
+                    current_sha,
+                    latest_version: info.latest_version,
+                    latest_sha: Some(info.latest_sha),
+                    latest_commit_message: info.latest_commit_message,
+                    latest_commit_date: info.latest_commit_date,
+                    commit_url: info.commit_url,
+                    latest_changelog: info.latest_changelog.map(Into::into),
+                    update_available,
+                    checked_at: now,
+                    error: None,
+                }
+            }
+            Err(err) => UpdateCheckView {
+                branch: branch.clone(),
+                current_version,
+                current_sha,
+                latest_version: None,
+                latest_sha: None,
+                latest_commit_message: None,
+                latest_commit_date: None,
+                commit_url: None,
+                latest_changelog: None,
+                update_available: false,
+                checked_at: now,
+                error: Some(err),
+            },
+        };
+
+        if view.error.is_none() {
+            let mut guard = self.update_cache.write().await;
+            guard.insert(branch, (view.clone(), Instant::now()));
+        }
+
+        Ok(view)
     }
 
     pub async fn health(&self) -> Result<Vec<HealthCheckItem>, CoreError> {

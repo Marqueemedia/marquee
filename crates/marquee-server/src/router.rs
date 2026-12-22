@@ -437,9 +437,11 @@ fn build_router_with_concurrency_semaphore(
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    // Generate the OpenAPI document nested under `/api/v1` so spec paths include `/api/v1/...`.
-    let openapi = openapi_document();
-    let openapi_bytes = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_else(|_| b"{}".to_vec()));
+    // Serve the curated public OpenAPI 3.1 document at `/api/v1/openapi.json` (while `openapi_document()`
+    // remains the full internal spec for `marquee openapi` UI codegen and RBAC route-matrix tests).
+    let public_openapi = crate::openapi_public::public_openapi_document();
+    let openapi_bytes =
+        Bytes::from(serde_json::to_vec(&public_openapi).unwrap_or_else(|_| b"{}".to_vec()));
 
     let (v1_timed_router, _) =
         v1_openapi_router(auth_rate_limiter.clone(), Some(state.clone())).split_for_parts();
