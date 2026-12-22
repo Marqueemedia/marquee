@@ -5,15 +5,16 @@
 #
 # Usage:
 #   ./scripts/ci-check.sh [--mode pre-commit|pre-push|full] [--files-file <path>]
-#                         [--skip-tests] [--skip-openapi] [--skip-trivy]
+#                         [--skip-tests] [--skip-openapi] [--skip-trivy] [--skip-pg]
 #
 # Environment toggles:
 #   MARQUEE_SKIP_HOOKS=1     Skip running from git hooks
-#   MARQUEE_SKIP_TESTS=1     Skip cargo nextest in pre-push/full
+#   MARQUEE_SKIP_TESTS=1     Skip cargo nextest (SQLite + Postgres) in pre-push/full
+#   MARQUEE_SKIP_PG=1        Skip local PostgreSQL parity tests
 #   MARQUEE_SKIP_OPENAPI=1   Skip OpenAPI/TypeScript parity check
 #   MARQUEE_SKIP_TRIVY=1     Skip trivy filesystem scan
 #   MARQUEE_BUILD_JOBS=4     Parallel build jobs for cargo nextest (default: 4)
-#   TEST_POSTGRES_URL=...    If set, also run PostgreSQL 17 parity tests
+#   TEST_POSTGRES_URL=...    Use an existing PostgreSQL instance instead of auto-starting an ephemeral local one
 
 set -euo pipefail
 
@@ -38,6 +39,7 @@ export PATH
 MODE="full"
 FILES_FILE=""
 SKIP_TESTS="${MARQUEE_SKIP_TESTS:-0}"
+SKIP_PG="${MARQUEE_SKIP_PG:-0}"
 SKIP_OPENAPI="${MARQUEE_SKIP_OPENAPI:-0}"
 SKIP_TRIVY="${MARQUEE_SKIP_TRIVY:-0}"
 BUILD_JOBS="${MARQUEE_BUILD_JOBS:-4}"
@@ -62,6 +64,10 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-trivy)
       SKIP_TRIVY=1
+      shift
+      ;;
+    --skip-pg)
+      SKIP_PG=1
       shift
       ;;
     -h|--help)
@@ -117,7 +123,7 @@ require_cmd() {
 # Match `paths-ignore` in `.github/workflows/ci-docker.yml`.
 is_ignored_path() {
   case "$1" in
-    docs/*|reviews/*|*.md|docker/Dockerfile.ci|.github/workflows/ci-image.yml)
+    docs/*|reviews/*|*.md|docker/Dockerfile.ci|.github/workflows/ci-image.yml|.githooks/*|scripts/ci-check.sh)
       return 0
       ;;
     *)
@@ -241,6 +247,95 @@ run_openapi_parity() {
   ok "OpenAPI & TypeScript schema parity verified"
 }
 
+EPHEMERAL_PG_BIN=""
+EPHEMERAL_PG_TMP=""
+EPHEMERAL_PG_DATA=""
+
+cleanup_ephemeral_pg() {
+  if [ -n "$EPHEMERAL_PG_DATA" ] && [ -n "$EPHEMERAL_PG_BIN" ] && [ -x "$EPHEMERAL_PG_BIN/pg_ctl" ]; then
+    "$EPHEMERAL_PG_BIN/pg_ctl" -D "$EPHEMERAL_PG_DATA" -m immediate stop >/dev/null 2>&1 || true
+  fi
+  if [ -n "$EPHEMERAL_PG_TMP" ] && [ -d "$EPHEMERAL_PG_TMP" ]; then
+    rm -rf "$EPHEMERAL_PG_TMP"
+  fi
+  EPHEMERAL_PG_DATA=""
+  EPHEMERAL_PG_TMP=""
+}
+trap cleanup_ephemeral_pg EXIT INT TERM
+
+find_postgres_bin_dir() {
+  if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1; then
+    dirname "$(command -v pg_ctl)"
+    return 0
+  fi
+  if [ -d /usr/lib/postgresql ]; then
+    local best=""
+    best="$(find /usr/lib/postgresql -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$best" ] && [ -x "$best/initdb" ] && [ -x "$best/pg_ctl" ]; then
+      printf '%s\n' "$best"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+pick_free_local_port() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+  else
+    printf '55439\n'
+  fi
+}
+
+run_postgres_parity() {
+  local pg_url="${TEST_POSTGRES_URL:-}"
+  local started_ephemeral=0
+
+  if [ -z "$pg_url" ]; then
+    local pg_bin=""
+    if ! pg_bin="$(find_postgres_bin_dir)"; then
+      fail "PostgreSQL server binaries (initdb/pg_ctl) not found and TEST_POSTGRES_URL is unset. Install postgresql or pass --skip-pg."
+    fi
+    EPHEMERAL_PG_BIN="$pg_bin"
+    EPHEMERAL_PG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/marquee-pg.XXXXXX")"
+    EPHEMERAL_PG_DATA="$EPHEMERAL_PG_TMP/data"
+    local pg_log="$EPHEMERAL_PG_TMP/postgres.log"
+    local pg_port
+    pg_port="$(pick_free_local_port)"
+
+    step "Starting ephemeral local PostgreSQL on 127.0.0.1:${pg_port}"
+    "$pg_bin/initdb" -D "$EPHEMERAL_PG_DATA" -U marquee --auth=trust --no-sync >"$pg_log" 2>&1 || {
+      cat "$pg_log" >&2 || true
+      fail "Failed to initialize ephemeral local PostgreSQL cluster"
+    }
+    "$pg_bin/pg_ctl" -D "$EPHEMERAL_PG_DATA" -l "$pg_log" \
+      -o "-h 127.0.0.1 -p ${pg_port} -k ${EPHEMERAL_PG_TMP} -c fsync=off -c synchronous_commit=off -c full_page_writes=off" \
+      start >/dev/null 2>&1 || {
+        cat "$pg_log" >&2 || true
+        fail "Failed to start ephemeral local PostgreSQL"
+      }
+    "$pg_bin/createdb" -h 127.0.0.1 -p "$pg_port" -U marquee marquee_test
+    pg_url="postgres://marquee@127.0.0.1:${pg_port}/marquee_test?sslmode=disable"
+    started_ephemeral=1
+  else
+    step "PostgreSQL parity tests (using configured TEST_POSTGRES_URL)"
+  fi
+
+  # Use `--workspace -E ...` (not `-p`) so Cargo keeps the exact same unified feature
+  # fingerprint as the full SQLite nextest run and avoids a 2+ minute recompile.
+  TEST_POSTGRES_URL="$pg_url" REQUIRE_POSTGRES_PARITY=true \
+    cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace \
+      -E 'package(marquee-db)'
+  TEST_POSTGRES_URL="$pg_url" REQUIRE_POSTGRES_PARITY=true \
+    cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace \
+      -E 'package(marquee-core) & test(bootstrap_defaults_idempotent_on_postgres)'
+
+  if [ "$started_ephemeral" -eq 1 ]; then
+    cleanup_ephemeral_pg
+  fi
+  ok "PostgreSQL dual-DB parity tests passed"
+}
+
 run_pre_push_or_full() {
   if [ "$RUN_ALL" -eq 0 ] && [ "${#CHANGED_FILES[@]}" -eq 0 ]; then
     ok "No code/config changes to verify (docs/ignored paths only)."
@@ -254,6 +349,7 @@ run_pre_push_or_full() {
   local need_rust=0
   local need_deny=0
   local need_tests=0
+  local need_pg=0
   local need_openapi=0
 
   if matches_any 'ui/*'; then
@@ -267,6 +363,9 @@ run_pre_push_or_full() {
   fi
   if matches_any 'crates/*' 'Cargo.toml' 'Cargo.lock' 'changelog.json' 'ui/package.json'; then
     need_tests=1
+  fi
+  if matches_any 'crates/marquee-db/*' 'crates/marquee-core/*' 'crates/marquee-domain/*' 'Cargo.toml' 'Cargo.lock'; then
+    need_pg=1
   fi
   if matches_any 'crates/marquee-server/*' 'crates/marquee-core/*' 'crates/marquee-domain/*' 'crates/marquee-integrations/*' 'Cargo.toml' 'ui/openapi.json' 'ui/src/api/schema.d.ts'; then
     need_openapi=1
@@ -334,12 +433,9 @@ run_pre_push_or_full() {
     run_openapi_parity
   fi
 
-  # 7. Optional PostgreSQL 17 Parity (when TEST_POSTGRES_URL is configured locally)
-  if [ -n "${TEST_POSTGRES_URL:-}" ] && [ "$need_tests" -eq 1 ] && [ "$SKIP_TESTS" -ne 1 ]; then
-    step "PostgreSQL 17 parity tests (TEST_POSTGRES_URL detected)"
-    REQUIRE_POSTGRES_PARITY=true cargo nextest run -P ci --build-jobs "$BUILD_JOBS" -p marquee-db
-    REQUIRE_POSTGRES_PARITY=true cargo nextest run -P ci --build-jobs "$BUILD_JOBS" -p marquee-core bootstrap_defaults_idempotent_on_postgres
-    ok "PostgreSQL 17 parity tests passed"
+  # 7. Local PostgreSQL Dual-DB Parity (ephemeral temp instance if TEST_POSTGRES_URL is unset)
+  if [ "$need_pg" -eq 1 ] && [ "$SKIP_TESTS" -ne 1 ] && [ "$SKIP_PG" -ne 1 ]; then
+    run_postgres_parity
   fi
 
   local elapsed

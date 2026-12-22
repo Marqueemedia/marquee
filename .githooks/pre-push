@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Versioned Git pre-push hook (enabled via `git config core.hooksPath .githooks`).
 # Runs the full path-filtered local CI gate (UI audit/test/build, cargo-deny, Trivy,
-# clippy, rustdoc, nextest, OpenAPI parity) before commits leave your machine.
+# clippy, rustdoc, SQLite nextest, PostgreSQL dual-DB parity, OpenAPI parity) before
+# commits leave your machine. Refuses to push with uncommitted tracked changes.
 #
 # Escape hatches:
 #   git push --no-verify
 #   MARQUEE_SKIP_HOOKS=1 git push
-#   MARQUEE_SKIP_TESTS=1 git push   (skip cargo nextest only)
+#   MARQUEE_SKIP_TESTS=1 git push        (skip SQLite + Postgres nextest)
+#   MARQUEE_SKIP_PG=1 git push           (skip Postgres parity only)
+#   MARQUEE_ALLOW_DIRTY_PUSH=1 git push  (allow push with uncommitted tracked edits)
 
 set -euo pipefail
 
@@ -57,8 +60,9 @@ if [ "$HAS_PUSH" -eq 0 ]; then
   exit 0
 fi
 
-if ! git diff --quiet || ! git diff --cached --quiet; then
-  echo "! Note: You have uncommitted working-tree changes; local Cargo/npm checks run against the working tree." >&2
+if [ "${MARQUEE_ALLOW_DIRTY_PUSH:-0}" != "1" ] && { ! git diff --quiet || ! git diff --cached --quiet; }; then
+  echo "✗ Refusing to push with uncommitted tracked changes — commit or stash first so local CI verifies the exact commits being pushed (or set MARQUEE_ALLOW_DIRTY_PUSH=1 to override)." >&2
+  exit 1
 fi
 
 if [ "$RUN_FULL" -eq 1 ]; then
