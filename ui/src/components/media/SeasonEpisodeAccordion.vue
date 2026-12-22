@@ -343,57 +343,59 @@ async function confirmDeleteFile(): Promise<void> {
       {{ monitorError }}
     </div>
 
-    <!-- Section Header: Heading + Monitor Preset + Episode Filter -->
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="micro-label">SEASONS &amp; EPISODES</h2>
+    <!-- Section Header: Title + Monitor Preset + Expand All, with Filter Strip cleanly below -->
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="micro-label">SEASONS &amp; EPISODES</h2>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <select
-          v-if="canManage && activeTarget"
-          :value="activeTarget.summary.monitor_preset || 'all'"
-          :disabled="busyKeys.has('preset')"
-          class="field h-10 sm:h-8 w-auto max-w-full px-2.5 text-base sm:text-xs"
-          title="Monitor preset"
-          aria-label="Monitor preset"
-          @change="handlePresetChange(($event.target as HTMLSelectElement).value as MonitorPreset)"
-        >
-          <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
-            {{ opt.label }}
-          </option>
-        </select>
-
-        <div class="flex items-center gap-1 border border-border bg-card p-0.5 rounded-ui text-xs">
-          <button
-            v-for="tab in (
-              [
-                { value: 'all', label: 'All' },
-                { value: 'missing', label: 'Missing' },
-                { value: 'upgrade', label: 'Upgrade' },
-                { value: 'on_disk', label: 'On Disk' },
-              ] as const
-            )"
-            :key="tab.value"
-            type="button"
-            :aria-pressed="episodeFilter === tab.value"
-            class="min-h-9 sm:min-h-7 px-2.5 sm:px-2 py-1 rounded-chip transition-colors cursor-pointer"
-            :class="
-              episodeFilter === tab.value
-                ? 'bg-accent text-accent-fg font-medium'
-                : 'text-muted hover:text-fg'
-            "
-            @click="episodeFilter = tab.value"
+        <div class="flex items-center gap-1.5">
+          <select
+            v-if="canManage && activeTarget"
+            :value="activeTarget.summary.monitor_preset || 'all'"
+            :disabled="busyKeys.has('preset')"
+            class="field h-8 w-auto max-w-full px-2 py-0 text-base sm:text-xs"
+            title="Monitor preset"
+            aria-label="Monitor preset"
+            @change="handlePresetChange(($event.target as HTMLSelectElement).value as MonitorPreset)"
           >
-            {{ tab.label }}
+            <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+
+          <button
+            v-if="orderedSeasons.length > 1"
+            type="button"
+            class="inline-flex h-8 items-center rounded-ui border border-border bg-card px-2.5 text-xs font-medium text-muted hover:text-fg hover:border-border-strong transition-colors cursor-pointer whitespace-nowrap"
+            @click="toggleAllSeasons"
+          >
+            {{ allSeasonsExpanded ? 'Collapse All' : 'Expand All' }}
           </button>
         </div>
+      </div>
 
+      <div class="inline-flex items-center gap-0.5 border border-border bg-card p-0.5 rounded-ui text-xs">
         <button
-          v-if="orderedSeasons.length > 1"
+          v-for="tab in (
+            [
+              { value: 'all', label: 'All' },
+              { value: 'missing', label: 'Missing' },
+              { value: 'upgrade', label: 'Upgrade' },
+              { value: 'on_disk', label: 'On Disk' },
+            ] as const
+          )"
+          :key="tab.value"
           type="button"
-          class="btn btn-sm"
-          @click="toggleAllSeasons"
+          :aria-pressed="episodeFilter === tab.value"
+          class="min-h-8 sm:min-h-7 px-2.5 py-1 rounded-chip transition-colors cursor-pointer"
+          :class="
+            episodeFilter === tab.value
+              ? 'bg-accent text-accent-fg font-medium'
+              : 'text-muted hover:text-fg'
+          "
+          @click="episodeFilter = tab.value"
         >
-          {{ allSeasonsExpanded ? 'Collapse All' : 'Expand All' }}
+          {{ tab.label }}
         </button>
       </div>
     </div>
@@ -432,7 +434,12 @@ async function confirmDeleteFile(): Promise<void> {
 
         <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <span
-            class="px-2 py-0.5 font-mono text-[11px] sm:text-xs tabular-nums border border-border bg-card text-fg rounded-chip whitespace-nowrap"
+            class="px-2 py-0.5 font-mono text-[11px] sm:text-xs tabular-nums border border-border bg-bg rounded-full whitespace-nowrap"
+            :class="
+              seasonStats(season).total > 0 && seasonStats(season).owned === seasonStats(season).total
+                ? 'text-ok'
+                : 'text-fg'
+            "
           >
             {{ seasonStats(season).owned }}/{{ seasonStats(season).total }}<span class="hidden sm:inline">{{ canManage ? ' on disk' : ' available' }}</span>
           </span>

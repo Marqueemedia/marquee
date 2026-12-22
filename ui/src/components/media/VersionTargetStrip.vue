@@ -15,7 +15,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-vue-next';
-import { toneColorVar, toneSoftVar } from '@/components/primitives/types';
+import { toneColorVar } from '@/components/primitives/types';
 import type { PendingDelayedGrabResponse, QueueEntryResponse } from '@/api/acquisition';
 import type { LibraryResponse } from '@/api/libraries';
 import type { MediaType } from '@/api/media';
@@ -167,7 +167,6 @@ const activeTargetTone = computed(() =>
 );
 
 const activeTargetColor = computed(() => toneColorVar(activeTargetTone.value));
-const activeTargetSoft = computed(() => toneSoftVar(activeTargetTone.value));
 
 const activeTargetStatusLabel = computed(() =>
   activeTarget.value ? targetStatusLabel(activeTarget.value, props.mediaType) : '',
@@ -190,6 +189,23 @@ const activeTargetProfileName = computed(() => {
 const activeTargetSpecs = computed(() =>
   activeTarget.value ? targetSpecs(activeTarget.value, props.mediaType) : null,
 );
+
+const activeTargetSpecTokens = computed(() =>
+  activeTargetSpecs.value
+    ? activeTargetSpecs.value
+        .split('·')
+        .map((token) => token.trim())
+        .filter(Boolean)
+    : [],
+);
+
+const showActiveTargetLibrary = computed(() => {
+  if (!activeTarget.value || !activeTargetLibraryName.value) return false;
+  return (
+    activeTargetLibraryName.value.trim().toLowerCase() !==
+    activeTarget.value.summary.label.trim().toLowerCase()
+  );
+});
 
 const activeTargetReleaseGroup = computed(() =>
   activeTarget.value ? targetReleaseGroup(activeTarget.value, props.mediaType) : null,
@@ -309,13 +325,13 @@ async function toggleActiveMonitor(): Promise<void> {
       {{ monitorError }}
     </div>
 
-    <!-- Header: Compact Version Tabs (when 2+ versions) or VERSION label + Add Version -->
+    <!-- Header: Flat Underline Version Tab Strip + Compact '+' -->
     <header
-      class="flex items-center justify-between gap-2 border-b border-border bg-obi/50 px-3 sm:px-4 rounded-t-ui"
-      :class="targets.length > 1 ? 'pt-1' : 'py-2'"
+      class="flex items-center justify-between gap-2 border-b border-border bg-bg/40 px-3 sm:px-4 rounded-t-ui"
+      :class="targets.length > 0 ? 'pt-1' : 'py-2'"
     >
       <div
-        v-if="targets.length > 1"
+        v-if="targets.length > 0"
         class="flex items-center gap-1 overflow-x-auto whitespace-nowrap min-w-0 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="tablist"
         aria-label="Version targets"
@@ -346,14 +362,14 @@ async function toggleActiveMonitor(): Promise<void> {
         </button>
       </div>
       <div v-else class="flex items-center gap-2 min-w-0">
-        <span class="micro-label">VERSION</span>
+        <span class="micro-label">VERSIONS</span>
       </div>
 
       <button
         v-if="canManage"
         type="button"
-        class="inline-flex h-7 items-center gap-1 rounded-ui border border-border bg-card px-2 text-xs font-medium text-fg hover:border-border-strong transition-colors cursor-pointer shrink-0"
-        :class="targets.length > 1 ? 'mb-1' : ''"
+        class="inline-flex h-7 items-center gap-1 rounded-ui border border-border bg-card px-2 text-xs font-medium text-muted hover:text-fg hover:border-border-strong transition-colors cursor-pointer shrink-0"
+        :class="targets.length > 0 ? 'mb-1' : ''"
         aria-label="Add Version"
         title="Add Version"
         @click="openCreateModal"
@@ -372,14 +388,8 @@ async function toggleActiveMonitor(): Promise<void> {
     </div>
 
     <!-- Unified Flat Active Version Deck -->
-    <div v-else-if="activeTarget" class="relative min-w-0">
-      <span
-        class="absolute inset-y-0 left-0 w-[3px]"
-        :style="{ backgroundColor: activeTargetColor }"
-        aria-hidden="true"
-      />
-
-      <div class="p-3.5 sm:p-4 pl-4 sm:pl-5 space-y-3 min-w-0">
+    <div v-else-if="activeTarget" class="min-w-0">
+      <div class="p-3.5 sm:p-4 space-y-3 min-w-0">
         <!-- Row 1: Version Identity + Compact Scoped Actions -->
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
           <div class="space-y-1 min-w-0 flex-1">
@@ -388,25 +398,21 @@ async function toggleActiveMonitor(): Promise<void> {
                 {{ activeTarget.summary.label }}
               </h3>
               <span
-                class="px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider border rounded-chip shrink-0"
-                :style="{
-                  color: activeTargetColor,
-                  backgroundColor: activeTargetSoft,
-                  borderColor: 'var(--border)',
-                }"
+                class="px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider border border-border bg-bg rounded-chip shrink-0"
+                :style="{ color: activeTargetColor }"
               >
                 {{ activeTargetStatusLabel }}
               </span>
               <span
-                v-if="activeTargetLibraryName"
+                v-if="showActiveTargetLibrary"
                 class="font-mono text-[11px] text-muted truncate max-w-[160px]"
-                :title="activeTargetLibraryName"
+                :title="activeTargetLibraryName ?? undefined"
               >
                 {{ activeTargetLibraryName }}
               </span>
               <span
                 v-if="activeTarget.summary.routing_mode === 'pinned'"
-                class="px-1.5 py-0.5 font-mono text-[10px] text-muted border border-border bg-obi rounded-chip shrink-0"
+                class="px-1.5 py-0.5 font-mono text-[10px] text-muted border border-border bg-bg rounded-chip shrink-0"
                 title="Pinned to this library (routing rules skipped)"
               >
                 Pinned
@@ -433,7 +439,7 @@ async function toggleActiveMonitor(): Promise<void> {
             >
               <Loader2 v-if="busyAction === 'autoSearch'" class="h-3.5 w-3.5 animate-spin" />
               <Zap v-else class="h-3.5 w-3.5" />
-              <span>Auto Search</span>
+              <span>Auto<span class="hidden sm:inline"> Search</span></span>
             </button>
 
             <button
@@ -542,71 +548,68 @@ async function toggleActiveMonitor(): Promise<void> {
           </div>
         </div>
 
-        <!-- Row 2: Compact Profile + Video/Audio Specs Strip -->
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border text-xs">
-          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-            <span
-              class="inline-flex items-center gap-1.5 rounded-chip border border-border bg-bg px-2 py-0.5 font-medium"
-              :class="activeTargetProfileName ? 'text-fg' : 'text-warn'"
-            >
-              <SlidersHorizontal
-                class="h-3 w-3 shrink-0"
-                :class="activeTargetProfileName ? 'text-accent' : 'text-warn'"
-                aria-hidden="true"
-              />
-              <span>{{ activeTargetProfileName || 'No Profile' }}</span>
-            </span>
-
-            <span v-if="activeTargetSpecs" class="font-mono text-[11px] text-muted">
-              {{ activeTargetSpecs }}
-            </span>
-
-            <template v-if="mediaType !== 'movie'">
-              <template v-if="activeTargetReleaseGroup">
-                <span class="text-subtle" aria-hidden="true">·</span>
-                <span class="font-mono text-[11px] text-muted">
-                  Group: <strong class="font-medium text-fg">{{ activeTargetReleaseGroup }}</strong>
-                </span>
-              </template>
-              <template v-if="formattedActiveCf">
-                <span class="text-subtle" aria-hidden="true">·</span>
-                <span class="font-mono text-[11px] tabular-nums text-muted">
-                  CF <strong class="font-medium text-fg">{{ formattedActiveCf }}</strong>
-                </span>
-              </template>
-              <template v-if="activeTarget.summary.total_size_bytes > 0">
-                <span class="text-subtle" aria-hidden="true">·</span>
-                <span class="font-mono text-[11px] tabular-nums text-muted">
-                  {{ formatBytes(activeTarget.summary.total_size_bytes) }}
-                </span>
-              </template>
-            </template>
-          </div>
-
-          <div
-            v-if="activeTarget.summary.edition || activeTarget.summary.preferred_language || activeTarget.summary.tag_ids.length > 0"
-            class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted"
+        <!-- Row 2: Compact Profile + Spec Chips Strip -->
+        <div class="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-border text-xs">
+          <span
+            class="inline-flex items-center gap-1.5 rounded-chip border border-border bg-bg px-2 py-0.5 font-medium"
+            :class="activeTargetProfileName ? 'text-fg' : 'text-warn'"
           >
+            <SlidersHorizontal
+              class="h-3 w-3 shrink-0"
+              :class="activeTargetProfileName ? 'text-accent' : 'text-warn'"
+              aria-hidden="true"
+            />
+            <span>{{ activeTargetProfileName || 'No Profile' }}</span>
+          </span>
+
+          <span
+            v-for="spec in activeTargetSpecTokens"
+            :key="spec"
+            class="px-2 py-0.5 rounded-chip bg-bg font-mono text-[11px] text-muted"
+          >
+            {{ spec }}
+          </span>
+
+          <template v-if="mediaType !== 'movie'">
             <span
-              v-if="activeTarget.summary.preferred_language"
-              class="px-1.5 py-0.5 border border-accent/40 bg-accent-soft text-accent rounded-chip"
+              v-if="activeTargetReleaseGroup"
+              class="px-2 py-0.5 rounded-chip bg-bg font-mono text-[11px] text-muted"
             >
-              Language: {{ activeTarget.summary.preferred_language }}
+              Group: <strong class="font-medium text-fg">{{ activeTargetReleaseGroup }}</strong>
             </span>
             <span
-              v-if="activeTarget.summary.edition"
-              class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
+              v-if="formattedActiveCf"
+              class="px-2 py-0.5 rounded-chip bg-bg font-mono text-[11px] tabular-nums text-muted"
             >
-              Edition: {{ activeTarget.summary.edition }}
+              CF <strong class="font-medium text-fg">{{ formattedActiveCf }}</strong>
             </span>
             <span
-              v-for="tid in activeTarget.summary.tag_ids"
-              :key="String(tid)"
-              class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
+              v-if="activeTarget.summary.total_size_bytes > 0"
+              class="px-2 py-0.5 rounded-chip bg-bg font-mono text-[11px] tabular-nums text-muted"
             >
-              #{{ tagNameMap[String(tid)] ?? tid }}
+              {{ formatBytes(activeTarget.summary.total_size_bytes) }}
             </span>
-          </div>
+          </template>
+
+          <span
+            v-if="activeTarget.summary.preferred_language"
+            class="px-2 py-0.5 border border-accent/40 bg-accent-soft font-mono text-[11px] text-accent rounded-chip"
+          >
+            Language: {{ activeTarget.summary.preferred_language }}
+          </span>
+          <span
+            v-if="activeTarget.summary.edition"
+            class="px-2 py-0.5 bg-bg font-mono text-[11px] text-muted rounded-chip"
+          >
+            Edition: {{ activeTarget.summary.edition }}
+          </span>
+          <span
+            v-for="tid in activeTarget.summary.tag_ids"
+            :key="String(tid)"
+            class="px-2 py-0.5 bg-bg font-mono text-[11px] text-muted rounded-chip"
+          >
+            #{{ tagNameMap[String(tid)] ?? tid }}
+          </span>
         </div>
 
         <!-- Queue / Delayed Grabs -->
