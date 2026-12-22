@@ -13,7 +13,7 @@ import CollectionCard, {
   type CollectionSettingsPayload,
 } from '@/components/collections/CollectionCard.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
-import CommandBar from '@/components/primitives/CommandBar.vue';
+import { toneColorVar } from '@/components/primitives/types';
 import {
   getCollection,
   listCollections,
@@ -335,56 +335,154 @@ onMounted(() => {
 
 <template>
   <div class="space-y-4 min-w-0">
-    <CommandBar :metrics="commandBarMetrics">
-      <template #filters>
-        <div class="flex flex-wrap items-center gap-1">
-          <button
-            v-for="mode in (['all', 'monitored', 'missing'] as const)"
-            :key="mode"
-            type="button"
-            class="px-2.5 py-1 text-xs font-mono uppercase border rounded-ui cursor-pointer"
-            :class="
-              filterMode === mode
-                ? 'border-border-strong bg-obi text-fg font-semibold'
-                : 'border-border bg-card text-muted hover:text-fg'
-            "
-            @click="filterMode = mode"
+    <!-- Clean Structured Collections Toolbar (Desktop single bar / Mobile 2-row) -->
+    <section class="border-b border-border pb-3 space-y-2.5 min-w-0">
+      <!-- Desktop Unified Bar (md+) -->
+      <div class="hidden md:flex flex-wrap items-center justify-between gap-3 min-w-0">
+        <div class="flex flex-wrap items-center gap-2.5 min-w-0">
+          <!-- Segmented Filter Tabs -->
+          <div
+            class="inline-flex items-center border border-border bg-card rounded-ui p-0.5"
+            role="group"
+            aria-label="Collection filter"
           >
-            {{ mode }}
+            <button
+              v-for="mode in (['all', 'monitored', 'missing'] as const)"
+              :key="mode"
+              type="button"
+              class="h-7 px-2.5 text-xs font-medium capitalize rounded-[3px] transition-colors cursor-pointer"
+              :class="
+                filterMode === mode
+                  ? 'bg-accent text-accent-fg shadow-2xs'
+                  : 'text-muted hover:text-fg hover:bg-obi/60'
+              "
+              @click="filterMode = mode"
+            >
+              {{ mode }}
+            </button>
+          </div>
+
+          <div class="relative w-60 lg:w-72">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted" />
+            <input
+              v-model="searchQuery"
+              type="search"
+              aria-label="Filter collections or movies"
+              class="h-8 w-full border border-border bg-card pl-8 pr-2.5 text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+              placeholder="Filter collections or movies…"
+            />
+          </div>
+
+          <!-- Clean Typographic Metrics -->
+          <div class="hidden xl:inline-flex items-center gap-2 pl-1 font-mono text-[11px] tabular-nums text-muted">
+            <template v-for="(metric, idx) in commandBarMetrics" :key="`${metric.label}-${idx}`">
+              <span v-if="idx > 0" class="text-border-strong" aria-hidden="true">·</span>
+              <span class="inline-flex items-center gap-1.5">
+                <span
+                  v-if="metric.tone"
+                  class="h-1.5 w-1.5 rounded-full shrink-0"
+                  :style="{ backgroundColor: toneColorVar(metric.tone) }"
+                />
+                <span>{{ metric.label }}</span>
+              </span>
+            </template>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            v-if="canManage"
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 bg-accent px-3 text-xs font-semibold text-accent-fg rounded-ui hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-50"
+            :disabled="isCollectionSyncRunning || loading"
+            @click="handleSyncAll"
+          >
+            <Loader2 v-if="isCollectionSyncRunning" class="h-3.5 w-3.5 animate-spin" />
+            <RefreshCw v-else class="h-3.5 w-3.5" />
+            <span>Sync Collections</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 border border-border bg-card px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui transition-colors cursor-pointer disabled:opacity-50"
+            :disabled="loading"
+            @click="loadPage"
+          >
+            <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
+            <RefreshCw v-else class="h-3.5 w-3.5" />
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Mobile 2-Row Compact Toolbar (< md) -->
+      <div class="md:hidden space-y-2 min-w-0">
+        <!-- Row 1: Search + Sync + Refresh -->
+        <div class="flex items-center gap-1.5 min-w-0">
+          <div class="relative flex-1 min-w-0">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted" />
+            <input
+              v-model="searchQuery"
+              type="search"
+              aria-label="Filter collections or movies"
+              class="h-10 w-full border border-border bg-card pl-8 pr-2.5 text-base text-fg rounded-ui focus:border-border-strong focus:outline-none"
+              placeholder="Filter collections…"
+            />
+          </div>
+
+          <button
+            v-if="canManage"
+            type="button"
+            class="inline-flex h-10 shrink-0 items-center gap-1.5 bg-accent px-3 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50"
+            aria-label="Sync Collections"
+            :disabled="isCollectionSyncRunning || loading"
+            @click="handleSyncAll"
+          >
+            <Loader2 v-if="isCollectionSyncRunning" class="h-3.5 w-3.5 animate-spin" />
+            <RefreshCw v-else class="h-3.5 w-3.5" />
+            <span>Sync</span>
+          </button>
+
+          <button
+            type="button"
+            class="inline-flex h-10 w-10 shrink-0 items-center justify-center border border-border bg-card text-fg rounded-ui cursor-pointer disabled:opacity-50"
+            aria-label="Refresh collections"
+            :disabled="loading"
+            @click="loadPage"
+          >
+            <Loader2 v-if="loading" class="h-4 w-4 animate-spin" />
+            <RefreshCw v-else class="h-4 w-4" />
           </button>
         </div>
 
-        <div class="relative w-full sm:w-56">
-          <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-subtle" />
-          <input
-            v-model="searchQuery"
-            type="search"
-            aria-label="Filter collections or movies"
-            class="field pl-8 text-base sm:text-sm"
-            placeholder="Filter collections or movies…"
-          />
-        </div>
-      </template>
+        <!-- Row 2: Segmented Status Tabs + Compact Stats -->
+        <div class="flex items-center justify-between gap-2 min-w-0">
+          <div
+            class="inline-flex items-center border border-border bg-card rounded-ui p-0.5 shrink-0"
+            role="group"
+            aria-label="Collection filter"
+          >
+            <button
+              v-for="mode in (['all', 'monitored', 'missing'] as const)"
+              :key="`m-${mode}`"
+              type="button"
+              class="h-7 px-2.5 text-xs font-medium capitalize rounded-[3px] transition-colors cursor-pointer"
+              :class="
+                filterMode === mode
+                  ? 'bg-accent text-accent-fg shadow-2xs'
+                  : 'text-muted hover:text-fg'
+              "
+              @click="filterMode = mode"
+            >
+              {{ mode }}
+            </button>
+          </div>
 
-      <template #actions>
-        <button
-          v-if="canManage"
-          type="button"
-          class="btn btn-primary"
-          :disabled="isCollectionSyncRunning || loading"
-          @click="handleSyncAll"
-        >
-          <Loader2 v-if="isCollectionSyncRunning" class="h-3.5 w-3.5 animate-spin" />
-          <RefreshCw v-else class="h-3.5 w-3.5" />
-          <span>Sync Collections</span>
-        </button>
-        <button type="button" class="btn" :disabled="loading" @click="loadPage">
-          <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
-          <RefreshCw v-else class="h-3.5 w-3.5" />
-          <span>Refresh</span>
-        </button>
-      </template>
-    </CommandBar>
+          <span class="font-mono text-[11px] tabular-nums text-muted truncate">
+            {{ total }} total<template v-if="summaryStats.missing > 0"> · {{ summaryStats.missing }} missing</template>
+          </span>
+        </div>
+      </div>
+    </section>
 
     <p v-if="notice" class="alert alert-ok font-mono text-xs" role="status">{{ notice }}</p>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>

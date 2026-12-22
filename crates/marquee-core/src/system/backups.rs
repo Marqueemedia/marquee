@@ -52,7 +52,7 @@ use crate::settings::{
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, JOB_PLEX_WATCHLIST_SYNC, WatchlistSettings};
 
 use super::{
-    SystemService, read_confined_file_bounded, resolve_confined_regular_file,
+    SystemService, read_confined_file_bounded, remove_confined_regular_file,
     validate_safe_filename,
 };
 
@@ -74,6 +74,7 @@ const KEY_PLEX_CLIENT_ID: &str = "auth.plex_client_id";
 const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
 const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
+const KEY_SERIES_ROLLUPS_V2_BACKFILLED: &str = "catalog.series_rollups_v2_backfilled";
 
 /// Declares whether a registered setting key is exported during configuration backups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +219,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
     },
     SettingDescriptor {
         key: KEY_SIMPLE_STAGE_GROUPS_BACKFILLED,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_SERIES_ROLLUPS_V2_BACKFILLED,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
         triggers_schedule_resync: false,
@@ -1031,7 +1038,8 @@ fn validate_known_setting_json(key: &str, json_text: &str) -> Result<(), CoreErr
         }
         KEY_BUILTIN_QUALITY_SEEDED
         | KEY_ANIME_QUALITY_SEEDED
-        | KEY_SIMPLE_STAGE_GROUPS_BACKFILLED => {
+        | KEY_SIMPLE_STAGE_GROUPS_BACKFILLED
+        | KEY_SERIES_ROLLUPS_V2_BACKFILLED => {
             if !matches!(json_text.trim(), "true" | "false" | "1" | "0") {
                 return Err(CoreError::validation(
                     format!("Backup seed flag '{key}' has invalid value"),
@@ -1195,6 +1203,122 @@ impl SystemService {
         })
     }
 
+    /// Creates an online, crash-safe full SQLite database snapshot in `backup_dir` using
+    /// `VACUUM INTO`, tightened to `0600`, synced, atomically renamed (`RENAME_NOREPLACE`),
+    /// and parent-directory `fsync`'d.
+    pub async fn create_database_backup(
+        &self,
+        label: Option<&str>,
+    ) -> Result<BackupEntryView, CoreError> {
+        if self.db.engine() != marquee_db::DbEngine::Sqlite {
+            return Err(CoreError::validation(
+                "Online SQLite database snapshots are only available on SQLite backends; use pg_dump for PostgreSQL",
+                None::<&str>,
+            ));
+        }
+
+        let now = Utc::now();
+        let suffix = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("-{s}"))
+            .unwrap_or_default();
+        let unique_tag = &Uuid::new_v4().simple().to_string()[..6];
+        let filename = format!(
+            "marquee-db-{}{suffix}-{unique_tag}.sqlite",
+            now.format("%Y%m%d-%H%M%S")
+        );
+        let dir = self.backup_dir.clone();
+        let dir_for_mkdir = dir.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir_for_mkdir).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed creating backup dir: {e}"))
+            })
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("create_database_backup join failed: {e}")))??;
+
+        let tmp_path = dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4().simple()));
+        let final_path = dir.join(&filename);
+
+        if let Err(err) = self.db.vacuum_into_sqlite(&tmp_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(CoreError::Internal(err));
+        }
+
+        let tmp_for_finalize = tmp_path.clone();
+        let final_for_finalize = final_path.clone();
+        let size_bytes = tokio::task::spawn_blocking(move || {
+            let finalize = (|| -> Result<u64, CoreError> {
+                let file = crate::media_fs::open_regular_file_nofollow(&tmp_for_finalize).map_err(
+                    |e| {
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed opening SQLite snapshot temp file: {e}"
+                        ))
+                    },
+                )?;
+                #[cfg(unix)]
+                {
+                    let _ = rustix::fs::fchmod(
+                        &file,
+                        rustix::fs::Mode::from_bits_truncate(0o600),
+                    );
+                }
+                let len = file
+                    .metadata()
+                    .map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed reading SQLite snapshot metadata: {e}"
+                        ))
+                    })?
+                    .len();
+                file.sync_all().map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!(
+                        "Failed syncing SQLite snapshot file: {e}"
+                    ))
+                })?;
+                drop(file);
+                crate::media_fs::rename_noreplace(&tmp_for_finalize, &final_for_finalize)
+                    .map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed finalizing SQLite snapshot file: {e}"
+                        ))
+                    })?;
+                let _ = crate::media_fs::sync_parent_dir(&final_for_finalize);
+                Ok(len)
+            })();
+            if finalize.is_err() {
+                let _ = std::fs::remove_file(&tmp_for_finalize);
+            }
+            finalize
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "create_database_backup finalize join failed: {e}"
+            ))
+        })??;
+
+        tracing::info!(
+            filename = %filename,
+            size_bytes,
+            "created online SQLite database snapshot"
+        );
+
+        Ok(BackupEntryView {
+            filename,
+            size_bytes,
+            created_at: now,
+        })
+    }
+
     pub async fn delete_backup(&self, filename: &str) -> Result<(), CoreError> {
         let safe = validate_safe_filename(filename)?;
         if !safe.ends_with(".json") {
@@ -1206,11 +1330,7 @@ impl SystemService {
         let dir = self.backup_dir.clone();
         let safe_for_log = safe.clone();
         tokio::task::spawn_blocking(move || {
-            let path = resolve_confined_regular_file(&dir, &safe, "Backup")?;
-            std::fs::remove_file(&path).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed deleting backup '{safe}': {e}"))
-            })?;
-            Ok::<(), CoreError>(())
+            remove_confined_regular_file(&dir, &safe, "Backup")
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("delete_backup join failed: {e}")))??;
@@ -1228,8 +1348,7 @@ impl SystemService {
         }
         let dir = self.backup_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let path = resolve_confined_regular_file(&dir, &safe, "Backup")?;
-            read_confined_file_bounded(&path, MAX_BACKUP_BYTES, "Backup", &safe)
+            read_confined_file_bounded(&dir, &safe, MAX_BACKUP_BYTES, "Backup")
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("read_backup_bytes join failed: {e}")))?
@@ -1688,6 +1807,17 @@ mod tests {
         let entry = sys.create_backup(Some("permcheck")).await.unwrap();
         let meta = std::fs::symlink_metadata(sys.backup_dir().join(&entry.filename)).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let db_entry = sys.create_database_backup(Some("snap")).await.unwrap();
+        assert!(db_entry.filename.ends_with(".sqlite"));
+        assert!(db_entry.size_bytes > 0);
+        let db_snap_path = sys.backup_dir().join(&db_entry.filename);
+        let db_meta = std::fs::symlink_metadata(&db_snap_path).unwrap();
+        assert_eq!(db_meta.permissions().mode() & 0o777, 0o600);
+        // Verify the snapshot opens cleanly as a standalone SQLite database.
+        let snap_url = marquee_db::pools::sqlite_url_for_path(&db_snap_path);
+        let snap_pools = marquee_db::DbPools::connect_and_migrate(&snap_url).await.unwrap();
+        snap_pools.close_gracefully().await;
     }
 
     #[test]

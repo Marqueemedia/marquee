@@ -76,13 +76,16 @@ function handleAction(toast: ToastItem): void {
     >
       <TransitionGroup name="toast">
         <div
-          v-for="toast in toasts.items"
+          v-for="(toast, idx) in toasts.items"
           :key="toast.id"
           data-toast-item
           :data-toast-tone="toast.tone"
           :role="toast.tone === 'err' ? 'alert' : 'status'"
-          class="pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-ui border bg-card/95 px-3.5 py-2.5 shadow-xl backdrop-blur-sm"
-          :class="toneBorderClass(toast.tone)"
+          class="pointer-events-auto relative items-start gap-2.5 overflow-hidden rounded-ui border bg-card/95 px-3.5 py-2.5 shadow-xl backdrop-blur-sm"
+          :class="[
+            toneBorderClass(toast.tone),
+            idx < toasts.items.length - 2 ? 'hidden sm:flex' : 'flex',
+          ]"
           @mouseenter="toasts.pause(toast.id)"
           @mouseleave="toasts.resume(toast.id)"
           @focusin="toasts.pause(toast.id)"

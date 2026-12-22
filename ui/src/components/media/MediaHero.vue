@@ -101,16 +101,23 @@ onBeforeUnmount(() => {
 const effectiveCanDelete = computed(() => props.canDelete);
 const isBusy = computed(() => Boolean(props.busyAction));
 
-const hasTmdbId = computed(() => {
-  const provider = props.media.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';
+const hasMetadataId = computed(() => {
+  if (props.media.media_type === 'movie') {
+    return props.media.external_ids.some(
+      (e) => e.provider === 'tmdb_movie' && Number(e.external_id) > 0,
+    );
+  }
   return props.media.external_ids.some(
-    (e) => e.provider === provider && Number(e.external_id) > 0,
+    (e) => (e.provider === 'tvdb' || e.provider === 'tmdb_tv') && Number(e.external_id) > 0,
   );
 });
 
-const refreshMetadataDisabledReason = computed(() =>
-  hasTmdbId.value ? undefined : 'No TMDB ID linked — use Fix Match first',
-);
+const refreshMetadataDisabledReason = computed(() => {
+  if (hasMetadataId.value) return undefined;
+  return props.media.media_type === 'movie'
+    ? 'No TMDB ID linked — use Fix Match first'
+    : 'No TVDB or TMDB ID linked — use Fix Match first';
+});
 
 const tmdbExternalUrl = computed(() => {
   const provider = props.media.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';

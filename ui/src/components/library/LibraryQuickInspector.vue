@@ -20,6 +20,7 @@ import type { QualityProfileResponse } from '@/api/quality';
 import { getTarget, updateTarget, type VersionTargetDetailResponse } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
+import { targetHasUpgradeableEpisode } from '@/lib/targetPresentation';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
@@ -107,8 +108,19 @@ const cardTone = computed<LifecycleTone>(() => {
     return 'err';
   }
   if (s.cutoff_met) return 'ok';
-  if (s.file_count > 0) return 'warn';
-  return 'err';
+  if (s.file_count > 0) {
+    if (
+      !isMovie.value &&
+      matchedTargetSummary.value &&
+      target.value &&
+      target.value.episodes.length > 0 &&
+      !targetHasUpgradeableEpisode(target.value)
+    ) {
+      return 'ok';
+    }
+    return 'warn';
+  }
+  return 'muted';
 });
 
 const cardStatusLabel = computed(() => {
@@ -119,8 +131,19 @@ const cardStatusLabel = computed(() => {
   }
   if (s.file_count === 0 && s.monitored_episode_count === 0) return 'Missing';
   if (s.cutoff_met) return 'Cutoff Met';
-  if (s.file_count > 0) return 'Upgrade Wanted';
-  return 'Missing';
+  if (s.file_count > 0) {
+    if (
+      !isMovie.value &&
+      matchedTargetSummary.value &&
+      target.value &&
+      target.value.episodes.length > 0 &&
+      !targetHasUpgradeableEpisode(target.value)
+    ) {
+      return 'Cutoff Met';
+    }
+    return 'Upgrade Wanted';
+  }
+  return 'Unaired';
 });
 
 const cfCutoff = computed<number | null>(() => {

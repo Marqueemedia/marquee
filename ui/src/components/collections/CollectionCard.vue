@@ -141,9 +141,9 @@ function submitSettings(): void {
     :id="`collection-${collection.id}`"
     class="border border-border bg-card rounded-ui overflow-hidden"
   >
-    <header class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-obi px-4 py-3 border-b border-border">
+    <header class="flex flex-col md:flex-row md:items-center justify-between gap-2.5 bg-obi/70 px-3.5 sm:px-4 py-3 border-b border-border min-w-0">
       <div class="min-w-0 flex-1 space-y-1.5">
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
           <h2 class="text-sm sm:text-base font-semibold tracking-tight text-fg break-words">
             {{ collection.title }}
           </h2>
@@ -175,7 +175,7 @@ function submitSettings(): void {
               :style="{ width: `${progressPct}%` }"
             />
           </div>
-          <span class="font-mono text-[11px] tabular-nums text-muted">
+          <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
             {{ progressPct }}%
           </span>
         </div>
@@ -185,7 +185,7 @@ function submitSettings(): void {
         <button
           v-if="collection.missing_count > 0"
           type="button"
-          class="btn btn-sm btn-primary"
+          class="inline-flex h-8 items-center gap-1.5 bg-accent px-2.5 text-xs font-semibold text-accent-fg rounded-ui hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-50"
           :disabled="addingMissing"
           @click="emit('addAllMissing')"
         >
@@ -198,7 +198,7 @@ function submitSettings(): void {
 
         <button
           type="button"
-          class="btn btn-sm"
+          class="inline-flex h-8 items-center gap-1.5 border border-border bg-card px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui transition-colors cursor-pointer disabled:opacity-50"
           :disabled="saving"
           @click="emit('toggleMonitor')"
         >
@@ -209,13 +209,14 @@ function submitSettings(): void {
 
         <button
           type="button"
-          class="btn btn-sm"
-          :class="settingsOpen ? 'border-accent' : ''"
+          class="inline-flex h-8 w-8 items-center justify-center border rounded-ui transition-colors cursor-pointer"
+          :class="settingsOpen ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-muted hover:text-fg hover:border-border-strong'"
+          aria-label="Collection settings"
+          title="Collection settings"
           :aria-expanded="settingsOpen"
           @click="emit('toggleSettings')"
         >
           <Settings2 class="h-3.5 w-3.5" />
-          <span>Settings</span>
         </button>
       </div>
     </header>

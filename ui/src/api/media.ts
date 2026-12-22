@@ -122,7 +122,7 @@ export function listUnmatched(query?: { library_id?: number | string }): Promise
   });
 }
 
-/** Refreshes a media item's metadata (and TV seasons/episodes) from TMDB. */
+/** Refreshes a media item's metadata (TMDB for movies; TheTVDB/TMDB for series & anime). */
 export function refreshMediaMetadata(id: string): Promise<MediaItemDetailResponse> {
   return api.post('/api/v1/media/{id}/refresh-metadata', { path: { id }, timeoutMs: 120_000 });
 }

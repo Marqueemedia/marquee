@@ -6,7 +6,8 @@
 //! Invariant: SQL expressions (including `SUBSTR(..., 1, 1)`) maintain SQLite + PostgreSQL parity.
 
 use marquee_db::entities::{
-    media_item_credits, media_item_genres, media_items, version_target_tags, version_targets,
+    media_item_credits, media_item_genres, media_items, version_target_episodes,
+    version_target_tags, version_targets,
 };
 use marquee_domain::{MediaType, VirtualMediaType};
 use sea_orm::sea_query::{Alias, Expr, Func, LikeExpr, Query, SelectStatement, SimpleExpr};
@@ -491,6 +492,38 @@ impl BrowseSqlFilters {
             stmt.and_where(sql_is_missing_expr());
         }
         if self.wanted_cutoff {
+            let mut ep_sub = Query::select();
+            ep_sub
+                .expr(Expr::val(1))
+                .from(version_target_episodes::Entity)
+                .and_where(
+                    Expr::col((
+                        version_target_episodes::Entity,
+                        version_target_episodes::Column::VersionTargetId,
+                    ))
+                    .equals((version_targets::Entity, version_targets::Column::Id)),
+                )
+                .and_where(
+                    Expr::col((
+                        version_target_episodes::Entity,
+                        version_target_episodes::Column::Monitored,
+                    ))
+                    .eq(true),
+                )
+                .and_where(
+                    Expr::col((
+                        version_target_episodes::Entity,
+                        version_target_episodes::Column::HasFile,
+                    ))
+                    .eq(true),
+                )
+                .and_where(
+                    Expr::col((
+                        version_target_episodes::Entity,
+                        version_target_episodes::Column::CutoffMet,
+                    ))
+                    .eq(false),
+                );
             stmt.and_where(
                 Expr::col((version_targets::Entity, version_targets::Column::Monitored))
                     .eq(true)
@@ -508,6 +541,11 @@ impl BrowseSqlFilters {
                             version_targets::Column::MissingMonitoredCount,
                         ))
                         .eq(0),
+                    )
+                    .and(
+                        Expr::col((media_items::Entity, media_items::Column::MediaType))
+                            .eq("movie")
+                            .or(Expr::exists(ep_sub)),
                     ),
             );
         }

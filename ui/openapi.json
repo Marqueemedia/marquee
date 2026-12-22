@@ -10261,7 +10261,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Metadata refreshed from TMDB",
+            "description": "Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series)",
             "content": {
               "application/json": {
                 "schema": {

@@ -7,7 +7,6 @@ import {
   ArrowUpCircle,
   ChevronDown,
   LogOut,
-  Menu,
   Moon,
   Palette,
   Search,
@@ -101,8 +100,6 @@ const topbarContext = computed(() =>
   ),
 );
 
-const hasLiveQueueDot = computed(() => shell.queueSummary.active_count > 0);
-
 watch(
   () => route.fullPath,
   () => {
@@ -154,22 +151,8 @@ async function handleSignOut(): Promise<void> {
     <div class="flex min-w-0 flex-1 flex-col">
       <!-- 56px Sticky Topbar (v1 style) -->
       <header class="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-4 border-b border-border bg-bg/95 backdrop-blur-xs px-3 sm:px-5">
-        <!-- Left: Mobile Menu Button + Context Breadcrumb -->
+        <!-- Left: Context Breadcrumb (mobile navigation lives in bottom bar) -->
         <div class="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            class="relative flex h-10 w-10 shrink-0 items-center justify-center text-fg hover:bg-obi rounded-md md:hidden cursor-pointer transition-colors"
-            :aria-label="t('nav.openMenu')"
-            @click="shell.setMobileDrawer(true)"
-          >
-            <Menu class="h-5 w-5" />
-            <span
-              v-if="hasLiveQueueDot"
-              class="absolute top-2 right-2 h-2 w-2 rounded-full"
-              :class="shell.queueSummary.failed_count > 0 ? 'bg-err' : 'bg-ok live-dot'"
-            />
-          </button>
-
           <div class="flex flex-col sm:flex-row sm:items-center sm:gap-2 min-w-0">
             <span class="micro-label leading-none truncate">
               {{ topbarContext.section }}

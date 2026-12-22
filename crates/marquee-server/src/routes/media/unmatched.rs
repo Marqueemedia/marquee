@@ -203,7 +203,7 @@ async fn count_unmatched(
     params(("id" = MediaItemId, Path, description = "Media item ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Metadata refreshed from TMDB", body = MediaItemDetailResponse),
+        (status = 200, description = "Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series)", body = MediaItemDetailResponse),
         (status = 404, description = "Media item not found", body = crate::error::ErrorEnvelope),
         (status = 503, description = "Upstream metadata provider unavailable", body = crate::error::ErrorEnvelope)
     )

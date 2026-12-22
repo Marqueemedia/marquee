@@ -249,7 +249,24 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
       const updated = await refreshMediaMetadata(itemId);
       if (opts.id.value !== itemId) return;
       opts.media.value = updated;
-      banner.value = { tone: 'ok', text: `Metadata refreshed from TMDB for "${updated.title}".` };
+      const sourceLabel = (() => {
+        if (updated.media_type === 'movie') return 'TMDB';
+        const hasTvdb = updated.external_ids.some(
+          (e) => e.provider === 'tvdb' && Number(e.external_id) > 0,
+        );
+        const hasTmdbTv = updated.external_ids.some(
+          (e) => e.provider === 'tmdb_tv' && Number(e.external_id) > 0,
+        );
+        if (hasTvdb) return 'TheTVDB';
+        if (hasTmdbTv) return 'TMDB';
+        return null;
+      })();
+      banner.value = {
+        tone: 'ok',
+        text: sourceLabel
+          ? `Metadata refreshed from ${sourceLabel} for "${updated.title}".`
+          : `Metadata refreshed for "${updated.title}".`,
+      };
       toasts.success('Metadata refreshed', updated.title);
       await opts.loadAll();
     } catch (err) {

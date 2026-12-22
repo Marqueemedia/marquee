@@ -15057,7 +15057,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Metadata refreshed from TMDB */
+            /** @description Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series) */
             200: {
                 headers: {
                     [name: string]: unknown;

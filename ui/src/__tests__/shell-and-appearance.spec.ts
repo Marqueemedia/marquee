@@ -309,7 +309,30 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await flushPromises();
     expect(shellWrapper.find('[data-mobile-search-bar]').exists()).toBe(true);
 
+    // Mobile Libraries tab opens the thumb-reachable library picker sheet when multiple libraries exist
+    shell.libraries = [
+      { id: '1', name: 'Movies', media_type: 'movie', enabled: true } as never,
+      { id: '2', name: 'TV Shows', media_type: 'series', enabled: true } as never,
+    ];
+    await flushPromises();
+    const libTrigger = shellWrapper.find('[data-mobile-libraries-trigger]');
+    expect(libTrigger.text()).toContain('Libraries');
+    await libTrigger.trigger('click');
+    await flushPromises();
+    const sheet = shellWrapper.find('[data-mobile-library-sheet]');
+    expect(sheet.exists()).toBe(true);
+    expect(sheet.text()).toContain('Movies');
+    expect(sheet.text()).toContain('TV Shows');
+    const tvChoice = sheet.findAll('button').find((b) => b.text().includes('TV Shows'));
+    await tvChoice!.trigger('click');
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/library/2');
+    });
+    expect(shellWrapper.find('[data-mobile-library-sheet]').exists()).toBe(false);
+
     // Settings sidebar renders warning badge for Metadata and omits green healthy dots on clean pages
+    await router.push('/settings/downloads');
+    await flushPromises();
     expect(shellWrapper.find('[data-settings-health-badge]').exists()).toBe(true);
     expect(shellWrapper.find('[data-settings-healthy-dot]').exists()).toBe(false);
   });

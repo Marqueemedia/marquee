@@ -20,12 +20,12 @@ use marquee_domain::quality::{
 };
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction,
-    EntityTrait, PaginatorTrait, QueryFilter, Set, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
+    Set, sea_query::{Expr, ExprTrait, OnConflict, Query},
 };
 
 use marquee_db::entities::{
-    custom_formats, delay_profiles, job_schedules, quality_definitions,
+    custom_formats, delay_profiles, job_schedules, media_items, quality_definitions,
     quality_profile_format_scores, quality_profile_items, quality_profiles, role_permissions,
     roles, settings, version_targets,
 };
@@ -121,6 +121,7 @@ pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
                 seed_builtin_quality_tx(tx).await?;
                 backfill_simple_profile_groups_tx(tx).await?;
                 repair_simple_profile_stage_groups_tx(tx).await?;
+                backfill_series_target_rollups_tx(tx).await?;
                 seed_job_schedules_tx(tx).await?;
                 Ok::<(), anyhow::Error>(())
             })
@@ -131,6 +132,7 @@ pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
 const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
 const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
+const KEY_SERIES_ROLLUPS_V2_BACKFILLED: &str = "catalog.series_rollups_v2_backfilled";
 
 async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
     if settings::Entity::find_by_id(KEY_BUILTIN_QUALITY_SEEDED)
@@ -703,6 +705,72 @@ async fn repair_simple_profile_stage_groups_tx(tx: &DatabaseTransaction) -> Resu
     Ok(())
 }
 
+/// One-time idempotent startup repair for series/anime `version_targets` whose `cutoff_met`
+/// stayed `false` from older builds (e.g. Future/Latest presets monitoring only an upcoming
+/// season while aired files on disk already meet cutoff, skipped by ETag 304 refreshes).
+async fn backfill_series_target_rollups_tx(tx: &DatabaseTransaction) -> Result<()> {
+    if settings::Entity::find_by_id(KEY_SERIES_ROLLUPS_V2_BACKFILLED)
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let mut series_items_sub = Query::select();
+    series_items_sub
+        .column(media_items::Column::Id)
+        .from(media_items::Entity)
+        .and_where(Expr::col(media_items::Column::MediaType).ne("movie"));
+
+    let candidates = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.in_subquery(series_items_sub))
+        .filter(version_targets::Column::FileCount.gt(0))
+        .filter(version_targets::Column::CutoffMet.eq(false))
+        .filter(version_targets::Column::MissingMonitoredCount.eq(0))
+        .all(tx)
+        .await?;
+
+    if !candidates.is_empty() {
+        let ruleset = crate::quality::load_compiled_ruleset_from_db(tx).await?;
+        let mut profiles_cache: HashMap<i64, Option<marquee_domain::quality::QualityProfile>> =
+            HashMap::new();
+        for target in candidates {
+            let profile_opt = if let Some(pid) = target.quality_profile_id {
+                if let std::collections::hash_map::Entry::Vacant(e) = profiles_cache.entry(pid) {
+                    let loaded =
+                        load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid)).await?;
+                    e.insert(loaded);
+                }
+                profiles_cache.get(&pid).and_then(|o| o.as_ref())
+            } else {
+                None
+            };
+            recompute_target_rollups_with_options(
+                tx,
+                VersionTargetId::new(target.id),
+                profile_opt,
+                Some(&ruleset),
+                false,
+            )
+            .await?;
+        }
+    }
+
+    settings::Entity::insert(settings::ActiveModel {
+        key: Set(KEY_SERIES_ROLLUPS_V2_BACKFILLED.to_string()),
+        schema_version: Set(1),
+        value_text: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(Utc::now().fixed_offset()),
+    })
+    .on_conflict_do_nothing()
+    .exec(tx)
+    .await?;
+
+    Ok(())
+}
+
 async fn seed_roles_tx(tx: &DatabaseTransaction) -> Result<()> {
     let now = Utc::now().fixed_offset();
     let existing_roles: HashMap<String, i64> = roles::Entity::find()
@@ -1146,6 +1214,171 @@ mod tests {
         assert!(
             vt_after.cutoff_met,
             "1080p WEBRip target must meet 1080p WEB Simple cutoff after stage group backfill"
+        );
+    }
+
+    #[tokio::test]
+    async fn series_rollup_backfill_heals_stale_future_episodes_cutoff_met() {
+        use marquee_db::entities::{
+            episodes, libraries, media_file_episodes, media_files, media_items, root_folders,
+            seasons, version_target_episodes,
+        };
+
+        let pools = connect_migrate_and_bootstrap("sqlite::memory:")
+            .await
+            .unwrap();
+
+        let target_id = pools
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    // Simulate pre-fix DB state where sentinel hasn't run yet and a series target
+                    // with Future Episodes preset (aired S1 on disk & unmonitored, unaired S2
+                    // monitored) was persisted with stale cutoff_met = false.
+                    settings::Entity::delete_by_id(KEY_SERIES_ROLLUPS_V2_BACKFILLED)
+                        .exec(tx)
+                        .await?;
+
+                    let now = Utc::now().fixed_offset();
+                    let lib = libraries::ActiveModel {
+                        name: Set("TV".to_string()),
+                        media_type: Set("series".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set("/media/tv".to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let item = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("Landman".to_string()),
+                        sort_title: Set("landman".to_string()),
+                        year: Set(Some(2024)),
+                        status: Set("continuing".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let s1 = seasons::ActiveModel {
+                        media_item_id: Set(item.id),
+                        season_number: Set(1),
+                        name: Set(Some("Season 1".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let s2 = seasons::ActiveModel {
+                        media_item_id: Set(item.id),
+                        season_number: Set(2),
+                        name: Set(Some("Season 2".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep1 = episodes::ActiveModel {
+                        media_item_id: Set(item.id),
+                        season_id: Set(s1.id),
+                        season_number: Set(1),
+                        episode_number: Set(1),
+                        air_date: Set(Some("2024-11-17".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep2 = episodes::ActiveModel {
+                        media_item_id: Set(item.id),
+                        season_id: Set(s2.id),
+                        season_number: Set(2),
+                        episode_number: Set(1),
+                        air_date: Set(Some("2099-01-01".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let vt = version_targets::ActiveModel {
+                        media_item_id: Set(item.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("/media/tv/Landman (2024)".to_string()),
+                        quality_profile_id: Set(None),
+                        monitored: Set(true),
+                        monitor_preset: Set("future".to_string()),
+                        minimum_availability: Set("released".to_string()),
+                        use_season_folders: Set(true),
+                        source_kind: Set("manual".to_string()),
+                        file_count: Set(1),
+                        monitored_episode_count: Set(1),
+                        available_episode_count: Set(0),
+                        missing_monitored_count: Set(0),
+                        cutoff_met: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let mf = media_files::ActiveModel {
+                        version_target_id: Set(vt.id),
+                        relative_path: Set("Season 01/Landman.S01E01.1080p.WEB-DL.mkv".to_string()),
+                        size_bytes: Set(2_000_000_000),
+                        resolution: Set(Some("1080p".to_string())),
+                        quality_source: Set(Some("WEBDL".to_string())),
+                        quality_tier: Set(Some("WEBDL-1080p".to_string())),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    media_file_episodes::ActiveModel {
+                        media_file_id: Set(mf.id),
+                        episode_id: Set(ep1.id),
+                    }
+                    .insert(tx)
+                    .await?;
+                    version_target_episodes::ActiveModel {
+                        version_target_id: Set(vt.id),
+                        episode_id: Set(ep1.id),
+                        monitored: Set(false),
+                        has_file: Set(true),
+                        cutoff_met: Set(true),
+                    }
+                    .insert(tx)
+                    .await?;
+                    version_target_episodes::ActiveModel {
+                        version_target_id: Set(vt.id),
+                        episode_id: Set(ep2.id),
+                        monitored: Set(true),
+                        has_file: Set(false),
+                        cutoff_met: Set(false),
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, sea_orm::DbErr>(vt.id)
+                })
+            })
+            .await
+            .unwrap();
+
+        bootstrap_defaults(&pools).await.unwrap();
+
+        let vt_after = version_targets::Entity::find_by_id(target_id)
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            vt_after.cutoff_met,
+            "stale Future Episodes series target must heal to cutoff_met = true on startup backfill"
         );
     }
 

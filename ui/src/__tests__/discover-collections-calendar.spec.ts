@@ -400,7 +400,7 @@ describe('Discover, Collections & Calendar views', () => {
     wrapper.unmount();
   });
 
-  it('renders CalendarView agenda events and switches to Month grid', async () => {
+  it('defaults CalendarView to Month grid with integrated navigation and switches to Week and Agenda', async () => {
     const router = makeRouter();
     await router.push('/calendar');
     await router.isReady();
@@ -409,15 +409,27 @@ describe('Discover, Collections & Calendar views', () => {
     const wrapper = mount(CalendarView, { global: { plugins: [i18n, router] } });
     await flushPromises();
 
+    // Defaults to Month view with weekday headers and Today/nav controls built into the calendar header
+    expect(wrapper.text()).toContain('Sun');
+    expect(wrapper.text()).toContain('Sat');
+    expect(wrapper.text()).toContain('Today');
     expect(wrapper.text()).toContain('Andor');
     expect(wrapper.text()).toContain('S02E03');
 
-    const monthBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'month');
-    await monthBtn!.trigger('click');
+    const weekBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'week');
+    expect(weekBtn).toBeDefined();
+    await weekBtn!.trigger('click');
     await flushPromises();
-
+    expect(wrapper.text()).toContain('TODAY');
     expect(wrapper.text()).toContain('Sun');
     expect(wrapper.text()).toContain('Sat');
+
+    const agendaBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'agenda');
+    expect(agendaBtn).toBeDefined();
+    await agendaBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Andor');
+    expect(wrapper.text()).toContain('S02E03');
   });
 
   it('CalendarView mints a personal feed token when GET /calendar/feed-token returns null', async () => {

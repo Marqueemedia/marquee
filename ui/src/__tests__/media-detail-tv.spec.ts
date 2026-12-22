@@ -39,12 +39,13 @@ const grabDelayedNowMock = vi.fn().mockResolvedValue({});
 const cancelDelayedGrabMock = vi.fn().mockResolvedValue(undefined);
 const removeQueueItemMock = vi.fn().mockResolvedValue(undefined);
 const importFileMock = vi.fn().mockResolvedValue({ destination_path: '/movies/Dune (2021)/Dune.mkv' });
+const refreshMediaMetadataMock = vi.fn().mockResolvedValue({});
 
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
   deleteMedia: (...args: unknown[]) => deleteMediaMock(...args),
   lookupMedia: (...args: unknown[]) => lookupMediaMock(...args),
-  refreshMediaMetadata: vi.fn().mockResolvedValue({}),
+  refreshMediaMetadata: (...args: unknown[]) => refreshMediaMetadataMock(...args),
   rematchMediaItem: (...args: unknown[]) => rematchMediaItemMock(...args),
   rescanMedia: vi.fn().mockResolvedValue({ job_id: '77' }),
   deleteMediaFile: vi.fn().mockResolvedValue({}),
@@ -751,6 +752,147 @@ describe('MediaDetailView — TV & Episodes', () => {
       }),
     );
 
+    wrapper.unmount();
+  });
+
+  it('enables Refresh Metadata for TVDB-only series and reports TheTVDB in the banner', async () => {
+    const tvShow = {
+      ...sampleMovie,
+      id: '88',
+      media_type: 'series',
+      title: 'Landman',
+      external_ids: [{ provider: 'tvdb', external_id: '429132' }],
+      seasons: [],
+    };
+    getMediaMock.mockResolvedValue(tvShow);
+    refreshMediaMetadataMock.mockResolvedValueOnce(tvShow);
+    listTargetsMock.mockResolvedValue({ items: [] });
+
+    const { wrapper } = await mountDetail(undefined, '88');
+    const refreshBtn = wrapper.find('button[aria-label="Refresh Metadata"]');
+    expect(refreshBtn.attributes('disabled')).toBeUndefined();
+
+    await refreshBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Metadata refreshed from TheTVDB for "Landman".');
+    wrapper.unmount();
+  });
+
+  it('does not show Upgrade Wanted for TV shows with upcoming unaired seasons when all aired files meet cutoff', async () => {
+    const tvShow = {
+      ...sampleMovie,
+      id: '89',
+      media_type: 'series',
+      title: 'Landman',
+      external_ids: [{ provider: 'tvdb', external_id: '429132' }],
+      seasons: [
+        {
+          id: 's1',
+          season_number: 1,
+          name: 'Season 1',
+          overview: null,
+          poster_url: null,
+          air_date: '2024-11-17',
+          episodes: [
+            {
+              id: 'ep1',
+              season_number: 1,
+              episode_number: 1,
+              title: 'Landman',
+              air_date: '2024-11-17',
+              runtime_mins: 55,
+            },
+          ],
+        },
+        {
+          id: 's2',
+          season_number: 2,
+          name: 'Season 2',
+          overview: null,
+          poster_url: null,
+          air_date: '2099-01-01',
+          episodes: [
+            {
+              id: 'ep2',
+              season_number: 2,
+              episode_number: 1,
+              title: 'TBA',
+              air_date: '2099-01-01',
+              runtime_mins: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    const metTarget = {
+      summary: {
+        id: '301',
+        media_item_id: '89',
+        library_id: '10',
+        root_folder_id: '1',
+        label: '1080p',
+        edition: null,
+        folder_path: '/tv/Landman',
+        quality_profile_id: '1',
+        monitored: true,
+        monitor_preset: 'future',
+        minimum_availability: 'released',
+        use_season_folders: true,
+        source_kind: 'manual',
+        tag_ids: [],
+        file_count: 1,
+        total_size_bytes: 2_000_000_000,
+        monitored_episode_count: 1,
+        available_episode_count: 0,
+        missing_monitored_count: 0,
+        best_resolution: '1080p',
+        best_hdr: null,
+        cutoff_met: true,
+        last_searched_at: null,
+      },
+      tags: [],
+      files: [],
+      episodes: [
+        { episode_id: 'ep1', monitored: false, has_file: true, cutoff_met: true },
+        { episode_id: 'ep2', monitored: true, has_file: false, cutoff_met: false },
+      ],
+    };
+    const unairedSecondTarget = {
+      ...metTarget,
+      summary: {
+        ...metTarget.summary,
+        id: '302',
+        label: '4K',
+        file_count: 0,
+        total_size_bytes: 0,
+        best_resolution: null,
+        cutoff_met: false,
+      },
+      episodes: [
+        { episode_id: 'ep1', monitored: false, has_file: false, cutoff_met: false },
+        { episode_id: 'ep2', monitored: true, has_file: false, cutoff_met: false },
+      ],
+    };
+
+    getMediaMock.mockResolvedValue(tvShow);
+    listTargetsMock.mockResolvedValue({
+      items: [metTarget.summary, unairedSecondTarget.summary],
+    });
+    getTargetMock
+      .mockResolvedValueOnce(metTarget)
+      .mockResolvedValueOnce(unairedSecondTarget);
+
+    const { wrapper } = await mountDetail(undefined, '89');
+    expect(wrapper.text()).not.toContain('Upgrade Wanted');
+    expect(wrapper.text()).toContain('Cutoff Met');
+
+    const fourKTab = wrapper.findAll('button').find((b) => b.text().includes('4K'));
+    expect(fourKTab).toBeDefined();
+    await fourKTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Unaired');
+    expect(wrapper.text()).not.toContain('Upgrade Wanted');
     wrapper.unmount();
   });
 });
