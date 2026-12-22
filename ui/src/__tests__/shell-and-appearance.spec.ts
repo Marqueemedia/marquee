@@ -229,15 +229,16 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
       },
     });
 
-    // Hidden when no jobs exist
-    expect(wrapper.find('[data-topbar-jobs]').exists()).toBe(false);
-
-    // Track a running job -> topbar pill appears and opens popover
-    jobs.track('42', 'library_scan_all');
-    await flushPromises();
+    // Always mounted with a fixed footprint (prevents topbar search bar layout shift)
     const trigger = wrapper.find('[data-topbar-jobs-trigger]');
     expect(trigger.exists()).toBe(true);
-    expect(trigger.text()).toContain('1 job running');
+    expect(trigger.attributes('aria-label')).toBe('Background jobs: Idle');
+
+    // Track a running job -> badge + aria-label update in place and popover opens
+    jobs.track('42', 'library_scan_all');
+    await flushPromises();
+    expect(trigger.attributes('aria-label')).toBe('Background jobs: 1 job running');
+    expect(trigger.text()).toContain('1');
 
     await trigger.trigger('click');
     await flushPromises();

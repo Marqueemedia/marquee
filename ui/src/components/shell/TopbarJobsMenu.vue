@@ -18,7 +18,6 @@ const jobs = useJobsStore();
 const open = ref(false);
 const menuRef = ref<HTMLElement | null>(null);
 
-const hasJobs = computed(() => jobs.allJobs.length > 0);
 const runningCount = computed(() => jobs.runningJobs.length);
 const failedCount = computed(() => jobs.recentFinishedJobs.filter((j) => j.state === 'failed').length);
 const canViewSystem = computed(() => auth.hasPermission('system.settings'));
@@ -30,7 +29,10 @@ const buttonLabel = computed(() => {
   if (failedCount.value > 0) {
     return `${failedCount.value} failed`;
   }
-  return `${jobs.recentFinishedJobs.length} recent`;
+  if (jobs.recentFinishedJobs.length > 0) {
+    return `${jobs.recentFinishedJobs.length} recent`;
+  }
+  return 'Idle';
 });
 
 function progressPercent(job: TrackedJob): number {
@@ -58,11 +60,11 @@ onKeyStroke('Escape', () => {
 </script>
 
 <template>
-  <div v-if="hasJobs" ref="menuRef" class="relative" data-topbar-jobs>
+  <div ref="menuRef" class="relative shrink-0" data-topbar-jobs>
     <button
       type="button"
       data-topbar-jobs-trigger
-      class="flex h-10 sm:h-8 items-center gap-1.5 border px-2 sm:px-2.5 rounded-md shadow-xs text-xs font-medium cursor-pointer transition-colors"
+      class="relative flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border rounded-md shadow-xs cursor-pointer transition-colors"
       :class="
         runningCount > 0
           ? 'border-accent/40 bg-accent-soft text-accent hover:border-accent'
@@ -73,19 +75,23 @@ onKeyStroke('Escape', () => {
       aria-haspopup="dialog"
       :aria-expanded="open"
       :aria-label="`Background jobs: ${buttonLabel}`"
+      :title="`Background jobs: ${buttonLabel}`"
       @click="open = !open"
     >
-      <Loader2 v-if="runningCount > 0" class="h-3.5 w-3.5 animate-spin shrink-0" />
-      <AlertCircle v-else-if="failedCount > 0" class="h-3.5 w-3.5 shrink-0" />
-      <Activity v-else class="h-3.5 w-3.5 shrink-0" />
-      <span class="hidden sm:inline font-mono text-[11px] tabular-nums">
-        {{ buttonLabel }}
-      </span>
+      <Loader2 v-if="runningCount > 0" class="h-4 w-4 animate-spin shrink-0" />
+      <AlertCircle v-else-if="failedCount > 0" class="h-4 w-4 shrink-0" />
+      <Activity v-else class="h-4 w-4 shrink-0" />
       <span
         v-if="runningCount > 0"
-        class="sm:hidden font-mono text-[11px] tabular-nums"
+        class="pointer-events-none absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] font-semibold leading-none text-accent-fg tabular-nums"
       >
         {{ runningCount }}
+      </span>
+      <span
+        v-else-if="failedCount > 0"
+        class="pointer-events-none absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-err px-1 font-mono text-[10px] font-semibold leading-none text-white tabular-nums"
+      >
+        {{ failedCount }}
       </span>
     </button>
 
@@ -118,7 +124,11 @@ onKeyStroke('Escape', () => {
           </button>
         </div>
 
-        <div class="max-h-80 overflow-y-auto divide-y divide-border">
+        <div v-if="jobs.allJobs.length === 0" class="px-3.5 py-5 text-center text-xs text-muted">
+          No recent background jobs.
+        </div>
+
+        <div v-else class="max-h-80 overflow-y-auto divide-y divide-border">
           <div
             v-for="job in jobs.allJobs"
             :key="job.jobId"
