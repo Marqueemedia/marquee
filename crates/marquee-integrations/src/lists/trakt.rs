@@ -63,6 +63,7 @@ impl TraktMediaScope {
 
 /// Provider-specific configuration stored in `import_lists.config_json` for Trakt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraktImportConfig {
     #[serde(default)]
     pub list_kind: TraktImportListKind,
@@ -122,6 +123,9 @@ impl Default for TraktImportConfig {
 
 impl TraktImportConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.limit == 0 {
+            bail!("Trakt import list limit must be at least 1");
+        }
         match self.list_kind {
             TraktImportListKind::Chart => {
                 if self.chart.is_none() {

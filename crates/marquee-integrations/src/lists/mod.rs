@@ -1,13 +1,20 @@
-//! Pluggable Import List Provider framework (MDBList & Trakt targets; extensible to Letterboxd).
+//! Pluggable Import List Provider framework (MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON/RSS).
 //!
 //! Owns the [`ImportListProvider`] trait, declarative [`ImportListCapabilities`] +
 //! [`import_list_capabilities`], [`validate_provider_config`], [`build_import_list_provider`]
 //! factory, and provider-agnostic list item/summary DTOs.
-//! Concrete providers live in dedicated files (`mdblist.rs`, `trakt.rs`).
-//! Does *not* own DB persistence, list scheduling, or catalog/request mutations
-//! (`marquee-core::import_lists`).
+//! Concrete providers live in dedicated files (`mdblist.rs`, `trakt.rs`, `tmdb.rs`, `plex.rs`,
+//! `letterboxd.rs`, `custom_json.rs`, `custom_rss.rs`) sharing `http_fetch.rs` and `rss_parser/`.
+//! Does *not* own DB persistence, list scheduling, or catalog/request mutations (`marquee-core::import_lists`).
 
+pub mod custom_json;
+pub mod custom_rss;
+pub mod http_fetch;
+pub mod letterboxd;
 pub mod mdblist;
+pub mod plex;
+pub mod rss_parser;
+pub mod tmdb;
 pub mod trakt;
 
 use anyhow::{Context, Result, bail};
@@ -19,9 +26,26 @@ use utoipa::ToSchema;
 
 use marquee_domain::{ImportListProviderType, MediaType};
 
-use crate::metadata::{MdbListClient, TraktClient};
+use crate::http::HttpClientFactory;
+use crate::metadata::{MdbListClient, TmdbClient, TraktClient};
+use crate::resilience::HttpResilience;
 
+pub use custom_json::{CustomJsonImportConfig, CustomJsonImportListProvider};
+pub use custom_rss::{CustomRssImportConfig, CustomRssImportListProvider};
+pub use http_fetch::{
+    MAX_IMPORT_LIST_RESPONSE_BYTES, validate_custom_auth_header_name,
+    validate_custom_auth_header_value, validate_feed_url,
+};
+pub use letterboxd::{
+    LetterboxdImportConfig, LetterboxdImportListProvider, parse_letterboxd_username,
+};
 pub use mdblist::{MdbListImportConfig, MdbListImportListProvider};
+pub use plex::{PlexImportConfig, PlexImportListProvider, PlexImportMode, validate_plex_rss_url};
+pub use rss_parser::{RssParseOptions, parse_feed_xml};
+pub use tmdb::{
+    TmdbImportConfig, TmdbImportListKind, TmdbImportListProvider, TmdbMediaScope, TmdbPersonRole,
+    parse_tmdb_numeric_target,
+};
 pub use trakt::{
     TraktImportConfig, TraktImportListKind, TraktImportListProvider, TraktMediaScope,
 };
@@ -46,6 +70,31 @@ pub const fn import_list_capabilities(
         },
         ImportListProviderType::Trakt => ImportListCapabilities {
             supports_browse_picker: true,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::Tmdb => ImportListCapabilities {
+            supports_browse_picker: false,
+            supports_secret_override: false,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::Plex => ImportListCapabilities {
+            supports_browse_picker: false,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::Letterboxd => ImportListCapabilities {
+            supports_browse_picker: false,
+            supports_secret_override: false,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::CustomJson => ImportListCapabilities {
+            supports_browse_picker: false,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::CustomRss => ImportListCapabilities {
+            supports_browse_picker: false,
             supports_secret_override: true,
             max_items_per_sync: 500,
         },
@@ -93,6 +142,51 @@ pub enum ImportListProviderClient {
         client: TraktClient,
         access_token: Option<SecretString>,
     },
+    Tmdb(TmdbClient),
+    Plex {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        client_identifier: String,
+        secret: Option<SecretString>,
+        discover_base_url: Option<String>,
+    },
+    Letterboxd {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+    },
+    CustomJson {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        auth_header_value: Option<SecretString>,
+    },
+    CustomRss {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        auth_header_value: Option<SecretString>,
+    },
+}
+
+fn reject_plaintext_secret_keys_in_config(config: &Value, label: &str) -> Result<()> {
+    if let Some(obj) = config.as_object() {
+        for forbidden in [
+            "auth_header_value",
+            "secret",
+            "secret_override",
+            "token",
+            "plex_token",
+            "api_key",
+            "apikey",
+            "authorization",
+            "password",
+        ] {
+            if obj.contains_key(forbidden) {
+                bail!(
+                    "{label} credentials must be provided via secret_override, not inside config_json ('{forbidden}')"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates a provider's raw `config_json` payload without performing any network calls.
@@ -100,19 +194,63 @@ pub fn validate_provider_config(
     provider: ImportListProviderType,
     config: &Value,
 ) -> Result<()> {
+    reject_plaintext_secret_keys_in_config(config, provider.as_str())?;
     match provider {
         ImportListProviderType::MdbList => {
-            let parsed: MdbListImportConfig = serde_json::from_value(config.clone())
-                .context("Invalid MDBList config")?;
-            parsed
-                .resolve_target()
-                .context("Invalid MDBList target")?;
+            let parsed: MdbListImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid MDBList config")?;
+            parsed.validate().context("Invalid MDBList import list config")?;
             Ok(())
         }
         ImportListProviderType::Trakt => {
-            let parsed: TraktImportConfig = serde_json::from_value(config.clone())
-                .context("Invalid Trakt config")?;
+            let parsed: TraktImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Trakt config")?;
             parsed.validate().context("Invalid Trakt import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::Tmdb => {
+            let parsed: TmdbImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid TMDB config")?;
+            parsed.validate().context("Invalid TMDB import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::Plex => {
+            if let Some(obj) = config.as_object() {
+                for forbidden in ["rss_url", "url"] {
+                    if obj.contains_key(forbidden) {
+                        bail!(
+                            "Plex credentials and RSS URLs must be provided via secret_override, not inside config_json ('{forbidden}')"
+                        );
+                    }
+                }
+            }
+            let parsed: PlexImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Plex config")?;
+            parsed.validate().context("Invalid Plex import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::Letterboxd => {
+            let parsed: LetterboxdImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Letterboxd config")?;
+            parsed
+                .validate()
+                .context("Invalid Letterboxd import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::CustomJson => {
+            let parsed: CustomJsonImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Custom JSON config")?;
+            parsed
+                .validate()
+                .context("Invalid Custom JSON import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::CustomRss => {
+            let parsed: CustomRssImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Custom RSS config")?;
+            parsed
+                .validate()
+                .context("Invalid Custom RSS import list config")?;
             Ok(())
         }
     }
@@ -126,9 +264,9 @@ pub fn build_import_list_provider(
 ) -> Result<Box<dyn ImportListProvider>> {
     match (provider, client) {
         (ImportListProviderType::MdbList, ImportListProviderClient::MdbList(mdb_client)) => {
-            let parsed: MdbListImportConfig = serde_json::from_value(config.clone())
-                .context("Invalid MDBList config")?;
-            parsed.resolve_target()?;
+            let parsed: MdbListImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid MDBList config")?;
+            parsed.validate()?;
             Ok(Box::new(MdbListImportListProvider::new(mdb_client, parsed)))
         }
         (
@@ -138,8 +276,8 @@ pub fn build_import_list_provider(
                 access_token,
             },
         ) => {
-            let parsed: TraktImportConfig = serde_json::from_value(config.clone())
-                .context("Invalid Trakt config")?;
+            let parsed: TraktImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Trakt config")?;
             parsed.validate()?;
             Ok(Box::new(TraktImportListProvider::new(
                 trakt_client,
@@ -147,6 +285,127 @@ pub fn build_import_list_provider(
                 access_token,
             )))
         }
+        (ImportListProviderType::Tmdb, ImportListProviderClient::Tmdb(tmdb_client)) => {
+            let parsed: TmdbImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid TMDB config")?;
+            parsed.validate()?;
+            Ok(Box::new(TmdbImportListProvider::new(tmdb_client, parsed)))
+        }
+        (
+            ImportListProviderType::Plex,
+            ImportListProviderClient::Plex {
+                http,
+                resilience,
+                client_identifier,
+                secret,
+                discover_base_url,
+            },
+        ) => {
+            validate_provider_config(ImportListProviderType::Plex, config)?;
+            let parsed: PlexImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Plex config")?;
+            Ok(Box::new(
+                PlexImportListProvider::new(http, resilience, parsed, secret, client_identifier)
+                    .with_discover_base_url(discover_base_url),
+            ))
+        }
+        (
+            ImportListProviderType::Letterboxd,
+            ImportListProviderClient::Letterboxd { http, resilience },
+        ) => {
+            let parsed: LetterboxdImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Letterboxd config")?;
+            parsed.validate()?;
+            Ok(Box::new(LetterboxdImportListProvider::new(
+                http, resilience, parsed,
+            )))
+        }
+        (
+            ImportListProviderType::CustomJson,
+            ImportListProviderClient::CustomJson {
+                http,
+                resilience,
+                auth_header_value,
+            },
+        ) => {
+            let parsed: CustomJsonImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Custom JSON config")?;
+            parsed.validate()?;
+            Ok(Box::new(CustomJsonImportListProvider::new(
+                http,
+                resilience,
+                parsed,
+                auth_header_value,
+            )))
+        }
+        (
+            ImportListProviderType::CustomRss,
+            ImportListProviderClient::CustomRss {
+                http,
+                resilience,
+                auth_header_value,
+            },
+        ) => {
+            let parsed: CustomRssImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Custom RSS config")?;
+            parsed.validate()?;
+            Ok(Box::new(CustomRssImportListProvider::new(
+                http,
+                resilience,
+                parsed,
+                auth_header_value,
+            )))
+        }
         _ => bail!("Mismatched import list provider type and client bundle"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validate_provider_config_rejects_zero_limit_across_all_providers() {
+        let cases = [
+            (
+                ImportListProviderType::MdbList,
+                json!({ "list_id": 10, "limit": 0 }),
+            ),
+            (
+                ImportListProviderType::Trakt,
+                json!({ "list_kind": "chart", "chart": "trending", "limit": 0 }),
+            ),
+            (
+                ImportListProviderType::Tmdb,
+                json!({ "list_kind": "popular", "limit": 0 }),
+            ),
+            (
+                ImportListProviderType::Plex,
+                json!({ "mode": "token", "limit": 0 }),
+            ),
+            (
+                ImportListProviderType::Letterboxd,
+                json!({ "username": "alice", "limit": 0 }),
+            ),
+            (
+                ImportListProviderType::CustomJson,
+                json!({ "url": "https://feeds.example/list.json", "limit": 0 }),
+            ),
+            (
+                ImportListProviderType::CustomRss,
+                json!({ "url": "https://feeds.example/list.xml", "limit": 0 }),
+            ),
+        ];
+        for (provider, cfg) in cases {
+            assert!(
+                validate_provider_config(provider, &cfg).is_err(),
+                "expected limit=0 rejection for provider {provider:?}"
+            );
+        }
+        assert_eq!(
+            crate::http::redact_urls_in_text("connect failed: http://[::1]"),
+            "connect failed: http://[::1]/"
+        );
     }
 }

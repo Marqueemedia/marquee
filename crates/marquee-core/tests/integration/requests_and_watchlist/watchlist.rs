@@ -1622,3 +1622,1384 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
     assert_eq!(cached_rows.len(), 1);
     assert_eq!(cached_rows[0].tmdb_id, 329865);
 }
+
+#[tokio::test]
+async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
+    use marquee_core::{
+        CreateImportListInput, MetadataSettings, UpdateImportListInput,
+        UpdateMetadataSettingsInput,
+    };
+    use marquee_db::entities::import_list_items;
+    use marquee_domain::{ImportListAction, ImportListMediaFilter, ImportListProviderType};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use secrecy::SecretString;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tmdb_srv = MockServer::start().await;
+    let feed_srv_a = MockServer::start().await;
+    let feed_srv_b = MockServer::start().await;
+    let plex_srv = MockServer::start().await;
+
+    // TMDB mocks: /list/700, /find/371980?external_source=tvdb_id, /tv/95396
+    Mock::given(method("GET"))
+        .and(path("/list/700"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "700",
+            "page": 1,
+            "total_pages": 1,
+            "items": [
+                {
+                    "id": 603,
+                    "media_type": "movie",
+                    "title": "The Matrix",
+                    "release_date": "1999-03-31",
+                    "poster_path": "/matrix.jpg",
+                    "vote_average": 8.2
+                }
+            ]
+        })))
+        .mount(&tmdb_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/find/371980"))
+        .and(query_param("external_source", "tvdb_id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "movie_results": [],
+            "tv_results": [
+                {
+                    "id": 95396,
+                    "name": "Severance",
+                    "first_air_date": "2022-02-18",
+                    "poster_path": "/sev.jpg",
+                    "vote_average": 8.4
+                }
+            ]
+        })))
+        .mount(&tmdb_srv)
+        .await;
+
+    // Custom JSON feed with TVDB-only series entry + custom auth header
+    Mock::given(method("GET"))
+        .and(path("/v1.json"))
+        .and(header("X-Api-Key", "feed-secret-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "tvdbId": 371980,
+                "mediaType": "series",
+                "title": "Untitled"
+            }
+        ])))
+        .mount(&feed_srv_a)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2.json"))
+        .and(header("X-Api-Key", "feed-secret-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "tmdbId": 603,
+                "title": "The Matrix",
+                "year": 1999
+            }
+        ])))
+        .mount(&feed_srv_a)
+        .await;
+
+    // Attacker / secondary origin feed that must NEVER receive feed-secret-a
+    Mock::given(method("GET"))
+        .and(path("/public.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "tmdbId": 550,
+                "title": "Fight Club",
+                "year": 1999
+            }
+        ])))
+        .mount(&feed_srv_b)
+        .await;
+
+    // Custom RSS feed
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:tmdb="https://themoviedb.org">
+  <channel>
+    <title>Custom Feed</title>
+    <item>
+      <title>Inception (2010)</title>
+      <tmdb:movieId>27205</tmdb:movieId>
+    </item>
+  </channel>
+</rss>"#,
+        ))
+        .mount(&feed_srv_a)
+        .await;
+
+    // Plex Discover watchlist mock
+    Mock::given(method("GET"))
+        .and(path("/library/sections/watchlist/all"))
+        .and(header("X-Plex-Token", "plex-list-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "MediaContainer": {
+                "size": 1,
+                "totalSize": 1,
+                "Metadata": [
+                    {
+                        "ratingKey": "rk_1",
+                        "type": "movie",
+                        "title": "Dune",
+                        "year": 2021,
+                        "Guid": [{ "id": "tmdb://438631" }]
+                    }
+                ]
+            }
+        })))
+        .mount(&plex_srv)
+        .await;
+
+    let (_dir, rt) = test_runtime_without_ffprobe("w5_import_lists_expansion.sqlite", false).await;
+    let import_lists = rt
+        .import_lists
+        .clone()
+        .with_plex_discover_base_url(Some(plex_srv.uri()));
+    let (admin, _requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    // Point TMDB client at wiremock
+    rt.settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings {
+                tmdb_base_url: tmdb_srv.uri(),
+                ..MetadataSettings::default()
+            },
+            tmdb_api_key: Some("tmdb-key-test".to_string()),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .expect("configure tmdb mock");
+
+    // 1. TMDB provider CRUD + sync + rejects secret_override
+    let tmdb_with_secret = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Bad TMDB".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "list_kind": "list", "list_id": 700, "limit": 20 }),
+                secret_override: Some(SecretString::from("not-allowed".to_string())),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 1,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(tmdb_with_secret.is_err(), "tmdb must reject secret_override");
+
+    let tmdb_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "TMDB Public List".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "list_kind": "list", "list_id": 700, "limit": 20 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: true,
+                discover_sort_order: 1,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create tmdb import list");
+    let tmdb_sync = rt
+        .import_lists
+        .sync_list(tmdb_list.id, CancellationToken::new())
+        .await
+        .expect("sync tmdb import list");
+    assert_eq!(tmdb_sync.cached_items, 1);
+
+    // 2. Plex token mode CRUD + sync + rejects plaintext secret in config & non-rss.plex.tv URL
+    let plex_bad_rss = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Bad Plex RSS".to_string(),
+                provider: ImportListProviderType::Plex,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "mode": "rss", "limit": 50 }),
+                secret_override: Some(SecretString::from("http://evil.example/rss".to_string())),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 2,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(plex_bad_rss.is_err(), "plex rss must enforce https://rss.plex.tv/");
+
+    let plex_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "System Plex Watchlist".to_string(),
+                provider: ImportListProviderType::Plex,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "mode": "token", "limit": 50 }),
+                secret_override: Some(SecretString::from("plex-list-tok".to_string())),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 2,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create plex token list");
+    let plex_sync = import_lists
+        .sync_list(plex_list.id, CancellationToken::new())
+        .await
+        .expect("sync plex token list");
+    assert_eq!(plex_sync.cached_items, 1);
+
+    // Switching Plex mode from token -> rss without fresh secret or clear_secret must be rejected
+    let plex_mode_switch = rt
+        .import_lists
+        .update_for_actor(
+            plex_list.id,
+            UpdateImportListInput {
+                name: "System Plex Watchlist".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "mode": "rss", "limit": 50 }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 2,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(
+        plex_mode_switch.is_err(),
+        "switching Plex mode without replacing/clearing saved secret must fail"
+    );
+
+    // 3. Letterboxd rejects HTML list URLs & accepts valid username
+    let lbd_html = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Bad LBD".to_string(),
+                provider: ImportListProviderType::Letterboxd,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "url": "https://letterboxd.com/alice/list/top10/", "limit": 50 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 3,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(lbd_html.is_err(), "letterboxd HTML list URL must be rejected");
+
+    let lbd_ok = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Alice Letterboxd".to_string(),
+                provider: ImportListProviderType::Letterboxd,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "username": "alice_99", "limit": 50 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 3,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create letterboxd list");
+    assert!(!lbd_ok.has_secret_override);
+
+    // 4. Custom JSON CRUD + tvdb_id -> tmdb_id sync resolution + anti-exfiltration + clear_secret
+    let json_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Sonarr TVDB JSON".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/v1.json", feed_srv_a.uri()),
+                    "default_media_type": "series",
+                    "auth_header_name": "X-Api-Key",
+                    "limit": 50
+                }),
+                secret_override: Some(SecretString::from("feed-secret-a".to_string())),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 4,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create custom_json list");
+    assert!(json_list.has_secret_override);
+
+    let json_sync = rt
+        .import_lists
+        .sync_list(json_list.id, CancellationToken::new())
+        .await
+        .expect("sync custom_json with tvdb_id resolution");
+    assert_eq!(json_sync.cached_items, 1);
+    let json_rows = import_list_items::Entity::find()
+        .filter(import_list_items::Column::ImportListId.eq(json_list.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(json_rows.len(), 1);
+    assert_eq!(json_rows[0].tmdb_id, 95396);
+    assert_eq!(json_rows[0].tvdb_id, Some(371980));
+    assert_eq!(json_rows[0].title, "Severance");
+    assert_eq!(json_rows[0].year, Some(2022));
+
+    // Repeat sync resolves tvdb_id -> tmdb_id + cached title/year from local DB with 0 extra TMDB /find calls
+    let find_calls_before = tmdb_srv
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/find/371980")
+        .count();
+    assert_eq!(find_calls_before, 1);
+    let json_resync = rt
+        .import_lists
+        .sync_list(json_list.id, CancellationToken::new())
+        .await
+        .expect("repeat sync custom_json uses local cache");
+    assert_eq!(json_resync.cached_items, 1);
+    let find_calls_after = tmdb_srv
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/find/371980")
+        .count();
+    assert_eq!(
+        find_calls_after, 1,
+        "repeat sync must reuse cached tvdb_id -> tmdb_id without calling TMDB /find again"
+    );
+    let json_rows_after = import_list_items::Entity::find()
+        .filter(import_list_items::Column::ImportListId.eq(json_list.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(json_rows_after[0].title, "Severance");
+    assert_eq!(json_rows_after[0].year, Some(2022));
+
+    // Anti-exfiltration: browse_trakt_lists(scope="user") MUST reject non-Trakt saved_list_id
+    rt.settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings {
+                tmdb_base_url: tmdb_srv.uri(),
+                trakt_client_id: "trakt-cid-test".to_string(),
+                trakt_base_url: feed_srv_b.uri(),
+                ..MetadataSettings::default()
+            },
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .expect("configure trakt mock");
+    let cross_trakt_browse = rt
+        .import_lists
+        .browse_trakt_lists("user", admin.user_id, None, Some(json_list.id))
+        .await;
+    assert!(
+        cross_trakt_browse.is_err(),
+        "browse_trakt_lists must refuse non-Trakt saved_list_id"
+    );
+    let cross_plex_trakt_browse = rt
+        .import_lists
+        .browse_trakt_lists("user", admin.user_id, None, Some(plex_list.id))
+        .await;
+    assert!(
+        cross_plex_trakt_browse.is_err(),
+        "browse_trakt_lists must refuse Plex saved_list_id"
+    );
+    assert!(
+        feed_srv_b.received_requests().await.unwrap().is_empty(),
+        "Trakt browse must never send a non-Trakt saved secret outbound"
+    );
+
+    // Plaintext secret inside Custom JSON config_json must be rejected
+    let plaintext_json_cfg = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Bad Plaintext Secret JSON".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/v1.json", feed_srv_a.uri()),
+                    "auth_header_name": "X-Api-Key",
+                    "auth_header_value": "should-be-rejected"
+                }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 4,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(
+        plaintext_json_cfg.is_err(),
+        "custom_json config_json must reject plaintext auth_header_value"
+    );
+
+    // Anti-exfiltration: test_list_for_actor MUST refuse saved secret reuse on different origin
+    let exfil_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({
+                "url": format!("{}/public.json", feed_srv_b.uri()),
+                "default_media_type": "movie",
+                "auth_header_name": "X-Api-Key",
+                "limit": 20
+            }),
+            None,
+            None,
+            Some(json_list.id),
+            false,
+            Some(admin.user_id),
+        )
+        .await;
+    assert!(exfil_test.is_err(), "cross-origin saved secret reuse must fail");
+    assert!(
+        feed_srv_b.received_requests().await.unwrap().is_empty(),
+        "attacker server must never receive a request when origin guard blocks"
+    );
+
+    // Anti-exfiltration: cross-provider saved_list_id reuse must fail
+    let cross_provider_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomRss,
+            &serde_json::json!({
+                "url": format!("{}/feed.xml", feed_srv_a.uri()),
+                "default_media_type": "movie",
+                "limit": 20
+            }),
+            None,
+            None,
+            Some(json_list.id),
+            false,
+            Some(admin.user_id),
+        )
+        .await;
+    assert!(
+        cross_provider_test.is_err(),
+        "cross-provider saved secret reuse must fail"
+    );
+
+    // Same-origin path update succeeds and keeps saved secret intact
+    let same_origin_updated = rt
+        .import_lists
+        .update_for_actor(
+            json_list.id,
+            UpdateImportListInput {
+                name: "Sonarr TVDB JSON".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/v2.json", feed_srv_a.uri()),
+                    "default_media_type": "movie",
+                    "auth_header_name": "X-Api-Key",
+                    "limit": 50
+                }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 4,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("same-origin path change preserves saved secret");
+    assert!(same_origin_updated.has_secret_override);
+
+    // Changing origin without fresh secret or clear_secret must be REJECTED
+    let origin_change_err = rt
+        .import_lists
+        .update_for_actor(
+            json_list.id,
+            UpdateImportListInput {
+                name: "Sonarr TVDB JSON".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/public.json", feed_srv_b.uri()),
+                    "default_media_type": "movie",
+                    "auth_header_name": "X-Api-Key",
+                    "limit": 50
+                }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 4,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(
+        origin_change_err.is_err(),
+        "origin change on update without fresh secret or clear_secret must fail"
+    );
+
+    // HTTPS -> HTTP downgrade guard (create an HTTPS custom_json list, attempt downgrade)
+    let https_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "HTTPS Feed".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": "https://feeds.example.org/list.json",
+                    "default_media_type": "movie",
+                    "auth_header_name": "Authorization",
+                    "limit": 20
+                }),
+                secret_override: Some(SecretString::from("Bearer https-only-tok".to_string())),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 5,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create https feed");
+
+    let downgrade_err = rt
+        .import_lists
+        .update_for_actor(
+            https_list.id,
+            UpdateImportListInput {
+                name: "HTTPS Feed".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": "http://feeds.example.org/list.json",
+                    "default_media_type": "movie",
+                    "auth_header_name": "Authorization",
+                    "limit": 20
+                }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 5,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(
+        downgrade_err.is_err(),
+        "HTTPS -> HTTP downgrade without replacing/clearing secret must fail"
+    );
+
+    // Testing & updating with clear_secret: true succeeds on new origin and clears secret_enc
+    let cleared_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({
+                "url": format!("{}/public.json", feed_srv_b.uri()),
+                "default_media_type": "movie",
+                "limit": 20
+            }),
+            None,
+            None,
+            Some(json_list.id),
+            true,
+            Some(admin.user_id),
+        )
+        .await
+        .expect("test with clear_secret=true succeeds on new origin");
+    assert_eq!(cleared_test.fetched_count, 1);
+
+    let cleared_updated = rt
+        .import_lists
+        .update_for_actor(
+            json_list.id,
+            UpdateImportListInput {
+                name: "Public Feed B".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/public.json", feed_srv_b.uri()),
+                    "default_media_type": "movie",
+                    "limit": 50
+                }),
+                secret_override: None,
+                clear_secret: Some(true),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 4,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("update with clear_secret=true succeeds");
+    assert!(!cleared_updated.has_secret_override);
+
+    // 5. Custom RSS CRUD + sync
+    let rss_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Custom RSS".to_string(),
+                provider: ImportListProviderType::CustomRss,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/feed.xml", feed_srv_a.uri()),
+                    "default_media_type": "movie",
+                    "limit": 50
+                }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 6,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create custom_rss list");
+    let rss_sync = rt
+        .import_lists
+        .sync_list(rss_list.id, CancellationToken::new())
+        .await
+        .expect("sync custom_rss list");
+    assert_eq!(rss_sync.cached_items, 1);
+}
+
+#[tokio::test]
+async fn import_lists_w5_audit_remediation_guards() {
+    use marquee_core::{
+        CoreError, CreateImportListInput, UpdateImportListInput, UpdateMetadataSettingsInput,
+    };
+    use marquee_domain::{
+        ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType,
+    };
+    use secrecy::SecretString;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime_without_ffprobe("import_lists_w5_remediation.sqlite", false).await;
+    let (admin, _requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let feed_srv = MockServer::start().await;
+    let other_srv = MockServer::start().await;
+    let trakt_srv = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/items.json"))
+        .and(header("X-Api-Key", "secret-val-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "tmdbId": 603, "title": "The Matrix" }
+        ])))
+        .mount(&feed_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/public.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "tmdbId": 603, "title": "The Matrix" }
+        ])))
+        .mount(&other_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-code-123",
+            "user_code": "ABCD-1234",
+            "verification_url": "https://trakt.tv/activate",
+            "expires_in": 600,
+            "interval": 5
+        })))
+        .mount(&trakt_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/token"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&trakt_srv)
+        .await;
+
+    let mut meta = rt.settings.get_metadata().await.unwrap().settings;
+    meta.trakt_base_url = trakt_srv.uri();
+    meta.trakt_client_id = "trakt-cid".to_string();
+    rt.settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: meta,
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: Some("trakt-csec".to_string()),
+        })
+        .await
+        .unwrap();
+
+    // Base helper for minimal CreateImportListInput
+    let base_create = |name: &str,
+                       provider: ImportListProviderType,
+                       enabled: bool,
+                       config: serde_json::Value,
+                       secret_override: Option<SecretString>,
+                       trakt_oauth_grant_id: Option<String>| CreateImportListInput {
+        name: name.to_string(),
+        provider,
+        enabled,
+        action: ImportListAction::BrowseOnly,
+        media_filter: ImportListMediaFilter::All,
+        config,
+        secret_override,
+        trakt_oauth_grant_id,
+        show_on_discover: false,
+        discover_sort_order: 1,
+        target_library_id: None,
+        quality_profile_id: None,
+        root_folder_id: None,
+        monitored: true,
+        search_on_add: false,
+        min_rating: None,
+        min_year: None,
+        max_items_per_sync: 20,
+        sync_interval_minutes: 360,
+        request_user_id: None,
+        tag_ids: vec![],
+    };
+
+    // 1. [M-1] Unknown fields & plaintext secret keys rejected across all providers.
+    for (prov, bad_cfg) in [
+        (
+            ImportListProviderType::Tmdb,
+            serde_json::json!({ "list_kind": "popular", "unknown_field": 1 }),
+        ),
+        (
+            ImportListProviderType::Tmdb,
+            serde_json::json!({ "list_kind": "popular", "api_key": "plain" }),
+        ),
+        (
+            ImportListProviderType::Letterboxd,
+            serde_json::json!({ "username": "alice", "extra": true }),
+        ),
+        (
+            ImportListProviderType::Letterboxd,
+            serde_json::json!({ "username": "alice", "token": "plain" }),
+        ),
+        (
+            ImportListProviderType::MdbList,
+            serde_json::json!({ "list_id": 42, "bogus": 1 }),
+        ),
+        (
+            ImportListProviderType::Trakt,
+            serde_json::json!({ "list_kind": "chart", "chart": "trending", "secret": "plain" }),
+        ),
+    ] {
+        let res = rt
+            .import_lists
+            .create_for_actor(base_create("Bad Cfg", prov, true, bad_cfg, None, None), Some(&admin))
+            .await;
+        assert!(res.is_err(), "expected validation failure for {prov:?}");
+    }
+
+    // 2. [H-3] Saved-secret auth_header_name mutation blocked on test & update; case-only OK.
+    let json_list = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Auth JSON",
+                ImportListProviderType::CustomJson,
+                true,
+                serde_json::json!({
+                    "url": format!("{}/items.json", feed_srv.uri()),
+                    "default_media_type": "movie",
+                    "auth_header_name": "X-Api-Key",
+                    "limit": 20
+                }),
+                Some(SecretString::from("secret-val-1".to_string())),
+                None,
+            ),
+            Some(&admin),
+        )
+        .await
+        .expect("create auth json list");
+
+    let hdr_pivot_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({
+                "url": format!("{}/items.json", feed_srv.uri()),
+                "default_media_type": "movie",
+                "auth_header_name": "X-Leak-Header",
+                "limit": 20
+            }),
+            None,
+            None,
+            Some(json_list.id),
+            false,
+            Some(admin.user_id),
+        )
+        .await;
+    assert!(hdr_pivot_test.is_err(), "auth_header_name mutation on test must be blocked");
+
+    let hdr_pivot_update = rt
+        .import_lists
+        .update_for_actor(
+            json_list.id,
+            UpdateImportListInput {
+                name: "Auth JSON".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "url": format!("{}/items.json", feed_srv.uri()),
+                    "default_media_type": "movie",
+                    "auth_header_name": "X-Leak-Header",
+                    "limit": 20
+                }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 1,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(hdr_pivot_update.is_err(), "auth_header_name mutation on update must be blocked");
+
+    // Case-only header name change (`x-api-key`) stays allowed
+    let case_only_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({
+                "url": format!("{}/items.json", feed_srv.uri()),
+                "default_media_type": "movie",
+                "auth_header_name": "x-api-key",
+                "limit": 20
+            }),
+            None,
+            None,
+            Some(json_list.id),
+            false,
+            Some(admin.user_id),
+        )
+        .await
+        .expect("case-only auth_header_name preserves saved secret");
+    assert_eq!(case_only_test.fetched_count, 1);
+
+    // 3. [M-2] Nonexistent saved_list_id returns NotFound; cross-provider rejected even when secretless.
+    let missing_err = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({ "url": format!("{}/public.json", other_srv.uri()), "limit": 10 }),
+            None,
+            None,
+            Some(ImportListId::new(999_999)),
+            false,
+            Some(admin.user_id),
+        )
+        .await;
+    assert!(
+        matches!(missing_err, Err(CoreError::NotFound(_))),
+        "expected NotFound for nonexistent saved_list_id, got {missing_err:?}"
+    );
+
+    let secretless_tmdb = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Secretless TMDB",
+                ImportListProviderType::Tmdb,
+                true,
+                serde_json::json!({ "list_kind": "popular", "media_scope": "movie", "limit": 10 }),
+                None,
+                None,
+            ),
+            Some(&admin),
+        )
+        .await
+        .expect("create secretless tmdb");
+    assert!(!secretless_tmdb.has_secret_override);
+
+    let cross_prov_secretless = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({ "url": format!("{}/public.json", other_srv.uri()), "limit": 10 }),
+            None,
+            None,
+            Some(secretless_tmdb.id),
+            false,
+            Some(admin.user_id),
+        )
+        .await;
+    assert!(
+        matches!(cross_prov_secretless, Err(CoreError::Validation { .. })),
+        "cross-provider saved_list_id must fail even when saved list has no secret"
+    );
+
+    // 4. [M-3] Conflicting trakt_oauth_grant_id + secret_override rejected; empty-string clears secret on test.
+    let conflict_create = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Conflicting Trakt",
+                ImportListProviderType::Trakt,
+                true,
+                serde_json::json!({ "list_kind": "chart", "chart": "trending", "limit": 10 }),
+                Some(SecretString::from("manual-tok".to_string())),
+                Some("grant-123".to_string()),
+            ),
+            Some(&admin),
+        )
+        .await;
+    assert!(conflict_create.is_err(), "combining grant_id and secret_override must fail on create");
+
+    let conflict_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::Trakt,
+            &serde_json::json!({ "list_kind": "chart", "chart": "trending", "limit": 10 }),
+            Some("manual-tok"),
+            Some("grant-123"),
+            None,
+            false,
+            Some(admin.user_id),
+        )
+        .await;
+    assert!(conflict_test.is_err(), "combining grant_id and secret_override must fail on test");
+
+    // Empty-string secret_override acts as explicit clear on test_list_for_actor (aligned with update).
+    let empty_clear_test = rt
+        .import_lists
+        .test_list_for_actor(
+            ImportListProviderType::CustomJson,
+            &serde_json::json!({ "url": format!("{}/public.json", other_srv.uri()), "limit": 10 }),
+            Some("   "),
+            None,
+            Some(json_list.id),
+            false,
+            Some(admin.user_id),
+        )
+        .await
+        .expect("empty-string secret_override clears saved secret on test");
+    assert_eq!(empty_clear_test.fetched_count, 1);
+
+    // 5. [M-4] Enabled Plex list requires secret on create & update; disabled may omit/clear; CRLF rejected.
+    let plex_no_secret_enabled = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Plex Missing",
+                ImportListProviderType::Plex,
+                true,
+                serde_json::json!({ "mode": "token", "limit": 20 }),
+                None,
+                None,
+            ),
+            Some(&admin),
+        )
+        .await;
+    assert!(plex_no_secret_enabled.is_err(), "enabled Plex list without secret must fail");
+
+    let plex_bad_tok = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Plex Bad Token",
+                ImportListProviderType::Plex,
+                true,
+                serde_json::json!({ "mode": "token", "limit": 20 }),
+                Some(SecretString::from("bad\r\ntoken".to_string())),
+                None,
+            ),
+            Some(&admin),
+        )
+        .await;
+    assert!(plex_bad_tok.is_err(), "Plex token with CRLF must fail");
+
+    let plex_disabled = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Plex Disabled",
+                ImportListProviderType::Plex,
+                false,
+                serde_json::json!({ "mode": "token", "limit": 20 }),
+                None,
+                None,
+            ),
+            Some(&admin),
+        )
+        .await
+        .expect("disabled Plex list without secret allowed");
+    assert!(!plex_disabled.has_secret_override);
+
+    // Re-enabling secretless Plex list without supplying a secret fails
+    let plex_reenable_err = rt
+        .import_lists
+        .update_for_actor(
+            plex_disabled.id,
+            UpdateImportListInput {
+                name: "Plex Disabled".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "mode": "token", "limit": 20 }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 1,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(plex_reenable_err.is_err(), "re-enabling secretless Plex list must fail");
+
+    let plex_enabled = rt
+        .import_lists
+        .create_for_actor(
+            base_create(
+                "Plex Enabled",
+                ImportListProviderType::Plex,
+                true,
+                serde_json::json!({ "mode": "token", "limit": 20 }),
+                Some(SecretString::from("valid-plex-tok".to_string())),
+                None,
+            ),
+            Some(&admin),
+        )
+        .await
+        .expect("enabled Plex list with secret succeeds");
+    assert!(plex_enabled.has_secret_override);
+
+    let plex_clear_while_enabled = rt
+        .import_lists
+        .update_for_actor(
+            plex_enabled.id,
+            UpdateImportListInput {
+                name: "Plex Enabled".to_string(),
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "mode": "token", "limit": 20 }),
+                secret_override: None,
+                clear_secret: Some(true),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 1,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(plex_clear_while_enabled.is_err(), "clearing secret on enabled Plex list must fail");
+
+    let plex_clear_while_disabled = rt
+        .import_lists
+        .update_for_actor(
+            plex_enabled.id,
+            UpdateImportListInput {
+                name: "Plex Enabled".to_string(),
+                enabled: false,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({ "mode": "token", "limit": 20 }),
+                secret_override: None,
+                clear_secret: Some(true),
+                trakt_oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 1,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 360,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("clearing secret while disabling Plex list succeeds");
+    assert!(!plex_clear_while_disabled.has_secret_override);
+
+    // 6. [L-1] poll_trakt_oauth pre-validates saved_list_id before polling Trakt (expect(0) on /oauth/device/token).
+    let started = rt.import_lists.start_trakt_oauth(admin.user_id).await.unwrap();
+    let poll_missing = rt
+        .import_lists
+        .poll_trakt_oauth(admin.user_id, &started.poll_id, Some(ImportListId::new(888_888)))
+        .await;
+    assert!(
+        matches!(poll_missing, Err(CoreError::NotFound(_))),
+        "nonexistent saved_list_id must fail before polling Trakt"
+    );
+    let poll_wrong_provider = rt
+        .import_lists
+        .poll_trakt_oauth(admin.user_id, &started.poll_id, Some(secretless_tmdb.id))
+        .await;
+    assert!(
+        matches!(poll_wrong_provider, Err(CoreError::Validation { .. })),
+        "non-Trakt saved_list_id must fail before polling Trakt"
+    );
+}

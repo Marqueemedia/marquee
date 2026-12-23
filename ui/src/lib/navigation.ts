@@ -224,7 +224,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/import-lists',
         labelKey: 'nav.settingsPages.importLists.label',
         descKey: 'nav.settingsPages.importLists.desc',
-        keywords: ['import', 'lists', 'mdblist', 'trakt', 'discover', 'shelves', 'auto-add', 'sync', 'exclusions'],
+        keywords: ['import', 'lists', 'mdblist', 'trakt', 'tmdb', 'plex', 'letterboxd', 'json', 'rss', 'discover', 'shelves', 'auto-add', 'sync', 'exclusions'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/import-lists'],
       },

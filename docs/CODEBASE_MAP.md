@@ -39,7 +39,7 @@ Enforced by [`crates/marquee-core/tests/sidecar_boundaries.rs`](../crates/marque
 - `requests/` — User media requests, quotas, auto-approval, fulfillment orchestration.
 - `invites/` — Encrypted invite codes, role/quota grants, redemption via Core IAM contracts, `email.rs` (`InviteEmailOutboxHandler`).
 - `watchlist/` — User watchlists, Plex Discover / MDBList / Trakt sync, auto-request triggers.
-- `import_lists/` — MDBList / Trakt / pluggable list sync jobs, OAuth grants & exclusions.
+- `import_lists/` — MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS list sync jobs (`resolve.rs` local DB ID/poster cache + bounded `imdb_id`/`tvdb_id` → `tmdb_id` resolution), anti-exfiltration credential guards (`validation.rs`), OAuth grants & exclusions.
 
 ---
 
@@ -52,7 +52,7 @@ Each multi-provider directory keeps its trait, declarative `*Capabilities`, shar
 | Download Clients | `downloads/` | `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs` |
 | Media Servers | `media_servers/` | `plex/{mod,cloud,watchlist}.rs`, `jellyfin.rs`, `silo.rs` |
 | Notifications | `notifications/` | `discord.rs`, `ntfy.rs`, `gotify.rs`, `pushover.rs`, `telegram.rs`, `webhook.rs`, `apprise.rs`, `custom_script.rs`, `email.rs` |
-| Import Lists | `lists/` | `mdblist.rs`, `trakt.rs` |
+| Import Lists | `lists/` | `http_fetch.rs`, `rss_parser/{mod,extract}.rs`, `mdblist.rs`, `trakt.rs`, `tmdb.rs`, `plex.rs`, `letterboxd.rs`, `custom_json.rs`, `custom_rss.rs` |
 | Auth Providers | `auth_providers/` | `oidc.rs` (plus Plex/Jellyfin/Silo helpers in `media_servers/`) |
 | Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/{mod,movies,tv,discover,dto}.rs`, `tvdb/{mod,series,episodes,search,dto,lang}.rs`, `trakt/{mod,oauth,feeds,dto}.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
 
@@ -63,7 +63,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 ## 4. Frontend Layout (`ui/src/`)
 
 - `ui/src/api/` — Typed endpoint modules + generated `schema.d.ts` (synced from `ui/openapi.json` via `npm run api:gen`).
-- `ui/src/lib/` — Shared transport (`api.ts`, `http.ts`), provider/target descriptors (`integrationDescriptors.ts`, `targetPresentation.ts`), formatting, themes, navigation.
+- `ui/src/lib/` — Shared transport (`api.ts`, `http.ts`), provider/target descriptors (`integrationDescriptors.ts`, `importListProviders.ts`, `targetPresentation.ts`), formatting, themes, navigation.
 - `ui/src/stores/` — Pinia stores (`auth`, `appearance`, `dashboard`, `jobs`, `preferences`, `shell`, `toasts`).
 - `ui/src/composables/` — Reactive feature state, SSE subscriptions (`useSseEvent.ts`), filtering, selection, detail/action logic.
 - `ui/src/views/` — Route-level page layouts (`account`, `activity`, `auth`, `calendar`, `collections`, `dashboard`, `discover`, `library`, `media`, `people`, `search`, `settings`).
@@ -76,11 +76,11 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 | Layer | Location | Reusable Helpers |
 | :--- | :--- | :--- |
-| **HTTP / SSRF / Redaction** | `marquee-integrations/src/http/{mod,ssrf,redact}.rs` | `HttpClientFactory::get_or_build_no_redirects`, `read_limited_{bytes,text,json}`, `validate_base_url`, `same_url_origin`, `reject_cloud_metadata_url`, `redact_secrets_in_text`, `redact_url_secrets`, `cached_long_session_*` |
+| **HTTP / SSRF / Redaction** | `marquee-integrations/src/http/{mod,ssrf,redact}.rs` | `HttpClientFactory::get_or_build_no_redirects`, `read_limited_{bytes,text,json}`, `validate_base_url`, `same_url_origin`, `reject_cloud_metadata_url`, `resolve_and_check_ssrf`, `redact_secrets_in_text`, `redact_url_secrets`, `cached_long_session_*`, `lists/{http_fetch.rs,rss_parser/{mod,extract}.rs}` |
 | **Resilience & Rate Limits** | `marquee-integrations/src/resilience.rs` | `HttpResilience::{send_with_retry, send_with_retry_gated, acquire_rate_limit, check_rate_limit, parse_retry_after}` |
 | **Metadata Protocol** | `marquee-integrations/src/metadata/mod.rs` | `ConditionalFetch<T>`, `send_with_resilience`, `strip_bearer_prefix`, `extract_etag_header`, `validate_relay_base_url`, `normalize_search_query` |
 | **Core Catalog, FS & Cache** | `marquee-core/src/{catalog,acquisition,media_fs,http_cache,crypto}.rs` | `catalog::load_known_catalog_posters`, `catalog::refresh::series::persist_refreshed_series`, `acquisition::search::matching::{CatalogMatchIndex, BlocklistLookup}`, `acquisition::cdh::{build_cross_seed_outbox_event, discovery::match_bare_episode_in_folder}`, `media_fs::os_primitives::{rename_noreplace, open_regular_file_nofollow, sync_parent_dir}`, `http_cache::{load_cached_etag, store_cached_etag}`, `SecretKey::{encrypt_with_aad, decrypt_with_aad}` |
-| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `composables/{useTraktDeviceAuth,useReleaseAlerts,useCalendarState}.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/{ConfirmModal,WhatsNewModal,DataAttributionsCard}.vue`, `components/library/views/LibrarySecondaryFilters.vue`, `components/calendar/{CalendarEventRow,CalendarEventChip}.vue`, `components/settings/{ChannelSecretField,SmtpSettingsCard,NotificationChannelModal}.vue`, `components/settings/system/*` |
+| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `lib/importListProviders.ts`, `composables/{useTraktDeviceAuth,useReleaseAlerts,useCalendarState}.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/{ConfirmModal,WhatsNewModal,DataAttributionsCard}.vue`, `components/library/views/LibrarySecondaryFilters.vue`, `components/calendar/{CalendarEventRow,CalendarEventChip}.vue`, `components/settings/{ChannelSecretField,SmtpSettingsCard,NotificationChannelModal}.vue`, `components/settings/import-lists/*`, `components/settings/system/*` |
 
 ---
 
@@ -94,7 +94,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | Arr v3 compatibility & RBAC parity (`/api/v3/*`) | `crates/marquee-server/tests/integration/arr_v3_ecosystem/` |
 | OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |
 | Proxy trust, Forward-Auth, CSRF, session revocation | `crates/marquee-server/tests/integration/{auth_and_session_security,proxy_and_forward_auth,audit_logging}.rs` |
-| Scale import & multi-library routing invariants (plus ignored 3k-movie soak) | `crates/marquee-core/tests/integration/scale_import_and_routing/` |
+| Scale import, multi-library routing & >1k SQL batch-chunking invariants | `crates/marquee-core/tests/integration/scale_import_and_routing/` |
 | Property-based fuzzing for release/RSS/Torznab/naming parsers | `crates/{marquee-domain,marquee-integrations}/tests/proptest_parsers.rs` |
 
 ---

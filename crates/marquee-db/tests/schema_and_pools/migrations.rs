@@ -1364,4 +1364,218 @@ async fn m0022_notification_apprise_and_script_check_and_rollback_roundtrip() {
         .expect("m0022::up re-apply must succeed cleanly");
 }
 
+#[tokio::test]
+async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::{import_list_items, import_list_tags, import_lists, tags};
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0024_import_lists.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    // 1. Inserting all 7 supported providers (2 existing + 5 expanded) plus child items/tags succeeds.
+    let (mdblist_id, tmdb_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let tag = tags::ActiveModel {
+                    name: Set("m0024-tag".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let mut mdb_id = 0i64;
+                let mut first_tmdb_id = 0i64;
+                for (name, provider, cfg) in [
+                    ("Existing MDBList", "mdblist", r#"{"list_id":10}"#),
+                    ("Existing Trakt", "trakt", r#"{"list_kind":"chart","chart":"trending"}"#),
+                    ("TMDB Popular", "tmdb", r#"{"list_kind":"popular"}"#),
+                    ("Plex Watchlist", "plex", r#"{"mode":"token"}"#),
+                    ("Letterboxd Feed", "letterboxd", r#"{"username":"cinephile"}"#),
+                    ("Custom JSON", "custom_json", r#"{"url":"https://lists.example/movies.json"}"#),
+                    ("Custom RSS", "custom_rss", r#"{"url":"https://lists.example/feed.xml"}"#),
+                ] {
+                    let row = import_lists::ActiveModel {
+                        name: Set(name.to_string()),
+                        provider: Set(provider.to_string()),
+                        enabled: Set(true),
+                        action: Set("browse_only".to_string()),
+                        media_filter: Set("all".to_string()),
+                        config_json: Set(cfg.to_string()),
+                        show_on_discover: Set(true),
+                        discover_sort_order: Set(100),
+                        monitored: Set(true),
+                        search_on_add: Set(false),
+                        max_items_per_sync: Set(50),
+                        sync_interval_minutes: Set(720),
+                        last_item_count: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    if provider == "mdblist" {
+                        mdb_id = row.id;
+                    }
+                    if provider == "tmdb" {
+                        first_tmdb_id = row.id;
+                        import_list_items::ActiveModel {
+                            import_list_id: Set(row.id),
+                            rank: Set(1),
+                            media_type: Set("movie".to_string()),
+                            tmdb_id: Set(603),
+                            title: Set("The Matrix".to_string()),
+                            synced_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                        import_list_tags::ActiveModel {
+                            import_list_id: Set(row.id),
+                            tag_id: Set(tag.id),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                }
+                Ok::<_, sea_orm::DbErr>((mdb_id, first_tmdb_id))
+            })
+        })
+        .await
+        .expect("insert all 7 import list providers");
+    assert!(mdblist_id > 0 && tmdb_id > 0);
+
+    // 2. Unknown provider is rejected by CHECK constraint.
+    let bad = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                import_lists::ActiveModel {
+                    name: Set("Disallowed Scraper".to_string()),
+                    provider: Set("imdb_scraper".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(false),
+                    discover_sort_order: Set(100),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad.is_err(), "CHECK constraint must reject unknown import_lists.provider");
+
+    pools.close_gracefully().await;
+
+    // 3. Rollback m0024::down removes the 5 new providers (and child rows) while preserving mdblist/trakt; re-up restores support.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0024::down must succeed cleanly");
+
+    let surviving_count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM import_lists".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(surviving_count, 2, "only mdblist and trakt rows should remain after m0024::down");
+
+    let post_down_tmdb = import_lists::ActiveModel {
+        name: Set("Should Fail After Down".to_string()),
+        provider: Set("tmdb".to_string()),
+        enabled: Set(true),
+        action: Set("browse_only".to_string()),
+        media_filter: Set("all".to_string()),
+        config_json: Set("{}".to_string()),
+        show_on_discover: Set(false),
+        discover_sort_order: Set(100),
+        monitored: Set(true),
+        search_on_add: Set(false),
+        max_items_per_sync: Set(50),
+        sync_interval_minutes: Set(720),
+        last_item_count: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await;
+    assert!(
+        post_down_tmdb.is_err(),
+        "m0024::down must narrow CHECK constraint back to ('mdblist', 'trakt')"
+    );
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0024::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "expected zero FK violations after m0024 roundtrip");
+
+    // Inserting a new provider after re-up succeeds again.
+    import_lists::ActiveModel {
+        name: Set("Post Re-Up Letterboxd".to_string()),
+        provider: Set("letterboxd".to_string()),
+        enabled: Set(true),
+        action: Set("browse_only".to_string()),
+        media_filter: Set("all".to_string()),
+        config_json: Set(r#"{"username":"dave"}"#.to_string()),
+        show_on_discover: Set(false),
+        discover_sort_order: Set(100),
+        monitored: Set(true),
+        search_on_add: Set(false),
+        max_items_per_sync: Set(50),
+        sync_interval_minutes: Set(720),
+        last_item_count: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await
+    .expect("m0024 re-up restores expanded provider CHECK constraint");
+}
+
+
 

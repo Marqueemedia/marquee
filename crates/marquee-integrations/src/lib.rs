@@ -42,8 +42,8 @@ pub use email::{
 };
 pub use http::{
     HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,
-    redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url, same_url_origin,
-    validate_base_url,
+    redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url, resolve_and_check_ssrf,
+    same_url_origin, validate_base_url,
 };
 pub use indexers::{
     HttpIndexerClient, IndexerCapabilities, IndexerCategory, IndexerClient, IndexerConfig,
@@ -55,10 +55,16 @@ pub use indexers::{
     search_indexer,
 };
 pub use lists::{
-    ExternalListItem, ExternalListSummary, ImportListCapabilities, ImportListProvider,
-    ImportListProviderClient, MdbListImportConfig, MdbListImportListProvider, TraktImportConfig,
+    CustomJsonImportConfig, CustomJsonImportListProvider, CustomRssImportConfig,
+    CustomRssImportListProvider, ExternalListItem, ExternalListSummary, ImportListCapabilities,
+    ImportListProvider, ImportListProviderClient, LetterboxdImportConfig,
+    LetterboxdImportListProvider, MdbListImportConfig, MdbListImportListProvider,
+    PlexImportConfig, PlexImportListProvider, PlexImportMode, RssParseOptions, TmdbImportConfig,
+    TmdbImportListKind, TmdbImportListProvider, TmdbMediaScope, TmdbPersonRole, TraktImportConfig,
     TraktImportListKind, TraktImportListProvider, TraktMediaScope, build_import_list_provider,
-    import_list_capabilities, validate_provider_config,
+    import_list_capabilities, parse_feed_xml, parse_letterboxd_username, parse_tmdb_numeric_target,
+    validate_custom_auth_header_name, validate_custom_auth_header_value, validate_feed_url,
+    validate_plex_rss_url, validate_provider_config,
 };
 pub use media_servers::{
     DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, JellyfinAuthClient, JellyfinAuthError,
@@ -81,8 +87,8 @@ pub use metadata::{
     MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
     ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
     TmdbCollectionDetails,
-    TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbEpisodeGroupDetails,
-    TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
+    TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbDiscoverPage,
+    TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
     TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,
     TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails,
     DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,

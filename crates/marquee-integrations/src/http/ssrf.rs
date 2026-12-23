@@ -6,7 +6,7 @@
 //! Invariant: blocks link-local/cloud-metadata IPv4/IPv6 (including IPv4-mapped IPv6) at both
 //! URL pre-flight and DNS resolution time while permitting operator LAN/Docker hosts.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::{Context, Result, bail};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -17,6 +17,7 @@ fn is_blocked_metadata_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
     (o[0] == 169 && o[1] == 254) // link-local / AWS/GCP/Azure metadata
         || o == [100, 100, 100, 200] // Alibaba metadata
+        || o == [192, 0, 0, 192] // Oracle Cloud legacy IMDS
         || o[0] == 0 // "this network" / unspecified (0.0.0.0/8)
         || v4.is_multicast()
         || v4.is_broadcast()
@@ -28,14 +29,15 @@ pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => is_blocked_metadata_v4(v4),
         IpAddr::V6(v6) => {
-            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            let seg = v6.segments();
+            // Full AWS internal ULA `fd00:ec2::/32` (IMDS `::254`, EKS Pod Identity `::23`, etc.)
+            if (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
+                || (seg[0] & 0xffc0) == 0xfe80
                 || v6.is_unspecified()
                 || v6.is_multicast()
             {
                 return true;
             }
-            let seg = v6.segments();
             // NAT64 well-known prefix 64:ff9b::/96, local-use NAT64 64:ff9b:1::/48,
             // SIIT ::ffff:0:0/96, or deprecated IPv4-compatible ::/96 (excluding :: and ::1).
             let is_nat64 = seg[0] == 0x0064
@@ -135,6 +137,41 @@ pub fn reject_blocked_metadata_addrs(addrs: &[SocketAddr]) -> Result<()> {
     Ok(())
 }
 
+/// Pre-flight DNS SSRF check for user-supplied HTTP(S) URLs (and redirect targets).
+///
+/// Enforces HTTP(S) scheme + cloud metadata hostname/IP blocking, then resolves domain names
+/// via `tokio::net::lookup_host` and fails closed with `SsrfBlockedError` if any resolved A/AAAA
+/// record belongs to a blocked cloud metadata / link-local / unspecified / multicast range.
+pub async fn resolve_and_check_ssrf(raw_url: &str) -> Result<Url> {
+    reject_cloud_metadata_url(raw_url)
+        .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
+    let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
+    let host = parsed
+        .host_str()
+        .context("URL is missing a host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Target address is in a blocked cloud metadata / link-local range".to_string(),
+            )));
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| anyhow::anyhow!("Failed to resolve target hostname"))?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        bail!("Target hostname resolved to no addresses");
+    }
+    reject_blocked_metadata_addrs(&addrs)?;
+    Ok(parsed)
+}
+
 /// Pre-flight DNS SSRF check for requests routed through an outbound HTTP/SOCKS proxy.
 ///
 /// When a request uses a proxy, `reqwest` sends the target hostname to the proxy instead of
@@ -174,6 +211,12 @@ impl Resolve for MetadataSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
+            if is_blocked_metadata_hostname(&host) {
+                return Err(Box::new(SsrfBlockedError(
+                    "Requests to cloud metadata endpoints are blocked".to_string(),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .collect();
@@ -207,9 +250,14 @@ pub fn is_blocked_metadata_hostname(raw_host: &str) -> bool {
         "169.254.169.254"
             | "169.254.170.2"
             | "100.100.100.200"
+            | "192.0.0.192"
             | "metadata"
             | "metadata.google.internal"
             | "metadata.goog"
+            | "metadata.azure.internal"
+            | "metadata.nic.internal"
+            | "metadata.packet.net"
+            | "metadata.platformequinix.com"
             | "instance-data"
             | "instance-data.ec2.internal"
             | "metadata.tencentyun.com"

@@ -97,7 +97,7 @@ const TASK_META: Record<string, { label: string; description: string }> = {
   },
   import_list_sync_all: {
     label: 'Import Lists Sweep',
-    description: 'Sync due MDBList and Trakt import lists into Discover shelves, libraries, or requests.',
+    description: 'Sync due MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON, and Custom RSS import lists into Discover shelves, libraries, or requests.',
   },
 };
 

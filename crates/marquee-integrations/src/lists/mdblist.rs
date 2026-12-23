@@ -21,7 +21,8 @@ use crate::metadata::{MdbListClient, MdbListTarget, parse_mdblist_target};
 use super::{ExternalListItem, ImportListProvider};
 
 /// Provider-specific configuration stored in `import_lists.config_json` for MDBList.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MdbListImportConfig {
     /// Numeric MDBList list ID (optional if `url` or `username`+`slug` is set).
     #[serde(default)]
@@ -42,7 +43,27 @@ fn default_mdblist_fetch_limit() -> u32 {
     200
 }
 
+impl Default for MdbListImportConfig {
+    fn default() -> Self {
+        Self {
+            list_id: None,
+            username: None,
+            slug: None,
+            url: None,
+            limit: default_mdblist_fetch_limit(),
+        }
+    }
+}
+
 impl MdbListImportConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.limit == 0 {
+            bail!("MDBList import list limit must be at least 1");
+        }
+        let _ = self.resolve_target()?;
+        Ok(())
+    }
+
     pub fn resolve_target(&self) -> Result<MdbListTarget> {
         if let Some(id) = self.list_id
             && id > 0

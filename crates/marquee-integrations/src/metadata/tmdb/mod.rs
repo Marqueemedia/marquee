@@ -29,10 +29,10 @@ use crate::resilience::HttpResilience;
 
 pub use self::dto::{
     TmdbCollectionDetails, TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry,
-    TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary,
-    TmdbMovieDetails, TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails,
-    TmdbPersonSearchResult, TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome,
-    TmdbTvDetails, episode_group_type_label,
+    TmdbDiscoverPage, TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary,
+    TmdbEpisodeSummary, TmdbMovieDetails, TmdbMultiSearchResult, TmdbPersonCreditEntry,
+    TmdbPersonDetails, TmdbPersonSearchResult, TmdbPreferences, TmdbSearchResult,
+    TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails, episode_group_type_label,
 };
 
 pub const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
@@ -1013,6 +1013,145 @@ mod tests {
         assert!(
             !cfg_req.headers.contains_key("authorization"),
             "public keyless relay must not send Authorization header"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_chart_and_discover_filter_endpoints_use_canonical_relay_params() {
+        use marquee_domain::MediaType;
+        use wiremock::matchers::{header, query_param, query_param_is_missing};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/list/8256478"))
+            .and(header("accept", "application/json"))
+            .and(query_param("language", "en-US"))
+            .and(query_param_is_missing("page"))
+            .and(query_param_is_missing("include_adult"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "8256478",
+                "page": 1,
+                "total_pages": 2,
+                "items": [
+                    { "id": 603, "media_type": "movie", "title": "The Matrix", "release_date": "1999-03-31", "vote_average": 8.2 },
+                    { "id": 1396, "media_type": "tv", "name": "Breaking Bad", "first_air_date": "2008-01-20", "vote_average": 8.9 }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/tv/on_the_air"))
+            .and(query_param("language", "en-US"))
+            .and(query_param("page", "2"))
+            .and(query_param_is_missing("region"))
+            .and(query_param_is_missing("include_adult"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "page": 2,
+                "total_pages": 3,
+                "results": [
+                    { "id": 95396, "name": "Severance", "first_air_date": "2022-02-18", "vote_average": 8.4 }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/discover/movie"))
+            .and(query_param("language", "en-US"))
+            .and(query_param("sort_by", "popularity.desc"))
+            .and(query_param("with_companies", "41077"))
+            .and(query_param_is_missing("page"))
+            .and(query_param_is_missing("include_adult"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "page": 1,
+                "total_pages": 1,
+                "results": [
+                    { "id": 545611, "title": "Everything Everywhere All at Once", "release_date": "2022-03-24", "vote_average": 7.8 }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let relay = TmdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+
+        let list_page = relay.fetch_list_page(8256478, 1).await.unwrap();
+        assert_eq!(list_page.total_pages, 2);
+        assert_eq!(list_page.items.len(), 2);
+        assert_eq!(list_page.items[0].media_type, "movies");
+        assert_eq!(list_page.items[1].media_type, "tv");
+
+        let tv_chart = relay
+            .fetch_chart_page(MediaType::Series, "on_the_air", 2)
+            .await
+            .unwrap();
+        assert_eq!(tv_chart.page, 2);
+        assert_eq!(tv_chart.items[0].tmdb_id, 95396);
+
+        let company = relay
+            .discover_by_filter_page(MediaType::Movie, "with_companies", 41077, 1)
+            .await
+            .unwrap();
+        assert_eq!(company.items.len(), 1);
+        assert_eq!(company.items[0].tmdb_id, 545611);
+
+        let received = server.received_requests().await.unwrap();
+        let discover_req = received
+            .iter()
+            .find(|r| r.url.path() == "/discover/movie")
+            .unwrap();
+        assert_eq!(
+            discover_req.url.query(),
+            Some("language=en-US&sort_by=popularity.desc&with_companies=41077")
+        );
+
+        // Legacy TMDB v3 `/list/{id}` responses omitting `total_pages` fall back to `item_count`,
+        // using 20/page on page 1 and halting on partial final pages (page > 1 && len < 20).
+        Mock::given(method("GET"))
+            .and(path("/list/999"))
+            .and(query_param("language", "en-US"))
+            .and(query_param_is_missing("page"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "999",
+                "item_count": 45,
+                "items": [
+                    { "id": 603, "media_type": "movie", "title": "The Matrix", "release_date": "1999-03-31" }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/list/999"))
+            .and(query_param("language", "en-US"))
+            .and(query_param("page", "3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "999",
+                "page": 3,
+                "item_count": 45,
+                "items": [
+                    { "id": 604, "media_type": "movie", "title": "The Matrix Reloaded", "release_date": "2003-05-15" }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let legacy_p1 = relay.fetch_list_page(999, 1).await.unwrap();
+        assert_eq!(legacy_p1.total_pages, 3);
+        let legacy_p3 = relay.fetch_list_page(999, 3).await.unwrap();
+        assert_eq!(
+            legacy_p3.total_pages, 3,
+            "partial final page (<20 items) must terminate at page_num instead of overestimating"
         );
     }
 }

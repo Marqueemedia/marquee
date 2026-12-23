@@ -359,6 +359,11 @@ define_str_enum!(WatchlistSource, "watchlist_source" {
 define_str_enum!(ImportListProviderType, "import_list_provider" {
     MdbList => "mdblist",
     Trakt => "trakt",
+    Tmdb => "tmdb",
+    Plex => "plex",
+    Letterboxd => "letterboxd",
+    CustomJson => "custom_json",
+    CustomRss => "custom_rss",
 });
 
 define_str_enum!(ImportListAction, "import_list_action" {
@@ -611,6 +616,11 @@ mod tests {
         assert_roundtrip(&[
             ImportListProviderType::MdbList,
             ImportListProviderType::Trakt,
+            ImportListProviderType::Tmdb,
+            ImportListProviderType::Plex,
+            ImportListProviderType::Letterboxd,
+            ImportListProviderType::CustomJson,
+            ImportListProviderType::CustomRss,
         ]);
         assert_roundtrip(&[
             ImportListAction::BrowseOnly,

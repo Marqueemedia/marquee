@@ -130,6 +130,22 @@ impl ImportListService {
                 username: None,
             });
         }
+        // Pre-validate `saved_list_id` on ReadDb before polling Trakt so an invalid or
+        // non-Trakt ID never consumes the user's single-use Trakt device code.
+        if let Some(lid) = saved_list_id {
+            let row = import_lists::Entity::find_by_id(lid.as_i64())
+                .one(self.db.read().conn())
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Import list {} not found", lid.as_i64()))
+                })?;
+            if row.provider != ImportListProviderType::Trakt.as_str() {
+                return Err(CoreError::validation(
+                    "Import list is not a Trakt provider",
+                    Some("saved_list_id"),
+                ));
+            }
+        }
 
         let client = self.settings.trakt_client().await?;
         let poll = client
@@ -361,7 +377,10 @@ impl ImportListService {
                     .await;
                 let _guard = lock.lock().await;
 
-                let latest = match self.resolve_list_secret(None, Some(lid)).await? {
+                let latest = match self
+                    .resolve_list_secret(None, Some(lid), Some(ImportListProviderType::Trakt))
+                    .await?
+                {
                     Some(db_raw) => serde_json::from_str::<TraktOAuthToken>(db_raw.trim()).ok(),
                     None => None,
                 };
@@ -455,9 +474,12 @@ impl ImportListService {
                     )
                 } else {
                     (
-                        self.resolve_list_secret(None, saved_list_id)
-                            .await?
-                            .map(Zeroizing::new),
+                        self.resolve_list_secret(
+                            None,
+                            saved_list_id,
+                            Some(ImportListProviderType::Trakt),
+                        )
+                        .await?,
                         saved_list_id,
                     )
                 };
@@ -490,9 +512,12 @@ impl ImportListService {
                                     .await?,
                             )
                         } else {
-                            self.resolve_list_secret(None, persist_list_id)
-                                .await?
-                                .map(Zeroizing::new)
+                            self.resolve_list_secret(
+                                None,
+                                persist_list_id,
+                                Some(ImportListProviderType::Trakt),
+                            )
+                            .await?
                         };
                         let Some(refreshed) = self
                             .resolve_trakt_access_token(

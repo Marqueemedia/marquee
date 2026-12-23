@@ -2,7 +2,7 @@
 
 > **Purpose:** Single local reference for every external HTTP/RPC API Marquee v2 calls. For each API, this catalog records official documentation links, **Current Usage** (exact endpoints, auth, caching/resilience, and known gaps), **Possible Future Usage**, and **Never Use** (deprecated, retired, unsafe, or invariant-violating endpoints/patterns).
 >
-> **Last audited:** 2026-12-22 (Outbound `rustls` SMTP Email transport, Apprise & Custom Script notification channels, Autobrr `/release/push` & Unpackerr path-scoped scans)
+> **Last audited:** 2026-12-22 (Import Lists Expansion W5: TMDB lists/charts/company/person/keyword, Plex Watchlist token & RSS, Letterboxd official RSS, Custom JSON & RSS feeds with per-hop SSRF & 4 MiB body caps)
 
 ---
 
@@ -20,6 +20,7 @@
 | **Metadata** | IMDb Non-Commercial Datasets | https://developer.imdb.com/non-commercial-datasets/ | `marquee-integrations/src/metadata/imdb.rs` | Optional `HttpResilience`, ETag `304`, manual SSRF redirects | Pooled `get_or_build_no_redirects` + manual SSRF-safe redirects (**done in Step 4**) |
 | **Metadata / Lists** | MDBList | https://mdblist.docs.apiary.io/ | `marquee-integrations/src/metadata/mdblist.rs`, `marquee-integrations/src/lists/{mod,mdblist}.rs` | `HttpResilience` (1 RPS), pooled no-redirect client | Post-filter pagination offset, pluggable `ImportListProvider`, pooled no-redirect client & `unified=1` (**done in Steps 3–4**) |
 | **Lists / Watchlist** | Trakt API v2 | https://trakt.docs.apiary.io/ | `marquee-integrations/src/metadata/trakt.rs`, `marquee-integrations/src/lists/trakt.rs`, `marquee-core/src/watchlist/trakt_sync.rs`, `marquee-core/src/import_lists/trakt_oauth.rs` | `HttpResilience` (2 RPS), pooled no-redirect client, `/sync/last_activities` watermark | Device Code OAuth + 24h rotating token refresh, Charts/Custom/User import lists, personal watchlist sync + local/TMDB poster resolution |
+| **Import Lists** | TMDB Lists & Charts / Plex Watchlist RSS / Letterboxd RSS / Custom JSON & RSS | https://developer.themoviedb.org/ · https://support.plex.tv/ · https://letterboxd.com/ | `marquee-integrations/src/lists/{http_fetch.rs,rss_parser/{mod,extract}.rs,tmdb.rs,plex.rs,letterboxd.rs,custom_json.rs,custom_rss.rs}`, `marquee-core/src/import_lists/` | `HttpResilience` (2–3 RPS / TMDB 25 RPS), per-hop SSRF + `MetadataSafeDnsResolver`, 4 MiB body cap | Reuses `TmdbClient` (relay-compatible) & `PlexWatchlistClient`; zero HTML scraping; encrypted `rss.plex.tv` URLs & auth headers with monotonic HTTPS/auth latching & origin/header-name anti-exfiltration guards |
 | **Metadata (Anime)** | AniList GraphQL | https://anilist.gitbook.io/anilist-apiv2-docs/ | `marquee-integrations/src/metadata/anime/anilist.rs` | `HttpResilience` (3 RPS), 15m Moka TTL cache | Split out of `sources.rs` + instance-owned short-TTL Moka cache (**done in Step 4**) |
 | **Metadata (Anime)** | Fribb `anime-lists` | https://github.com/Fribb/anime-lists | `marquee-integrations/src/metadata/anime/fribb.rs` | `HttpResilience` (5 RPS), ETag `304`, in-memory `FribbIndex` | Split out of `sources.rs` + preserved `If-None-Match` across safe redirects (**done in Step 4**) |
 | **Metadata (Anime)** | TheXEM | https://thexem.info/home/api | `marquee-integrations/src/metadata/anime/xem.rs` | `HttpResilience` (5 RPS), 15m Moka TTL cache | Split out of `sources.rs` + instance-owned short-TTL Moka cache (**done in Step 4**) |
@@ -80,9 +81,10 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - `GET /api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1` — Server discovery & login access check (ranks local `https://` above local `http://`, then remote non-relay, then relay).
   - `GET /api/v2/user` — Authenticated user profile.
   - `GET /api/users` (XML) & `GET /api/v2/home/users` (JSON) — Shared friends + Plex Home / managed users with surfaced warning logs on non-2xx/parse errors.
-- **Plex Discover (`https://discover.provider.plex.tv`):**
-  - `GET /library/sections/watchlist/all?includeCollections=1&includeExternalMedia=1&X-Plex-Container-Start=...&X-Plex-Container-Size=50` (4 RPS via `HttpResilience`, capped at 40 pages / 2,000 items).
-  - `GET /library/metadata/{ratingKey}` — Fallback GUID lookup (up to 100 serial calls per user).
+- **Plex Discover (`https://discover.provider.plex.tv`) & Watchlist RSS (`https://rss.plex.tv`):**
+  - `GET /library/sections/watchlist/all?includeCollections=1&includeExternalMedia=1&X-Plex-Container-Start=...&X-Plex-Container-Size=50` (4 RPS via `HttpResilience`, capped at 40 pages / 2,000 items) — shared by both per-user `watchlist/plex_sync.rs` and system-wide `lists/plex.rs` (`token` mode).
+  - `GET /library/metadata/{ratingKey}` — Fallback GUID lookup (up to 100 serial calls per user watchlist; capped at 25 per system import list sync).
+  - `GET https://rss.plex.tv/{secret_token}` (`lists/plex.rs` `rss` mode) — Official Plex Watchlist RSS feed parsed via shared `quick-xml` `lists/rss_parser.rs` (2 RPS, strict `https://` + `rss.plex.tv` host allowlist, 4 MiB body cap). Because the URL embeds a secret path token, the full URL is stored **strictly encrypted** in `import_lists.secret_enc` (rejected inside plaintext `config_json`) and path segments on `rss.plex.tv` are scrubbed by `redact_url_secrets`.
 - **Remaining Gaps:**
   - Watchlist >2,000 items truncation guard before pruning (**completed** — `PlexWatchlistFetchResult.truncated` skips pruning cleanly in `watchlist/plex_sync.rs`).
 
@@ -99,7 +101,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Legacy `plex.tv/users/sign_in.json` (username/password auth)** — Deprecated and insecure; always use PIN OAuth (`/api/v2/pins?strong=true`).
 - **`force=1` on routine import scans** — Forces full metadata re-download for every item in the target scope; omit `force` (or use `0`) for normal library scans.
 - **Unconditional `PUT /library/sections/{id}/emptyTrash`** — If a NAS mount temporarily drops offline, automatic trash emptying will wipe the user's Plex library metadata/watch history. Must always be opt-in.
-- **Passing `X-Plex-Token` in query strings** — Always send via `X-Plex-Token` HTTP header to avoid proxy/access-log leakage.
+- **Passing `X-Plex-Token` in query strings or storing `https://rss.plex.tv/<token>` in plaintext `config_json`** — Always send `X-Plex-Token` via HTTP header and store Plex Watchlist RSS URLs strictly in encrypted `secret_enc` (never log unredacted).
 - **`metadata.provider.plex.tv`** — Legacy watchlist domain superseded by `discover.provider.plex.tv`.
 
 ---
@@ -199,7 +201,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - Base URL: `https://api.themoviedb.org/3` (or built-in Marquee Metadata Relay `{relay}/3` / self-hosted mirror); Image CDN: `https://image.tmdb.org/t/p/{w500,w1280,w185}`.
 - Auth: Auto-detects v4 Bearer JWT (`Authorization: Bearer`) vs v3 query param (`?api_key=`), or relay mode (`TmdbClient::new_relay`, which refuses `api.themoviedb.org`, sends zero credentials to the public relay, and optionally attaches `Authorization: Bearer` from `MARQUEE_METADATA_RELAY_TOKEN` exclusively for the built-in `MARQUEE_METADATA_RELAY_URL` when running a private self-hosted relay). All requests send `Accept: application/json` and `Accept-Encoding: gzip`, sort query parameters and `append_to_response` tokens alphabetically, normalize BCP-47 `language` / uppercase `region` / lowercased single-space `query`, clamp Discover `page` to `1..=100`, and omit default `page=1` and `include_adult=false` for Cloudflare Tier-0 edge caching.
 - Conditional Caching (`ETag` / `304`): `MetadataRefreshJobHandler` persists response `ETag`s per `(tmdb_id, language, region, base_url_hash)` in `http_metadata_cache` (30-day TTL) and sends `If-None-Match` on subsequent scheduled refreshes (`movie_details_conditional`), skipping JSON parsing and DB writes on `304 Not Modified`. Manual refreshes remain unconditional.
-- Endpoints: `/configuration` (validated JSON object rejecting `{"success": false}` in `test_connection`), `/find/{external_id}`, `/search/{movie,tv,multi,person}`, `/movie/{id}`, `/tv/{id}` (`episode_run_time` falling back to `last_episode_to_air.runtime` / `next_episode_to_air.runtime`), `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week` (`language`, `page` only), `/discover/movie` (`with_release_type=2|3` for theaters, `4` digital, `5` physical), `/movie/upcoming` (`language`, `region`, `page` only), `/{movie,tv}/{id}/recommendations`.
+- Endpoints: `/configuration` (validated JSON object rejecting `{"success": false}` in `test_connection`), `/find/{external_id}` (supports `imdb_id` and `tvdb_id`), `/search/{movie,tv,multi,person}`, `/movie/{id}`, `/tv/{id}` (`episode_run_time` falling back to `last_episode_to_air.runtime` / `next_episode_to_air.runtime`), `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week` (`language`, `page` only), `/list/{id}` (paginated public TMDB v3 lists for `tmdb` import lists; omits default `page=1`), `/movie/{popular,upcoming,top_rated,now_playing}` (`language`, `region`, `page>1`), `/tv/{popular,top_rated,on_the_air,airing_today}` (`language`, `page>1` only), `/discover/{movie,tv}` (`with_release_type=2|3` for theaters, `4` digital, `5` physical; `with_companies={id}` & `with_keywords={id}` sorted by `popularity.desc` for `tmdb` import lists), `/{movie,tv}/{id}/recommendations`.
 - Resilience: `HttpResilience` at 25 RPS, 15s timeout, no redirects.
 - **Role:** Primary metadata provider for Movies, Discover, Collections, and unified People/Credits (non-fatal TMDB credits/ratings backfill for TVDB-primary TV & Anime).
 
@@ -354,6 +356,34 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 #### Never Use
 - **AniList >90 req/min (and watch `X-RateLimit-Remaining` / `Retry-After`)** — AniList temporarily lowers limits during high load (sometimes 30 req/min).
 - **Polling Fribb `anime-list-full.json` without ETag / `If-None-Match`** — File is multi-megabyte; always use conditional GET.
+
+---
+
+### 4.8 Letterboxd Official RSS & Custom JSON / RSS Import Lists
+- **Official Docs / Specs:**
+  - Letterboxd Public RSS Feeds: `https://letterboxd.com/{username}/rss/` (official RSS 2.0 XML with `letterboxd:` & `tmdb:` namespaces)
+  - Radarr / Sonarr / StevenLu Custom JSON List Formats & RSS 2.0 / RFC 4287 Atom Syndication
+- **Code Locations:**
+  - `crates/marquee-integrations/src/lists/http_fetch.rs` (shared bounded SSRF-safe HTTP fetcher, 4 MiB cap, max 3 redirect hops, monotonic HTTPS & cross-origin auth latching, custom header validation)
+  - `crates/marquee-integrations/src/lists/rss_parser/{mod,extract}.rs` (shared bounded streaming `quick-xml` RSS 2.0 & Atom parser with linear HTML poster/overview extraction)
+  - `crates/marquee-integrations/src/lists/{letterboxd,custom_json,custom_rss}.rs`
+  - `crates/marquee-core/src/import_lists/{service,validation,resolve,sync}.rs` (anti-exfiltration credential origin/downgrade/header-name guards, local DB ID/poster cache + bounded `tvdb_id`/`imdb_id` → `tmdb_id` TMDB resolution)
+
+#### Current Usage
+- **Letterboxd (`letterboxd.rs`):**
+  - `GET https://letterboxd.com/{username}/rss/` — Username strictly validated against `^[a-zA-Z0-9_-]{1,64}$` (or normalized from `https://letterboxd.com/{username}/` or `/rss/`; explicitly rejects `/list/` HTML URLs).
+  - Parses `<tmdb:movieId>`, `<tmdb:tvId>`, `<letterboxd:filmTitle>`, `<letterboxd:filmYear>`, `<letterboxd:memberRating>` (`* 20.0` → 0–100 score), `<pubDate>`, and safely extracts strict `https://` `<img src="...">` poster URLs from `<description>` without HTML execution; skips non-film activity/list announcements.
+  - Resilience: `HttpResilience` at 2 RPS, 15s timeout, `letterboxd.com` / `www.letterboxd.com` allowlist, 4 MiB max body.
+- **Custom JSON (`custom_json.rs`) & Custom RSS / Atom (`custom_rss.rs`):**
+  - Accepts user-supplied `http://` or `https://` feed URLs with optional `default_media_type` (`movie` | `series`) and optional custom auth header (`auth_header_name` validated against CRLF & forbidden headers like `Host`/`Cookie`/`Content-Length`, secret value encrypted in `import_lists.secret_enc`).
+  - `custom_json` accepts top-level arrays or `{items|results|movies|shows|series|data}` envelopes and flexible Radarr/Sonarr/StevenLu field aliases (`tmdbId`/`tmdb_id`/`id`, `imdbId`/`imdb_id`, `tvdbId`/`tvdb_id`, `title`/`name`, `year`/`release_year`/`release_date`, `mediaType`/`type`, `posterUrl`/`poster_path`, `overview`, `score`/`rating`/`vote_average`).
+  - `custom_rss` parses RSS 2.0 (`<item>`) and Atom (`<entry>`) feeds, extracting `<tmdb:movieId>`, `<tmdb:tvId>`, and `imdb://`, `tmdb://`, `tvdb://`, `imdb.com/title/tt...`, `themoviedb.org/(movie|tv)/...`, `thetvdb.com/...` IDs from `<guid>`/`<id>`/`<link>`/`<category>`/`<description>`.
+  - Security & Resilience: Pre-flight `reject_cloud_metadata_url` + dial-time `MetadataSafeDnsResolver` on initial URL and **every** redirect hop (max 3 hops, explicit `301`/`302`/`303`/`307`/`308` only), pooled `get_or_build_no_redirects`, monotonic HTTPS & cross-origin auth-header latching (`same_url_origin`, blocking HTTPS→HTTP downgrades and `A → B → A` replay), `HttpResilience` at 3 RPS + `Retry-After` backoff, strict **4 MiB** response body limit (`MAX_IMPORT_LIST_RESPONSE_BYTES`), secret scrubbing on every error path, and Core anti-exfiltration guards blocking saved-secret replay across URL origin changes, `https://` → `http://` downgrades, `auth_header_name` changes, provider switches, or Plex `token` ↔ `rss` mode switches.
+
+#### Never Use
+- **Scraping `letterboxd.com/{user}/list/...` or `imdb.com` HTML pages** — Explicitly prohibited (ToS violation, fragile DOM, anti-bot blocks). Use Letterboxd's official `/rss/` feed, IMDb TSV datasets, MDBList, Trakt, or structured JSON/RSS feeds.
+- **Automatic redirect following (`HttpClientFactory::build`) or unbounded response reads on user-supplied JSON/RSS URLs** — Always route through `lists/http_fetch.rs` (`get_or_build_no_redirects`, per-hop `reject_cloud_metadata_url` + `MetadataSafeDnsResolver`, 4 MiB ceiling, monotonic HTTPS & cross-origin auth-header latching).
+- **Allowing `Host`, `Cookie`, `Content-Length`, `Transfer-Encoding`, or `X-Forwarded-*` as custom auth headers, or storing feed secrets in plaintext `config_json`.**
 
 ---
 

@@ -5,10 +5,12 @@
 //! Invariant: operates as a strictly one-way sidecar delegating to Core services (`CatalogService`, `TargetService`, `RoutingService`).
 
 mod jobs;
+mod resolve;
 mod service;
 mod sync;
 mod trakt_oauth;
 mod types;
+mod validation;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,11 +49,10 @@ pub struct ImportListService {
     pub(super) routing: RoutingService,
     pub(super) requests: RequestService,
     pub(super) jobs: JobEngine,
-    #[allow(dead_code)]
     pub(super) http: HttpClientFactory,
-    #[allow(dead_code)]
     pub(super) http_resilience: HttpResilience,
     pub(super) events: EventBus,
+    pub(super) plex_discover_base_url: Option<String>,
     trakt_pending_codes: Cache<String, trakt_oauth::PendingImportListTraktCode>,
     trakt_oauth_grants: Cache<String, trakt_oauth::AuthorizedImportListTraktGrant>,
     trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
@@ -96,9 +97,18 @@ impl ImportListService {
             http,
             http_resilience,
             events,
+            plex_discover_base_url: None,
             trakt_pending_codes,
             trakt_oauth_grants,
             trakt_refresh_locks,
         }
+    }
+
+    /// Overrides the Plex Discover API base URL for `plex` token-mode lists (intended for tests).
+    pub fn with_plex_discover_base_url(mut self, base_url: Option<String>) -> Self {
+        self.plex_discover_base_url = base_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 }

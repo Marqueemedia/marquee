@@ -182,6 +182,8 @@ pub struct UpdateImportListBody {
     #[schema(value_type = Option<String>)]
     pub secret_override: Option<SecretString>,
     #[serde(default)]
+    pub clear_secret: Option<bool>,
+    #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
     #[serde(default)]
     pub show_on_discover: bool,
@@ -213,6 +215,7 @@ impl fmt::Debug for UpdateImportListBody {
                 "secret_override",
                 &self.secret_override.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("clear_secret", &self.clear_secret)
             .finish_non_exhaustive()
     }
 }
@@ -224,8 +227,24 @@ pub struct TestImportListBody {
     #[schema(value_type = Option<String>)]
     pub secret_override: Option<SecretString>,
     #[serde(default)]
+    pub clear_secret: Option<bool>,
+    #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
     pub saved_list_id: Option<ImportListId>,
+}
+
+impl fmt::Debug for TestImportListBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestImportListBody")
+            .field("provider", &self.provider)
+            .field(
+                "secret_override",
+                &self.secret_override.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_secret", &self.clear_secret)
+            .field("saved_list_id", &self.saved_list_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -348,7 +367,7 @@ async fn create_import_list(
                 action: body.action,
                 media_filter: body.media_filter,
                 config: body.config,
-                secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+                secret_override: body.secret_override,
                 trakt_oauth_grant_id: body.trakt_oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
@@ -436,7 +455,8 @@ async fn update_import_list(
                 action: body.action,
                 media_filter: body.media_filter,
                 config: body.config,
-                secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+                secret_override: body.secret_override,
+                clear_secret: body.clear_secret,
                 trakt_oauth_grant_id: body.trakt_oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
@@ -516,19 +536,17 @@ async fn test_import_list(
     Json(body): Json<TestImportListBody>,
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
     principal.require_permission("system.settings")?;
-    let override_key = body
-        .secret_override
-        .as_ref()
-        .map(|s| s.expose_secret().to_string());
+    let override_key = body.secret_override.as_ref().map(|s| s.expose_secret());
     let outcome = state
         .runtime
         .import_lists
         .test_list_for_actor(
             body.provider,
             &body.config,
-            override_key.as_deref(),
+            override_key,
             body.trakt_oauth_grant_id.as_deref(),
             body.saved_list_id,
+            body.clear_secret.unwrap_or(false),
             Some(principal.user_id),
         )
         .await?;

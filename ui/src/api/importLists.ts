@@ -1,8 +1,10 @@
 /**
- * Generic Import Lists management (MDBList & Trakt providers) + list pickers & Trakt OAuth.
+ * Generic Import Lists management (MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS)
+ * + list pickers & Trakt OAuth.
  */
 import { api, type Schema } from '@/lib/http';
 
+export type ImportListProviderType = Schema<'ImportListProviderType'>;
 export type ImportListResponse = Schema<'ImportListResponse'>;
 export type CreateImportListBody = Schema<'CreateImportListBody'>;
 export type UpdateImportListBody = Schema<'UpdateImportListBody'>;
@@ -34,7 +36,7 @@ export async function deleteImportList(id: string | number): Promise<void> {
 }
 
 export function testImportList(body: TestImportListBody): Promise<ImportListTestResponse> {
-  return api.post('/api/v1/import-lists/test', { body });
+  return api.post('/api/v1/import-lists/test', { body, timeoutMs: 30_000 });
 }
 
 export function syncImportList(id: string | number): Promise<AsyncJobAcceptedResponse> {

@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.6"
+    "version": "2.0.0-rc.7"
   },
   "paths": {
     "/api/v1/account/mdblist": {
@@ -23543,7 +23543,12 @@
         "type": "string",
         "enum": [
           "mdblist",
-          "trakt"
+          "trakt",
+          "tmdb",
+          "plex",
+          "letterboxd",
+          "custom_json",
+          "custom_rss"
         ]
       },
       "ImportListResponse": {
@@ -33719,6 +33724,12 @@
           "config"
         ],
         "properties": {
+          "clear_secret": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "config": {},
           "provider": {
             "$ref": "#/components/schemas/ImportListProviderType"
@@ -35124,6 +35135,12 @@
         "properties": {
           "action": {
             "$ref": "#/components/schemas/ImportListAction"
+          },
+          "clear_secret": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "config": {},
           "discover_sort_order": {

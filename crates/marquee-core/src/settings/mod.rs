@@ -308,6 +308,12 @@ impl SettingsService {
         self.metadata_relay_token.is_some()
     }
 
+    /// Returns the persistent per-instance client identifier (used as `X-Plex-Client-Identifier`),
+    /// generating and persisting one on first call via `ConfigStore`.
+    pub async fn instance_client_id(&self) -> Result<String, CoreError> {
+        self.config.get_or_create_instance_client_id().await
+    }
+
     pub async fn get_general_saved(&self) -> Result<Option<GeneralSettings>, CoreError> {
         Ok(self
             .config

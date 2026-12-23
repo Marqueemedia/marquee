@@ -58,6 +58,7 @@ const EVENT_LABELS: Record<string, string> = {
   'import_list.created': 'Import List Created',
   'import_list.updated': 'Import List Updated',
   'import_list.deleted': 'Import List Deleted',
+  'import_list.trakt_oauth_updated': 'Import List Trakt OAuth Updated',
 
   // Media & Libraries
   'media.target_deleted': 'Library Entry Removed',

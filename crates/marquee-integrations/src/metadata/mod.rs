@@ -98,10 +98,11 @@ pub use mdblist::{
 pub use tmdb::{
     DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, TMDB_BACKDROP_BASE,
     TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, TmdbCollectionDetails, TmdbCollectionPart,
-    TmdbCreditPerson, TmdbDiscoverEntry, TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason,
-    TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails, TmdbMultiSearchResult,
-    TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult, TmdbPreferences,
-    TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails, episode_group_type_label,
+    TmdbCreditPerson, TmdbDiscoverEntry, TmdbDiscoverPage, TmdbEpisodeGroupDetails,
+    TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
+    TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,
+    TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails,
+    episode_group_type_label,
 };
 pub use trakt::{
     DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,

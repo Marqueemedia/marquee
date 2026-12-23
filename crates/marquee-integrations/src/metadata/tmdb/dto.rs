@@ -220,6 +220,13 @@ pub struct TmdbDiscoverEntry {
     pub popularity: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TmdbDiscoverPage {
+    pub page: u32,
+    pub total_pages: u32,
+    pub items: Vec<TmdbDiscoverEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 pub struct TmdbPersonSearchResult {
     pub tmdb_id: i32,
@@ -752,20 +759,27 @@ pub(super) struct TmdbEpisodeGroupItemRaw {
     pub(super) order: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) episode_number: i32,
-    #[serde(default)]
-    pub(super) name: Option<String>,
-    #[serde(default)]
-    pub(super) overview: Option<String>,
-    #[serde(default)]
-    pub(super) air_date: Option<String>,
-    #[serde(default)]
-    pub(super) runtime: Option<i32>,
+    #[serde(default)] pub(super) name: Option<String>,
+    #[serde(default)] pub(super) overview: Option<String>,
+    #[serde(default)] pub(super) air_date: Option<String>,
+    #[serde(default)] pub(super) runtime: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct TmdbDiscoverPaged {
+    #[serde(default)] pub(super) page: Option<u32>,
+    #[serde(default)] pub(super) total_pages: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) results: Vec<TmdbDiscoverRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct TmdbListPageRaw {
+    #[serde(default)] pub(super) page: Option<u32>,
+    #[serde(default)] pub(super) total_pages: Option<u32>,
+    #[serde(default)] pub(super) item_count: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) items: Vec<TmdbDiscoverRaw>,
 }
 
 #[derive(Debug, Deserialize)]

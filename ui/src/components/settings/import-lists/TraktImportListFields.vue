@@ -2,9 +2,9 @@
 /**
  * Trakt Import List configuration panel (Charts, Custom Lists, User Feeds + Device Code OAuth + Browse Picker).
  *
- * Extracted from `ImportListsSettingsView.vue` to keep Trakt-specific form fields, OAuth Device Flow
- * polling, and Trakt list browsing cohesive. Emits updates for the shared Trakt config state and
- * opaque server-side `oauthGrantId` (never handling plaintext OAuth tokens in the browser).
+ * Keeps Trakt-specific form fields, OAuth Device Flow polling, and Trakt list browsing cohesive.
+ * Emits updates for the shared Trakt config state and opaque server-side `oauthGrantId`
+ * (never handling plaintext OAuth tokens in the browser).
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
@@ -23,23 +23,9 @@ import {
 } from '@/api/importLists';
 import { useTraktDeviceAuth } from '@/composables/useTraktDeviceAuth';
 import { errorMessage } from '@/lib/api';
+import type { TraktFormState } from '@/lib/importListProviders';
 
-export interface TraktFormState {
-  list_kind: 'chart' | 'custom_list' | 'user';
-  chart: 'trending' | 'popular' | 'anticipated' | 'boxoffice' | 'watched' | 'collected' | 'favorited';
-  period: 'weekly' | 'monthly' | 'yearly' | 'all';
-  user_feed: 'watchlist' | 'watched' | 'collection' | 'recommendations';
-  media_scope: 'all' | 'movie' | 'show';
-  username: string;
-  list_slug: string;
-  url: string;
-  genres: string;
-  years: string;
-  rating: string;
-  languages: string;
-  certifications: string;
-  limit: number;
-}
+export type { TraktFormState };
 
 const trakt = defineModel<TraktFormState>('trakt', { required: true });
 
@@ -136,6 +122,17 @@ async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void>
     }
   }
 }
+function selectListKind(next: TraktFormState['list_kind']): void {
+  if (trakt.value.list_kind === next) return;
+  trakt.value.list_kind = next;
+  trakt.value.username = '';
+  trakt.value.list_slug = '';
+}
+
+function handleCustomUrlInput(): void {
+  trakt.value.username = '';
+  trakt.value.list_slug = '';
+}
 </script>
 
 <template>
@@ -148,7 +145,8 @@ async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void>
           type="button"
           class="btn btn-sm justify-center"
           :class="trakt.list_kind === 'chart' ? 'btn-primary' : ''"
-          @click="trakt.list_kind = 'chart'"
+          :aria-pressed="trakt.list_kind === 'chart'"
+          @click="selectListKind('chart')"
         >
           Global Charts
         </button>
@@ -156,7 +154,8 @@ async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void>
           type="button"
           class="btn btn-sm justify-center"
           :class="trakt.list_kind === 'custom_list' ? 'btn-primary' : ''"
-          @click="trakt.list_kind = 'custom_list'"
+          :aria-pressed="trakt.list_kind === 'custom_list'"
+          @click="selectListKind('custom_list')"
         >
           Custom List
         </button>
@@ -164,7 +163,8 @@ async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void>
           type="button"
           class="btn btn-sm justify-center"
           :class="trakt.list_kind === 'user' ? 'btn-primary' : ''"
-          @click="trakt.list_kind = 'user'"
+          :aria-pressed="trakt.list_kind === 'user'"
+          @click="selectListKind('user')"
         >
           User / Watchlist
         </button>
@@ -336,6 +336,7 @@ async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void>
             required
             class="field text-base sm:text-sm font-mono"
             placeholder="https://trakt.tv/users/alice/lists/sci-fi"
+            @input="handleCustomUrlInput"
           />
         </label>
         <label class="block space-y-1">

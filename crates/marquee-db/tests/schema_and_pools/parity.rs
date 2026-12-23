@@ -804,6 +804,23 @@ async fn sqlite_schema_introspection_verifies_critical_rebuilt_indexes_and_fks()
         }),
         "user_identities must preserve issuer-scoped unique index"
     );
+    let il = &schema["import_lists"];
+    for (from_col, ref_table) in [
+        ("target_library_id", "libraries"),
+        ("quality_profile_id", "quality_profiles"),
+        ("root_folder_id", "root_folders"),
+        ("request_user_id", "users"),
+    ] {
+        assert!(
+            il.foreign_keys.contains(&ForeignKeySpec {
+                from_columns: vec![from_col.to_string()],
+                ref_table: ref_table.to_string(),
+                to_columns: vec!["id".to_string()],
+                on_delete: "SET NULL".to_string(),
+            }),
+            "import_lists must preserve FK {from_col} -> {ref_table}(id) ON DELETE SET NULL after m0024 rebuild"
+        );
+    }
 }
 
 
@@ -1181,6 +1198,13 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
                  VALUES ('{test_uid}', 0, '{now_str}')"
             ),
         ),
+        (
+            "invalid import_lists.provider",
+            format!(
+                "INSERT INTO import_lists (name, provider, config_json, created_at, updated_at) \
+                 VALUES ('Bad Scraper List', 'imdb_scraper', '{{}}', '{now_str}', '{now_str}')"
+            ),
+        ),
     ] {
         let res = pools
             .write_tx(|tx| {
@@ -1334,11 +1358,52 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
         "CHECK constraint must reject negative season_number"
     );
 
+    // 2b. Verify all 5 expanded import_lists providers (m0024) are accepted identically on SQLite & PostgreSQL.
+    let expanded_list_ids: Vec<i64> = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                use marquee_db::entities::import_lists;
+                let mut ids = Vec::new();
+                for provider in ["tmdb", "plex", "letterboxd", "custom_json", "custom_rss"] {
+                    let row = import_lists::ActiveModel {
+                        name: Set(format!("Parity {provider}")),
+                        provider: Set(provider.to_string()),
+                        enabled: Set(true),
+                        action: Set("browse_only".to_string()),
+                        media_filter: Set("all".to_string()),
+                        config_json: Set("{}".to_string()),
+                        show_on_discover: Set(false),
+                        discover_sort_order: Set(100),
+                        monitored: Set(true),
+                        search_on_add: Set(false),
+                        max_items_per_sync: Set(50),
+                        sync_interval_minutes: Set(720),
+                        last_item_count: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    ids.push(row.id);
+                }
+                Ok::<_, sea_orm::DbErr>(ids)
+            })
+        })
+        .await
+        .expect("insert all 5 expanded import_lists providers on both DB engines");
+
     // Clean up parity fixtures (deleting user cascades requests, seasons, overrides, quotas, watchlist, identities).
     pools
         .write_tx(|tx| {
             let uid = test_uid.clone();
+            let expanded_list_ids = expanded_list_ids.clone();
             Box::pin(async move {
+                use marquee_db::entities::import_lists;
+                import_lists::Entity::delete_many()
+                    .filter(import_lists::Column::Id.is_in(expanded_list_ids))
+                    .exec(tx)
+                    .await?;
                 role_request_profile_grants::Entity::delete_many()
                     .filter(role_request_profile_grants::Column::QualityProfileId.eq(profile_id))
                     .exec(tx)

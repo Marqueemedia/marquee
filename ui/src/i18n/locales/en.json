@@ -112,7 +112,7 @@
       },
       "importLists": {
         "label": "Import Lists",
-        "desc": "Subscribe to MDBList, Trakt, and external lists for automated library additions, requests, and custom Discover shelves."
+        "desc": "Subscribe to MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON, and RSS lists for automated library additions, requests, and custom Discover shelves."
       },
       "notifications": {
         "label": "Notifications",

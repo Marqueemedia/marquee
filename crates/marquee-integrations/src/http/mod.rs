@@ -613,6 +613,40 @@ mod tests {
         }
         assert!(redacted_kv.contains("safe=ok"));
         assert!(redacted_kv.contains("client_secret=\"REDACTED\""));
+
+        // Plex Watchlist RSS URL path tokens must be redacted both standalone and in prose.
+        assert_eq!(
+            redact_url_secrets("https://rss.plex.tv/01234567-89ab-cdef-0123-456789abcdef"),
+            "https://rss.plex.tv/REDACTED"
+        );
+        let plex_err = redact_secrets_in_text(
+            "Plex RSS failed for [https://rss.plex.tv/deadbeef-secret-token?foo=bar]",
+        );
+        assert!(!plex_err.contains("deadbeef-secret-token"));
+        assert!(plex_err.contains("[https://rss.plex.tv/REDACTED?foo=bar]"));
+    }
+
+    #[tokio::test]
+    async fn resolve_and_check_ssrf_blocks_metadata_and_allows_loopback() {
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.0.0.192/opc/v2/instance/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.azure.internal/metadata/instance",
+            "http://[::ffff:169.254.169.254]/feed.json",
+            "http://[fd00:ec2::23]/2023-01-01/token",
+        ] {
+            let err = resolve_and_check_ssrf(blocked).await.unwrap_err();
+            assert!(
+                is_ssrf_blocked_error(err.as_ref()),
+                "expected SsrfBlockedError for {blocked}, got: {err}"
+            );
+        }
+
+        let ok_url = resolve_and_check_ssrf("http://127.0.0.1:8080/list.json")
+            .await
+            .unwrap();
+        assert_eq!(ok_url.host_str(), Some("127.0.0.1"));
     }
 
     #[tokio::test]

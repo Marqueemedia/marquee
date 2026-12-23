@@ -1,23 +1,33 @@
 <script setup lang="ts">
 /**
  * Reusable masked secret input with accessible show/hide toggle and optional "Clear saved" checkbox.
- * Used by `NotificationChannelModal.vue` to keep secret autofill hardening (`autocomplete="new-password"`)
- * and mobile touch hit targets consistent across all notification providers.
+ * Shared by `NotificationChannelModal.vue` and Import List provider field panels to keep secret
+ * autofill hardening (`autocomplete="new-password"`) and mobile touch targets consistent.
  */
 import { Eye, EyeOff } from 'lucide-vue-next';
 
-defineProps<{
-  id: string;
-  label: string;
-  modelValue: string;
-  showSecrets: boolean;
-  configured?: boolean;
-  placeholder?: string | null;
-  hint?: string | null;
-  clearable?: boolean;
-  clearValue?: boolean;
-  clearId?: string;
-}>();
+withDefaults(
+  defineProps<{
+    id: string;
+    label: string;
+    modelValue: string;
+    showSecrets: boolean;
+    /** Whether a previously saved secret can be kept when left blank. */
+    configured?: boolean;
+    /** Whether a saved secret exists in the DB (defaults to `configured`), enabling "Clear saved". */
+    hasSavedSecret?: boolean;
+    /** Marks the input required unless `clearValue` is checked. */
+    required?: boolean;
+    placeholder?: string | null;
+    hint?: string | null;
+    clearable?: boolean;
+    clearValue?: boolean;
+    clearId?: string;
+  }>(),
+  {
+    hasSavedSecret: undefined,
+  },
+);
 
 const emit = defineEmits<{
   'update:modelValue': [value: string];
@@ -34,7 +44,7 @@ const emit = defineEmits<{
         <span v-if="configured" class="text-ok ml-1">(Configured)</span>
       </label>
       <label
-        v-if="clearable && configured"
+        v-if="clearable && (hasSavedSecret ?? configured)"
         class="inline-flex items-center gap-1 text-[11px] text-muted cursor-pointer"
       >
         <input
@@ -53,6 +63,7 @@ const emit = defineEmits<{
         :value="modelValue"
         :type="showSecrets ? 'text' : 'password'"
         :disabled="Boolean(clearValue)"
+        :required="Boolean(required) && !clearValue"
         class="field font-mono text-base sm:text-sm pr-10"
         :placeholder="configured ? '•••••••• (leave blank to keep)' : (placeholder ?? '')"
         autocomplete="new-password"

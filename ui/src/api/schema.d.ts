@@ -5662,7 +5662,7 @@ export interface components {
         /** @enum {string} */
         ImportListMediaFilter: "all" | "movie" | "series" | "anime";
         /** @enum {string} */
-        ImportListProviderType: "mdblist" | "trakt";
+        ImportListProviderType: "mdblist" | "trakt" | "tmdb" | "plex" | "letterboxd" | "custom_json" | "custom_rss";
         ImportListResponse: {
             action: components["schemas"]["ImportListAction"];
             config: unknown;
@@ -8235,6 +8235,7 @@ export interface components {
             ok: boolean;
         };
         TestImportListBody: {
+            clear_secret?: boolean | null;
             config: unknown;
             provider: components["schemas"]["ImportListProviderType"];
             saved_list_id?: components["schemas"]["ImportListId"] | null;
@@ -8592,6 +8593,7 @@ export interface components {
         };
         UpdateImportListBody: {
             action?: components["schemas"]["ImportListAction"];
+            clear_secret?: boolean | null;
             config: unknown;
             /** Format: int32 */
             discover_sort_order?: number;

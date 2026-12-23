@@ -1,17 +1,18 @@
-//! TMDB multi-search, discover shelves, recommendations, and person search/details.
+//! TMDB multi-search, discover shelves, lists/charts, recommendations, and person search/details.
 //!
-//! Owns `TmdbClient::search_multi`, `fetch_discover_shelf`, `fetch_recommendations`,
-//! `search_person`, and `person_details`. Does *not* own movie (`tmdb::movies`) or TV
-//! (`tmdb::tv`) detail endpoints.
-//! Invariant: `fetch_recommendations` and `person_details` treat HTTP 404 as empty/`None`.
+//! Owns `TmdbClient::search_multi`, `fetch_discover_shelf`, `fetch_list_page`, `fetch_chart_page`,
+//! `discover_by_filter_page`, `fetch_recommendations`, `search_person`, and `person_details`.
+//! Does *not* own movie (`tmdb::movies`) or TV (`tmdb::tv`) detail endpoints.
+//! Invariants: omits default `page=1` and `include_adult=false` for relay CDN caching;
+//! `fetch_recommendations` and `person_details` treat HTTP 404 as empty/`None`.
 
 use anyhow::{Result, bail};
 use marquee_domain::MediaType;
 
 use super::dto::{
-    TmdbDiscoverEntry, TmdbDiscoverPaged, TmdbDiscoverRaw, TmdbMultiSearchResult, TmdbPagedMulti,
-    TmdbPagedPeople, TmdbPersonCombinedCreditsRaw, TmdbPersonCreditEntry, TmdbPersonDetailRaw,
-    TmdbPersonDetails, TmdbPersonSearchResult,
+    TmdbDiscoverEntry, TmdbDiscoverPage, TmdbDiscoverPaged, TmdbDiscoverRaw, TmdbListPageRaw,
+    TmdbMultiSearchResult, TmdbPagedMulti, TmdbPagedPeople, TmdbPersonCombinedCreditsRaw,
+    TmdbPersonCreditEntry, TmdbPersonDetailRaw, TmdbPersonDetails, TmdbPersonSearchResult,
 };
 use super::{
     TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, compact_search_fallback,
@@ -184,6 +185,172 @@ impl TmdbClient {
             .into_iter()
             .filter_map(|r| map_discover_raw(r, default_mt))
             .collect())
+    }
+
+    /// Fetches a paginated public TMDB v3 list (`GET /list/{list_id}`).
+    ///
+    /// Omits default `page=1` so caching relays share canonical edge keys.
+    pub async fn fetch_list_page(&self, list_id: i64, page: u32) -> Result<TmdbDiscoverPage> {
+        if list_id <= 0 {
+            bail!("Invalid TMDB list ID {list_id}");
+        }
+        let page_num = page.clamp(1, 100);
+        let page_str = page_num.to_string();
+        let path = format!("/list/{list_id}");
+        let mut params: Vec<(&str, &str)> = vec![("language", self.preferences.language.as_str())];
+        if page_num > 1 {
+            params.push(("page", page_str.as_str()));
+        }
+        let data: TmdbListPageRaw = self
+            .get_json(&path, &params, &format!("TMDB list {list_id} fetch failed"))
+            .await?;
+        let raw_item_len = data.items.len();
+        let items = data
+            .items
+            .into_iter()
+            .filter_map(|r| {
+                // TMDB list items usually include `media_type`; fall back to `title` vs `name`
+                // if omitted on legacy v3 payloads.
+                let fallback_mt = if r.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "movies"
+                } else {
+                    "tv"
+                };
+                map_discover_raw(r, fallback_mt)
+            })
+            .collect();
+        // Modern TMDB v3 `/list/{id}` returns `total_pages`; older payloads and some mirrors
+        // return only `item_count` (20/page). Handle partial final pages (page > 1 && len < 20)
+        // and single-page unpaginated responses cleanly without overestimating `total_pages`.
+        let total_pages = data
+            .total_pages
+            .or_else(|| {
+                data.item_count.map(|count| {
+                    if raw_item_len == 0
+                        || (page_num == 1 && (count as usize) <= raw_item_len)
+                    {
+                        1
+                    } else if page_num > 1 && raw_item_len < 20 {
+                        page_num
+                    } else {
+                        count.div_ceil(20u32.max(raw_item_len as u32))
+                    }
+                })
+            })
+            .unwrap_or(1)
+            .max(1);
+        Ok(TmdbDiscoverPage {
+            page: data.page.unwrap_or(page_num).max(1),
+            total_pages,
+            items,
+        })
+    }
+
+    /// Fetches a paginated TMDB v3 movie or TV chart endpoint:
+    /// - Movies: `popular`, `upcoming`, `top_rated`, `now_playing` (sends `language` + `region`)
+    /// - TV: `popular`, `top_rated`, `on_the_air`, `airing_today` (sends `language` only)
+    ///
+    /// Omits default `page=1` and unsupported `include_adult` for relay CDN cache reuse.
+    pub async fn fetch_chart_page(
+        &self,
+        media_type: MediaType,
+        chart: &str,
+        page: u32,
+    ) -> Result<TmdbDiscoverPage> {
+        let (path, default_mt, supports_region) = match (media_type, chart) {
+            (MediaType::Movie, "popular") => ("/movie/popular", "movies", true),
+            (MediaType::Movie, "upcoming") => ("/movie/upcoming", "movies", true),
+            (MediaType::Movie, "top_rated") => ("/movie/top_rated", "movies", true),
+            (MediaType::Movie, "now_playing") => ("/movie/now_playing", "movies", true),
+            (MediaType::Series | MediaType::Anime, "popular") => ("/tv/popular", "tv", false),
+            (MediaType::Series | MediaType::Anime, "top_rated") => ("/tv/top_rated", "tv", false),
+            (MediaType::Series | MediaType::Anime, "on_the_air") => {
+                ("/tv/on_the_air", "tv", false)
+            }
+            (MediaType::Series | MediaType::Anime, "airing_today") => {
+                ("/tv/airing_today", "tv", false)
+            }
+            _ => bail!("Unsupported TMDB chart '{chart}' for {media_type:?}"),
+        };
+
+        let page_num = page.clamp(1, 100);
+        let page_str = page_num.to_string();
+        let mut params: Vec<(&str, &str)> = vec![("language", self.preferences.language.as_str())];
+        if page_num > 1 {
+            params.push(("page", page_str.as_str()));
+        }
+        if supports_region {
+            params.push(("region", self.preferences.region.as_str()));
+        }
+
+        let data: TmdbDiscoverPaged = self
+            .get_json(path, &params, &format!("TMDB chart '{path}' fetch failed"))
+            .await?;
+        let items = data
+            .results
+            .into_iter()
+            .filter_map(|r| map_discover_raw(r, default_mt))
+            .collect();
+        Ok(TmdbDiscoverPage {
+            page: data.page.unwrap_or(page_num).max(1),
+            total_pages: data.total_pages.unwrap_or(1).max(1),
+            items,
+        })
+    }
+
+    /// Fetches a paginated TMDB `/discover/movie` or `/discover/tv` query filtered by
+    /// `with_companies` or `with_keywords`, sorted by `popularity.desc`.
+    ///
+    /// Omits default `page=1` and `include_adult=false` for relay CDN cache reuse.
+    pub async fn discover_by_filter_page(
+        &self,
+        media_type: MediaType,
+        filter_key: &str,
+        filter_id: i64,
+        page: u32,
+    ) -> Result<TmdbDiscoverPage> {
+        if filter_id <= 0 {
+            bail!("Invalid TMDB {filter_key} ID {filter_id}");
+        }
+        if !matches!(filter_key, "with_companies" | "with_keywords") {
+            bail!("Unsupported TMDB discover filter '{filter_key}'");
+        }
+        let (path, default_mt) = match media_type {
+            MediaType::Movie => ("/discover/movie", "movies"),
+            MediaType::Series | MediaType::Anime => ("/discover/tv", "tv"),
+        };
+        let page_num = page.clamp(1, 100);
+        let page_str = page_num.to_string();
+        let filter_str = filter_id.to_string();
+        let mut params: Vec<(&str, &str)> = vec![
+            ("language", self.preferences.language.as_str()),
+            ("sort_by", "popularity.desc"),
+            (filter_key, filter_str.as_str()),
+        ];
+        if self.preferences.include_adult {
+            params.push(("include_adult", "true"));
+        }
+        if page_num > 1 {
+            params.push(("page", page_str.as_str()));
+        }
+
+        let data: TmdbDiscoverPaged = self
+            .get_json(
+                path,
+                &params,
+                &format!("TMDB discover {path} ({filter_key}={filter_id}) failed"),
+            )
+            .await?;
+        let items = data
+            .results
+            .into_iter()
+            .filter_map(|r| map_discover_raw(r, default_mt))
+            .collect();
+        Ok(TmdbDiscoverPage {
+            page: data.page.unwrap_or(page_num).max(1),
+            total_pages: data.total_pages.unwrap_or(1).max(1),
+            items,
+        })
     }
 
     /// Fetches TMDB title recommendations for a movie or TV series, treating 404 as empty.

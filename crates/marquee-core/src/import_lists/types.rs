@@ -5,13 +5,19 @@
 //! (`import_lists::service`) or sync execution (`import_lists::sync`).
 //! Invariant: custom `Debug` impls redact `secret_override` so secrets never leak to logs.
 
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
+use marquee_db::entities::import_lists;
 use marquee_domain::{
     ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
     QualityProfileId, RootFolderId, TagId, UserId,
 };
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::error::CoreError;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportListView {
@@ -52,7 +58,7 @@ pub struct CreateImportListInput {
     pub action: ImportListAction,
     pub media_filter: ImportListMediaFilter,
     pub config: Value,
-    pub secret_override: Option<String>,
+    pub secret_override: Option<SecretString>,
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
@@ -91,8 +97,11 @@ pub struct UpdateImportListInput {
     pub action: ImportListAction,
     pub media_filter: ImportListMediaFilter,
     pub config: Value,
-    /// `None` preserves existing secret; `Some("")` clears it.
-    pub secret_override: Option<String>,
+    /// `None` preserves existing secret (unless `clear_secret` is `Some(true)`); `Some("")` clears it.
+    pub secret_override: Option<SecretString>,
+    /// When `Some(true)`, explicitly clears any stored `secret_enc` on this import list.
+    #[serde(default)]
+    pub clear_secret: Option<bool>,
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
@@ -118,6 +127,7 @@ impl std::fmt::Debug for UpdateImportListInput {
             .field("action", &self.action)
             .field("media_filter", &self.media_filter)
             .field("secret_override", &self.secret_override.as_ref().map(|_| "[REDACTED]"))
+            .field("clear_secret", &self.clear_secret)
             .field("request_user_id", &self.request_user_id)
             .finish()
     }
@@ -141,4 +151,53 @@ pub struct ImportListSyncOutcome {
     pub skipped_excluded: usize,
     pub skipped_filtered: usize,
     pub errors: usize,
+}
+
+pub(super) fn model_to_view(
+    row: import_lists::Model,
+    tag_ids: Vec<TagId>,
+) -> Result<ImportListView, CoreError> {
+    let provider = ImportListProviderType::from_str(&row.provider)
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid provider in DB: {e}")))?;
+    let action = ImportListAction::from_str(&row.action)
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid action in DB: {e}")))?;
+    let media_filter = ImportListMediaFilter::from_str(&row.media_filter)
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid media_filter in DB: {e}")))?;
+    let config = serde_json::from_str(&row.config_json).unwrap_or(Value::Object(Default::default()));
+    let request_user_id = row
+        .request_user_id
+        .as_deref()
+        .and_then(|s| UserId::from_str(s).ok());
+    Ok(ImportListView {
+        id: ImportListId::new(row.id),
+        name: row.name,
+        provider,
+        enabled: row.enabled,
+        action,
+        media_filter,
+        config,
+        has_secret_override: row
+            .secret_enc
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        show_on_discover: row.show_on_discover,
+        discover_sort_order: row.discover_sort_order,
+        target_library_id: row.target_library_id.map(LibraryId::new),
+        quality_profile_id: row.quality_profile_id.map(QualityProfileId::new),
+        root_folder_id: row.root_folder_id.map(RootFolderId::new),
+        monitored: row.monitored,
+        search_on_add: row.search_on_add,
+        min_rating: row.min_rating,
+        min_year: row.min_year,
+        max_items_per_sync: row.max_items_per_sync,
+        sync_interval_minutes: row.sync_interval_minutes,
+        request_user_id,
+        tag_ids,
+        last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&Utc)),
+        last_sync_status: row.last_sync_status,
+        last_sync_error: row.last_sync_error,
+        last_item_count: row.last_item_count,
+        created_at: row.created_at.with_timezone(&Utc),
+        updated_at: row.updated_at.with_timezone(&Utc),
+    })
 }

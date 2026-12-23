@@ -37,13 +37,26 @@ pub fn redact_url_secrets(raw: &str) -> String {
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
 
-    // Redact Discord webhook tokens (`/api/webhooks/{id}/{token}`) and Telegram bot tokens (`/bot{token}/...`).
+    // Redact Discord webhook tokens (`/api/webhooks/{id}/{token}`), Telegram bot tokens
+    // (`/bot{token}/...`), Slack webhooks (`/services/T.../B.../{token}`), and Plex Watchlist
+    // RSS feed tokens (`https://rss.plex.tv/{token}`).
+    let is_plex_rss_host = parsed
+        .host_str()
+        .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("rss.plex.tv"));
     if let Some(segments) = parsed
         .path_segments()
         .map(|it| it.map(str::to_string).collect::<Vec<_>>())
     {
         let mut modified = false;
         let mut next_segs = segments.clone();
+        if is_plex_rss_host {
+            for (i, seg) in segments.iter().enumerate() {
+                if !seg.is_empty() {
+                    next_segs[i] = "REDACTED".to_string();
+                    modified = true;
+                }
+            }
+        }
         for (i, seg) in segments.iter().enumerate() {
             if seg.starts_with("bot") && seg.len() > 3 && seg.contains(':') {
                 next_segs[i] = "botREDACTED".to_string();
@@ -154,9 +167,21 @@ pub fn redact_urls_in_text(raw: &str) -> String {
                 end += 1;
             }
             let mut token_end = end;
-            while token_end > i
-                && matches!(bytes[token_end - 1], b',' | b';' | b')' | b'.' | b'!')
-            {
+            while token_end > i {
+                let last = bytes[token_end - 1];
+                let should_trim = match last {
+                    b',' | b';' | b')' | b'}' | b'.' | b'!' => true,
+                    b']' => {
+                        let slice = &bytes[i..token_end];
+                        let opens = slice.iter().filter(|&&b| b == b'[').count();
+                        let closes = slice.iter().filter(|&&b| b == b']').count();
+                        closes > opens
+                    }
+                    _ => false,
+                };
+                if !should_trim {
+                    break;
+                }
                 token_end -= 1;
             }
             let candidate_end = if token_end > i { token_end } else { end };
