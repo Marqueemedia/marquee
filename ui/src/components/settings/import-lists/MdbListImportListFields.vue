@@ -4,7 +4,9 @@
  * fetch limit, and optional per-list API key override via `ChannelSecretField`.
  */
 import ChannelSecretField from '@/components/settings/ChannelSecretField.vue';
+import OAuthConnectCard from '@/components/settings/import-lists/OAuthConnectCard.vue';
 import type { MdbListSummary } from '@/api/importLists';
+import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
 import type { MdbListFormState } from '@/lib/importListProviders';
 
 const mdblist = defineModel<MdbListFormState>('mdblist', { required: true });
@@ -14,6 +16,9 @@ const clearSecret = defineModel<boolean>('clearSecret', { required: true });
 
 defineProps<{
   hasSavedSecret: boolean;
+  oauthAvailable?: boolean;
+  savedListId?: string | null;
+  oauthGrantId?: string | null;
   browseLoading: boolean;
   browseError: string;
   browseItems: MdbListSummary[];
@@ -22,6 +27,8 @@ defineProps<{
 const emit = defineEmits<{
   browse: [scope: 'user' | 'top'];
   pick: [summary: MdbListSummary];
+  authorized: [payload: OAuthAuthorizedPayload];
+  error: [message: string];
 }>();
 </script>
 
@@ -91,6 +98,19 @@ const emit = defineEmits<{
         />
       </label>
     </div>
+
+    <OAuthConnectCard
+      v-if="oauthAvailable"
+      provider="mdblist"
+      provider-label="MDBList"
+      :available="Boolean(oauthAvailable)"
+      :saved-list-id="savedListId"
+      :has-saved-secret="hasSavedSecret"
+      :oauth-grant-id="oauthGrantId"
+      hint="Sign in with MDBList via OAuth, or leave unconnected to use your Settings → Metadata API key."
+      @authorized="emit('authorized', $event)"
+      @error="emit('error', $event)"
+    />
 
     <ChannelSecretField
       id="mdblist-api-key-override"

@@ -1364,7 +1364,16 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
             Box::pin(async move {
                 use marquee_db::entities::import_lists;
                 let mut ids = Vec::new();
-                for provider in ["tmdb", "plex", "letterboxd", "custom_json", "custom_rss"] {
+                for provider in [
+                    "tmdb",
+                    "plex",
+                    "letterboxd",
+                    "custom_json",
+                    "custom_rss",
+                    "simkl",
+                    "anilist",
+                    "myanimelist",
+                ] {
                     let row = import_lists::ActiveModel {
                         name: Set(format!("Parity {provider}")),
                         provider: Set(provider.to_string()),

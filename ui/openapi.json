@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.7"
+    "version": "2.0.0-rc.8"
   },
   "paths": {
     "/api/v1/account/mdblist": {
@@ -5386,6 +5386,41 @@
         ]
       }
     },
+    "/api/v1/import-lists/oauth/providers": {
+      "get": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "get_import_list_oauth_providers",
+        "responses": {
+          "200": {
+            "description": "Available 1-click OAuth providers for Import Lists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListOAuthProvidersResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/import-lists/providers/mdblist/browse": {
       "get": {
         "tags": [
@@ -5572,6 +5607,128 @@
           },
           "400": {
             "description": "Trakt Client ID / Secret not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/providers/{provider}/oauth/poll": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "poll_provider_import_list_oauth",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Import list provider type",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListProviderType"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportListOAuthPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Unified OAuth poll outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListOAuthPollResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid poll_id or saved_list_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/providers/{provider}/oauth/start": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "start_provider_import_list_oauth",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Import list provider type",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListProviderType"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unified OAuth flow started for Import List provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListOAuthStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Provider does not support OAuth or relay is disabled",
             "content": {
               "application/json": {
                 "schema": {
@@ -20229,6 +20386,12 @@
           "name": {
             "type": "string"
           },
+          "oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider": {
             "$ref": "#/components/schemas/ImportListProviderType"
           },
@@ -23489,6 +23652,136 @@
           "anime"
         ]
       },
+      "ImportListOAuthPollBody": {
+        "type": "object",
+        "required": [
+          "poll_id"
+        ],
+        "properties": {
+          "poll_id": {
+            "type": "string"
+          },
+          "saved_list_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportListId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ImportListOAuthPollResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ImportListOAuthProvidersResponse": {
+        "type": "object",
+        "required": [
+          "plex",
+          "trakt",
+          "tmdb",
+          "simkl",
+          "anilist",
+          "myanimelist",
+          "mdblist"
+        ],
+        "properties": {
+          "anilist": {
+            "type": "boolean"
+          },
+          "mdblist": {
+            "type": "boolean"
+          },
+          "myanimelist": {
+            "type": "boolean"
+          },
+          "plex": {
+            "type": "boolean"
+          },
+          "simkl": {
+            "type": "boolean"
+          },
+          "tmdb": {
+            "type": "boolean"
+          },
+          "trakt": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ImportListOAuthStartResponse": {
+        "type": "object",
+        "required": [
+          "poll_id",
+          "flow_type",
+          "expires_in",
+          "interval"
+        ],
+        "properties": {
+          "authorize_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "flow_type": {
+            "type": "string"
+          },
+          "interval": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "poll_id": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verification_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ImportListProviderType": {
         "type": "string",
         "enum": [
@@ -23498,7 +23791,10 @@
           "plex",
           "letterboxd",
           "custom_json",
-          "custom_rss"
+          "custom_rss",
+          "simkl",
+          "anilist",
+          "myanimelist"
         ]
       },
       "ImportListResponse": {
@@ -33681,6 +33977,12 @@
             ]
           },
           "config": {},
+          "oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider": {
             "$ref": "#/components/schemas/ImportListProviderType"
           },
@@ -35126,6 +35428,12 @@
           },
           "name": {
             "type": "string"
+          },
+          "oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "quality_profile_id": {
             "oneOf": [

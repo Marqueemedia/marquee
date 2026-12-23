@@ -1499,9 +1499,9 @@ async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    Migrator::down(&conn, Some(2))
         .await
-        .expect("m0024::down must succeed cleanly");
+        .expect("m0025+m0024::down must succeed cleanly");
 
     let surviving_count: i64 = conn
         .query_one_raw(Statement::from_string(
@@ -1575,6 +1575,117 @@ async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
     .insert(&conn)
     .await
     .expect("m0024 re-up restores expanded provider CHECK constraint");
+}
+
+#[tokio::test]
+async fn m0025_import_lists_oauth_providers_check_and_rollback_roundtrip() {
+    use marquee_db::entities::import_lists;
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector, Statement,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_000025_oauth_providers.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                for provider in ["tmdb", "simkl", "anilist", "myanimelist"] {
+                    import_lists::ActiveModel {
+                        name: Set(format!("List {provider}")),
+                        provider: Set(provider.to_string()),
+                        enabled: Set(true),
+                        action: Set("browse_only".to_string()),
+                        media_filter: Set("all".to_string()),
+                        config_json: Set("{}".to_string()),
+                        show_on_discover: Set(false),
+                        discover_sort_order: Set(100),
+                        monitored: Set(true),
+                        search_on_add: Set(false),
+                        max_items_per_sync: Set(50),
+                        sync_interval_minutes: Set(720),
+                        last_item_count: Set(0),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert tmdb + simkl + anilist + myanimelist rows");
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0025::down must succeed cleanly");
+
+    let surviving: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM import_lists".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(surviving, 1, "only tmdb row should survive m0025::down");
+
+    let post_down_simkl = import_lists::ActiveModel {
+        name: Set("Should Fail After m0025 Down".to_string()),
+        provider: Set("simkl".to_string()),
+        enabled: Set(true),
+        action: Set("browse_only".to_string()),
+        media_filter: Set("all".to_string()),
+        config_json: Set("{}".to_string()),
+        show_on_discover: Set(false),
+        discover_sort_order: Set(100),
+        monitored: Set(true),
+        search_on_add: Set(false),
+        max_items_per_sync: Set(50),
+        sync_interval_minutes: Set(720),
+        last_item_count: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await;
+    assert!(post_down_simkl.is_err());
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0025::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0025 roundtrip");
 }
 
 

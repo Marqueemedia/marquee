@@ -20,7 +20,7 @@ use super::sqlite_rebuild::run_sqlite_table_rebuild;
 pub struct Migration;
 
 const IMPORT_LIST_PROVIDER_CHECK_V2: &str = "provider IN ('mdblist', 'trakt')";
-const IMPORT_LIST_PROVIDER_CHECK_V3: &str =
+pub(super) const IMPORT_LIST_PROVIDER_CHECK_V3: &str =
     "provider IN ('mdblist', 'trakt', 'tmdb', 'plex', 'letterboxd', 'custom_json', 'custom_rss')";
 const IMPORT_LIST_ACTION_CHECK: &str =
     "action IN ('browse_only', 'add_to_library', 'create_request')";
@@ -100,36 +100,39 @@ enum Users {
     Id,
 }
 
-async fn cleanup_expanded_import_lists(db: &SchemaManagerConnection<'_>) -> Result<(), DbErr> {
+pub(super) async fn cleanup_import_list_providers(
+    db: &SchemaManagerConnection<'_>,
+    providers_in_sql: &'static str,
+) -> Result<(), DbErr> {
     db.execute_unprepared(&format!(
         "DELETE FROM import_list_items
-         WHERE import_list_id IN (SELECT id FROM import_lists WHERE provider IN {EXPANDED_PROVIDERS_IN});"
+         WHERE import_list_id IN (SELECT id FROM import_lists WHERE provider IN {providers_in_sql});"
     ))
     .await?;
     db.execute_unprepared(&format!(
         "DELETE FROM import_list_tags
-         WHERE import_list_id IN (SELECT id FROM import_lists WHERE provider IN {EXPANDED_PROVIDERS_IN});"
+         WHERE import_list_id IN (SELECT id FROM import_lists WHERE provider IN {providers_in_sql});"
     ))
     .await?;
     db.execute_unprepared(&format!(
-        "DELETE FROM import_lists WHERE provider IN {EXPANDED_PROVIDERS_IN};"
+        "DELETE FROM import_lists WHERE provider IN {providers_in_sql};"
     ))
     .await?;
     Ok(())
 }
 
-async fn rebuild_sqlite_import_lists(
+pub(super) async fn rebuild_sqlite_import_lists(
     manager: &SchemaManager<'_>,
     provider_check: &'static str,
-    cleanup_expanded_rows: bool,
+    cleanup_providers_in: Option<&'static str>,
 ) -> Result<(), DbErr> {
     let db = manager.get_connection();
     run_sqlite_table_rebuild(
         db,
         &["import_lists", "import_list_items", "import_list_tags"],
         || async {
-        if cleanup_expanded_rows {
-            cleanup_expanded_import_lists(db).await?;
+        if let Some(providers_in_sql) = cleanup_providers_in {
+            cleanup_import_list_providers(db, providers_in_sql).await?;
         }
 
         let create_lists = Table::create()
@@ -301,7 +304,7 @@ async fn rebuild_sqlite_import_lists(
     .await
 }
 
-async fn update_pg_import_list_provider_check(
+pub(super) async fn update_pg_import_list_provider_check(
     manager: &SchemaManager<'_>,
     provider_check: &'static str,
 ) -> Result<(), DbErr> {
@@ -335,7 +338,7 @@ impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         match manager.get_database_backend() {
             DbBackend::Sqlite => {
-                rebuild_sqlite_import_lists(manager, IMPORT_LIST_PROVIDER_CHECK_V3, false).await?;
+                rebuild_sqlite_import_lists(manager, IMPORT_LIST_PROVIDER_CHECK_V3, None).await?;
             }
             DbBackend::Postgres => {
                 update_pg_import_list_provider_check(manager, IMPORT_LIST_PROVIDER_CHECK_V3)
@@ -349,10 +352,16 @@ impl MigrationTrait for Migration {
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         match manager.get_database_backend() {
             DbBackend::Sqlite => {
-                rebuild_sqlite_import_lists(manager, IMPORT_LIST_PROVIDER_CHECK_V2, true).await?;
+                rebuild_sqlite_import_lists(
+                    manager,
+                    IMPORT_LIST_PROVIDER_CHECK_V2,
+                    Some(EXPANDED_PROVIDERS_IN),
+                )
+                .await?;
             }
             DbBackend::Postgres => {
-                cleanup_expanded_import_lists(manager.get_connection()).await?;
+                cleanup_import_list_providers(manager.get_connection(), EXPANDED_PROVIDERS_IN)
+                    .await?;
                 update_pg_import_list_provider_check(manager, IMPORT_LIST_PROVIDER_CHECK_V2)
                     .await?;
             }

@@ -541,6 +541,8 @@ fn finalize_feed_entry(
         tmdb_id: ids.tmdb_id,
         imdb_id: ids.imdb_id,
         tvdb_id: ids.tvdb_id,
+        anilist_id: None,
+        mal_id: None,
         title: clean_title,
         year,
         poster_url,

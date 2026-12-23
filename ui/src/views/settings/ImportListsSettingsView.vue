@@ -21,11 +21,14 @@ import {
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import AniListImportListFields from '@/components/settings/import-lists/AniListImportListFields.vue';
 import CustomJsonImportListFields from '@/components/settings/import-lists/CustomJsonImportListFields.vue';
 import CustomRssImportListFields from '@/components/settings/import-lists/CustomRssImportListFields.vue';
 import LetterboxdImportListFields from '@/components/settings/import-lists/LetterboxdImportListFields.vue';
 import MdbListImportListFields from '@/components/settings/import-lists/MdbListImportListFields.vue';
+import MyAnimeListImportListFields from '@/components/settings/import-lists/MyAnimeListImportListFields.vue';
 import PlexImportListFields from '@/components/settings/import-lists/PlexImportListFields.vue';
+import SimklImportListFields from '@/components/settings/import-lists/SimklImportListFields.vue';
 import TmdbImportListFields from '@/components/settings/import-lists/TmdbImportListFields.vue';
 import TraktImportListFields from '@/components/settings/import-lists/TraktImportListFields.vue';
 import { useImportListsSettings } from '@/composables/useImportListsSettings';
@@ -45,6 +48,7 @@ const {
   lists,
   libraries,
   profiles,
+  oauthProviders,
   modalOpen,
   editingId,
   editingHasSavedSecret,
@@ -55,6 +59,8 @@ const {
   clearSecret,
   traktOAuthGrantId,
   traktOAuthUsername,
+  oauthGrantId,
+  oauthUsername,
   browseLoading,
   browseError,
   browseItems,
@@ -70,6 +76,7 @@ const {
   closeModal,
   selectProvider,
   markEditingSecretPersisted,
+  handleProviderOAuthAuthorized,
   loadBrowse,
   pickMdbList,
   pickTraktList,
@@ -257,11 +264,16 @@ function requestSave(): void {
           v-model:show-secrets="showSecrets"
           v-model:clear-secret="clearSecret"
           :has-saved-secret="editingHasSavedSecret"
+          :oauth-available="oauthProviders.mdblist"
+          :saved-list-id="editingId"
+          :oauth-grant-id="oauthGrantId"
           :browse-loading="browseLoading"
           :browse-error="browseError"
           :browse-items="browseItems"
           @browse="loadBrowse"
           @pick="pickMdbList"
+          @authorized="handleProviderOAuthAuthorized"
+          @error="modalError = $event"
         />
 
         <TraktImportListFields
@@ -281,6 +293,12 @@ function requestSave(): void {
         <TmdbImportListFields
           v-else-if="form.provider === 'tmdb'"
           v-model:tmdb="form.configs.tmdb"
+          :oauth-available="oauthProviders.tmdb"
+          :saved-list-id="editingId"
+          :has-saved-secret="editingHasSavedSecret"
+          :oauth-grant-id="oauthGrantId"
+          @authorized="handleProviderOAuthAuthorized"
+          @error="modalError = $event"
         />
 
         <PlexImportListFields
@@ -292,6 +310,44 @@ function requestSave(): void {
           :has-saved-secret="editingHasSavedSecret"
           :saved-mode="editingSavedPlexMode"
           :is-enabled="form.enabled"
+          :saved-list-id="editingId"
+          :oauth-grant-id="oauthGrantId"
+          :oauth-username="oauthUsername"
+          @authorized="handleProviderOAuthAuthorized"
+          @error="modalError = $event"
+        />
+
+        <SimklImportListFields
+          v-else-if="form.provider === 'simkl'"
+          v-model:simkl="form.configs.simkl"
+          :oauth-available="oauthProviders.simkl"
+          :saved-list-id="editingId"
+          :has-saved-secret="editingHasSavedSecret"
+          :oauth-grant-id="oauthGrantId"
+          @authorized="handleProviderOAuthAuthorized"
+          @error="modalError = $event"
+        />
+
+        <AniListImportListFields
+          v-else-if="form.provider === 'anilist'"
+          v-model:anilist="form.configs.anilist"
+          :oauth-available="oauthProviders.anilist"
+          :saved-list-id="editingId"
+          :has-saved-secret="editingHasSavedSecret"
+          :oauth-grant-id="oauthGrantId"
+          @authorized="handleProviderOAuthAuthorized"
+          @error="modalError = $event"
+        />
+
+        <MyAnimeListImportListFields
+          v-else-if="form.provider === 'myanimelist'"
+          v-model:myanimelist="form.configs.myanimelist"
+          :oauth-available="oauthProviders.myanimelist"
+          :saved-list-id="editingId"
+          :has-saved-secret="editingHasSavedSecret"
+          :oauth-grant-id="oauthGrantId"
+          @authorized="handleProviderOAuthAuthorized"
+          @error="modalError = $event"
         />
 
         <LetterboxdImportListFields

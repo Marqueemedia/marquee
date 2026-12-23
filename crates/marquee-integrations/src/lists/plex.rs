@@ -263,6 +263,8 @@ impl PlexImportListProvider {
                 tmdb_id: guids.tmdb_id,
                 imdb_id: guids.imdb_id,
                 tvdb_id: guids.tvdb_id,
+                anilist_id: None,
+                mal_id: None,
                 title: entry.title,
                 year: entry.year,
                 poster_url: safe_poster,

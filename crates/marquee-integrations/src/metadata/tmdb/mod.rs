@@ -11,6 +11,7 @@ mod discover;
 mod dto;
 mod movies;
 mod tv;
+mod v4;
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -34,6 +35,8 @@ pub use self::dto::{
     TmdbPersonDetails, TmdbPersonSearchResult, TmdbPreferences, TmdbSearchResult,
     TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails, episode_group_type_label,
 };
+
+pub use self::v4::{DEFAULT_TMDB_V4_BASE_URL, TmdbV4ListSummary, TmdbV4UserClient};
 
 pub const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
 pub const DEFAULT_TMDB_LANGUAGE: &str = "en-US";

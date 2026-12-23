@@ -16,6 +16,9 @@ const listQualityProfilesMock = vi.fn();
 const listUsersMock = vi.fn();
 const startTraktImportListOAuthMock = vi.fn();
 const pollTraktImportListOAuthMock = vi.fn();
+const getImportListOAuthProvidersMock = vi.fn();
+const startProviderImportListOAuthMock = vi.fn();
+const pollProviderImportListOAuthMock = vi.fn();
 const browseMdbListListsMock = vi.fn();
 const browseTraktListsMock = vi.fn();
 
@@ -29,6 +32,9 @@ vi.mock('@/api/importLists', () => ({
   syncAllImportLists: vi.fn(),
   browseMdbListLists: (...args: unknown[]) => browseMdbListListsMock(...args),
   browseTraktLists: (...args: unknown[]) => browseTraktListsMock(...args),
+  getImportListOAuthProviders: (...args: unknown[]) => getImportListOAuthProvidersMock(...args),
+  startProviderImportListOAuth: (...args: unknown[]) => startProviderImportListOAuthMock(...args),
+  pollProviderImportListOAuth: (...args: unknown[]) => pollProviderImportListOAuthMock(...args),
   startTraktImportListOAuth: (...args: unknown[]) => startTraktImportListOAuthMock(...args),
   pollTraktImportListOAuth: (...args: unknown[]) => pollTraktImportListOAuthMock(...args),
 }));
@@ -115,6 +121,15 @@ describe('ImportListsSettingsView', () => {
       ok: true,
       fetched_count: 2,
       sample_titles: ['Dune (2021)', 'Arrival (2016)'],
+    });
+    getImportListOAuthProvidersMock.mockResolvedValue({
+      plex: true,
+      trakt: true,
+      tmdb: true,
+      simkl: true,
+      anilist: true,
+      myanimelist: true,
+      mdblist: false,
     });
   });
 
@@ -787,5 +802,46 @@ describe('ImportListsSettingsView', () => {
     expect(updateImportListMock).toHaveBeenCalledTimes(1);
     const [, body] = updateImportListMock.mock.calls[0]!;
     expect(body.config).toEqual({ limit: 50 });
+  });
+
+  it('supports Simkl, AniList, and MyAnimeList provider selection and strict config serialization', async () => {
+    seedAuth(['system.settings', 'system.users']);
+    listImportListsMock.mockResolvedValue([]);
+
+    const wrapper = mount(ImportListsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    await wrapper.findAll('button').find((b) => b.text().includes('Add Import List'))!.trigger('click');
+    await flushPromises();
+
+    // Select Simkl
+    await wrapper.find('button[data-provider="simkl"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Sign in with Simkl');
+
+    // Select AniList
+    await wrapper.find('button[data-provider="anilist"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Sign in with AniList');
+
+    // Select MyAnimeList and submit
+    await wrapper.find('button[data-provider="myanimelist"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Sign in with MyAnimeList');
+
+    const nameInput = wrapper.find('input[placeholder*="MyAnimeList"]');
+    await nameInput.setValue('My MAL Plan to Watch');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(createImportListMock).toHaveBeenCalledTimes(1);
+    const [body] = createImportListMock.mock.calls[0]!;
+    expect(body.provider).toBe('myanimelist');
+    expect(body.config).toEqual({
+      status: 'plan_to_watch',
+      limit: 200,
+    });
   });
 });

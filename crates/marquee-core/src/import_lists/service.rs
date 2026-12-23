@@ -13,6 +13,7 @@ use marquee_db::entities::{import_list_tags, import_lists, tags};
 use marquee_domain::{ImportListId, ImportListProviderType, TagId, UserId};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::lists::{ImportListProviderClient, build_import_list_provider};
+use marquee_integrations::metadata::TmdbV4UserClient;
 use marquee_integrations::{ImportListProvider, MdbListSummary, TraktApiError};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
@@ -23,6 +24,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
 use super::ImportListService;
+use super::oauth::TmdbV4StoredSecret;
 use super::types::{
     CreateImportListInput, ImportListTestOutcome, ImportListView, UpdateImportListInput,
     model_to_view,
@@ -99,25 +101,43 @@ impl ImportListService {
         let secret_key = self.secret_key.clone();
         let actor_id = actor.map(|a| a.user_id);
         let actor_perms = actor.map(|a| a.permissions.clone());
-        let grant_id_to_consume = input
+        let trakt_grant_id = input
             .trakt_oauth_grant_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let unified_grant_id = input
+            .oauth_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if trakt_grant_id.is_some() && unified_grant_id.is_some() {
+            return Err(CoreError::validation(
+                "Cannot provide both trakt_oauth_grant_id and oauth_grant_id",
+                Some("oauth_grant_id"),
+            ));
+        }
         let has_explicit_override = input
             .secret_override
             .as_ref()
             .is_some_and(|s| !s.expose_secret().trim().is_empty());
-        if grant_id_to_consume.is_some() && has_explicit_override {
+        if (trakt_grant_id.is_some() || unified_grant_id.is_some()) && has_explicit_override {
             return Err(CoreError::validation(
-                "Cannot provide both trakt_oauth_grant_id and secret_override",
+                "Cannot provide both an OAuth grant ID and secret_override",
                 Some("secret_override"),
             ));
         }
-        let mut claimed_grant = None;
-        let secret_plain: Option<Zeroizing<String>> = if let Some(ref grant_id) = grant_id_to_consume
-        {
+        let mut claimed_trakt_grant = None;
+        let mut claimed_provider_grant = None;
+        let secret_plain: Option<Zeroizing<String>> = if let Some(ref grant_id) = unified_grant_id {
+            let (grant, secret) = self
+                .claim_provider_grant_secret(grant_id, input.provider, actor_id)
+                .await?;
+            claimed_provider_grant = Some((grant_id.clone(), grant));
+            Some(secret)
+        } else if let Some(ref grant_id) = trakt_grant_id {
             if input.provider != ImportListProviderType::Trakt {
                 return Err(CoreError::validation(
                     "trakt_oauth_grant_id is only valid for Trakt import lists",
@@ -125,7 +145,7 @@ impl ImportListService {
                 ));
             }
             let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
-            claimed_grant = Some((grant_id.clone(), grant));
+            claimed_trakt_grant = Some((grant_id.clone(), grant));
             Some(secret)
         } else {
             let candidate = input
@@ -142,6 +162,22 @@ impl ImportListService {
             return Err(CoreError::validation(
                 "Enabled Plex import lists require an X-Plex-Token or Plex Watchlist RSS URL",
                 Some("secret_override"),
+            ));
+        }
+        if matches!(
+            input.provider,
+            ImportListProviderType::Simkl
+                | ImportListProviderType::AniList
+                | ImportListProviderType::MyAnimeList
+        ) && input.enabled
+            && secret_plain.is_none()
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Enabled {} import lists require OAuth authentication",
+                    input.provider.as_str()
+                ),
+                Some("oauth_grant_id"),
             ));
         }
         let tag_ids = input.tag_ids.clone();
@@ -207,8 +243,11 @@ impl ImportListService {
         {
             Ok(id) => id,
             Err(err) => {
-                if let Some((grant_id, grant)) = claimed_grant {
+                if let Some((grant_id, grant)) = claimed_trakt_grant {
                     self.restore_trakt_grant(&grant_id, grant).await;
+                }
+                if let Some((grant_id, grant)) = claimed_provider_grant {
+                    self.restore_provider_grant(&grant_id, grant).await;
                 }
                 return Err(err);
             }
@@ -248,32 +287,52 @@ impl ImportListService {
         let actor_id = actor.map(|a| a.user_id);
         let actor_perms = actor.map(|a| a.permissions.clone());
         let clear_secret_flag = input.clear_secret.unwrap_or(false);
-        let grant_id_to_consume = input
+        let trakt_grant_id = input
             .trakt_oauth_grant_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let unified_grant_id = input
+            .oauth_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if trakt_grant_id.is_some() && unified_grant_id.is_some() {
+            return Err(CoreError::validation(
+                "Cannot provide both trakt_oauth_grant_id and oauth_grant_id",
+                Some("oauth_grant_id"),
+            ));
+        }
         let has_non_empty_override = input
             .secret_override
             .as_ref()
             .is_some_and(|s| !s.expose_secret().trim().is_empty());
-        if clear_secret_flag && (has_non_empty_override || grant_id_to_consume.is_some()) {
+        let has_any_grant = trakt_grant_id.is_some() || unified_grant_id.is_some();
+        if clear_secret_flag && (has_non_empty_override || has_any_grant) {
             return Err(CoreError::validation(
                 "Cannot provide a new secret while clear_secret is true",
                 Some("secret_override"),
             ));
         }
-        if grant_id_to_consume.is_some() && input.secret_override.is_some() {
+        if has_any_grant && input.secret_override.is_some() {
             return Err(CoreError::validation(
-                "Cannot combine trakt_oauth_grant_id with secret_override",
+                "Cannot combine an OAuth grant ID with secret_override",
                 Some("secret_override"),
             ));
         }
-        let mut claimed_grant = None;
+        let mut claimed_trakt_grant = None;
+        let mut claimed_provider_grant = None;
         let secret_override: Option<Zeroizing<String>> = if clear_secret_flag {
             Some(Zeroizing::new(String::new()))
-        } else if let Some(ref grant_id) = grant_id_to_consume {
+        } else if let Some(ref grant_id) = unified_grant_id {
+            let (grant, secret) = self
+                .claim_provider_grant_secret(grant_id, existing.provider, actor_id)
+                .await?;
+            claimed_provider_grant = Some((grant_id.clone(), grant));
+            Some(secret)
+        } else if let Some(ref grant_id) = trakt_grant_id {
             if existing.provider != ImportListProviderType::Trakt {
                 return Err(CoreError::validation(
                     "trakt_oauth_grant_id is only valid for Trakt import lists",
@@ -281,7 +340,7 @@ impl ImportListService {
                 ));
             }
             let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
-            claimed_grant = Some((grant_id.clone(), grant));
+            claimed_trakt_grant = Some((grant_id.clone(), grant));
             Some(secret)
         } else {
             let candidate = input
@@ -385,8 +444,11 @@ impl ImportListService {
             })
             .await
         {
-            if let Some((grant_id, grant)) = claimed_grant {
+            if let Some((grant_id, grant)) = claimed_trakt_grant {
                 self.restore_trakt_grant(&grant_id, grant).await;
+            }
+            if let Some((grant_id, grant)) = claimed_provider_grant {
+                self.restore_provider_grant(&grant_id, grant).await;
             }
             return Err(err);
         }
@@ -465,10 +527,13 @@ impl ImportListService {
                 Some("secret_override"),
             ));
         }
-        if clean_gid.is_some() && provider != ImportListProviderType::Trakt {
+        if clean_gid.is_some()
+            && provider != ImportListProviderType::Trakt
+            && self.provider_oauth_grants.get(clean_gid.unwrap_or_default()).await.is_none()
+        {
             return Err(CoreError::validation(
-                "trakt_oauth_grant_id is only valid for Trakt import lists",
-                Some("trakt_oauth_grant_id"),
+                "OAuth authorization expired or invalid for this provider; please reconnect and try again",
+                Some("oauth_grant_id"),
             ));
         }
         if has_explicit_override
@@ -481,10 +546,13 @@ impl ImportListService {
         let (effective_key, persist_list_id) = if explicit_clear {
             (None, None)
         } else if let Some(gid) = clean_gid {
-            (
-                Some(self.resolve_trakt_grant_secret(gid, actor_user_id).await?),
-                None,
-            )
+            let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
+                self.resolve_provider_grant_secret(gid, provider, actor_user_id)
+                    .await?
+            } else {
+                self.resolve_trakt_grant_secret(gid, actor_user_id).await?
+            };
+            (Some(resolved), None)
         } else if has_explicit_override {
             (
                 self.resolve_list_secret(override_secret, None, Some(provider))
@@ -668,9 +736,32 @@ impl ImportListService {
             .filter(|s| !s.is_empty())
             .map(|s| SecretString::from(s.to_string()));
         let client = match provider {
-            ImportListProviderType::MdbList => ImportListProviderClient::MdbList(
-                self.settings.mdblist_client_with_key(override_secret).await?,
-            ),
+            ImportListProviderType::MdbList => {
+                // If an OAuth token bundle is stored in `secret_enc`, proactively refresh it via relay.
+                let effective_mdb_secret = if override_secret
+                    .map(str::trim)
+                    .is_some_and(|s| s.starts_with('{'))
+                {
+                    self.resolve_refreshable_oauth_token(
+                        ImportListProviderType::MdbList,
+                        override_secret,
+                        saved_list_id,
+                        grant_id,
+                        force_oauth_refresh,
+                    )
+                    .await?
+                    .map(|tok| {
+                        serde_json::json!({ "access_token": tok.expose_secret() }).to_string()
+                    })
+                } else {
+                    override_secret.map(str::to_string)
+                };
+                ImportListProviderClient::MdbList(
+                    self.settings
+                        .mdblist_client_with_key(effective_mdb_secret.as_deref())
+                        .await?,
+                )
+            }
             ImportListProviderType::Trakt => {
                 let trakt_client = self.settings.trakt_client().await?;
                 let access_token = self
@@ -689,7 +780,44 @@ impl ImportListService {
             }
             ImportListProviderType::Tmdb => {
                 let tmdb_client = self.settings.tmdb_client().await?;
-                ImportListProviderClient::Tmdb(tmdb_client)
+                let v4_client = if let Some(raw) =
+                    override_secret.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let parsed = if raw.starts_with('{') {
+                        serde_json::from_str::<TmdbV4StoredSecret>(raw)
+                            .ok()
+                            .map(|s| (s.access_token, s.account_id))
+                    } else {
+                        let acct = config
+                            .get("account_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some((raw.to_string(), acct))
+                    };
+                    match parsed.filter(|(t, a)| !t.trim().is_empty() && !a.trim().is_empty()) {
+                        Some((tok, acct)) => Some(
+                            TmdbV4UserClient::new(
+                                self.http.clone(),
+                                "",
+                                SecretString::from(tok),
+                                acct,
+                            )
+                            .map(|c| c.with_resilience(self.http_resilience.clone()))
+                            .map_err(|e| {
+                                CoreError::validation(e.to_string(), Some("secret_override"))
+                            })?,
+                        ),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                ImportListProviderClient::Tmdb {
+                    client: Box::new(tmdb_client),
+                    v4_client: v4_client.map(Box::new),
+                }
             }
             ImportListProviderType::Plex => {
                 let client_identifier = self.settings.instance_client_id().await?;
@@ -715,6 +843,35 @@ impl ImportListService {
                 resilience: self.http_resilience.clone(),
                 auth_header_value: clean_secret,
             },
+            ImportListProviderType::Simkl => ImportListProviderClient::Simkl {
+                http: self.http.clone(),
+                resilience: self.http_resilience.clone(),
+                access_token: clean_secret,
+                base_url: None,
+            },
+            ImportListProviderType::AniList => ImportListProviderClient::AniList {
+                http: self.http.clone(),
+                resilience: self.http_resilience.clone(),
+                access_token: clean_secret,
+                base_url: None,
+            },
+            ImportListProviderType::MyAnimeList => {
+                let access_token = self
+                    .resolve_refreshable_oauth_token(
+                        ImportListProviderType::MyAnimeList,
+                        override_secret,
+                        saved_list_id,
+                        grant_id,
+                        force_oauth_refresh,
+                    )
+                    .await?;
+                ImportListProviderClient::MyAnimeList {
+                    http: self.http.clone(),
+                    resilience: self.http_resilience.clone(),
+                    access_token,
+                    base_url: None,
+                }
+            }
         };
         build_import_list_provider(provider, config, client)
             .map_err(|e| CoreError::validation(e.to_string(), Some("config")))

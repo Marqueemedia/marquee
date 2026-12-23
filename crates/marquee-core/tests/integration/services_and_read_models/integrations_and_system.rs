@@ -1282,6 +1282,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             }),
             secret_override: Some(secrecy::SecretString::from("trakt-list-secret-rot".to_string())),
             trakt_oauth_grant_id: None,
+            oauth_grant_id: None,
             show_on_discover: false,
             discover_sort_order: 0,
             target_library_id: None,

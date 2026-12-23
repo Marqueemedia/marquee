@@ -6,6 +6,8 @@
  */
 import { computed, watch } from 'vue';
 import ChannelSecretField from '@/components/settings/ChannelSecretField.vue';
+import OAuthConnectCard from '@/components/settings/import-lists/OAuthConnectCard.vue';
+import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
 import type { PlexFormState } from '@/lib/importListProviders';
 
 const plex = defineModel<PlexFormState>('plex', { required: true });
@@ -17,7 +19,17 @@ const props = defineProps<{
   hasSavedSecret: boolean;
   savedMode?: 'token' | 'rss' | null;
   isEnabled?: boolean;
+  savedListId?: string | null;
+  oauthGrantId?: string | null;
+  oauthUsername?: string | null;
 }>();
+
+const emit = defineEmits<{
+  authorized: [payload: OAuthAuthorizedPayload];
+  error: [message: string];
+}>();
+
+const hasAuth = computed(() => Boolean(props.oauthGrantId || (props.hasSavedSecret && !modeChangedWithSavedSecret.value)));
 
 const modeChangedWithSavedSecret = computed(
   () => props.hasSavedSecret && Boolean(props.savedMode) && props.savedMode !== plex.value.mode,
@@ -79,16 +91,30 @@ watch(
       {{ plex.mode === 'rss' ? 'https://rss.plex.tv/ URL' : 'X-Plex-Token' }} to replace it.
     </p>
 
+    <OAuthConnectCard
+      v-if="plex.mode === 'token'"
+      provider="plex"
+      provider-label="Plex"
+      :available="true"
+      :saved-list-id="savedListId"
+      :has-saved-secret="hasSavedSecret && !modeChangedWithSavedSecret"
+      :oauth-grant-id="oauthGrantId"
+      :connected-label="oauthUsername"
+      hint="Recommended: sign in with Plex directly to obtain an encrypted X-Plex-Token without manually copying tokens."
+      @authorized="emit('authorized', $event)"
+      @error="emit('error', $event)"
+    />
+
     <ChannelSecretField
       id="plex-import-secret"
       clear-id="plex-import-secret-clear"
       v-model="secretOverride"
       v-model:show-secrets="showSecrets"
       v-model:clear-value="clearSecret"
-      :label="plex.mode === 'rss' ? 'Plex Watchlist RSS URL (Encrypted)' : 'X-Plex-Token (Encrypted)'"
+      :label="plex.mode === 'rss' ? 'Plex Watchlist RSS URL (Encrypted)' : 'Manual X-Plex-Token Override (Optional if Signed In)'"
       :has-saved-secret="hasSavedSecret"
-      :configured="hasSavedSecret && !modeChangedWithSavedSecret"
-      :required="Boolean(isEnabled) && (!hasSavedSecret || modeChangedWithSavedSecret)"
+      :configured="hasAuth"
+      :required="Boolean(isEnabled) && !hasAuth"
       clearable
       :placeholder="
         plex.mode === 'rss'

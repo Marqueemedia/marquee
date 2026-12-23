@@ -139,6 +139,8 @@ impl ImportListProvider for MdbListImportListProvider {
                     tmdb_id: item.tmdb_id,
                     imdb_id: item.imdb_id,
                     tvdb_id: item.tvdb_id,
+                    anilist_id: None,
+                    mal_id: None,
                     title: item.title,
                     year: item.year,
                     poster_url: item.poster_url,

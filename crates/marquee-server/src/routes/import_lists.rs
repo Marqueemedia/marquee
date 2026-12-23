@@ -24,7 +24,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::jobs::{DEDUP_IMPORT_LIST_SYNC_ALL, import_list_sync_dedup_key};
 use marquee_core::{
-    CreateImportListInput, EnqueueJobRequest, ImportListTestOutcome, ImportListTraktOAuthPoll,
+    CreateImportListInput, EnqueueJobRequest, ImportListOAuthPoll, ImportListOAuthProviders,
+    ImportListOAuthStart, ImportListTestOutcome, ImportListTraktOAuthPoll,
     ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
     UpdateImportListInput,
 };
@@ -135,6 +136,8 @@ pub struct CreateImportListBody {
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
     #[serde(default)]
+    pub oauth_grant_id: Option<String>,
+    #[serde(default)]
     pub show_on_discover: bool,
     #[serde(default = "default_sort_order")]
     pub discover_sort_order: i32,
@@ -186,6 +189,8 @@ pub struct UpdateImportListBody {
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
     #[serde(default)]
+    pub oauth_grant_id: Option<String>,
+    #[serde(default)]
     pub show_on_discover: bool,
     #[serde(default = "default_sort_order")]
     pub discover_sort_order: i32,
@@ -230,6 +235,8 @@ pub struct TestImportListBody {
     pub clear_secret: Option<bool>,
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
+    #[serde(default)]
+    pub oauth_grant_id: Option<String>,
     pub saved_list_id: Option<ImportListId>,
 }
 
@@ -276,6 +283,81 @@ pub struct BrowseTraktListsBody {
     pub scope: Option<String>,
     pub grant_id: Option<String>,
     pub saved_list_id: Option<ImportListId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListOAuthProvidersResponse {
+    pub plex: bool,
+    pub trakt: bool,
+    pub tmdb: bool,
+    pub simkl: bool,
+    pub anilist: bool,
+    pub myanimelist: bool,
+    pub mdblist: bool,
+}
+
+impl From<ImportListOAuthProviders> for ImportListOAuthProvidersResponse {
+    fn from(v: ImportListOAuthProviders) -> Self {
+        Self {
+            plex: v.plex,
+            trakt: v.trakt,
+            tmdb: v.tmdb,
+            simkl: v.simkl,
+            anilist: v.anilist,
+            myanimelist: v.myanimelist,
+            mdblist: v.mdblist,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListOAuthStartResponse {
+    pub poll_id: String,
+    pub flow_type: String,
+    pub authorize_url: Option<String>,
+    pub verification_url: Option<String>,
+    pub user_code: Option<String>,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+impl From<ImportListOAuthStart> for ImportListOAuthStartResponse {
+    fn from(v: ImportListOAuthStart) -> Self {
+        Self {
+            poll_id: v.poll_id,
+            flow_type: v.flow_type,
+            authorize_url: v.authorize_url,
+            verification_url: v.verification_url,
+            user_code: v.user_code,
+            expires_in: v.expires_in,
+            interval: v.interval,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ImportListOAuthPollBody {
+    pub poll_id: String,
+    pub saved_list_id: Option<ImportListId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListOAuthPollResponse {
+    pub status: String,
+    pub grant_id: Option<String>,
+    pub account_id: Option<String>,
+    pub username: Option<String>,
+}
+
+impl From<ImportListOAuthPoll> for ImportListOAuthPollResponse {
+    fn from(v: ImportListOAuthPoll) -> Self {
+        Self {
+            status: v.status,
+            grant_id: v.grant_id,
+            account_id: v.account_id,
+            username: v.username,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -369,6 +451,7 @@ async fn create_import_list(
                 config: body.config,
                 secret_override: body.secret_override,
                 trakt_oauth_grant_id: body.trakt_oauth_grant_id,
+                oauth_grant_id: body.oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
                 target_library_id: body.target_library_id,
@@ -458,6 +541,7 @@ async fn update_import_list(
                 secret_override: body.secret_override,
                 clear_secret: body.clear_secret,
                 trakt_oauth_grant_id: body.trakt_oauth_grant_id,
+                oauth_grant_id: body.oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
                 target_library_id: body.target_library_id,
@@ -537,6 +621,10 @@ async fn test_import_list(
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let override_key = body.secret_override.as_ref().map(|s| s.expose_secret());
+    let grant_id = body
+        .oauth_grant_id
+        .as_deref()
+        .or(body.trakt_oauth_grant_id.as_deref());
     let outcome = state
         .runtime
         .import_lists
@@ -544,7 +632,7 @@ async fn test_import_list(
             body.provider,
             &body.config,
             override_key,
-            body.trakt_oauth_grant_id.as_deref(),
+            grant_id,
             body.saved_list_id,
             body.clear_secret.unwrap_or(false),
             Some(principal.user_id),
@@ -737,6 +825,98 @@ async fn browse_trakt_lists(
     Ok(Json(items))
 }
 
+#[utoipa::path(
+    get,
+    path = "/import-lists/oauth/providers",
+    tag = "Import Lists",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Available 1-click OAuth providers for Import Lists", body = ImportListOAuthProvidersResponse),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn get_import_list_oauth_providers(
+    State(state): State<Arc<ServerState>>,
+    SessionUser(principal): SessionUser,
+) -> Result<Json<ImportListOAuthProvidersResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let caps = state.runtime.import_lists.get_oauth_providers().await;
+    Ok(Json(caps.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/providers/{provider}/oauth/start",
+    tag = "Import Lists",
+    params(("provider" = ImportListProviderType, Path, description = "Import list provider type")),
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Unified OAuth flow started for Import List provider", body = ImportListOAuthStartResponse),
+        (status = 400, description = "Provider does not support OAuth or relay is disabled", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn start_provider_import_list_oauth(
+    State(state): State<Arc<ServerState>>,
+    SessionSystemSettings(principal): SessionSystemSettings,
+    Path(provider): Path<ImportListProviderType>,
+) -> Result<Json<ImportListOAuthStartResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let started = state
+        .runtime
+        .import_lists
+        .start_provider_oauth(principal.user_id, provider)
+        .await?;
+    Ok(Json(started.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/providers/{provider}/oauth/poll",
+    tag = "Import Lists",
+    params(("provider" = ImportListProviderType, Path, description = "Import list provider type")),
+    request_body = ImportListOAuthPollBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Unified OAuth poll outcome", body = ImportListOAuthPollResponse),
+        (status = 400, description = "Invalid poll_id or saved_list_id", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn poll_provider_import_list_oauth(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionSystemSettings(principal): SessionSystemSettings,
+    Path(provider): Path<ImportListProviderType>,
+    Json(body): Json<ImportListOAuthPollBody>,
+) -> Result<Json<ImportListOAuthPollResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let saved_list_id = body.saved_list_id;
+    let polled = state
+        .runtime
+        .import_lists
+        .poll_provider_oauth(principal.user_id, provider, &body.poll_id, saved_list_id)
+        .await?;
+    if polled.status == "authorized"
+        && let Some(lid) = saved_list_id
+    {
+        state
+            .record_audit(
+                Some(principal.user_id),
+                "import_list.oauth_updated",
+                Some("import_list"),
+                &ctx,
+                json!({
+                    "import_list_id": lid.as_i64(),
+                    "provider": provider.as_str(),
+                    "username": polled.username,
+                }),
+            )
+            .await;
+    }
+    Ok(Json(polled.into()))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_import_lists, create_import_list))
@@ -749,6 +929,9 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(sync_import_list))
         .routes(routes!(sync_all_import_lists))
         .routes(routes!(browse_mdblist_lists))
+        .routes(routes!(get_import_list_oauth_providers))
+        .routes(routes!(start_provider_import_list_oauth))
+        .routes(routes!(poll_provider_import_list_oauth))
         .routes(routes!(start_trakt_import_list_oauth))
         .routes(routes!(poll_trakt_import_list_oauth))
         .routes(routes!(browse_trakt_lists))

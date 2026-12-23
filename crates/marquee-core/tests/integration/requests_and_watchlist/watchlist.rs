@@ -1586,6 +1586,7 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
                 }),
                 secret_override: None,
                 trakt_oauth_grant_id: Some(grant_id),
+                oauth_grant_id: None,
                 show_on_discover: true,
                 discover_sort_order: 10,
                 target_library_id: None,
@@ -1784,19 +1785,20 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .await
         .expect("configure tmdb mock");
 
-    // 1. TMDB provider CRUD + sync + rejects secret_override
-    let tmdb_with_secret = rt
+    // 1. Letterboxd rejects secret_override; TMDB provider CRUD + sync
+    let letterboxd_with_secret = rt
         .import_lists
         .create_for_actor(
             CreateImportListInput {
-                name: "Bad TMDB".to_string(),
-                provider: ImportListProviderType::Tmdb,
+                name: "Bad Letterboxd".to_string(),
+                provider: ImportListProviderType::Letterboxd,
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
                 media_filter: ImportListMediaFilter::All,
-                config: serde_json::json!({ "list_kind": "list", "list_id": 700, "limit": 20 }),
+                config: serde_json::json!({ "username": "alice", "limit": 20 }),
                 secret_override: Some(SecretString::from("not-allowed".to_string())),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 1,
                 target_library_id: None,
@@ -1814,7 +1816,10 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
             Some(&admin),
         )
         .await;
-    assert!(tmdb_with_secret.is_err(), "tmdb must reject secret_override");
+    assert!(
+        letterboxd_with_secret.is_err(),
+        "letterboxd must reject secret_override"
+    );
 
     let tmdb_list = rt
         .import_lists
@@ -1828,6 +1833,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 config: serde_json::json!({ "list_kind": "list", "list_id": 700, "limit": 20 }),
                 secret_override: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: true,
                 discover_sort_order: 1,
                 target_library_id: None,
@@ -1866,6 +1872,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 config: serde_json::json!({ "mode": "rss", "limit": 50 }),
                 secret_override: Some(SecretString::from("http://evil.example/rss".to_string())),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 2,
                 target_library_id: None,
@@ -1897,6 +1904,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 config: serde_json::json!({ "mode": "token", "limit": 50 }),
                 secret_override: Some(SecretString::from("plex-list-tok".to_string())),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 2,
                 target_library_id: None,
@@ -1935,6 +1943,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 secret_override: None,
                 clear_secret: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 2,
                 target_library_id: None,
@@ -1970,6 +1979,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 config: serde_json::json!({ "url": "https://letterboxd.com/alice/list/top10/", "limit": 50 }),
                 secret_override: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 3,
                 target_library_id: None,
@@ -2001,6 +2011,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 config: serde_json::json!({ "username": "alice_99", "limit": 50 }),
                 secret_override: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 3,
                 target_library_id: None,
@@ -2039,6 +2050,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 }),
                 secret_override: Some(SecretString::from("feed-secret-a".to_string())),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 4,
                 target_library_id: None,
@@ -2165,6 +2177,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 }),
                 secret_override: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 4,
                 target_library_id: None,
@@ -2252,6 +2265,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 secret_override: None,
                 clear_secret: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 4,
                 target_library_id: None,
@@ -2291,6 +2305,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 secret_override: None,
                 clear_secret: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 4,
                 target_library_id: None,
@@ -2331,6 +2346,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 }),
                 secret_override: Some(SecretString::from("Bearer https-only-tok".to_string())),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 5,
                 target_library_id: None,
@@ -2368,6 +2384,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 secret_override: None,
                 clear_secret: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 5,
                 target_library_id: None,
@@ -2427,6 +2444,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 secret_override: None,
                 clear_secret: Some(true),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 4,
                 target_library_id: None,
@@ -2464,6 +2482,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 }),
                 secret_override: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 6,
                 target_library_id: None,
@@ -2572,6 +2591,7 @@ async fn import_lists_w5_audit_remediation_guards() {
         config,
         secret_override,
         trakt_oauth_grant_id,
+        oauth_grant_id: None,
         show_on_discover: false,
         discover_sort_order: 1,
         target_library_id: None,
@@ -2680,6 +2700,7 @@ async fn import_lists_w5_audit_remediation_guards() {
                 secret_override: None,
                 clear_secret: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 1,
                 target_library_id: None,
@@ -2883,6 +2904,7 @@ async fn import_lists_w5_audit_remediation_guards() {
                 secret_override: None,
                 clear_secret: None,
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 1,
                 target_library_id: None,
@@ -2932,6 +2954,7 @@ async fn import_lists_w5_audit_remediation_guards() {
                 secret_override: None,
                 clear_secret: Some(true),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 1,
                 target_library_id: None,
@@ -2964,6 +2987,7 @@ async fn import_lists_w5_audit_remediation_guards() {
                 secret_override: None,
                 clear_secret: Some(true),
                 trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
                 show_on_discover: false,
                 discover_sort_order: 1,
                 target_library_id: None,

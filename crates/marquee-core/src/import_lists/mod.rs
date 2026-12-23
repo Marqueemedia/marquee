@@ -5,6 +5,7 @@
 //! Invariant: operates as a strictly one-way sidecar delegating to Core services (`CatalogService`, `TargetService`, `RoutingService`).
 
 mod jobs;
+mod oauth;
 mod resolve;
 mod service;
 mod sync;
@@ -30,6 +31,7 @@ use crate::settings::SettingsService;
 use crate::targets::TargetService;
 
 pub use jobs::ImportListSyncJobHandler;
+pub use oauth::{ImportListOAuthPoll, ImportListOAuthProviders, ImportListOAuthStart};
 pub use trakt_oauth::{ImportListTraktOAuthPoll, ImportListTraktOAuthStart};
 pub use types::{
     CreateImportListInput, ImportListSyncOutcome, ImportListTestOutcome, ImportListView,
@@ -56,6 +58,8 @@ pub struct ImportListService {
     trakt_pending_codes: Cache<String, trakt_oauth::PendingImportListTraktCode>,
     trakt_oauth_grants: Cache<String, trakt_oauth::AuthorizedImportListTraktGrant>,
     trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
+    provider_oauth_pending: Cache<String, oauth::PendingProviderOAuth>,
+    provider_oauth_grants: Cache<String, oauth::AuthorizedProviderOAuthGrant>,
 }
 
 impl ImportListService {
@@ -85,6 +89,14 @@ impl ImportListService {
             .max_capacity(256)
             .time_to_idle(Duration::from_secs(600))
             .build();
+        let provider_oauth_pending = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
+        let provider_oauth_grants = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
         Self {
             db,
             secret_key,
@@ -101,6 +113,8 @@ impl ImportListService {
             trakt_pending_codes,
             trakt_oauth_grants,
             trakt_refresh_locks,
+            provider_oauth_pending,
+            provider_oauth_grants,
         }
     }
 

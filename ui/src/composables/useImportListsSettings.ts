@@ -11,16 +11,19 @@ import {
   browseMdbListLists,
   createImportList,
   deleteImportList,
+  getImportListOAuthProviders,
   listImportLists,
   syncAllImportLists,
   syncImportList,
   testImportList,
   updateImportList,
+  type ImportListOAuthProvidersResponse,
   type ImportListProviderType,
   type ImportListResponse,
   type MdbListSummary,
   type TraktListSummary,
 } from '@/api/importLists';
+import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { errorMessage } from '@/lib/api';
@@ -50,6 +53,15 @@ export function useImportListsSettings() {
   const libraries = ref<LibraryResponse[]>([]);
   const profiles = ref<QualityProfileResponse[]>([]);
   const users = ref<UserResponse[]>([]);
+  const oauthProviders = ref<ImportListOAuthProvidersResponse>({
+    plex: true,
+    trakt: false,
+    tmdb: false,
+    simkl: false,
+    anilist: false,
+    myanimelist: false,
+    mdblist: false,
+  });
 
   const modalOpen = ref(false);
   const editingId = ref<string | null>(null);
@@ -61,6 +73,8 @@ export function useImportListsSettings() {
   const clearSecret = ref(false);
   const traktOAuthGrantId = ref<string | null>(null);
   const traktOAuthUsername = ref<string | null>(null);
+  const oauthGrantId = ref<string | null>(null);
+  const oauthUsername = ref<string | null>(null);
   const browseLoading = ref(false);
   const browseError = ref('');
   const browseItems = ref<MdbListSummary[]>([]);
@@ -169,16 +183,26 @@ export function useImportListsSettings() {
     loading.value = true;
     error.value = '';
     try {
-      const [listData, libData, profData, userData] = await Promise.all([
+      const [listData, libData, profData, userData, oauthCaps] = await Promise.all([
         listImportLists(),
         listLibraries().catch(() => [] as LibraryResponse[]),
         listQualityProfiles().catch(() => [] as QualityProfileResponse[]),
         canListUsers.value ? listUsers().catch(() => [] as UserResponse[]) : Promise.resolve([]),
+        getImportListOAuthProviders().catch(() => ({
+          plex: true,
+          trakt: false,
+          tmdb: false,
+          simkl: false,
+          anilist: false,
+          myanimelist: false,
+          mdblist: false,
+        })),
       ]);
       lists.value = listData;
       libraries.value = libData;
       profiles.value = profData;
       users.value = userData;
+      oauthProviders.value = oauthCaps;
     } catch (err) {
       error.value = errorMessage(err, 'Failed to load import lists.');
     } finally {
@@ -196,6 +220,8 @@ export function useImportListsSettings() {
     clearSecret.value = false;
     traktOAuthGrantId.value = null;
     traktOAuthUsername.value = null;
+    oauthGrantId.value = null;
+    oauthUsername.value = null;
     form.provider = 'mdblist';
     form.name = '';
     form.enabled = true;
@@ -249,6 +275,8 @@ export function useImportListsSettings() {
     clearSecret.value = false;
     traktOAuthGrantId.value = null;
     traktOAuthUsername.value = null;
+    oauthGrantId.value = null;
+    oauthUsername.value = null;
     testPreview.value = null;
     modalError.value = '';
     modalFeedback.value = '';
@@ -303,11 +331,26 @@ export function useImportListsSettings() {
   function markEditingSecretPersisted(): void {
     editingHasSavedSecret.value = true;
     traktOAuthGrantId.value = null;
+    oauthGrantId.value = null;
     if (editingId.value) {
       const match = lists.value.find((row) => row.id === editingId.value);
       if (match) {
         match.has_secret_override = true;
       }
+    }
+  }
+
+  function handleProviderOAuthAuthorized(payload: OAuthAuthorizedPayload): void {
+    modalError.value = '';
+    clearSecret.value = false;
+    form.secret_override = '';
+    oauthUsername.value = payload.username;
+    if (payload.persisted) {
+      markEditingSecretPersisted();
+      modalFeedback.value = `${activeProvider.value.label} account connected and saved.`;
+    } else {
+      oauthGrantId.value = payload.grantId;
+      modalFeedback.value = `${activeProvider.value.label} account connected. Click Save to finish.`;
     }
   }
 
@@ -364,6 +407,7 @@ export function useImportListsSettings() {
     secret_override: string | undefined;
     clear_secret: boolean | undefined;
     trakt_oauth_grant_id: string | undefined;
+    oauth_grant_id: string | undefined;
   } {
     const desc = activeProvider.value;
     if (!desc.supportsSecretOverride) {
@@ -371,6 +415,7 @@ export function useImportListsSettings() {
         secret_override: undefined,
         clear_secret: undefined,
         trakt_oauth_grant_id: undefined,
+        oauth_grant_id: undefined,
       };
     }
     const wantsClear = editingHasSavedSecret.value && clearSecret.value;
@@ -378,6 +423,8 @@ export function useImportListsSettings() {
       secret_override: wantsClear ? undefined : form.secret_override.trim() || undefined,
       clear_secret: wantsClear ? true : undefined,
       trakt_oauth_grant_id: desc.usesTraktOAuth ? traktOAuthGrantId.value || undefined : undefined,
+      oauth_grant_id:
+        desc.supportsOAuth && !desc.usesTraktOAuth ? oauthGrantId.value || undefined : undefined,
     };
   }
 
@@ -395,6 +442,7 @@ export function useImportListsSettings() {
         secret_override: secrets.secret_override,
         clear_secret: secrets.clear_secret,
         trakt_oauth_grant_id: secrets.trakt_oauth_grant_id,
+        oauth_grant_id: secrets.oauth_grant_id,
         saved_list_id: editingId.value ?? undefined,
       });
       if (unmounted || seq !== testSeq) return;
@@ -428,6 +476,7 @@ export function useImportListsSettings() {
         config: serializeProviderConfig(form.provider, form.configs),
         secret_override: secrets.secret_override,
         trakt_oauth_grant_id: secrets.trakt_oauth_grant_id,
+        oauth_grant_id: secrets.oauth_grant_id,
         show_on_discover: form.show_on_discover,
         discover_sort_order: Number.isFinite(parsedSortOrder) ? parsedSortOrder : 100,
         target_library_id: form.target_library_id || null,
@@ -540,6 +589,7 @@ export function useImportListsSettings() {
     lists,
     libraries,
     profiles,
+    oauthProviders,
     modalOpen,
     editingId,
     editingHasSavedSecret,
@@ -550,6 +600,8 @@ export function useImportListsSettings() {
     clearSecret,
     traktOAuthGrantId,
     traktOAuthUsername,
+    oauthGrantId,
+    oauthUsername,
     browseLoading,
     browseError,
     browseItems,
@@ -565,6 +617,7 @@ export function useImportListsSettings() {
     closeModal,
     selectProvider,
     markEditingSecretPersisted,
+    handleProviderOAuthAuthorized,
     loadBrowse,
     pickMdbList,
     pickTraktList,

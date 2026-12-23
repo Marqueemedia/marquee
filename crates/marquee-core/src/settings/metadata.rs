@@ -10,6 +10,7 @@ use secrecy::SecretString;
 
 use marquee_domain::EpisodeOrdering;
 use marquee_integrations::http::{redact_secrets_in_text, redact_urls_in_text, same_url_origin};
+use marquee_integrations::lists::RelayOAuthClient;
 use marquee_integrations::metadata::{
     AnimeClient, DEFAULT_MDBLIST_BASE_URL, DEFAULT_TMDB_BASE_URL, DEFAULT_TRAKT_BASE_URL,
     DEFAULT_TVDB_BASE_URL, MdbListClient, MdbListTestOutcome, TmdbClient, TmdbPreferences,
@@ -439,6 +440,26 @@ impl SettingsService {
             .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
+    /// Builds a [`RelayOAuthClient`] for the configured metadata relay when `use_marquee_relay`
+    /// is enabled and a relay base URL is available. Returns `Ok(None)` when the relay is disabled.
+    pub async fn relay_oauth_client(&self) -> Result<Option<RelayOAuthClient>, CoreError> {
+        let meta = self.get_metadata().await?;
+        if !meta.settings.use_marquee_relay {
+            return Ok(None);
+        }
+        let Some(relay_root) = self.metadata_relay_url.as_deref() else {
+            return Ok(None);
+        };
+        let client = RelayOAuthClient::new(
+            self.http.clone(),
+            relay_root,
+            (*self.metadata_relay_token).clone(),
+        )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
+        .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+        Ok(Some(client))
+    }
+
     pub async fn mdblist_client(&self) -> Result<MdbListClient, CoreError> {
         self.mdblist_client_with_key(None).await
     }
@@ -460,6 +481,24 @@ impl SettingsService {
                 })?
             }
         };
+        // OAuth-connected MDBList lists store a JSON bundle `{"access_token": "..."}` in `secret_enc`
+        // and authenticate via `Authorization: Bearer` instead of `?apikey=`.
+        if key.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&key)
+            && let Some(token) = val
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return MdbListClient::new_oauth_bearer(
+                self.http.clone(),
+                meta.settings.mdblist_base_url.trim(),
+                SecretString::from(token.to_string()),
+            )
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
+            .map_err(|e| CoreError::validation(e.to_string(), Some("mdblist_api_key")));
+        }
         MdbListClient::new(
             self.http.clone(),
             meta.settings.mdblist_base_url.trim(),

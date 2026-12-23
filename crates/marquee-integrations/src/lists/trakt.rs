@@ -229,6 +229,8 @@ fn to_external_item(item: TraktItem, rank: i32) -> ExternalListItem {
         tmdb_id: item.tmdb_id,
         imdb_id: item.imdb_id,
         tvdb_id: item.tvdb_id,
+        anilist_id: None,
+        mal_id: None,
         title: item.title,
         year: item.year,
         // Trakt forbids hotlinking its CDN; Marquee resolves missing posters from local DB / TMDB.

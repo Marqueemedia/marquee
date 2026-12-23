@@ -34,6 +34,7 @@ pub(super) struct PendingImportListTraktCode {
     pub actor_user_id: UserId,
     pub device_code: SecretString,
     pub expires_at: DateTime<Utc>,
+    pub via_relay: bool,
 }
 
 #[derive(Clone)]
@@ -61,21 +62,32 @@ pub struct ImportListTraktOAuthPoll {
 
 impl ImportListService {
     /// Starts a Trakt Device Code OAuth flow for authorizing a Trakt Import List.
+    /// Uses personal Trakt Client ID+Secret when configured, or falls back to the Marquee
+    /// Metadata Relay OAuth broker when `use_marquee_relay` is enabled.
     pub async fn start_trakt_oauth(
         &self,
         actor_user_id: UserId,
     ) -> Result<ImportListTraktOAuthStart, CoreError> {
-        let client = self.settings.trakt_client().await?;
-        if !client.has_client_secret() {
+        let (code, via_relay) = if let Ok(client) = self.settings.trakt_client().await
+            && client.has_client_secret()
+        {
+            let c = client
+                .start_device_auth()
+                .await
+                .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+            (c, false)
+        } else if let Some(relay) = self.settings.relay_oauth_client().await? {
+            let c = relay
+                .trakt_start_device()
+                .await
+                .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+            (c, true)
+        } else {
             return Err(CoreError::validation(
-                "Trakt Client Secret must be configured in Settings → Metadata to authorize Trakt OAuth",
+                "Trakt Client Secret must be configured in Settings → Metadata (or enable Use Marquee Relay) to authorize Trakt OAuth",
                 Some("trakt_client_secret"),
             ));
-        }
-        let code = client
-            .start_device_auth()
-            .await
-            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+        };
         let poll_id = Uuid::new_v4().to_string();
         let expires_at = Utc::now() + chrono::Duration::seconds(code.expires_in as i64);
         self.trakt_pending_codes
@@ -85,6 +97,7 @@ impl ImportListService {
                     actor_user_id,
                     device_code: SecretString::from(code.device_code.clone()),
                     expires_at,
+                    via_relay,
                 },
             )
             .await;
@@ -147,11 +160,24 @@ impl ImportListService {
             }
         }
 
-        let client = self.settings.trakt_client().await?;
-        let poll = client
-            .poll_device_token(pending.device_code.expose_secret())
-            .await
-            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+        let poll = if pending.via_relay {
+            let relay = self.settings.relay_oauth_client().await?.ok_or_else(|| {
+                CoreError::validation(
+                    "Marquee Metadata Relay is disabled",
+                    Some("use_marquee_relay"),
+                )
+            })?;
+            relay
+                .trakt_poll_device(pending.device_code.expose_secret())
+                .await
+                .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?
+        } else {
+            let client = self.settings.trakt_client().await?;
+            client
+                .poll_device_token(pending.device_code.expose_secret())
+                .await
+                .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?
+        };
 
         let token = match poll {
             TraktDevicePollResult::Pending => {
@@ -192,10 +218,24 @@ impl ImportListService {
             }
         };
 
-        let profile = client
-            .get_user_settings(&token.access_token)
-            .await
-            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+        let username = if pending.via_relay {
+            if let Ok(client) = self.settings.trakt_client().await {
+                client
+                    .get_user_settings(&token.access_token)
+                    .await
+                    .ok()
+                    .map(|p| p.username)
+            } else {
+                None
+            }
+        } else {
+            let client = self.settings.trakt_client().await?;
+            let profile = client
+                .get_user_settings(&token.access_token)
+                .await
+                .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
+            Some(profile.username)
+        };
 
         // When re-authorizing an existing saved list, persist directly into `import_lists.secret_enc`
         // and omit `grant_id` so the single-use refresh token is never duplicated onto another list
@@ -205,7 +245,7 @@ impl ImportListService {
             return Ok(ImportListTraktOAuthPoll {
                 status: "authorized".to_string(),
                 grant_id: None,
-                username: Some(profile.username),
+                username,
             });
         }
 
@@ -223,7 +263,7 @@ impl ImportListService {
         Ok(ImportListTraktOAuthPoll {
             status: "authorized".to_string(),
             grant_id: Some(grant_id),
-            username: Some(profile.username),
+            username,
         })
     }
 
@@ -395,10 +435,14 @@ impl ImportListService {
                     return Ok(Some(SecretString::from(effective.access_token.clone())));
                 }
 
-                let refreshed = client
-                    .refresh_access_token(&effective.refresh_token)
-                    .await
-                    .map_err(|e| {
+                let refreshed = if client.has_client_secret() {
+                    client.refresh_access_token(&effective.refresh_token).await
+                } else if let Some(relay) = self.settings.relay_oauth_client().await? {
+                    relay.trakt_refresh(&effective.refresh_token).await
+                } else {
+                    client.refresh_access_token(&effective.refresh_token).await
+                }
+                .map_err(|e| {
                         if e.downcast_ref::<TraktApiError>()
                             .is_some_and(TraktApiError::is_unauthorized)
                         {
@@ -414,10 +458,14 @@ impl ImportListService {
                 return Ok(Some(SecretString::from(refreshed.access_token.clone())));
             }
 
-            let refreshed = client
-                .refresh_access_token(&token.refresh_token)
-                .await
-                .map_err(|e| {
+            let refreshed = if client.has_client_secret() {
+                client.refresh_access_token(&token.refresh_token).await
+            } else if let Some(relay) = self.settings.relay_oauth_client().await? {
+                relay.trakt_refresh(&token.refresh_token).await
+            } else {
+                client.refresh_access_token(&token.refresh_token).await
+            }
+            .map_err(|e| {
                     if e.downcast_ref::<TraktApiError>()
                         .is_some_and(TraktApiError::is_unauthorized)
                     {

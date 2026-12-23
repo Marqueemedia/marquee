@@ -301,6 +301,8 @@ fn parse_json_item_object(
         tmdb_id,
         imdb_id,
         tvdb_id,
+        anilist_id: None,
+        mal_id: None,
         title: title.unwrap_or_else(|| "Untitled".to_string()),
         year,
         poster_url,

@@ -4,17 +4,47 @@
  * and person filmographies). Reuses Marquee's TMDB client (personal key or Metadata Relay).
  */
 import { computed } from 'vue';
+import OAuthConnectCard from '@/components/settings/import-lists/OAuthConnectCard.vue';
+import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
 import type { TmdbFormState } from '@/lib/importListProviders';
 
 const tmdb = defineModel<TmdbFormState>('tmdb', { required: true });
 
+defineProps<{
+  oauthAvailable?: boolean;
+  savedListId?: string | null;
+  hasSavedSecret?: boolean;
+  oauthGrantId?: string | null;
+}>();
+
+const emit = defineEmits<{
+  authorized: [payload: OAuthAuthorizedPayload];
+  error: [message: string];
+}>();
+
+const isUserV4Kind = computed(
+  () =>
+    tmdb.value.list_kind === 'user_watchlist' ||
+    tmdb.value.list_kind === 'user_favorites' ||
+    tmdb.value.list_kind === 'user_rated' ||
+    tmdb.value.list_kind === 'user_list',
+);
+
 const needsTarget = computed(
   () =>
     tmdb.value.list_kind === 'list' ||
+    tmdb.value.list_kind === 'user_list' ||
     tmdb.value.list_kind === 'company' ||
     tmdb.value.list_kind === 'person' ||
     tmdb.value.list_kind === 'keyword',
 );
+
+function handleTmdbAuthorized(payload: OAuthAuthorizedPayload): void {
+  if (payload.accountId) {
+    tmdb.value.account_id = payload.accountId;
+  }
+  emit('authorized', payload);
+}
 
 const showMediaScope = computed(
   () =>
@@ -27,6 +57,7 @@ const showMediaScope = computed(
 const targetLabel = computed(() => {
   switch (tmdb.value.list_kind) {
     case 'list':
+    case 'user_list':
       return 'TMDB List ID or URL';
     case 'company':
       return 'TMDB Company ID or URL';
@@ -42,6 +73,7 @@ const targetLabel = computed(() => {
 const targetPlaceholder = computed(() => {
   switch (tmdb.value.list_kind) {
     case 'list':
+    case 'user_list':
       return 'https://www.themoviedb.org/list/8256478 or 8256478';
     case 'company':
       return '41077 (e.g. A24) or https://www.themoviedb.org/company/41077';
@@ -68,6 +100,10 @@ const targetPlaceholder = computed(() => {
           <option value="on_the_air">On The Air (TV)</option>
           <option value="airing_today">Airing Today (TV)</option>
           <option value="list">Public TMDB List</option>
+          <option value="user_watchlist">Personal Watchlist (OAuth)</option>
+          <option value="user_favorites">Personal Favorites (OAuth)</option>
+          <option value="user_rated">Personal Rated (OAuth)</option>
+          <option value="user_list">Private / Personal List (OAuth)</option>
           <option value="company">Production Company</option>
           <option value="person">Person Filmography</option>
           <option value="keyword">Keyword</option>
@@ -119,6 +155,20 @@ const targetPlaceholder = computed(() => {
         </select>
       </label>
     </div>
+
+    <OAuthConnectCard
+      v-if="isUserV4Kind"
+      provider="tmdb"
+      provider-label="TMDB"
+      :available="Boolean(oauthAvailable)"
+      :saved-list-id="savedListId"
+      :has-saved-secret="hasSavedSecret"
+      :oauth-grant-id="oauthGrantId"
+      :connected-label="tmdb.account_id ? `Account ${tmdb.account_id.slice(0, 8)}…` : null"
+      hint="Connect your TMDB account via 1-click v4 OAuth to sync your personal watchlist, favorites, rated titles, or private lists."
+      @authorized="handleTmdbAuthorized"
+      @error="emit('error', $event)"
+    />
 
     <p class="text-[11px] text-muted">
       Uses your TMDB API key from Settings → Metadata or the built-in Marquee Metadata Relay automatically.

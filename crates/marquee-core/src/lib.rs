@@ -102,9 +102,10 @@ pub use iam::{
     UserIdentityView, UserRoleAssignmentView, UserView,
 };
 pub use import_lists::{
-    CreateImportListInput, ImportListService, ImportListSyncOutcome, ImportListTestOutcome,
-    ImportListTraktOAuthPoll, ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC,
-    JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
+    CreateImportListInput, ImportListOAuthPoll, ImportListOAuthProviders, ImportListOAuthStart,
+    ImportListService, ImportListSyncOutcome, ImportListTestOutcome, ImportListTraktOAuthPoll,
+    ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
+    UpdateImportListInput,
 };
 pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,

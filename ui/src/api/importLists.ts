@@ -14,6 +14,9 @@ export type MdbListSummary = Schema<'MdbListSummary'>;
 export type TraktListSummary = Schema<'TraktListSummary'>;
 export type ImportListTraktOAuthStartResponse = Schema<'ImportListTraktOAuthStartResponse'>;
 export type ImportListTraktOAuthPollResponse = Schema<'ImportListTraktOAuthPollResponse'>;
+export type ImportListOAuthProvidersResponse = Schema<'ImportListOAuthProvidersResponse'>;
+export type ImportListOAuthStartResponse = Schema<'ImportListOAuthStartResponse'>;
+export type ImportListOAuthPollResponse = Schema<'ImportListOAuthPollResponse'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 
 export function listImportLists(signal?: AbortSignal): Promise<ImportListResponse[]> {
@@ -54,6 +57,34 @@ export function browseMdbListLists(
   return api.get('/api/v1/import-lists/providers/mdblist/browse', {
     query: { scope },
     signal,
+  });
+}
+
+export function getImportListOAuthProviders(
+  signal?: AbortSignal,
+): Promise<ImportListOAuthProvidersResponse> {
+  return api.get('/api/v1/import-lists/oauth/providers', { signal });
+}
+
+export function startProviderImportListOAuth(
+  provider: ImportListProviderType,
+): Promise<ImportListOAuthStartResponse> {
+  return api.post('/api/v1/import-lists/providers/{provider}/oauth/start', {
+    path: { provider },
+  });
+}
+
+export function pollProviderImportListOAuth(
+  provider: ImportListProviderType,
+  pollId: string,
+  savedListId?: string | number | null,
+): Promise<ImportListOAuthPollResponse> {
+  return api.post('/api/v1/import-lists/providers/{provider}/oauth/poll', {
+    path: { provider },
+    body: {
+      poll_id: pollId,
+      saved_list_id: savedListId != null ? String(savedListId) : null,
+    },
   });
 }
 

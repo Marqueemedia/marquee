@@ -24,6 +24,7 @@ mod m20270101_000021_trakt_support;
 mod m20270101_000022_notification_apprise_and_script;
 mod m20270101_000023_notification_email_and_request_events;
 mod m20270101_000024_import_lists_expansion;
+mod m20270101_000025_import_lists_oauth_providers;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -56,6 +57,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000022_notification_apprise_and_script::Migration),
             Box::new(m20270101_000023_notification_email_and_request_events::Migration),
             Box::new(m20270101_000024_import_lists_expansion::Migration),
+            Box::new(m20270101_000025_import_lists_oauth_providers::Migration),
         ]
     }
 }

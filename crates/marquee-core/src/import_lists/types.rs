@@ -61,6 +61,8 @@ pub struct CreateImportListInput {
     pub secret_override: Option<SecretString>,
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
+    #[serde(default)]
+    pub oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
     pub target_library_id: Option<LibraryId>,
@@ -104,6 +106,8 @@ pub struct UpdateImportListInput {
     pub clear_secret: Option<bool>,
     #[serde(default)]
     pub trakt_oauth_grant_id: Option<String>,
+    #[serde(default)]
+    pub oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
     pub target_library_id: Option<LibraryId>,

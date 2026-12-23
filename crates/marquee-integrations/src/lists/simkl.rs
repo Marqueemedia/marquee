@@ -1,0 +1,382 @@
+//! Simkl OAuth import list provider adapter (`api.simkl.com/sync/all-items`).
+//!
+//! Owns [`SimklImportConfig`], [`SimklListKind`], [`SimklMediaScope`], and
+//! [`SimklImportListProvider`] implementing [`ImportListProvider`].
+//! Does *not* own OAuth PIN flow (`lists::relay_oauth`) or DB persistence (`marquee-core::import_lists`).
+//! Invariants: authenticates via `Authorization: Bearer <access_token>` (stored encrypted in
+//! `import_lists.secret_enc`), uses pooled `get_or_build_no_redirects`, `HttpResilience`,
+//! bounded JSON reads, and redacts tokens on every error path.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use marquee_domain::{ImportListProviderType, MediaType};
+
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_bytes, redact_secrets_in_text,
+    validate_base_url,
+};
+use crate::metadata::send_with_resilience;
+use crate::resilience::HttpResilience;
+
+use super::{ExternalListItem, ImportListProvider};
+
+pub const DEFAULT_SIMKL_BASE_URL: &str = "https://api.simkl.com";
+const SIMKL_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SimklListKind {
+    #[default]
+    PlanToWatch,
+    Watching,
+    Completed,
+    Hold,
+    Dropped,
+    All,
+}
+
+impl SimklListKind {
+    fn api_segment(self) -> Option<&'static str> {
+        match self {
+            Self::PlanToWatch => Some("plantowatch"),
+            Self::Watching => Some("watching"),
+            Self::Completed => Some("completed"),
+            Self::Hold => Some("hold"),
+            Self::Dropped => Some("dropped"),
+            Self::All => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SimklMediaScope {
+    #[default]
+    All,
+    Movies,
+    Shows,
+    Anime,
+}
+
+impl SimklMediaScope {
+    fn api_segment(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Movies => Some("movies"),
+            Self::Shows => Some("shows"),
+            Self::Anime => Some("anime"),
+        }
+    }
+}
+
+/// Provider-specific configuration stored in `import_lists.config_json` for Simkl.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimklImportConfig {
+    #[serde(default)]
+    pub list_kind: SimklListKind,
+    #[serde(default)]
+    pub media_scope: SimklMediaScope,
+    #[serde(default = "default_simkl_limit")]
+    pub limit: u32,
+}
+
+fn default_simkl_limit() -> u32 {
+    200
+}
+
+impl Default for SimklImportConfig {
+    fn default() -> Self {
+        Self {
+            list_kind: SimklListKind::PlanToWatch,
+            media_scope: SimklMediaScope::All,
+            limit: default_simkl_limit(),
+        }
+    }
+}
+
+impl SimklImportConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.limit == 0 {
+            bail!("Simkl import list limit must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSimklAllItems {
+    #[serde(default)]
+    movies: Vec<RawSimklEntry>,
+    #[serde(default)]
+    shows: Vec<RawSimklEntry>,
+    #[serde(default)]
+    anime: Vec<RawSimklEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSimklEntry {
+    #[serde(default)]
+    movie: Option<RawSimklMedia>,
+    #[serde(default)]
+    show: Option<RawSimklMedia>,
+    #[serde(default)]
+    user_rating: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSimklMedia {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    ids: RawSimklIds,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSimklIds {
+    #[serde(default, deserialize_with = "deserialize_opt_i32_from_str_or_num")]
+    tmdb: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_opt_i32_from_str_or_num")]
+    tvdb: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_opt_i32_from_str_or_num")]
+    mal: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_opt_i32_from_str_or_num")]
+    anilist: Option<i32>,
+    #[serde(default)]
+    imdb: Option<String>,
+}
+
+fn deserialize_opt_i32_from_str_or_num<'de, D>(de: D) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(de)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n.as_i64().and_then(|v| i32::try_from(v).ok()),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i32>().ok(),
+        _ => None,
+    }
+    .filter(|&v| v > 0))
+}
+
+/// [`ImportListProvider`] fetching a user's Simkl watchlist / watching / completed items.
+pub struct SimklImportListProvider {
+    http: HttpClientFactory,
+    resilience: HttpResilience,
+    config: SimklImportConfig,
+    access_token: Option<SecretString>,
+    base_url: String,
+}
+
+impl SimklImportListProvider {
+    pub fn new(
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        config: SimklImportConfig,
+        access_token: Option<SecretString>,
+    ) -> Self {
+        Self {
+            http,
+            resilience,
+            config,
+            access_token,
+            base_url: DEFAULT_SIMKL_BASE_URL.to_string(),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: Option<String>) -> Self {
+        if let Some(raw) = base_url.filter(|s| !s.trim().is_empty())
+            && let Ok(valid) = validate_base_url(&raw, DEFAULT_SIMKL_BASE_URL)
+        {
+            self.base_url = valid.trim_end_matches('/').to_string();
+        }
+        self
+    }
+
+    fn require_token(&self) -> Result<&str> {
+        self.access_token
+            .as_ref()
+            .map(|s| s.expose_secret().trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Simkl account is not connected (click Sign in with Simkl)")
+            })
+    }
+
+    fn build_endpoint_path(&self) -> String {
+        match (self.config.media_scope.api_segment(), self.config.list_kind.api_segment()) {
+            (Some(mt), Some(st)) => format!("/sync/all-items/{mt}/{st}"),
+            (Some(mt), None) => format!("/sync/all-items/{mt}"),
+            (None, Some(st)) => format!("/sync/all-items/{st}"),
+            (None, None) => "/sync/all-items".to_string(),
+        }
+    }
+
+    async fn fetch_raw(&self) -> Result<RawSimklAllItems> {
+        let token = self.require_token()?.to_string();
+        let path = self.build_endpoint_path();
+        let url = format!("{}{}", self.base_url, path);
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
+        let res = send_with_resilience(&self.resilience, "simkl", || {
+            client
+                .get(&url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .bearer_auth(&token)
+                .timeout(SIMKL_TIMEOUT)
+        })
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Simkl fetch failed: {}",
+                redact_secrets_in_text(&e.to_string())
+            )
+        })?;
+
+        let status = res.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            bail!("Simkl rejected the OAuth token (HTTP {}) — please reconnect Simkl", status.as_u16());
+        }
+        if !status.is_success() {
+            bail!("Simkl returned HTTP {}", status.as_u16());
+        }
+        let bytes = read_limited_bytes(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&bytes).context("Failed parsing Simkl all-items JSON")
+    }
+}
+
+#[async_trait]
+impl ImportListProvider for SimklImportListProvider {
+    fn provider_type(&self) -> ImportListProviderType {
+        ImportListProviderType::Simkl
+    }
+
+    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+        self.config.validate()?;
+        let cap = max_items.min(self.config.limit.clamp(1, 500) as usize);
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.fetch_raw().await?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::<(MediaType, Option<i32>, Option<i32>, Option<i32>, String)>::new();
+
+        let mut push_entries = |entries: Vec<RawSimklEntry>, mt: MediaType, is_movie: bool| {
+            for entry in entries {
+                if out.len() >= cap {
+                    break;
+                }
+                let media = if is_movie {
+                    entry.movie.or(entry.show)
+                } else {
+                    entry.show.or(entry.movie)
+                };
+                let Some(m) = media else { continue };
+                let Some(title) = m.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let imdb_id = m
+                    .ids
+                    .imdb
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s.starts_with("tt") && s.len() > 2);
+                if m.ids.tmdb.is_none()
+                    && m.ids.tvdb.is_none()
+                    && imdb_id.is_none()
+                    && m.ids.mal.is_none()
+                    && m.ids.anilist.is_none()
+                {
+                    continue;
+                }
+                let key = (
+                    mt,
+                    m.ids.tmdb,
+                    m.ids.tvdb,
+                    m.ids.mal,
+                    imdb_id.clone().unwrap_or_default(),
+                );
+                if !seen.insert(key) {
+                    continue;
+                }
+                out.push(ExternalListItem {
+                    rank: (out.len() + 1) as i32,
+                    media_type: mt,
+                    tmdb_id: m.ids.tmdb,
+                    imdb_id,
+                    tvdb_id: m.ids.tvdb,
+                    anilist_id: m.ids.anilist,
+                    mal_id: m.ids.mal,
+                    title,
+                    year: m.year,
+                    poster_url: None,
+                    overview: None,
+                    score: entry.user_rating.filter(|v| v.is_finite() && *v > 0.0),
+                });
+            }
+        };
+
+        push_entries(raw.movies, MediaType::Movie, true);
+        push_entries(raw.shows, MediaType::Series, false);
+        push_entries(raw.anime, MediaType::Anime, false);
+        Ok(out)
+    }
+
+    async fn test_connection(&self) -> Result<()> {
+        self.config.validate()?;
+        let _ = self.fetch_raw().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn simkl_provider_fetches_movies_shows_and_anime_with_bearer_auth() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sync/all-items/plantowatch"))
+            .and(header("authorization", "Bearer simkl-secret-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "movies": [
+                    { "movie": { "title": "Dune", "year": 2021, "ids": { "tmdb": "438631", "imdb": "tt1160419" } } }
+                ],
+                "shows": [
+                    { "show": { "title": "Severance", "year": 2022, "ids": { "tvdb": 371980 } } }
+                ],
+                "anime": [
+                    { "show": { "title": "Frieren", "year": 2023, "ids": { "mal": "52991", "anilist": "154587" } } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = SimklImportListProvider::new(
+            HttpClientFactory::new_default(),
+            HttpResilience::new(),
+            SimklImportConfig::default(),
+            Some(SecretString::from("simkl-secret-tok".to_string())),
+        )
+        .with_base_url(Some(server.uri()));
+
+        let items = provider.fetch_items(50).await.expect("fetch simkl items");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].tmdb_id, Some(438631));
+        assert_eq!(items[1].tvdb_id, Some(371980));
+        assert_eq!(items[2].media_type, MediaType::Anime);
+        assert_eq!(items[2].mal_id, Some(52991));
+        assert_eq!(items[2].anilist_id, Some(154587));
+    }
+}

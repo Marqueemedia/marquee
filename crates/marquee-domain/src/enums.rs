@@ -364,6 +364,9 @@ define_str_enum!(ImportListProviderType, "import_list_provider" {
     Letterboxd => "letterboxd",
     CustomJson => "custom_json",
     CustomRss => "custom_rss",
+    Simkl => "simkl",
+    AniList => "anilist",
+    MyAnimeList => "myanimelist",
 });
 
 define_str_enum!(ImportListAction, "import_list_action" {
@@ -621,6 +624,9 @@ mod tests {
             ImportListProviderType::Letterboxd,
             ImportListProviderType::CustomJson,
             ImportListProviderType::CustomRss,
+            ImportListProviderType::Simkl,
+            ImportListProviderType::AniList,
+            ImportListProviderType::MyAnimeList,
         ]);
         assert_roundtrip(&[
             ImportListAction::BrowseOnly,

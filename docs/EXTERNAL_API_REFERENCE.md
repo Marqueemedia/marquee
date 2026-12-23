@@ -618,6 +618,22 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 - **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed; configurable `allow_insecure_tls`.
 - **Never Use:** Passing `apikey` in query string when `X-Api-Key` header is supported (Cross-Seed v6+); calling synchronously inside the import DB transaction.
 
+### 7.4 Unified Metadata Relay OAuth Broker & Import List OAuth Providers
+- **Code Locations:**
+  - `crates/marquee-integrations/src/lists/relay_oauth.rs` (`RelayOAuthClient`)
+  - `crates/marquee-integrations/src/metadata/tmdb/v4.rs` (`TmdbV4UserClient`)
+  - `crates/marquee-integrations/src/lists/{simkl,anilist,myanimelist,tmdb}.rs`
+  - `crates/marquee-core/src/import_lists/oauth.rs` (unified session-only OAuth start/poll, actor-bound `oauth_grant_id`, single-flight refresh)
+- **Current Usage:**
+  - **Relay Broker (`https://metadata.getmarquee.org/oauth/*`):** `GET /oauth/providers` (live capability discovery), stateless Device/PIN/request_token flows (`/oauth/trakt/*`, `/oauth/tmdb/{start,poll}`, `/oauth/simkl/pin/{start,poll}`, `/oauth/mdblist/*`), and short-TTL Callback + atomic one-time Poll flows (`/oauth/{anilist,mal}/{start,poll}`, `/oauth/mal/refresh`). All `POST` calls send `Content-Type: application/json`, wrap tokens in `SecretString`, and never auto-retry rotating refresh tokens.
+  - **TMDB v4 User Lists (`https://api.themoviedb.org/4`):** `GET /account/{account_id}/{movie,tv}/{watchlist,favorites,rated}` and `GET /list/{list_id}` authenticated directly with the user's encrypted v4 Bearer token.
+  - **Simkl (`https://api.simkl.com/sync/all-items/{type}/{status}`):** Authenticated with user's encrypted Bearer token; returns TMDB/IMDb/TVDB/AniList/MAL IDs.
+  - **AniList (`https://graphql.anilist.co`):** `Viewer` + `MediaListCollection` GraphQL queries authenticated with user's encrypted Bearer token; resolved locally via `anime_id_mappings`.
+  - **MyAnimeList (`https://api.myanimelist.net/v2/users/@me/animelist`):** Authenticated with user's encrypted Bearer token + automatic refresh via `/oauth/mal/refresh`; resolved locally via `anime_id_mappings`.
+- **Never Use:**
+  - Returning plaintext OAuth access/refresh tokens to browsers (always keep server-side behind actor-bound `oauth_grant_id` or encrypt directly into `import_lists.secret_enc`).
+  - Auto-retrying rotating refresh endpoints (`trakt_refresh`, `mal_refresh`, `mdblist_refresh`) or sending OAuth traffic through unauthenticated API-key routes.
+
 ---
 
 ## 8. Prioritized Remediation Backlog (Summary)

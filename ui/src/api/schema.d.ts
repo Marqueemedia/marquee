@@ -1300,6 +1300,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/import-lists/oauth/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_import_list_oauth_providers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/import-lists/providers/mdblist/browse": {
         parameters: {
             query?: never;
@@ -1358,6 +1374,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["start_trakt_import_list_oauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/providers/{provider}/oauth/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["poll_provider_import_list_oauth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/providers/{provider}/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["start_provider_import_list_oauth"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4842,6 +4890,7 @@ export interface components {
             min_year?: number | null;
             monitored?: boolean;
             name: string;
+            oauth_grant_id?: string | null;
             provider: components["schemas"]["ImportListProviderType"];
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             request_user_id?: components["schemas"]["UserId"] | null;
@@ -5661,8 +5710,38 @@ export interface components {
         ImportListId: string;
         /** @enum {string} */
         ImportListMediaFilter: "all" | "movie" | "series" | "anime";
+        ImportListOAuthPollBody: {
+            poll_id: string;
+            saved_list_id?: components["schemas"]["ImportListId"] | null;
+        };
+        ImportListOAuthPollResponse: {
+            account_id?: string | null;
+            grant_id?: string | null;
+            status: string;
+            username?: string | null;
+        };
+        ImportListOAuthProvidersResponse: {
+            anilist: boolean;
+            mdblist: boolean;
+            myanimelist: boolean;
+            plex: boolean;
+            simkl: boolean;
+            tmdb: boolean;
+            trakt: boolean;
+        };
+        ImportListOAuthStartResponse: {
+            authorize_url?: string | null;
+            /** Format: int64 */
+            expires_in: number;
+            flow_type: string;
+            /** Format: int64 */
+            interval: number;
+            poll_id: string;
+            user_code?: string | null;
+            verification_url?: string | null;
+        };
         /** @enum {string} */
-        ImportListProviderType: "mdblist" | "trakt" | "tmdb" | "plex" | "letterboxd" | "custom_json" | "custom_rss";
+        ImportListProviderType: "mdblist" | "trakt" | "tmdb" | "plex" | "letterboxd" | "custom_json" | "custom_rss" | "simkl" | "anilist" | "myanimelist";
         ImportListResponse: {
             action: components["schemas"]["ImportListAction"];
             config: unknown;
@@ -8237,6 +8316,7 @@ export interface components {
         TestImportListBody: {
             clear_secret?: boolean | null;
             config: unknown;
+            oauth_grant_id?: string | null;
             provider: components["schemas"]["ImportListProviderType"];
             saved_list_id?: components["schemas"]["ImportListId"] | null;
             secret_override?: string | null;
@@ -8607,6 +8687,7 @@ export interface components {
             min_year?: number | null;
             monitored?: boolean;
             name: string;
+            oauth_grant_id?: string | null;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             request_user_id?: components["schemas"]["UserId"] | null;
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
@@ -12612,6 +12693,35 @@ export interface operations {
             };
         };
     };
+    get_import_list_oauth_providers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available 1-click OAuth providers for Import Lists */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListOAuthProvidersResponse"];
+                };
+            };
+            /** @description Requires interactive session and system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     browse_mdblist_lists: {
         parameters: {
             query?: {
@@ -12738,6 +12848,92 @@ export interface operations {
                 };
             };
             /** @description Trakt Client ID / Secret not configured */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    poll_provider_import_list_oauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import list provider type */
+                provider: components["schemas"]["ImportListProviderType"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportListOAuthPollBody"];
+            };
+        };
+        responses: {
+            /** @description Unified OAuth poll outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListOAuthPollResponse"];
+                };
+            };
+            /** @description Invalid poll_id or saved_list_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    start_provider_import_list_oauth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import list provider type */
+                provider: components["schemas"]["ImportListProviderType"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unified OAuth flow started for Import List provider */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListOAuthStartResponse"];
+                };
+            };
+            /** @description Provider does not support OAuth or relay is disabled */
             400: {
                 headers: {
                     [name: string]: unknown;

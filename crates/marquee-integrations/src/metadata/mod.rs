@@ -96,13 +96,13 @@ pub use mdblist::{
     MdbListTestOutcome, MdbListUserInfo, parse_mdblist_target,
 };
 pub use tmdb::{
-    DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, TMDB_BACKDROP_BASE,
-    TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, TmdbCollectionDetails, TmdbCollectionPart,
-    TmdbCreditPerson, TmdbDiscoverEntry, TmdbDiscoverPage, TmdbEpisodeGroupDetails,
-    TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
-    TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,
-    TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails,
-    episode_group_type_label,
+    DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, DEFAULT_TMDB_V4_BASE_URL,
+    TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, TmdbCollectionDetails,
+    TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbDiscoverPage,
+    TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary,
+    TmdbMovieDetails, TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails,
+    TmdbPersonSearchResult, TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome,
+    TmdbTvDetails, TmdbV4ListSummary, TmdbV4UserClient, episode_group_type_label,
 };
 pub use trakt::{
     DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,
@@ -130,6 +130,8 @@ fn metadata_provider_rps(provider_label: &str) -> u32 {
         "fribb" => 5,
         "mdblist" => 1,
         "trakt" => 2,
+        "simkl" => 3,
+        "myanimelist" => 2,
         _ => 10,
     }
 }

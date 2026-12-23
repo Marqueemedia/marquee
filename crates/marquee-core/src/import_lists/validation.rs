@@ -90,7 +90,12 @@ pub(super) fn validate_provider_secret(
             validate_custom_auth_header_value(secret_plain)
                 .map_err(|e| CoreError::validation(e.to_string(), Some("secret_override")))?;
         }
-        ImportListProviderType::MdbList | ImportListProviderType::Trakt => {
+        ImportListProviderType::MdbList
+        | ImportListProviderType::Trakt
+        | ImportListProviderType::Tmdb
+        | ImportListProviderType::Simkl
+        | ImportListProviderType::AniList
+        | ImportListProviderType::MyAnimeList => {
             if secret_plain.len() > MAX_OAUTH_OR_API_KEY_SECRET_BYTES
                 || secret_plain.chars().any(char::is_control)
             {
@@ -100,7 +105,7 @@ pub(super) fn validate_provider_secret(
                 ));
             }
         }
-        ImportListProviderType::Tmdb | ImportListProviderType::Letterboxd => {
+        ImportListProviderType::Letterboxd => {
             return Err(CoreError::validation(
                 format!("Provider '{}' does not accept a secret override", provider.as_str()),
                 Some("secret_override"),
@@ -204,6 +209,9 @@ pub(super) fn ensure_saved_secret_reuse_safe(
         ImportListProviderType::MdbList
         | ImportListProviderType::Trakt
         | ImportListProviderType::Tmdb
+        | ImportListProviderType::Simkl
+        | ImportListProviderType::AniList
+        | ImportListProviderType::MyAnimeList
         | ImportListProviderType::Letterboxd => {}
     }
 

@@ -337,12 +337,14 @@ pub struct MdbListClient {
     resilience: HttpResilience,
     base_url: String,
     api_key: SecretString,
+    use_bearer: bool,
 }
 
 impl fmt::Debug for MdbListClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MdbListClient")
             .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("use_bearer", &self.use_bearer)
             .field("api_key", &"[REDACTED]")
             .finish()
     }
@@ -363,6 +365,27 @@ impl MdbListClient {
             resilience: HttpResilience::new(),
             base_url: clean_base,
             api_key,
+            use_bearer: false,
+        })
+    }
+
+    /// Creates an `MdbListClient` authenticated via an OAuth 2.0 Bearer access token
+    /// (acquired through MDBList Device Flow) rather than a static `?apikey=` query parameter.
+    pub fn new_oauth_bearer(
+        http: HttpClientFactory,
+        base_url: impl AsRef<str>,
+        access_token: SecretString,
+    ) -> Result<Self> {
+        if access_token.expose_secret().trim().is_empty() {
+            bail!("MDBList OAuth access token cannot be empty");
+        }
+        let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_MDBLIST_BASE_URL)?;
+        Ok(Self {
+            http,
+            resilience: HttpResilience::new(),
+            base_url: clean_base,
+            api_key: access_token,
+            use_bearer: true,
         })
     }
 
@@ -387,10 +410,12 @@ impl MdbListClient {
         let url = format!("{}{}", self.base_url, path);
         let key = self.api_key.expose_secret().trim().to_string();
         let res = send_with_resilience(&self.resilience, "mdblist", || {
-            let mut req = client
-                .get(&url)
-                .timeout(MDBLIST_TIMEOUT)
-                .query(&[("apikey", key.as_str())]);
+            let mut req = client.get(&url).timeout(MDBLIST_TIMEOUT);
+            if self.use_bearer {
+                req = req.bearer_auth(key.as_str());
+            } else {
+                req = req.query(&[("apikey", key.as_str())]);
+            }
             for (k, v) in extra_query {
                 req = req.query(&[(*k, v.as_str())]);
             }

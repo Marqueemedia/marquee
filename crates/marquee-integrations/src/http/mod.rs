@@ -39,6 +39,8 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "pid",
     "token",
     "access_token",
+    "refresh_token",
+    "request_token",
     "client_secret",
     "sig",
     "key",

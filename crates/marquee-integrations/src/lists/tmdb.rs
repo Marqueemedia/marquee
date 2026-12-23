@@ -15,7 +15,7 @@ use utoipa::ToSchema;
 
 use marquee_domain::{ImportListProviderType, MediaType};
 
-use crate::metadata::{TmdbClient, TmdbDiscoverEntry};
+use crate::metadata::{TmdbClient, TmdbDiscoverEntry, TmdbV4UserClient};
 
 use super::{ExternalListItem, ImportListProvider};
 
@@ -35,6 +35,10 @@ pub enum TmdbImportListKind {
     Company,
     Person,
     Keyword,
+    UserWatchlist,
+    UserFavorites,
+    UserRated,
+    UserList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
@@ -104,6 +108,9 @@ pub struct TmdbImportConfig {
     /// Optional pasted `https://www.themoviedb.org/{list|company|person|keyword}/<id>` URL.
     #[serde(default)]
     pub url: Option<String>,
+    /// TMDB v4 account ID (populated by Sign in with TMDB; required for `user_*` list kinds).
+    #[serde(default)]
+    pub account_id: Option<String>,
     /// Maximum items to pull from TMDB per sync (defaults to 100, clamped `1..=500`).
     #[serde(default = "default_tmdb_limit")]
     pub limit: u32,
@@ -124,6 +131,7 @@ impl Default for TmdbImportConfig {
             person_role: TmdbPersonRole::All,
             keyword_id: None,
             url: None,
+            account_id: None,
             limit: default_tmdb_limit(),
         }
     }
@@ -224,9 +232,12 @@ impl TmdbImportConfig {
             bail!("TMDB import list limit must be at least 1");
         }
         match self.list_kind {
-            TmdbImportListKind::List => {
+            TmdbImportListKind::List | TmdbImportListKind::UserList => {
                 let _ = self.resolve_list_id()?;
             }
+            TmdbImportListKind::UserWatchlist
+            | TmdbImportListKind::UserFavorites
+            | TmdbImportListKind::UserRated => {}
             TmdbImportListKind::Company => {
                 let _ = self.resolve_company_id()?;
             }
@@ -252,15 +263,34 @@ impl TmdbImportConfig {
     }
 }
 
-/// [`ImportListProvider`] backed by Marquee's existing [`TmdbClient`] (direct key or relay).
+/// [`ImportListProvider`] backed by Marquee's existing [`TmdbClient`] (direct key or relay)
+/// and optional user-authenticated [`TmdbV4UserClient`] for private watchlists & lists.
 pub struct TmdbImportListProvider {
     client: TmdbClient,
+    v4_client: Option<TmdbV4UserClient>,
     config: TmdbImportConfig,
 }
 
 impl TmdbImportListProvider {
     pub fn new(client: TmdbClient, config: TmdbImportConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            v4_client: None,
+            config,
+        }
+    }
+
+    pub fn with_v4_client(mut self, v4_client: Option<TmdbV4UserClient>) -> Self {
+        self.v4_client = v4_client;
+        self
+    }
+
+    fn require_v4(&self) -> Result<&TmdbV4UserClient> {
+        self.v4_client.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "TMDB account is not connected (click Sign in with TMDB to access private lists and watchlists)"
+            )
+        })
     }
 
     /// Paginates one or two TMDB media-type buckets with per-bucket deduplication. When
@@ -368,6 +398,8 @@ fn to_external_item(entry: TmdbDiscoverEntry, rank: i32) -> ExternalListItem {
         tmdb_id: Some(entry.tmdb_id),
         imdb_id: None,
         tvdb_id: None,
+        anilist_id: None,
+        mal_id: None,
         title: entry.title,
         year: entry.year,
         poster_url: entry.poster_url,
@@ -530,6 +562,8 @@ impl ImportListProvider for TmdbImportListProvider {
                             tmdb_id: Some(credit.tmdb_id),
                             imdb_id: None,
                             tvdb_id: None,
+                            anilist_id: None,
+                            mal_id: None,
                             title: credit.title,
                             year: credit.year,
                             poster_url: credit.poster_url,
@@ -543,6 +577,63 @@ impl ImportListProvider for TmdbImportListProvider {
                             break;
                         }
                     }
+                }
+                Ok(collected)
+            }
+            TmdbImportListKind::UserWatchlist
+            | TmdbImportListKind::UserFavorites
+            | TmdbImportListKind::UserRated => {
+                let v4 = self.require_v4()?;
+                let collection = match self.config.list_kind {
+                    TmdbImportListKind::UserWatchlist => "watchlist",
+                    TmdbImportListKind::UserFavorites => "favorites",
+                    TmdbImportListKind::UserRated => "rated",
+                    _ => unreachable!(),
+                };
+                let media_types = self.config.media_scope.to_media_types();
+                let buckets = self
+                    .fetch_balanced_buckets(&media_types, effective_limit, |mt, page| async move {
+                        v4.fetch_account_collection_page(mt, collection, page).await
+                    })
+                    .await?;
+                Ok(interleave_tmdb_buckets(buckets, effective_limit))
+            }
+            TmdbImportListKind::UserList => {
+                let v4 = self.require_v4()?;
+                let list_id = self.config.resolve_list_id()?;
+                let mut collected = Vec::with_capacity(effective_limit.min(100));
+                let mut seen: HashSet<(MediaType, i32)> = HashSet::new();
+                let mut seen_raw: HashSet<(MediaType, i32)> = HashSet::new();
+                let mut page = 1u32;
+                while collected.len() < effective_limit && page <= MAX_TMDB_LIST_PAGES {
+                    let resp = v4.fetch_list_page(list_id, page).await?;
+                    if resp.items.is_empty() || (page > 1 && resp.page < page) {
+                        break;
+                    }
+                    let mut unseen_raw_in_page = 0usize;
+                    for entry in resp.items {
+                        let mt = discover_entry_media_type(&entry);
+                        if entry.tmdb_id <= 0 {
+                            continue;
+                        }
+                        if seen_raw.insert((mt, entry.tmdb_id)) {
+                            unseen_raw_in_page += 1;
+                        }
+                        if !self.config.media_scope.matches(mt) {
+                            continue;
+                        }
+                        if seen.insert((mt, entry.tmdb_id)) {
+                            let rank = collected.len() as i32 + 1;
+                            collected.push(to_external_item(entry, rank));
+                            if collected.len() >= effective_limit {
+                                break;
+                            }
+                        }
+                    }
+                    if unseen_raw_in_page == 0 || page >= resp.total_pages {
+                        break;
+                    }
+                    page += 1;
                 }
                 Ok(collected)
             }

@@ -41,12 +41,17 @@ export type TmdbListKind =
   | 'airing_today'
   | 'company'
   | 'person'
-  | 'keyword';
+  | 'keyword'
+  | 'user_watchlist'
+  | 'user_favorites'
+  | 'user_rated'
+  | 'user_list';
 
 export interface TmdbFormState {
   list_kind: TmdbListKind;
   media_scope: 'all' | 'movie' | 'tv';
   target: string;
+  account_id: string;
   person_role: 'all' | 'cast' | 'crew';
   limit: number;
 }
@@ -68,6 +73,22 @@ export interface CustomFeedFormState {
   limit: number;
 }
 
+export interface SimklFormState {
+  list_kind: 'watchlist' | 'watching' | 'completed' | 'hold' | 'dropped';
+  media_scope: 'all' | 'movies' | 'shows' | 'anime';
+  limit: number;
+}
+
+export interface AniListFormState {
+  status: 'all' | 'planning' | 'current' | 'completed' | 'paused' | 'dropped' | 'repeating';
+  limit: number;
+}
+
+export interface MyAnimeListFormState {
+  status: 'all' | 'plan_to_watch' | 'watching' | 'completed' | 'on_hold' | 'dropped';
+  limit: number;
+}
+
 export interface ImportListProviderConfigs {
   mdblist: MdbListFormState;
   trakt: TraktFormState;
@@ -76,6 +97,9 @@ export interface ImportListProviderConfigs {
   letterboxd: LetterboxdFormState;
   custom_json: CustomFeedFormState;
   custom_rss: CustomFeedFormState;
+  simkl: SimklFormState;
+  anilist: AniListFormState;
+  myanimelist: MyAnimeListFormState;
 }
 
 export interface ImportListProviderDescriptor {
@@ -86,6 +110,7 @@ export interface ImportListProviderDescriptor {
   namePlaceholder: string;
   supportsBrowsePicker: boolean;
   supportsSecretOverride: boolean;
+  supportsOAuth: boolean;
   usesTraktOAuth: boolean;
 }
 
@@ -94,10 +119,11 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     id: 'mdblist',
     label: 'MDBList',
     badge: 'MDBList',
-    description: 'Dynamic or static lists from mdblist.com using your Metadata API key or a per-list override.',
+    description: 'Dynamic or static lists from mdblist.com using OAuth, your Metadata API key, or a per-list override.',
     namePlaceholder: 'Top Sci-Fi Movies',
     supportsBrowsePicker: true,
     supportsSecretOverride: true,
+    supportsOAuth: true,
     usesTraktOAuth: false,
   },
   {
@@ -108,26 +134,62 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     namePlaceholder: 'Trakt Trending Movies',
     supportsBrowsePicker: true,
     supportsSecretOverride: true,
+    supportsOAuth: true,
     usesTraktOAuth: true,
   },
   {
     id: 'tmdb',
     label: 'TMDB',
     badge: 'TMDB',
-    description: 'Public TMDB lists, charts, companies, people, and keywords via your TMDB key or the built-in Metadata Relay.',
+    description: 'Public TMDB lists, charts, companies, people, keywords, or personal v4 watchlists & private lists via 1-click OAuth.',
     namePlaceholder: 'TMDB Top Rated Movies',
     supportsBrowsePicker: false,
-    supportsSecretOverride: false,
+    supportsSecretOverride: true,
+    supportsOAuth: true,
     usesTraktOAuth: false,
   },
   {
     id: 'plex',
     label: 'Plex',
     badge: 'Plex',
-    description: 'System-wide Plex Watchlist via encrypted X-Plex-Token (Discover API) or official Plex Watchlist RSS URL.',
+    description: 'System-wide Plex Watchlist via 1-click Sign in with Plex, encrypted X-Plex-Token, or official Plex Watchlist RSS URL.',
     namePlaceholder: 'Plex Watchlist',
     supportsBrowsePicker: false,
     supportsSecretOverride: true,
+    supportsOAuth: true,
+    usesTraktOAuth: false,
+  },
+  {
+    id: 'simkl',
+    label: 'Simkl',
+    badge: 'Simkl',
+    description: 'Personal Simkl watchlist, watching, completed, hold, or dropped lists across movies, TV, and anime via 1-click PIN OAuth.',
+    namePlaceholder: 'Simkl Watchlist',
+    supportsBrowsePicker: false,
+    supportsSecretOverride: true,
+    supportsOAuth: true,
+    usesTraktOAuth: false,
+  },
+  {
+    id: 'anilist',
+    label: 'AniList',
+    badge: 'AniList',
+    description: 'Personal AniList anime lists via 1-click OAuth, resolved locally against Marquee anime ID mappings.',
+    namePlaceholder: 'AniList Plan to Watch',
+    supportsBrowsePicker: false,
+    supportsSecretOverride: true,
+    supportsOAuth: true,
+    usesTraktOAuth: false,
+  },
+  {
+    id: 'myanimelist',
+    label: 'MyAnimeList',
+    badge: 'MAL',
+    description: 'Personal MyAnimeList anime lists via 1-click OAuth with automatic token refresh and local anime ID mappings.',
+    namePlaceholder: 'MyAnimeList Plan to Watch',
+    supportsBrowsePicker: false,
+    supportsSecretOverride: true,
+    supportsOAuth: true,
     usesTraktOAuth: false,
   },
   {
@@ -138,6 +200,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     namePlaceholder: 'Letterboxd Diary',
     supportsBrowsePicker: false,
     supportsSecretOverride: false,
+    supportsOAuth: false,
     usesTraktOAuth: false,
   },
   {
@@ -148,6 +211,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     namePlaceholder: 'StevenLu Popular Movies',
     supportsBrowsePicker: false,
     supportsSecretOverride: true,
+    supportsOAuth: false,
     usesTraktOAuth: false,
   },
   {
@@ -158,6 +222,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     namePlaceholder: 'Custom RSS Watchlist',
     supportsBrowsePicker: false,
     supportsSecretOverride: true,
+    supportsOAuth: false,
     usesTraktOAuth: false,
   },
 ] as const;
@@ -197,6 +262,7 @@ export function createDefaultProviderConfigs(): ImportListProviderConfigs {
       list_kind: 'popular',
       media_scope: 'all',
       target: '',
+      account_id: '',
       person_role: 'all',
       limit: 100,
     },
@@ -218,6 +284,19 @@ export function createDefaultProviderConfigs(): ImportListProviderConfigs {
       url: '',
       default_media_type: 'movie',
       auth_header_name: '',
+      limit: 200,
+    },
+    simkl: {
+      list_kind: 'watchlist',
+      media_scope: 'all',
+      limit: 200,
+    },
+    anilist: {
+      status: 'planning',
+      limit: 200,
+    },
+    myanimelist: {
+      status: 'plan_to_watch',
       limit: 200,
     },
   };
@@ -271,6 +350,10 @@ const VALID_TMDB_KINDS = new Set<TmdbListKind>([
   'company',
   'person',
   'keyword',
+  'user_watchlist',
+  'user_favorites',
+  'user_rated',
+  'user_list',
 ]);
 
 /** Hydrates the active provider's slice inside `target` from a saved `ImportListResponse.config`. */
@@ -352,7 +435,10 @@ export function hydrateProviderConfig(
       const cfgUrl = typeof rawConfig.url === 'string' ? rawConfig.url.trim() : '';
       if (cfgUrl) {
         tm.target = cfgUrl;
-      } else if (tm.list_kind === 'list' && typeof rawConfig.list_id === 'number') {
+      } else if (
+        (tm.list_kind === 'list' || tm.list_kind === 'user_list') &&
+        typeof rawConfig.list_id === 'number'
+      ) {
         tm.target = String(rawConfig.list_id);
       } else if (tm.list_kind === 'company' && typeof rawConfig.company_id === 'number') {
         tm.target = String(rawConfig.company_id);
@@ -363,6 +449,7 @@ export function hydrateProviderConfig(
       } else {
         tm.target = '';
       }
+      tm.account_id = typeof rawConfig.account_id === 'string' ? rawConfig.account_id.trim() : '';
       tm.limit = clampLimit(rawConfig.limit, 100);
       return;
     }
@@ -389,6 +476,47 @@ export function hydrateProviderConfig(
       feed.auth_header_name =
         typeof rawConfig.auth_header_name === 'string' ? rawConfig.auth_header_name.trim() : '';
       feed.limit = clampLimit(rawConfig.limit, 200);
+      return;
+    }
+    case 'simkl': {
+      const s = target.simkl;
+      const lk = typeof rawConfig.list_kind === 'string' ? rawConfig.list_kind : 'watchlist';
+      s.list_kind =
+        lk === 'watching' || lk === 'completed' || lk === 'hold' || lk === 'dropped'
+          ? lk
+          : 'watchlist';
+      const ms = typeof rawConfig.media_scope === 'string' ? rawConfig.media_scope : 'all';
+      s.media_scope = ms === 'movies' || ms === 'shows' || ms === 'anime' ? ms : 'all';
+      s.limit = clampLimit(rawConfig.limit, 200);
+      return;
+    }
+    case 'anilist': {
+      const a = target.anilist;
+      const st = typeof rawConfig.status === 'string' ? rawConfig.status : 'planning';
+      a.status =
+        st === 'all' ||
+        st === 'current' ||
+        st === 'completed' ||
+        st === 'paused' ||
+        st === 'dropped' ||
+        st === 'repeating'
+          ? st
+          : 'planning';
+      a.limit = clampLimit(rawConfig.limit, 200);
+      return;
+    }
+    case 'myanimelist': {
+      const m = target.myanimelist;
+      const st = typeof rawConfig.status === 'string' ? rawConfig.status : 'plan_to_watch';
+      m.status =
+        st === 'all' ||
+        st === 'watching' ||
+        st === 'completed' ||
+        st === 'on_hold' ||
+        st === 'dropped'
+          ? st
+          : 'plan_to_watch';
+      m.limit = clampLimit(rawConfig.limit, 200);
       return;
     }
   }
@@ -460,7 +588,7 @@ export function serializeProviderConfig(
       };
       const trimmed = tm.target.trim();
       const numId = parsePositiveInt(trimmed);
-      if (tm.list_kind === 'list') {
+      if (tm.list_kind === 'list' || tm.list_kind === 'user_list') {
         if (numId !== null) cfg.list_id = numId;
         else if (trimmed) cfg.url = trimmed;
       } else if (tm.list_kind === 'company') {
@@ -473,6 +601,15 @@ export function serializeProviderConfig(
       } else if (tm.list_kind === 'keyword') {
         if (numId !== null) cfg.keyword_id = numId;
         else if (trimmed) cfg.url = trimmed;
+      }
+      if (
+        (tm.list_kind === 'user_watchlist' ||
+          tm.list_kind === 'user_favorites' ||
+          tm.list_kind === 'user_rated' ||
+          tm.list_kind === 'user_list') &&
+        tm.account_id.trim()
+      ) {
+        cfg.account_id = tm.account_id.trim();
       }
       return cfg;
     }
@@ -508,6 +645,28 @@ export function serializeProviderConfig(
         cfg.auth_header_name = feed.auth_header_name.trim();
       }
       return cfg;
+    }
+    case 'simkl': {
+      const s = configs.simkl;
+      return {
+        list_kind: s.list_kind,
+        media_scope: s.media_scope,
+        limit: clampLimit(s.limit, 200),
+      };
+    }
+    case 'anilist': {
+      const a = configs.anilist;
+      return {
+        status: a.status,
+        limit: clampLimit(a.limit, 200),
+      };
+    }
+    case 'myanimelist': {
+      const m = configs.myanimelist;
+      return {
+        status: m.status,
+        limit: clampLimit(m.limit, 200),
+      };
     }
   }
 }

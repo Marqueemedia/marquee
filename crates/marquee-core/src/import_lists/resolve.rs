@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
-use marquee_db::entities::{import_list_items, media_external_ids};
+use marquee_db::entities::{anime_id_mappings, import_list_items, media_external_ids};
 use marquee_domain::{ImportListId, MediaType};
 use marquee_integrations::ExternalListItem;
 use marquee_integrations::metadata::TmdbClient;
@@ -49,6 +49,10 @@ pub(super) struct LocalListResolutionCache {
     pub item_meta: HashMap<(MediaType, i32), CachedItemMeta>,
     pub imdb_to_tmdb: HashMap<(MediaType, String), i32>,
     pub tvdb_to_tmdb: HashMap<(MediaType, i32), i32>,
+    pub anilist_to_tmdb: HashMap<(MediaType, i32), i32>,
+    pub mal_to_tmdb: HashMap<(MediaType, i32), i32>,
+    pub anilist_to_fallback: HashMap<i32, (Option<i32>, Option<String>)>,
+    pub mal_to_fallback: HashMap<i32, (Option<i32>, Option<String>)>,
 }
 
 /// Preloads previously resolved external IDs (`imdb_id` / `tvdb_id` → `tmdb_id`) and sanitized
@@ -197,6 +201,77 @@ pub(super) async fn load_local_resolution_cache(
         }
     }
 
+    // 2b. Local `anime_id_mappings` cross-lookup for AniList / MyAnimeList IDs (0 network calls).
+    let mut unresolved_anilists: HashSet<i32> = HashSet::new();
+    let mut unresolved_mals: HashSet<i32> = HashSet::new();
+    for item in raw_items {
+        if item.tmdb_id.is_some_and(|v| v > 0) {
+            continue;
+        }
+        if let Some(aid) = item.anilist_id.filter(|&v| v > 0) {
+            unresolved_anilists.insert(aid);
+        }
+        if let Some(mid) = item.mal_id.filter(|&v| v > 0) {
+            unresolved_mals.insert(mid);
+        }
+    }
+    let anilist_vec: Vec<i32> = unresolved_anilists.into_iter().collect();
+    for chunk in anilist_vec.chunks(DB_IN_CHUNK_SIZE) {
+        let rows = anime_id_mappings::Entity::find()
+            .filter(anime_id_mappings::Column::AnilistId.is_in(chunk.iter().copied()))
+            .all(conn)
+            .await?;
+        for r in rows {
+            let Some(aid) = r.anilist_id.filter(|&v| v > 0) else {
+                continue;
+            };
+            let mts: &[MediaType] = if r.media_type.eq_ignore_ascii_case("movie") {
+                &[MediaType::Movie]
+            } else {
+                &[MediaType::Anime, MediaType::Series]
+            };
+            if let Some(tid) = r.tmdb_id.filter(|&v| v > 0) {
+                for &mt in mts {
+                    cache.anilist_to_tmdb.entry((mt, aid)).or_insert(tid);
+                }
+            }
+            if r.tvdb_id.is_some() || r.imdb_id.is_some() {
+                cache
+                    .anilist_to_fallback
+                    .entry(aid)
+                    .or_insert((r.tvdb_id.filter(|&v| v > 0), r.imdb_id));
+            }
+        }
+    }
+    let mal_vec: Vec<i32> = unresolved_mals.into_iter().collect();
+    for chunk in mal_vec.chunks(DB_IN_CHUNK_SIZE) {
+        let rows = anime_id_mappings::Entity::find()
+            .filter(anime_id_mappings::Column::MalId.is_in(chunk.iter().copied()))
+            .all(conn)
+            .await?;
+        for r in rows {
+            let Some(mid) = r.mal_id.filter(|&v| v > 0) else {
+                continue;
+            };
+            let mts: &[MediaType] = if r.media_type.eq_ignore_ascii_case("movie") {
+                &[MediaType::Movie]
+            } else {
+                &[MediaType::Anime, MediaType::Series]
+            };
+            if let Some(tid) = r.tmdb_id.filter(|&v| v > 0) {
+                for &mt in mts {
+                    cache.mal_to_tmdb.entry((mt, mid)).or_insert(tid);
+                }
+            }
+            if r.tvdb_id.is_some() || r.imdb_id.is_some() {
+                cache
+                    .mal_to_fallback
+                    .entry(mid)
+                    .or_insert((r.tvdb_id.filter(|&v| v > 0), r.imdb_id));
+            }
+        }
+    }
+
     // 3. Local catalog posters keyed strictly by direct + locally resolved TMDB IDs.
     let mut known_tmdb_ids: Vec<i32> = raw_items
         .iter()
@@ -204,6 +279,8 @@ pub(super) async fn load_local_resolution_cache(
         .collect();
     known_tmdb_ids.extend(cache.imdb_to_tmdb.values().copied());
     known_tmdb_ids.extend(cache.tvdb_to_tmdb.values().copied());
+    known_tmdb_ids.extend(cache.anilist_to_tmdb.values().copied());
+    known_tmdb_ids.extend(cache.mal_to_tmdb.values().copied());
     crate::catalog::load_known_catalog_posters(conn, &known_tmdb_ids, &mut cache.posters).await?;
 
     Ok(cache)
@@ -228,13 +305,43 @@ pub(super) async fn resolve_external_items(
             return None;
         }
         let mut tmdb_id = item.tmdb_id.filter(|&v| v > 0);
+        let mut imdb_id = item.imdb_id;
+        let mut tvdb_id = item.tvdb_id;
         let mut poster_url = crate::sanitize_poster_url(item.poster_url.as_deref());
         let mut title = item.title;
         let mut year = item.year;
 
         // 1. Local cache resolution (0 external HTTP calls).
         if tmdb_id.is_none()
-            && let Some(ref imdb) = item.imdb_id
+            && let Some(aid) = item.anilist_id.filter(|&v| v > 0)
+        {
+            if let Some(&cached_tid) = cache.anilist_to_tmdb.get(&(item.media_type, aid)) {
+                tmdb_id = Some(cached_tid);
+            } else if let Some((fb_tvdb, fb_imdb)) = cache.anilist_to_fallback.get(&aid) {
+                if tvdb_id.is_none() {
+                    tvdb_id = *fb_tvdb;
+                }
+                if imdb_id.is_none() {
+                    imdb_id = fb_imdb.clone();
+                }
+            }
+        }
+        if tmdb_id.is_none()
+            && let Some(mid) = item.mal_id.filter(|&v| v > 0)
+        {
+            if let Some(&cached_tid) = cache.mal_to_tmdb.get(&(item.media_type, mid)) {
+                tmdb_id = Some(cached_tid);
+            } else if let Some((fb_tvdb, fb_imdb)) = cache.mal_to_fallback.get(&mid) {
+                if tvdb_id.is_none() {
+                    tvdb_id = *fb_tvdb;
+                }
+                if imdb_id.is_none() {
+                    imdb_id = fb_imdb.clone();
+                }
+            }
+        }
+        if tmdb_id.is_none()
+            && let Some(ref imdb) = imdb_id
         {
             let norm = imdb.trim().to_ascii_lowercase();
             if let Some(&cached_tid) = cache.imdb_to_tmdb.get(&(item.media_type, norm)) {
@@ -243,7 +350,7 @@ pub(super) async fn resolve_external_items(
         }
         if tmdb_id.is_none()
             && matches!(item.media_type, MediaType::Series | MediaType::Anime)
-            && let Some(tvdb) = item.tvdb_id.filter(|&v| v > 0)
+            && let Some(tvdb) = tvdb_id.filter(|&v| v > 0)
             && let Some(&cached_tid) = cache.tvdb_to_tmdb.get(&(item.media_type, tvdb))
         {
             tmdb_id = Some(cached_tid);
@@ -251,8 +358,7 @@ pub(super) async fn resolve_external_items(
 
         // 2. Bounded TMDB `/find` resolution for still-unresolved IMDb/TVDB items.
         if tmdb_id.is_none()
-            && let Some(imdb) = item
-                .imdb_id
+            && let Some(imdb) = imdb_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -281,7 +387,7 @@ pub(super) async fn resolve_external_items(
         }
         if tmdb_id.is_none()
             && matches!(item.media_type, MediaType::Series | MediaType::Anime)
-            && let Some(tvdb) = item.tvdb_id.filter(|&v| v > 0)
+            && let Some(tvdb) = tvdb_id.filter(|&v| v > 0)
             && external_lookups < MAX_EXTERNAL_ID_LOOKUPS_PER_SYNC
             && let Some(tmdb) = tmdb_client
         {
@@ -339,8 +445,8 @@ pub(super) async fn resolve_external_items(
             rank: item.rank,
             media_type: item.media_type,
             tmdb_id: tid,
-            imdb_id: item.imdb_id,
-            tvdb_id: item.tvdb_id,
+            imdb_id,
+            tvdb_id,
             title,
             year,
             poster_url,
@@ -391,6 +497,8 @@ mod tests {
                 tmdb_id: None,
                 imdb_id: Some("   ".to_string()),
                 tvdb_id: None,
+                anilist_id: None,
+                mal_id: None,
                 title: format!("Blank {i}"),
                 year: None,
                 poster_url: None,
@@ -404,6 +512,8 @@ mod tests {
             tmdb_id: None,
             imdb_id: Some("tt0133093".to_string()),
             tvdb_id: None,
+            anilist_id: None,
+            mal_id: None,
             title: "The Matrix".to_string(),
             year: Some(1999),
             poster_url: None,
@@ -421,5 +531,51 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].tmdb_id, 603);
+    }
+
+    #[tokio::test]
+    async fn anilist_and_mal_ids_resolve_from_local_cache_with_zero_network_calls() {
+        let mut cache = LocalListResolutionCache::default();
+        cache.anilist_to_tmdb.insert((MediaType::Anime, 154587), 209867);
+        cache.mal_to_tmdb.insert((MediaType::Anime, 5114), 31911);
+
+        let raw = vec![
+            ExternalListItem {
+                rank: 1,
+                media_type: MediaType::Anime,
+                tmdb_id: None,
+                imdb_id: None,
+                tvdb_id: None,
+                anilist_id: Some(154587),
+                mal_id: None,
+                title: "Frieren".to_string(),
+                year: Some(2023),
+                poster_url: None,
+                overview: None,
+                score: Some(92.0),
+            },
+            ExternalListItem {
+                rank: 2,
+                media_type: MediaType::Anime,
+                tmdb_id: None,
+                imdb_id: None,
+                tvdb_id: None,
+                anilist_id: None,
+                mal_id: Some(5114),
+                title: "Fullmetal Alchemist: Brotherhood".to_string(),
+                year: Some(2009),
+                poster_url: None,
+                overview: None,
+                score: Some(91.0),
+            },
+        ];
+
+        let resolved =
+            resolve_external_items(raw, &cache, None, &CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].tmdb_id, 209867);
+        assert_eq!(resolved[1].tmdb_id, 31911);
     }
 }

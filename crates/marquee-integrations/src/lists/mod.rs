@@ -1,19 +1,25 @@
-//! Pluggable Import List Provider framework (MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON/RSS).
+//! Pluggable Import List Provider framework (MDBList, Trakt, TMDB, Plex, Letterboxd, Simkl,
+//! AniList, MyAnimeList, Custom JSON/RSS) and Relay OAuth Broker client.
 //!
 //! Owns the [`ImportListProvider`] trait, declarative [`ImportListCapabilities`] +
 //! [`import_list_capabilities`], [`validate_provider_config`], [`build_import_list_provider`]
-//! factory, and provider-agnostic list item/summary DTOs.
+//! factory, [`RelayOAuthClient`], and provider-agnostic list item/summary DTOs.
 //! Concrete providers live in dedicated files (`mdblist.rs`, `trakt.rs`, `tmdb.rs`, `plex.rs`,
-//! `letterboxd.rs`, `custom_json.rs`, `custom_rss.rs`) sharing `http_fetch.rs` and `rss_parser/`.
+//! `letterboxd.rs`, `simkl.rs`, `anilist.rs`, `myanimelist.rs`, `custom_json.rs`, `custom_rss.rs`)
+//! sharing `http_fetch.rs`, `rss_parser/`, and `relay_oauth.rs`.
 //! Does *not* own DB persistence, list scheduling, or catalog/request mutations (`marquee-core::import_lists`).
 
+pub mod anilist;
 pub mod custom_json;
 pub mod custom_rss;
 pub mod http_fetch;
 pub mod letterboxd;
 pub mod mdblist;
+pub mod myanimelist;
 pub mod plex;
+pub mod relay_oauth;
 pub mod rss_parser;
+pub mod simkl;
 pub mod tmdb;
 pub mod trakt;
 
@@ -27,9 +33,12 @@ use utoipa::ToSchema;
 use marquee_domain::{ImportListProviderType, MediaType};
 
 use crate::http::HttpClientFactory;
-use crate::metadata::{MdbListClient, TmdbClient, TraktClient};
+use crate::metadata::{MdbListClient, TmdbClient, TmdbV4UserClient, TraktClient};
 use crate::resilience::HttpResilience;
 
+pub use anilist::{
+    AniListImportConfig, AniListImportListProvider, AniListWatchStatus, DEFAULT_ANILIST_GRAPHQL_URL,
+};
 pub use custom_json::{CustomJsonImportConfig, CustomJsonImportListProvider};
 pub use custom_rss::{CustomRssImportConfig, CustomRssImportListProvider};
 pub use http_fetch::{
@@ -40,8 +49,20 @@ pub use letterboxd::{
     LetterboxdImportConfig, LetterboxdImportListProvider, parse_letterboxd_username,
 };
 pub use mdblist::{MdbListImportConfig, MdbListImportListProvider};
+pub use myanimelist::{
+    DEFAULT_MAL_BASE_URL, MalWatchStatus, MyAnimeListImportConfig, MyAnimeListImportListProvider,
+};
 pub use plex::{PlexImportConfig, PlexImportListProvider, PlexImportMode, validate_plex_rss_url};
+pub use relay_oauth::{
+    RelayCallbackStart, RelayMdbListDeviceStart, RelayOAuthClient, RelayOAuthPollResult,
+    RelayOAuthProviders, RelayOAuthToken, RelaySimklPinStart, RelaySimklPollResult,
+    RelayTmdbPollResult, RelayTmdbStart,
+};
 pub use rss_parser::{RssParseOptions, parse_feed_xml};
+pub use simkl::{
+    DEFAULT_SIMKL_BASE_URL, SimklImportConfig, SimklImportListProvider, SimklListKind,
+    SimklMediaScope,
+};
 pub use tmdb::{
     TmdbImportConfig, TmdbImportListKind, TmdbImportListProvider, TmdbMediaScope, TmdbPersonRole,
     parse_tmdb_numeric_target,
@@ -75,7 +96,7 @@ pub const fn import_list_capabilities(
         },
         ImportListProviderType::Tmdb => ImportListCapabilities {
             supports_browse_picker: false,
-            supports_secret_override: false,
+            supports_secret_override: true,
             max_items_per_sync: 500,
         },
         ImportListProviderType::Plex => ImportListCapabilities {
@@ -98,6 +119,13 @@ pub const fn import_list_capabilities(
             supports_secret_override: true,
             max_items_per_sync: 500,
         },
+        ImportListProviderType::Simkl
+        | ImportListProviderType::AniList
+        | ImportListProviderType::MyAnimeList => ImportListCapabilities {
+            supports_browse_picker: false,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
     }
 }
 
@@ -109,6 +137,10 @@ pub struct ExternalListItem {
     pub tmdb_id: Option<i32>,
     pub imdb_id: Option<String>,
     pub tvdb_id: Option<i32>,
+    #[serde(default)]
+    pub anilist_id: Option<i32>,
+    #[serde(default)]
+    pub mal_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
     pub poster_url: Option<String>,
@@ -142,7 +174,10 @@ pub enum ImportListProviderClient {
         client: TraktClient,
         access_token: Option<SecretString>,
     },
-    Tmdb(TmdbClient),
+    Tmdb {
+        client: Box<TmdbClient>,
+        v4_client: Option<Box<TmdbV4UserClient>>,
+    },
     Plex {
         http: HttpClientFactory,
         resilience: HttpResilience,
@@ -163,6 +198,24 @@ pub enum ImportListProviderClient {
         http: HttpClientFactory,
         resilience: HttpResilience,
         auth_header_value: Option<SecretString>,
+    },
+    Simkl {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        access_token: Option<SecretString>,
+        base_url: Option<String>,
+    },
+    AniList {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        access_token: Option<SecretString>,
+        base_url: Option<String>,
+    },
+    MyAnimeList {
+        http: HttpClientFactory,
+        resilience: HttpResilience,
+        access_token: Option<SecretString>,
+        base_url: Option<String>,
     },
 }
 
@@ -253,6 +306,30 @@ pub fn validate_provider_config(
                 .context("Invalid Custom RSS import list config")?;
             Ok(())
         }
+        ImportListProviderType::Simkl => {
+            let parsed: SimklImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Simkl config")?;
+            parsed
+                .validate()
+                .context("Invalid Simkl import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::AniList => {
+            let parsed: AniListImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid AniList config")?;
+            parsed
+                .validate()
+                .context("Invalid AniList import list config")?;
+            Ok(())
+        }
+        ImportListProviderType::MyAnimeList => {
+            let parsed: MyAnimeListImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid MyAnimeList config")?;
+            parsed
+                .validate()
+                .context("Invalid MyAnimeList import list config")?;
+            Ok(())
+        }
     }
 }
 
@@ -285,11 +362,20 @@ pub fn build_import_list_provider(
                 access_token,
             )))
         }
-        (ImportListProviderType::Tmdb, ImportListProviderClient::Tmdb(tmdb_client)) => {
+        (
+            ImportListProviderType::Tmdb,
+            ImportListProviderClient::Tmdb {
+                client: tmdb_client,
+                v4_client,
+            },
+        ) => {
             let parsed: TmdbImportConfig =
                 serde_json::from_value(config.clone()).context("Invalid TMDB config")?;
             parsed.validate()?;
-            Ok(Box::new(TmdbImportListProvider::new(tmdb_client, parsed)))
+            Ok(Box::new(
+                TmdbImportListProvider::new(*tmdb_client, parsed)
+                    .with_v4_client(v4_client.map(|c| *c)),
+            ))
         }
         (
             ImportListProviderType::Plex,
@@ -356,6 +442,57 @@ pub fn build_import_list_provider(
                 auth_header_value,
             )))
         }
+        (
+            ImportListProviderType::Simkl,
+            ImportListProviderClient::Simkl {
+                http,
+                resilience,
+                access_token,
+                base_url,
+            },
+        ) => {
+            let parsed: SimklImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid Simkl config")?;
+            parsed.validate()?;
+            Ok(Box::new(
+                SimklImportListProvider::new(http, resilience, parsed, access_token)
+                    .with_base_url(base_url),
+            ))
+        }
+        (
+            ImportListProviderType::AniList,
+            ImportListProviderClient::AniList {
+                http,
+                resilience,
+                access_token,
+                base_url,
+            },
+        ) => {
+            let parsed: AniListImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid AniList config")?;
+            parsed.validate()?;
+            Ok(Box::new(
+                AniListImportListProvider::new(http, resilience, parsed, access_token)
+                    .with_base_url(base_url),
+            ))
+        }
+        (
+            ImportListProviderType::MyAnimeList,
+            ImportListProviderClient::MyAnimeList {
+                http,
+                resilience,
+                access_token,
+                base_url,
+            },
+        ) => {
+            let parsed: MyAnimeListImportConfig =
+                serde_json::from_value(config.clone()).context("Invalid MyAnimeList config")?;
+            parsed.validate()?;
+            Ok(Box::new(
+                MyAnimeListImportListProvider::new(http, resilience, parsed, access_token)
+                    .with_base_url(base_url),
+            ))
+        }
         _ => bail!("Mismatched import list provider type and client bundle"),
     }
 }
@@ -396,6 +533,9 @@ mod tests {
                 ImportListProviderType::CustomRss,
                 json!({ "url": "https://feeds.example/list.xml", "limit": 0 }),
             ),
+            (ImportListProviderType::Simkl, json!({ "limit": 0 })),
+            (ImportListProviderType::AniList, json!({ "limit": 0 })),
+            (ImportListProviderType::MyAnimeList, json!({ "limit": 0 })),
         ];
         for (provider, cfg) in cases {
             assert!(
