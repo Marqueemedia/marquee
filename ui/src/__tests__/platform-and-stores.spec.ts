@@ -2,6 +2,8 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { effectScope, ref } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 import { ApiClientError, apiFetch, errorMessage } from '@/lib/api';
+import { createAppRouter } from '@/router';
+import { useAuthStore } from '@/stores/auth';
 import {
   firstAccessibleSettingsPath,
   isSafeHttpUrl,
@@ -29,8 +31,11 @@ describe('navigation security & RBAC helpers', () => {
     expect(sanitizeRedirectPath('https://evil.com')).toBe('/');
     expect(sanitizeRedirectPath('/\\evil.com')).toBe('/');
     expect(sanitizeRedirectPath('/login?redirect=/')).toBe('/');
+    expect(sanitizeRedirectPath('/LOGIN/?redirect=/')).toBe('/');
     expect(sanitizeRedirectPath('/setup?wizard=1')).toBe('/');
+    expect(sanitizeRedirectPath('/SETUP/')).toBe('/');
     expect(sanitizeRedirectPath('/auth/oidc/callback?code=1')).toBe('/');
+    expect(sanitizeRedirectPath('/AUTH/oidc/callback/')).toBe('/');
     expect(sanitizeRedirectPath('/library/1\nSet-Cookie: a=b')).toBe('/');
     expect(sanitizeRedirectPath(null)).toBe('/');
   });
@@ -273,5 +278,47 @@ describe('jobs store completion toasts', () => {
     fire('job.started', { job_id: '4', kind: 'completed_download_handling', library_id: null });
     fire('job.failed', { job_id: '4', kind: 'completed_download_handling', error: 'boom' });
     expect(error).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('router guard case-insensitive and trailing-slash normalization', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it('matches setup and login by route name so /SETUP, /setup/, and /LOGIN/ cannot bypass guards', async () => {
+    const auth = useAuthStore();
+    const shell = useShellStore();
+    shell.telemetryInitialized = true;
+    auth.ready = true;
+    auth.initialized = true;
+    auth.principal = null;
+
+    const router = createAppRouter();
+    await router.push('/SETUP');
+    await router.isReady();
+    expect(router.currentRoute.value.name).toBe('login');
+
+    await router.push('/setup/');
+    expect(router.currentRoute.value.name).toBe('login');
+
+    // Uninitialized instance visiting /SETUP stays on setup without infinite redirect loop.
+    auth.initialized = false;
+    await router.push('/SETUP');
+    expect(router.currentRoute.value.name).toBe('setup');
+
+    // Authenticated user visiting /LOGIN/ must be redirected to dashboard, not stuck on login.
+    auth.initialized = true;
+    auth.principal = {
+      user_id: 'u-1',
+      username: 'admin',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
+    await router.push('/LOGIN/');
+    expect(router.currentRoute.value.name).toBe('dashboard');
   });
 });

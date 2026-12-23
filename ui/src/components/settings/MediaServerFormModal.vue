@@ -501,7 +501,7 @@ async function submit(): Promise<void> {
           type="password"
           class="field font-mono text-base sm:text-sm"
           :placeholder="providerDescriptor.tokenPlaceholder"
-          autocomplete="off"
+          autocomplete="new-password"
         />
         <span v-if="providerDescriptor.tokenHint" class="block text-[11px] text-muted">
           {{ providerDescriptor.tokenHint }}

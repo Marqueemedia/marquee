@@ -1335,10 +1335,10 @@ async fn schemathesis_regression_guards() {
         "backup download response schema should not declare string: {dl_schema}"
     );
 
-    // 6. Unknown Plex discovery PIN returns 404 Not Found (not 503)
+    // 6. Unknown Plex discovery PIN returns 404 Not Found (not 503) via POST
     let (st, _, _, body) = send(
         &app,
-        Method::GET,
+        Method::POST,
         "/api/v1/media-servers/plex/pin/99999999",
         &hdrs,
         None,

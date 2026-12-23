@@ -122,7 +122,7 @@ pub struct CalendarQueryParams {
     pub include_unmonitored: bool,
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
+#[derive(Deserialize, IntoParams)]
 pub struct CalendarIcsQueryParams {
     /// Inclusive start date (`YYYY-MM-DD`). Defaults to today.
     pub start: Option<String>,
@@ -132,6 +132,17 @@ pub struct CalendarIcsQueryParams {
     pub include_unmonitored: bool,
     /// Optional dedicated rotatable calendar feed token for iCal subscriptions.
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for CalendarIcsQueryParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarIcsQueryParams")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("include_unmonitored", &self.include_unmonitored)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Serialize, ToSchema)]

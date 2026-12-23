@@ -689,44 +689,42 @@ fn resolve_trusted_client_ip_and_hops(
 ) -> (IpAddr, usize) {
     const MAX_XFF_HOPS: usize = 64;
 
-    let mut raw_entries = Vec::new();
-    let mut xff_valid = true;
-    for val in headers.get_all("x-forwarded-for") {
-        let Ok(raw) = val.to_str() else {
-            xff_valid = false;
-            break;
-        };
-        for item in raw.split(',') {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() {
-                raw_entries.push(trimmed);
-            }
-        }
-    }
-
     let mut xff_trusted_hops: usize = 0;
     let mut xff_client_ip: Option<IpAddr> = None;
+    let mut last_trusted: Option<IpAddr> = None;
+    let mut walked: usize = 0;
 
-    if xff_valid && !raw_entries.is_empty() {
-        let mut last_trusted: Option<IpAddr> = None;
-        for entry in raw_entries.iter().rev().take(MAX_XFF_HOPS) {
-            // Stop immediately on malformed entries rather than walking past attacker-injected
-            // garbage into earlier spoofed entries.
-            let Ok(parsed) = entry.parse::<IpAddr>() else {
+    // Walk right-to-left over raw bytes so attacker-injected `obs-text` bytes on the left
+    // cannot discard valid proxy-appended rightmost IPs, while still stopping immediately
+    // on the first non-UTF-8 or malformed entry encountered from the right.
+    'outer: for val in headers.get_all("x-forwarded-for").iter().rev() {
+        for raw_entry in val.as_bytes().rsplit(|&b| b == b',') {
+            let trimmed = raw_entry.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if walked >= MAX_XFF_HOPS {
+                break 'outer;
+            }
+            walked += 1;
+            let Some(parsed) = std::str::from_utf8(trimmed)
+                .ok()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            else {
                 xff_client_ip = Some(last_trusted.unwrap_or(peer_ip));
-                break;
+                break 'outer;
             };
             let canonical = parsed.to_canonical();
             if !config.is_trusted_proxy(canonical) {
                 xff_client_ip = Some(canonical);
-                break;
+                break 'outer;
             }
             xff_trusted_hops += 1;
             last_trusted = Some(canonical);
         }
-        if xff_client_ip.is_none() {
-            xff_client_ip = last_trusted;
-        }
+    }
+    if xff_client_ip.is_none() {
+        xff_client_ip = last_trusted;
     }
 
     // Total trusted proxy hops: the immediate TCP peer (1) + any trailing trusted proxies in XFF.
@@ -754,23 +752,19 @@ fn resolve_trusted_client_ip_and_hops(
 /// - For a 2-hop trusted proxy chain (e.g. TLS-terminating CDN/ALB -> internal trusted HTTP
 ///   proxy -> Marquee producing `https, http`), walks 2 hops from the right and selects `https`.
 fn resolve_trusted_scheme(headers: &HeaderMap, trusted_hops: usize) -> String {
-    let items: Vec<&str> = headers
+    let target = trusted_hops.max(1);
+    let chosen = headers
         .get_all("x-forwarded-proto")
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .map(str::trim)
+        .rev()
+        .flat_map(|v| v.as_bytes().rsplit(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
         .filter(|s| !s.is_empty())
-        .collect();
-    if items.is_empty() {
-        return "http".to_string();
-    }
-    let idx = items.len().saturating_sub(trusted_hops.max(1));
-    let chosen = items[idx].to_ascii_lowercase();
-    if chosen == "http" || chosen == "https" {
-        chosen
-    } else {
-        "http".to_string()
+        .take(target)
+        .last();
+    match chosen {
+        Some(bytes) if bytes.eq_ignore_ascii_case(b"https") => "https".to_string(),
+        _ => "http".to_string(),
     }
 }
 
@@ -825,10 +819,11 @@ fn last_header_comma_item(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(name)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .map(str::trim)
-        .rfind(|s| !s.is_empty())
+        .rev()
+        .flat_map(|v| v.as_bytes().rsplit(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .find(|s| !s.is_empty())
+        .and_then(|b| std::str::from_utf8(b).ok())
         .map(str::to_string)
 }
 
@@ -1221,5 +1216,54 @@ mod tests {
         spoofed_two_hop.insert("x-forwarded-proto", "https, http, http".parse().unwrap());
         let ctx_spoof_two = RequestContext::from_headers(&cfg, inner_proxy, &spoofed_two_hop);
         assert!(!ctx_spoof_two.is_https);
+    }
+
+    #[test]
+    fn obs_text_bytes_on_left_do_not_poison_rightmost_proxy_xff_or_xfp() {
+        use axum::http::HeaderValue;
+
+        let cfg = ProxyConfig::from_env_values_and_general(
+            None,
+            Some("172.16.0.0/12, 10.0.0.0/8"),
+            None,
+            false,
+            None,
+        );
+        let peer = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2));
+
+        // Attacker prepends non-UTF-8 obs-text byte in XFF and XFP; trusted proxy appends real values.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\x80, 198.51.100.7").unwrap(),
+        );
+        h.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_bytes(b"\x80, https").unwrap(),
+        );
+        let ctx = RequestContext::from_headers(&cfg, peer, &h);
+        assert_eq!(
+            ctx.client_ip,
+            Some("198.51.100.7".parse::<IpAddr>().unwrap())
+        );
+        assert!(ctx.is_https);
+
+        // Two-hop chain with obs-text in an earlier header still resolves rightmost client IP
+        // and does not walk past malformed obs-text into spoofed entries to its left.
+        let mut h2 = HeaderMap::new();
+        h2.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"9.9.9.9, \x80").unwrap(),
+        );
+        h2.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"10.0.0.5").unwrap(),
+        );
+        let ctx2 = RequestContext::from_headers(&cfg, peer, &h2);
+        assert_eq!(
+            ctx2.client_ip,
+            Some("10.0.0.5".parse::<IpAddr>().unwrap()),
+            "must stop at obs-text byte rather than walking past into spoofed 9.9.9.9"
+        );
     }
 }

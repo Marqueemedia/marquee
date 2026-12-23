@@ -1010,3 +1010,325 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn security_audit_http_auth_settings_invites_sse_and_general_env_guard() {
+    use std::collections::BTreeMap;
+    use marquee_core::{AuditContext, CreateInviteInput, CreateUserInput, SaveRoleInput};
+    use marquee_db::entities::sessions;
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use marquee_domain::QuotaOverrideSpec;
+
+    // Boot with env-backed proxy/CSP defaults to verify Finding #9 (cannot wipe persisted DB
+    // security fields when they happen to match env defaults!).
+    let env_proxy = ProxyConfig::from_env_values_and_general(
+        Some("https://env.marquee.example"),
+        Some("10.0.0.0/8"),
+        Some("'self' https://dash.example"),
+        false,
+        None,
+    );
+    let (_dir, runtime, app, admin, admin_key) =
+        boot_admin_env("security_audit_http_18.sqlite", env_proxy).await;
+
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 1. Finding #1 (HTTP): Delegated non-Admin with `system.settings` + `system.users` gets 403
+    //    on `PUT /api/v1/settings/auth`.
+    let del_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "AuthSettingsDelegate".to_string(),
+                description: None,
+                permissions: vec!["system.settings".to_string(), "system.users".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _del_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "auth_settings_delegate".to_string(),
+                email: None,
+                password: Some("DelegatePass123!".to_string()),
+                role_ids: vec![del_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, del_session) = runtime
+        .auth
+        .login_local("auth_settings_delegate", "DelegatePass123!", None, None)
+        .await
+        .unwrap();
+    let del_cookie = format!("marquee_v2_session={del_session}");
+    let del_headers = [
+        ("Cookie", del_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+    let current_auth = runtime.settings.get_auth().await.unwrap().settings;
+    let (st_del_auth, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/auth",
+        &del_headers,
+        Some(json!({
+            "local_auth_enabled": current_auth.local_auth_enabled,
+            "session_lifetime_days": current_auth.session_lifetime_days,
+            "oidc": current_auth.oidc,
+            "plex": current_auth.plex,
+            "jellyfin": current_auth.jellyfin,
+            "forward_auth": current_auth.forward_auth
+        })),
+    )
+    .await;
+    assert_eq!(st_del_auth, StatusCode::FORBIDDEN);
+
+    // 2. Finding #3 (HTTP): Updating `forward_auth.default_role` via `PUT /api/v1/settings/auth`
+    //    revokes existing `forward_auth` sessions while keeping Admin's local session alive.
+    let mut fa_auth = current_auth.clone();
+    fa_auth.forward_auth.enabled = true;
+    fa_auth.forward_auth.auto_provision = true;
+    fa_auth.forward_auth.default_role = "Viewer".to_string();
+    fa_auth.forward_auth.group_role_map =
+        BTreeMap::from([("staff".to_string(), "AuthSettingsDelegate".to_string())]);
+    let (st_fa_enable, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/auth",
+        &admin_headers,
+        Some(json!({
+            "local_auth_enabled": fa_auth.local_auth_enabled,
+            "session_lifetime_days": fa_auth.session_lifetime_days,
+            "oidc": fa_auth.oidc,
+            "plex": fa_auth.plex,
+            "jellyfin": fa_auth.jellyfin,
+            "forward_auth": fa_auth.forward_auth
+        })),
+    )
+    .await;
+    assert_eq!(st_fa_enable, StatusCode::OK);
+    let (_, fa_token) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "fa_http_user",
+            Some("fa_http@example.com"),
+            &["staff".to_string()],
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(runtime.auth.authenticate_session(&fa_token).await.is_ok());
+
+    // Change `default_role` -> must revoke `forward_auth` session!
+    fa_auth.forward_auth.default_role = "Requester".to_string();
+    let (st_fa_role_change, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/auth",
+        &admin_headers,
+        Some(json!({
+            "local_auth_enabled": fa_auth.local_auth_enabled,
+            "session_lifetime_days": fa_auth.session_lifetime_days,
+            "oidc": fa_auth.oidc,
+            "plex": fa_auth.plex,
+            "jellyfin": fa_auth.jellyfin,
+            "forward_auth": fa_auth.forward_auth
+        })),
+    )
+    .await;
+    assert_eq!(st_fa_role_change, StatusCode::OK);
+    assert!(
+        runtime.auth.authenticate_session(&fa_token).await.is_err(),
+        "forward_auth session must be revoked when forward_auth.default_role changes"
+    );
+    assert!(
+        runtime.auth.authenticate_session(&admin_session).await.is_ok(),
+        "local admin session must remain valid after forward_auth revocation"
+    );
+
+    // 3. Finding #9: Persisted general security fields matching env defaults CANNOT be wiped via
+    //    API key or non-Admin session.
+    let mut env_matched = runtime.settings.get_general().await.unwrap();
+    env_matched.public_url = "https://env.marquee.example".to_string();
+    env_matched.trusted_proxies = vec!["10.0.0.0/8".to_string()];
+    env_matched.frame_ancestors = "'self' https://dash.example".to_string();
+    let (st_save_sec, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        &admin_headers,
+        Some(serde_json::to_value(&env_matched).unwrap()),
+    )
+    .await;
+    assert_eq!(st_save_sec, StatusCode::OK);
+
+    // Attempt to wipe DB `public_url` to "" using Admin API key (effective proxy config stays
+    // identical due to env fallback, but persisted DB value changed -> MUST be rejected 403!).
+    let mut wipe_attempt = env_matched.clone();
+    wipe_attempt.public_url = String::new();
+    let (st_wipe_key, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        Some(&admin_key),
+        Some(serde_json::to_value(&wipe_attempt).unwrap()),
+    )
+    .await;
+    assert_eq!(st_wipe_key, StatusCode::FORBIDDEN);
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().public_url,
+        "https://env.marquee.example"
+    );
+
+    // 4. Finding #11a: `GET /api/v1/media-servers/plex/pin/{id}` is 405 Method Not Allowed, and
+    //    `POST` without CSRF header is 403 Forbidden.
+    let (st_pin_get, _, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-servers/plex/pin/999999",
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st_pin_get, StatusCode::METHOD_NOT_ALLOWED);
+
+    let (st_pin_no_csrf, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-servers/plex/pin/999999",
+        &[("Cookie", admin_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st_pin_no_csrf, StatusCode::FORBIDDEN);
+
+    // 5. Finding #14: Accepting an invite while carrying an existing session cookie MUST revoke
+    //    the prior browser session immediately.
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let viewer_role = roles.iter().find(|r| r.name == "Viewer").unwrap();
+    let created_invite = runtime
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Session Switch Test".to_string()),
+                role_id: Some(viewer_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+                send_email: false,
+                email: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let invite_code = created_invite.code.expect("invite code");
+    let (_, old_del_session) = runtime
+        .auth
+        .login_local("auth_settings_delegate", "DelegatePass123!", None, None)
+        .await
+        .unwrap();
+    let old_del_cookie = format!("marquee_v2_session={old_del_session}");
+    let (st_accept, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/auth/invites/{invite_code}/accept-local"),
+        &[
+            ("Cookie", old_del_cookie.as_str()),
+            ("X-Requested-With", "Marquee"),
+        ],
+        Some(json!({
+            "username": "invited_user_1",
+            "email": "invited1@example.com",
+            "password": "InvitedPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st_accept, StatusCode::CREATED);
+    assert!(
+        runtime
+            .auth
+            .authenticate_session(&old_del_session)
+            .await
+            .is_err(),
+        "prior browser session cookie must be revoked upon invite redemption"
+    );
+
+    // 6. Finding #8: SSE `/api/v1/events` closes promptly when `credential_expires_at` elapses.
+    let (_, short_sess) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let short_hash = marquee_core::crypto::sha256_hex(&short_sess);
+    let soon = chrono::Utc::now() + chrono::Duration::milliseconds(250);
+    runtime
+        .db
+        .write_tx(|tx| {
+            let hash = short_hash.clone();
+            Box::pin(async move {
+                let row = sessions::Entity::find()
+                    .filter(sessions::Column::TokenHash.eq(&hash))
+                    .one(tx)
+                    .await?
+                    .expect("session row");
+                let mut am: sessions::ActiveModel = row.into();
+                am.expires_at = Set(soon.into());
+                am.update(tx).await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    // Evict cached session so `AuthUser` reads the shortened `expires_at` from DB.
+    runtime.auth.sessions().invalidate(&short_hash).await;
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header(header::COOKIE, format!("marquee_v2_session={short_sess}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    // Stream must terminate cleanly on its own once `expires_at` elapses (~250ms).
+    let drain_res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        sse_resp.into_body().collect(),
+    )
+    .await;
+    assert!(
+        drain_res.is_ok(),
+        "SSE stream must close automatically once session expires_at elapses"
+    );
+}
+

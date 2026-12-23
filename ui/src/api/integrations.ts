@@ -74,7 +74,7 @@ export function startPlexPin(): Promise<PlexPinResponse> {
 }
 
 export function pollPlexPin(pinId: number): Promise<PlexDiscoveryPollResponse> {
-  return api.get('/api/v1/media-servers/plex/pin/{pin_id}', { path: { pin_id: pinId } });
+  return api.post('/api/v1/media-servers/plex/pin/{pin_id}', { path: { pin_id: pinId } });
 }
 
 // ── Notification channels ────────────────────────────────────────────────

@@ -2,8 +2,9 @@
 //!
 //! Delegates auth settings persistence, OIDC discovery tests, and Jellyfin login tests to
 //! `marquee-core::settings`, `marquee-core::auth`, and `marquee-core::external_auth`.
-//! Invariants: reads require `system.settings`; mutations and provider tests require an interactive
-//! `SessionUser` with both `system.settings` and `system.users` and never return plaintext secrets.
+//! Invariants: reads require an interactive `SessionUser` with `system.settings`; provider
+//! mutations require an interactive effective-Admin session (`AdminSessionSystemSettingsAndUsers`)
+//! and never return plaintext secrets.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,7 +23,9 @@ use marquee_core::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState, SessionSystemSettingsAndUsers};
+use crate::middleware::{
+    AdminSessionSystemSettingsAndUsers, ServerState, SessionSystemSettingsAndUsers, SessionUser,
+};
 use crate::proxy::RequestContext;
 
 const MAX_ALLOWED_MACHINE_IDS: usize = 128;
@@ -362,12 +365,15 @@ impl fmt::Debug for UpdateAuthSettingsBody {
     get,
     path = "/settings/auth",
     tag = "Settings",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Authentication settings (secrets redacted)", body = AuthSettingsResponse))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Authentication settings (secrets redacted)", body = AuthSettingsResponse),
+        (status = 403, description = "Requires interactive session with system.settings", body = ErrorEnvelope)
+    )
 )]
 async fn get_auth(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_auth().await?;
@@ -386,17 +392,18 @@ async fn get_auth(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Authentication settings updated", body = AuthSettingsResponse),
-        (status = 403, description = "Requires interactive session with system.settings and system.users", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive Admin session with system.settings and system.users", body = ErrorEnvelope)
     )
 )]
 async fn update_auth(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
     Json(body): Json<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
+    principal.require_admin_session()?;
     if body.plex.allowed_machine_ids.len() > MAX_ALLOWED_MACHINE_IDS {
         return Err(ApiError::validation(
             "plex.allowed_machine_ids",
@@ -452,15 +459,21 @@ async fn update_auth(
         .await?;
     // Flush cached OIDC discovery & JWKS immediately so issuer/client edits take effect right away (FED-06).
     state.runtime.external_auth.clear_oidc_caches().await;
-    // If Forward-Auth was disabled or its identity/group headers changed, broadcast session
-    // invalidation so open Forward-Auth SSE streams close immediately (`FED-04`).
+    // If Forward-Auth was disabled or its identity/group/default-role rules changed, revoke
+    // persisted `forward_auth` sessions in DB and invalidate caches/SSE streams so clients
+    // re-authenticate through `POST /auth/forward` and reconcile synced roles (`FED-04`).
     if let Some(prev) = prev_fa {
         let next_fa = &updated.settings.forward_auth;
         let fa_security_changed = (prev.enabled && !next_fa.enabled)
             || prev.effective_headers() != next_fa.effective_headers()
-            || prev.group_role_map != next_fa.group_role_map;
+            || prev.group_role_map != next_fa.group_role_map
+            || prev.default_role != next_fa.default_role;
         if fa_security_changed {
-            state.runtime.auth.sessions().invalidate_all().await;
+            state
+                .runtime
+                .auth
+                .revoke_sessions_by_provider("forward_auth")
+                .await?;
         }
     }
     state

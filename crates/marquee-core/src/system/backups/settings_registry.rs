@@ -20,6 +20,9 @@ pub(super) const KEY_PROWLARR_CONFIG: &str = "prowlarr.config";
 pub(super) const KEY_PROWLARR_API_KEY: &str = "prowlarr.api_key";
 pub(super) const KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
 pub(super) const KEY_PLEX_CLIENT_ID: &str = "auth.plex_client_id";
+pub(super) const KEY_PLEX_DISCOVERY_TOKEN_ENC: &str = "auth.plex.discovery_token_enc";
+pub(super) const KEY_PLEX_DISCOVERY_MACHINE_ID: &str = "auth.plex.discovery_machine_id";
+pub(super) const KEY_PLEX_DISCOVERY_CLIENT_ID: &str = "auth.plex.discovery_client_id";
 pub(super) const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 pub(super) const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
 pub(super) const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
@@ -164,6 +167,24 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         key: KEY_PLEX_CLIENT_ID,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_PLEX_DISCOVERY_TOKEN_ENC,
+        encrypted: true,
+        backup_policy: BackupPolicy::ExcludeEphemeral,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_PLEX_DISCOVERY_MACHINE_ID,
+        encrypted: false,
+        backup_policy: BackupPolicy::ExcludeEphemeral,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_PLEX_DISCOVERY_CLIENT_ID,
+        encrypted: false,
+        backup_policy: BackupPolicy::ExcludeEphemeral,
         triggers_schedule_resync: false,
     },
     SettingDescriptor {

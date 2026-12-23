@@ -393,7 +393,7 @@ async function submit(): Promise<void> {
         </label>
         <label class="block space-y-1">
           <span class="micro-label">API Key {{ editing?.has_api_key ? '(leave blank to keep)' : '' }}</span>
-          <input v-model="form.api_key" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
+          <input v-model="form.api_key" type="password" class="field font-mono text-base sm:text-sm" autocomplete="new-password" />
         </label>
         <label class="block space-y-1">
           <span class="micro-label">Priority (1 = highest)</span>

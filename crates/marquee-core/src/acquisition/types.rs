@@ -14,7 +14,7 @@ use marquee_domain::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveDownloadClientInput {
     pub name: String,
     pub client_type: DownloadClientType,
@@ -32,6 +32,29 @@ pub struct SaveDownloadClientInput {
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
     pub tag_ids: Vec<TagId>,
+}
+
+impl std::fmt::Debug for SaveDownloadClientInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveDownloadClientInput")
+            .field("name", &self.name)
+            .field("client_type", &self.client_type)
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("category_movies", &self.category_movies)
+            .field("category_tv", &self.category_tv)
+            .field("category_anime", &self.category_anime)
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .field("remove_completed", &self.remove_completed)
+            .field("remove_failed", &self.remove_failed)
+            .field("add_paused", &self.add_paused)
+            .field("ignore_tls_errors", &self.ignore_tls_errors)
+            .field("seed_relocate_path", &self.seed_relocate_path)
+            .field("tag_ids", &self.tag_ids)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,7 +101,7 @@ pub struct RemotePathMappingView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveIndexerInput {
     pub name: String,
     pub protocol: IndexerProtocol,
@@ -104,6 +127,37 @@ pub struct SaveIndexerInput {
     pub freeleech_mode: FreeleechMode,
     pub skip_stalled_strikes: bool,
     pub tag_ids: Vec<TagId>,
+}
+
+impl std::fmt::Debug for SaveIndexerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveIndexerInput")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("categories", &self.categories)
+            .field("enabled", &self.enabled)
+            .field("enable_rss", &self.enable_rss)
+            .field("enable_interactive_search", &self.enable_interactive_search)
+            .field("enable_automatic_search", &self.enable_automatic_search)
+            .field("priority", &self.priority)
+            .field("rate_limit_per_min", &self.rate_limit_per_min)
+            .field("minimum_seeders", &self.minimum_seeders)
+            .field("use_proxy", &self.use_proxy)
+            .field("download_client_id", &self.download_client_id)
+            .field("api_path", &self.api_path)
+            .field("additional_params", &self.additional_params)
+            .field("retention_days", &self.retention_days)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("seed_ratio_limit", &self.seed_ratio_limit)
+            .field("seed_time_limit_mins", &self.seed_time_limit_mins)
+            .field("season_pack_seed_time_mins", &self.season_pack_seed_time_mins)
+            .field("freeleech_mode", &self.freeleech_mode)
+            .field("skip_stalled_strikes", &self.skip_stalled_strikes)
+            .field("tag_ids", &self.tag_ids)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -256,13 +310,25 @@ pub struct ProwlarrConfigView {
     pub last_synced_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveProwlarrConfigInput {
     pub base_url: String,
     pub api_key: Option<String>,
     pub sync_indexers: bool,
     pub sync_download_clients: bool,
     pub tag_filter: String,
+}
+
+impl std::fmt::Debug for SaveProwlarrConfigInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveProwlarrConfigInput")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("sync_indexers", &self.sync_indexers)
+            .field("sync_download_clients", &self.sync_download_clients)
+            .field("tag_filter", &self.tag_filter)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -32,10 +32,12 @@ use super::{
     plex_identity_token_aad,
 };
 
-const PLEX_DISCOVERY_TOKEN_SETTING_KEY: &str = "auth.plex.discovery_token_enc";
-const PLEX_DISCOVERY_TOKEN_AAD: &[u8] = b"settings:auth.plex.discovery_token_enc";
-const PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY: &str = "auth.plex.discovery_machine_id";
-const PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY: &str = "auth.plex.discovery_client_id";
+pub(crate) const PLEX_DISCOVERY_TOKEN_SETTING_KEY: &str = "auth.plex.discovery_token_enc";
+const PLEX_DISCOVERY_TOKEN_AAD: &[u8] = b"setting:auth.plex.discovery_token_enc";
+pub(crate) const LEGACY_PLEX_DISCOVERY_TOKEN_AAD: &[u8] =
+    b"settings:auth.plex.discovery_token_enc";
+pub(crate) const PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY: &str = "auth.plex.discovery_machine_id";
+pub(crate) const PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY: &str = "auth.plex.discovery_client_id";
 
 struct ProviderIdentityContext {
     user_map: HashMap<String, UserRbacSummary>,
@@ -303,7 +305,18 @@ impl ExternalAuthService {
                     Ok::<(), CoreError>(())
                 })
             })
-            .await
+            .await?;
+
+        if let Some(ref store) = self.config_store {
+            store.invalidate_key(PLEX_DISCOVERY_TOKEN_SETTING_KEY).await;
+            store
+                .invalidate_key(PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY)
+                .await;
+            store
+                .invalidate_key(PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY)
+                .await;
+        }
+        Ok(())
     }
 
     async fn load_persisted_plex_discovery_credentials(
@@ -330,6 +343,10 @@ impl ExternalAuthService {
             .and_then(|enc| {
                 self.secret_key
                     .decrypt_with_aad(enc, PLEX_DISCOVERY_TOKEN_AAD)
+                    .or_else(|_| {
+                        self.secret_key
+                            .decrypt_with_aad(enc, LEGACY_PLEX_DISCOVERY_TOKEN_AAD)
+                    })
                     .ok()
                     .map(|s| s.expose_secret().trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -545,7 +562,11 @@ impl ExternalAuthService {
                     Some("media_server_id"),
                 ));
             }
-            let device_id = self.instance_client_id().await?;
+            let device_id = crate::config_store::get_instance_client_id_readonly_db(
+                &self.db,
+                self.config_store.as_ref(),
+            )
+            .await?;
             let jf_http = JellyfinAuthClient::new(self.http.clone());
             let remote_users = jf_http
                 .list_users(

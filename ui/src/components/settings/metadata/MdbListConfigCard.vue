@@ -83,7 +83,7 @@ const emit = defineEmits<{
         <input
           v-model="apiKey"
           type="password"
-          autocomplete="off"
+          autocomplete="new-password"
           class="field text-base sm:text-sm font-mono"
           :placeholder="hasKey ? '•••••••• (saved — leave blank to keep)' : 'Paste key from mdblist.com/preferences'"
         />

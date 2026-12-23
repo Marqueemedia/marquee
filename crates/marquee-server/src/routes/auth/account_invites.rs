@@ -247,10 +247,13 @@ pub(super) async fn accept_local_invite(
     jar: CookieJar,
     Json(body): Json<AcceptLocalInviteBody>,
 ) -> Result<(StatusCode, CookieJar, Json<PrincipalResponse>), ApiError> {
+    let prev_session = jar
+        .get(SESSION_COOKIE_NAME)
+        .map(|c| c.value().to_string());
     let (principal, raw_token) = state
         .runtime
         .invites
-        .accept_local_invite(
+        .accept_local_invite_with_prev(
             &code,
             AcceptLocalInviteInput {
                 username: body.username,
@@ -258,6 +261,7 @@ pub(super) async fn accept_local_invite(
                 password: body.password.expose_secret().to_string(),
             },
             ctx.audit_context(),
+            prev_session.as_deref(),
         )
         .await?;
     let lifetime_days = state
@@ -354,10 +358,18 @@ pub(super) async fn plex_invite_poll(
             "Missing or mismatched Plex PIN cookie".to_string(),
         ));
     }
+    let prev_session = jar
+        .get(SESSION_COOKIE_NAME)
+        .map(|c| c.value().to_string());
     let (res, token_opt) = state
         .runtime
         .invites
-        .plex_invite_poll(&code, body.pin_id, ctx.audit_context())
+        .plex_invite_poll_with_prev(
+            &code,
+            body.pin_id,
+            ctx.audit_context(),
+            prev_session.as_deref(),
+        )
         .await?;
     let jar = if let Some(raw_token) = token_opt {
         let lifetime_days = state

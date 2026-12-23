@@ -8,7 +8,7 @@
 //! and Jellyfin are scoped by `(provider, provider_issuer, provider_subject)`.
 
 pub(crate) mod contracts;
-mod discovery;
+pub(crate) mod discovery;
 mod forward_auth;
 mod grants;
 pub(crate) mod identity;

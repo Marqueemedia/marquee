@@ -116,6 +116,7 @@ pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
             Box::pin(async move {
                 acquire_postgres_seed_lock(tx).await?;
                 seed_roles_tx(tx).await?;
+                seed_instance_client_id_tx(tx).await?;
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
                 seed_builtin_quality_tx(tx).await?;
@@ -846,6 +847,35 @@ async fn seed_roles_tx(tx: &DatabaseTransaction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn seed_instance_client_id_tx(tx: &DatabaseTransaction) -> Result<()> {
+    let key = crate::config_store::INSTANCE_CLIENT_ID_SETTING_KEY;
+    if let Some(existing) = settings::Entity::find_by_id(key).one(tx).await?
+        && !existing.value_text.trim().is_empty()
+    {
+        return Ok(());
+    }
+    let now = Utc::now().fixed_offset();
+    let generated = format!("marquee-auth-{}", uuid::Uuid::new_v4());
+    match settings::Entity::insert(settings::ActiveModel {
+        key: Set(key.to_string()),
+        schema_version: Set(1),
+        value_text: Set(generated),
+        encrypted: Set(false),
+        updated_at: Set(now),
+    })
+    .on_conflict(
+        OnConflict::column(settings::Column::Key)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec(tx)
+    .await
+    {
+        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 async fn seed_delay_profile_tx(tx: &DatabaseTransaction) -> Result<()> {

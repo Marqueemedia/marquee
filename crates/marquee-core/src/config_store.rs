@@ -122,6 +122,16 @@ impl ConfigStore {
         self.decrypt_entry(key, ciphertext)
     }
 
+    pub(crate) fn encrypt_setting_value(
+        &self,
+        key: &str,
+        plaintext: &str,
+    ) -> Result<String, CoreError> {
+        self.secret_key
+            .encrypt_with_aad(plaintext, &Self::setting_aad(key))
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to encrypt '{key}': {e}")))
+    }
+
     pub async fn get_raw(&self, key: &str) -> Result<Option<String>, CoreError> {
         let Some(entry) = self.load_entry(key).await? else {
             return Ok(None);
@@ -407,8 +417,9 @@ impl ConfigStore {
         value: &T,
         schema_version: i32,
     ) -> Result<(), CoreError> {
-        let serialized = serde_json::to_string(value)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to serialize '{key}': {e}")))?;
+        let serialized = Zeroizing::new(serde_json::to_string(value).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Failed to serialize '{key}': {e}"))
+        })?);
         let encrypted = self
             .secret_key
             .encrypt_with_aad(&serialized, &Self::setting_aad(key))
@@ -513,6 +524,33 @@ impl ConfigStore {
         self.cache.invalidate(key).await;
         Ok(())
     }
+}
+
+/// Strictly read-only lookup for this instance's persistent client/device identifier
+/// (`auth.plex_client_id`), safe to invoke from HTTP `GET` handlers without performing DB writes.
+/// Falls back to a deterministic process-safe identifier if bootstrap has not seeded the row.
+pub(crate) async fn get_instance_client_id_readonly_db(
+    db: &DbPools,
+    config_store: Option<&ConfigStore>,
+) -> Result<String, CoreError> {
+    if let Some(store) = config_store
+        && let Some(raw) = store.get_raw(INSTANCE_CLIENT_ID_SETTING_KEY).await?
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    } else if config_store.is_none()
+        && let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+            .one(db.read().conn())
+            .await?
+    {
+        let trimmed = row.value_text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Ok("marquee-auth-readonly".to_string())
 }
 
 /// Returns this instance's persistent client/device identifier (`auth.plex_client_id`),

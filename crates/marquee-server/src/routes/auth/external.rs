@@ -45,10 +45,19 @@ impl From<OidcStartResponse> for OidcStartDto {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct OidcCallbackBody {
     pub state: String,
     pub code: String,
+}
+
+impl std::fmt::Debug for OidcCallbackBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcCallbackBody")
+            .field("state", &self.state)
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -454,5 +463,69 @@ pub(super) async fn forward_auth_login(
         auth_cfg.session_lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+    use crate::routes::dashboard::CalendarIcsQueryParams;
+    use crate::routes::requests::{InviteStatusDto, UserInviteResponse};
+    use chrono::Utc;
+    use marquee_domain::{QuotaOverrideSpec, RoleId, UserInviteId};
+
+    #[test]
+    fn server_secret_dtos_redact_secrets_in_debug() {
+        let oidc = format!(
+            "{:?}",
+            OidcCallbackBody {
+                state: "st-1".to_string(),
+                code: "SUPER_SECRET_OIDC_CODE".to_string(),
+            }
+        );
+        assert!(!oidc.contains("SUPER_SECRET_OIDC_CODE"));
+        assert!(oidc.contains("[REDACTED]"));
+
+        let cal = format!(
+            "{:?}",
+            CalendarIcsQueryParams {
+                start: None,
+                end: None,
+                include_unmonitored: false,
+                token: Some("SUPER_SECRET_ICS_TOKEN".to_string()),
+            }
+        );
+        assert!(!cal.contains("SUPER_SECRET_ICS_TOKEN"));
+        assert!(cal.contains("[REDACTED]"));
+
+        let invite = format!(
+            "{:?}",
+            UserInviteResponse {
+                id: UserInviteId::new(1),
+                code: Some("SUPER_SECRET_INVITE_CODE".to_string()),
+                label: Some("VIP".to_string()),
+                role_id: RoleId::new(2),
+                role_name: "Requester".to_string(),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                uses_count: 0,
+                expires_at: None,
+                revoked_at: None,
+                status: InviteStatusDto::Active,
+                created_by_user_id: None,
+                created_by_username: None,
+                created_at: Utc::now(),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+            }
+        );
+        assert!(!invite.contains("SUPER_SECRET_INVITE_CODE"));
+        assert!(invite.contains("[REDACTED]"));
+    }
 }
 

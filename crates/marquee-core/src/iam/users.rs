@@ -713,6 +713,17 @@ impl IamService {
                         ensure_not_last_admin(tx, id).await?;
                     }
 
+                    if let Some(ref uname) = validated_username
+                        && !uname.is_ascii()
+                        && let Some(conflict) =
+                            crate::auth::find_user_by_username_ci(tx, uname).await?
+                        && conflict.id != uid_str
+                    {
+                        return Err(CoreError::Conflict(
+                            "Username or email already exists".into(),
+                        ));
+                    }
+
                     let username_changed = validated_username.is_some();
                     let email_changed = validated_email.is_some();
                     let password_changed = new_pw_hash.is_some();

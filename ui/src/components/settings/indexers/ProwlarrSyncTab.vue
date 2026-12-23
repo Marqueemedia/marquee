@@ -254,7 +254,7 @@ async function handleSync(): Promise<void> {
           <input
             v-model="form.api_key"
             type="password"
-            autocomplete="off"
+            autocomplete="new-password"
             :placeholder="config?.has_api_key ? '••••••••' : 'Enter Prowlarr API key'"
             class="field font-mono text-base sm:text-sm"
           />

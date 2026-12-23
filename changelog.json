@@ -13,7 +13,9 @@
     ],
     "fixed": [
       "Hardened SQLite backup downloads and deletes behind effective Admin session + system.users gating, eliminated SMTP DNS-rebinding TOCTOU, zeroized notification channel secrets in memory, and preserved multiline Apprise URLs across Show/Hide toggles",
-      "Enforced pre-body Arr v3 permission extractors, corrected Arr v3 Apprise and Custom Script mappings, and added account preference rollback on failed saves"
+      "Enforced pre-body Arr v3 permission extractors, corrected Arr v3 Apprise and Custom Script mappings, and added account preference rollback on failed saves",
+      "Completed deep Auth, RBAC, IAM, Crypto, Proxy, and SSE security hardening: restricted auth settings mutations to effective Admin sessions, enforced unconditional passwordless-Admin lockout protection, revoked stale Forward-Auth sessions and promoted preserved last-Admin roles cleanly, closed SessionStore and SSE revocation/expiry TOCTOU windows, enforced session-only access on IAM/audit/auth control-plane reads and CSRF-protected POST Plex PIN polling",
+      "Fixed Plex discovery token AAD alignment for secret key rotation and JSON backups, re-encrypted previous-key backup secrets onto the active primary key on restore, required library.manage + library.delete on Arr v3 path-scoped download scans, hardened X-Forwarded-For/Proto raw-byte parsing against obs-text poisoning, revoked prior browser sessions on invite redemption, normalized router auth guards, and prevented password manager autofill on integration API-key fields"
     ]
   },
   {

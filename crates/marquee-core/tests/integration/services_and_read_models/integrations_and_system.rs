@@ -1435,3 +1435,120 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     let ch_view = rotated_runtime.notifications.get(ch.id).await.unwrap();
     assert!(ch_view.has_signing_secret);
 }
+
+#[tokio::test]
+async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
+    use marquee_core::{MetadataSettings, SecretKey, UpdateMetadataSettingsInput};
+    use marquee_db::entities::settings;
+    use sea_orm::{EntityTrait, Set};
+    use secrecy::ExposeSecret;
+
+    let (runtime, dir) = boot_runtime().await;
+    let data_dir = dir.path().join("data");
+    let old_key = runtime.secret_key.clone();
+
+    // 1. Finding #5: Seed `auth.plex.discovery_token_enc` using the LEGACY plural AAD
+    //    `settings:auth.plex.discovery_token_enc` plus machine/client IDs, and verify:
+    //    (a) JSON backup excludes all 3 ephemeral discovery keys and restores cleanly,
+    //    (b) `rotate_database_secret_key` migrates legacy AAD -> canonical `setting:` AAD under `new_key`.
+    let legacy_enc = old_key
+        .encrypt_with_aad("plex-disc-secret-123", b"settings:auth.plex.discovery_token_enc")
+        .unwrap();
+    let now = chrono::Utc::now();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let legacy_enc = legacy_enc.clone();
+            Box::pin(async move {
+                for (k, v, enc) in [
+                    ("auth.plex.discovery_token_enc", legacy_enc, true),
+                    ("auth.plex.discovery_machine_id", "machine-abc".to_string(), false),
+                    ("auth.plex.discovery_client_id", "client-xyz".to_string(), false),
+                ] {
+                    settings::Entity::insert(settings::ActiveModel {
+                        key: Set(k.to_string()),
+                        schema_version: Set(1),
+                        value_text: Set(v),
+                        encrypted: Set(enc),
+                        updated_at: Set(now.into()),
+                    })
+                    .exec(tx)
+                    .await?;
+                }
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Also persist a secret setting under `old_key` to test Finding #12 backup re-encryption.
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings::default(),
+            tmdb_api_key: Some("tmdb-key-before-rotation".to_string()),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let backup = runtime
+        .system
+        .create_backup(Some("plex-disc-and-prev-key"))
+        .await
+        .expect("backup must succeed with auth.plex.discovery_* present");
+
+    // Rotate DB secret key from old_key -> new_key; legacy Plex discovery AAD must rotate cleanly.
+    let new_key_raw = SecretKey::ephemeral_for_tests();
+    let new_key = std::sync::Arc::new(new_key_raw.clone());
+    let rot = marquee_core::rotate_database_secret_key(&runtime.db, &old_key, &new_key)
+        .await
+        .expect("rotate_database_secret_key must handle legacy Plex discovery AAD");
+    assert!(rot.settings >= 2);
+
+    let rotated_row = settings::Entity::find_by_id("auth.plex.discovery_token_enc")
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .expect("discovery token row still present");
+    let decrypted = new_key
+        .decrypt_with_aad(&rotated_row.value_text, b"setting:auth.plex.discovery_token_enc")
+        .expect("rotated discovery token must decrypt with new_key + canonical setting: AAD");
+    assert_eq!(decrypted.expose_secret(), "plex-disc-secret-123");
+
+    // 2. Finding #12: Restore the `old_key`-encrypted backup onto a runtime running with
+    //    `primary = new_key, previous = old_key`. Restore must re-encrypt restored secrets under
+    //    the active primary `new_key` so dropping `previous` later STILL decrypts them!
+    let dual_key = std::sync::Arc::new(new_key_raw.clone().with_previous((*old_key).clone()));
+    let dual_runtime = AppRuntime::with_options(
+        runtime.db.clone(),
+        dual_key.clone(),
+        dual_key.source,
+        runtime.http_factory.clone(),
+        data_dir.clone(),
+    );
+    let restored = dual_runtime
+        .system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore old_key backup with previous key configured");
+    assert!(restored.settings_restored >= 1);
+
+    // Now boot a runtime with ONLY `new_key` (NO `previous` key!) and verify metadata secrets decrypt.
+    let primary_only_runtime = AppRuntime::with_options(
+        runtime.db.clone(),
+        new_key.clone(),
+        new_key.source,
+        runtime.http_factory.clone(),
+        data_dir,
+    );
+    let meta = primary_only_runtime
+        .settings
+        .get_metadata()
+        .await
+        .expect("restored backup secrets must have been re-encrypted under primary new_key");
+    assert!(meta.has_tmdb_api_key);
+}

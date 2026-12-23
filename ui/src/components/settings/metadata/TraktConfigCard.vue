@@ -102,7 +102,7 @@ const emit = defineEmits<{
         <input
           v-model="clientSecret"
           type="password"
-          autocomplete="off"
+          autocomplete="new-password"
           class="field text-base sm:text-sm font-mono"
           :placeholder="hasSecret ? '•••••••• (saved — leave blank to keep)' : 'Required for private lists & Watchlists'"
         />

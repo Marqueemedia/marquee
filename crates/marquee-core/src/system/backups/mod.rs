@@ -179,7 +179,7 @@ impl SystemService {
                 .into_iter()
                 .filter(|r| {
                     find_setting_descriptor(&r.key)
-                        .is_none_or(|d| d.backup_policy == BackupPolicy::Include)
+                        .is_some_and(|d| d.backup_policy == BackupPolicy::Include)
                 })
                 .map(|r| BackupSettingRow {
                     key: r.key,
@@ -626,6 +626,12 @@ impl SystemService {
                         )
                     })?;
                 validate_known_setting_json(key, decrypted.expose_secret())?;
+                // Always re-encrypt restored secrets under the active primary key + canonical
+                // `setting:{key}` AAD so pre-rotation `MARQUEE_PREVIOUS_SECRET_KEY` or legacy
+                // `v1:` backups stay readable after retiring the previous key.
+                row.value_text = self
+                    .config
+                    .encrypt_setting_value(key, decrypted.expose_secret())?;
             } else {
                 validate_known_setting_json(key, &row.value_text)?;
             }

@@ -134,7 +134,7 @@ pub(super) async fn update_request_settings(
     get,
     path = "/iam/roles/request-policies",
     tag = "IAM",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "All roles with their request profile grants and quota defaults", body = [RoleRequestPolicyResponse]),
         (status = 403, description = "Forbidden", body = ErrorEnvelope)
@@ -142,7 +142,7 @@ pub(super) async fn update_request_settings(
 )]
 pub(super) async fn list_role_request_policies(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
 ) -> Result<Json<Vec<RoleRequestPolicyResponse>>, ApiError> {
     require_request_policy_access(&principal)?;
     let policies = state.runtime.requests.list_role_policies().await?;
@@ -154,7 +154,7 @@ pub(super) async fn list_role_request_policies(
     path = "/iam/roles/{id}/request-policy",
     tag = "IAM",
     params(("id" = RoleId, Path, description = "Role ID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Role request policy", body = RoleRequestPolicyResponse),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
@@ -163,7 +163,7 @@ pub(super) async fn list_role_request_policies(
 )]
 pub(super) async fn get_role_request_policy(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
     Path(id): Path<i64>,
 ) -> Result<Json<RoleRequestPolicyResponse>, ApiError> {
     require_request_policy_access(&principal)?;
@@ -235,7 +235,7 @@ pub(super) async fn put_role_request_policy(
     get,
     path = "/iam/users/request-policies",
     tag = "IAM",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "All users with their per-user request overrides and quota settings", body = [UserRequestPolicyResponse]),
         (status = 403, description = "Forbidden", body = ErrorEnvelope)
@@ -243,7 +243,7 @@ pub(super) async fn put_role_request_policy(
 )]
 pub(super) async fn list_user_request_policies(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
 ) -> Result<Json<Vec<UserRequestPolicyResponse>>, ApiError> {
     require_request_policy_access(&principal)?;
     let include_email = principal.has_permission("system.users");
@@ -271,7 +271,7 @@ pub(super) async fn list_user_request_policies(
     path = "/iam/users/{id}/request-policy",
     tag = "IAM",
     params(("id" = UserId, Path, description = "User UUID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "User request policy", body = UserRequestPolicyResponse),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
@@ -280,7 +280,7 @@ pub(super) async fn list_user_request_policies(
 )]
 pub(super) async fn get_user_request_policy(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
     Path(id): Path<UserId>,
 ) -> Result<Json<UserRequestPolicyResponse>, ApiError> {
     require_request_policy_access(&principal)?;

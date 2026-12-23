@@ -2219,9 +2219,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["poll_plex_pin"];
+        get?: never;
         put?: never;
-        post?: never;
+        post: operations["poll_plex_pin"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17767,7 +17767,7 @@ export interface operations {
                     "application/json": components["schemas"]["AuditLogPageDto"];
                 };
             };
-            /** @description Missing system.audit permission */
+            /** @description Requires interactive session with system.audit permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -17893,6 +17893,15 @@ export interface operations {
                     "application/json": components["schemas"]["AuthSettingsResponse"];
                 };
             };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     update_auth: {
@@ -17917,7 +17926,7 @@ export interface operations {
                     "application/json": components["schemas"]["AuthSettingsResponse"];
                 };
             };
-            /** @description Requires interactive session with system.settings and system.users */
+            /** @description Requires interactive Admin session with system.settings and system.users */
             403: {
                 headers: {
                     [name: string]: unknown;

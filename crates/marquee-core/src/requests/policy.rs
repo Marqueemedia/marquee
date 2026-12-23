@@ -531,6 +531,8 @@ impl RequestService {
                 session_token_hash: None,
                 session_provider: None,
                 session_subject: None,
+                credential_expires_at: None,
+                auth_epoch: 0,
             };
 
             let q = all_quotas.get(&uid_str);
@@ -616,6 +618,8 @@ impl RequestService {
             session_token_hash: None,
             session_provider: None,
             session_subject: None,
+            credential_expires_at: None,
+            auth_epoch: 0,
         };
         let quota_usage =
             compute_user_quota_conn(conn, &principal, &req_settings, Utc::now()).await?;

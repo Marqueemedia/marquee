@@ -91,7 +91,11 @@ pub async fn rotate_database_secret_key(
                 .await?;
             for row in enc_settings {
                 let aad = format!("setting:{}", row.key).into_bytes();
-                let plain = decrypt_any_aad(&reader_key, &row.value_text, &aad, &[b""])?;
+                let mut fallbacks: Vec<&[u8]> = vec![b""];
+                if row.key == crate::external_auth::discovery::PLEX_DISCOVERY_TOKEN_SETTING_KEY {
+                    fallbacks.push(crate::external_auth::discovery::LEGACY_PLEX_DISCOVERY_TOKEN_AAD);
+                }
+                let plain = decrypt_any_aad(&reader_key, &row.value_text, &aad, &fallbacks)?;
                 let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
                 let mut am: settings::ActiveModel = row.into();
                 am.value_text = Set(reenc);

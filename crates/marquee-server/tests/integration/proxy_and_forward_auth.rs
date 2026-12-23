@@ -287,11 +287,21 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     assert_eq!(save_status, StatusCode::OK);
 
     // 2. Configure Forward-Auth with Authentik preset + pipe-delimited groups_header + group_role_map.
-    let (get_auth_status, mut auth_payload) = send_json(
+    let (api_key_get_auth_status, _) = send_json(
         &app,
         Method::GET,
         "/api/v1/settings/auth",
         Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(api_key_get_auth_status, StatusCode::FORBIDDEN);
+    let session_cookie = format!("marquee_v2_session={session_token}");
+    let (get_auth_status, _, mut auth_payload) = send(
+        &app,
+        Method::GET,
+        "/api/v1/settings/auth",
+        &[("Cookie", session_cookie.as_str())],
         None,
     )
     .await;
@@ -379,14 +389,15 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     .await;
     assert_eq!(ts_gen_status, StatusCode::OK);
 
-    let (_, mut ts_auth) = send_json(
+    let (ts_get_status, _, mut ts_auth) = send(
         &app,
         Method::GET,
         "/api/v1/settings/auth",
-        Some(&api_key),
+        &[("Cookie", session_cookie.as_str())],
         None,
     )
     .await;
+    assert_eq!(ts_get_status, StatusCode::OK);
     ts_auth["forward_auth"] = json!({
         "enabled": true,
         "preset": "tailscale",
@@ -432,14 +443,15 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     assert_eq!(ts_json["roles"], json!(["User"]));
 
     // 4. Cloudflare Access preset (Cf-Access-Authenticated-User-Email).
-    let (_, mut cf_auth) = send_json(
+    let (cf_get_status, _, mut cf_auth) = send(
         &app,
         Method::GET,
         "/api/v1/settings/auth",
-        Some(&api_key),
+        &[("Cookie", session_cookie.as_str())],
         None,
     )
     .await;
+    assert_eq!(cf_get_status, StatusCode::OK);
     cf_auth["forward_auth"] = json!({
         "enabled": true,
         "preset": "cloudflare",
@@ -876,7 +888,12 @@ async fn part_6b_system_health_rbac_and_route_validation_bounds() {
         ("X-Requested-With", "Marquee"),
     ];
 
-    let (st, roles) = send_json(&app, Method::GET, "/api/v1/iam/roles", Some(&admin_key), None).await;
+    // API key is forbidden from reading or mutating IAM (`F-03`/`IAM-01`).
+    let (st_api_roles, _) =
+        send_json(&app, Method::GET, "/api/v1/iam/roles", Some(&admin_key), None).await;
+    assert_eq!(st_api_roles, StatusCode::FORBIDDEN);
+    let (st, _, roles) =
+        send(&app, Method::GET, "/api/v1/iam/roles", &admin_sess_headers, None).await;
     assert_eq!(st, StatusCode::OK);
     let viewer_role_id = roles
         .as_array()

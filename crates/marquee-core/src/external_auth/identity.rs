@@ -200,15 +200,27 @@ pub(crate) async fn allocate_unique_username(
     }
     let lower_candidates: Vec<String> = candidates.iter().map(|c| c.to_lowercase()).collect();
 
-    let existing_lower: HashSet<String> = users::Entity::find()
-        .filter(
-            Expr::expr(Func::lower(Expr::col(users::Column::Username))).is_in(lower_candidates),
-        )
-        .all(tx)
-        .await?
-        .into_iter()
-        .map(|u| u.username.to_lowercase())
-        .collect();
+    let existing_lower: HashSet<String> = if base.is_ascii() {
+        users::Entity::find()
+            .filter(
+                Expr::expr(Func::lower(Expr::col(users::Column::Username)))
+                    .is_in(lower_candidates),
+            )
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|u| u.username.to_lowercase())
+            .collect()
+    } else {
+        // SQLite `LOWER()` folds only ASCII A-Z; fold all existing usernames in Rust for
+        // non-ASCII hints so Unicode case collisions never occur on SQLite.
+        users::Entity::find()
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|u| u.username.to_lowercase())
+            .collect()
+    };
 
     if let Some(free) = candidates
         .into_iter()
@@ -518,7 +530,7 @@ impl ExternalAuthService {
                         .map(|ur| ur.role_id)
                         .collect();
 
-                    let mut keep_provider_ids = BTreeSet::new();
+                    let mut promoted_manual_admin_id: Option<i64> = None;
                     if let Some(admin_role) = roles::Entity::find()
                         .filter(roles::Column::Name.eq(ROLE_ADMIN))
                         .one(tx)
@@ -527,13 +539,10 @@ impl ExternalAuthService {
                         && !other_ids.contains(&admin_role.id)
                         && ensure_not_last_admin(tx, user_id).await.is_err()
                     {
-                        keep_provider_ids.insert(admin_role.id);
+                        promoted_manual_admin_id = Some(admin_role.id);
                     }
 
-                    let to_remove: Vec<i64> = provider_ids
-                        .difference(&keep_provider_ids)
-                        .copied()
-                        .collect();
+                    let to_remove: Vec<i64> = provider_ids.iter().copied().collect();
                     if to_remove.is_empty() {
                         return Ok(false);
                     }
@@ -545,10 +554,32 @@ impl ExternalAuthService {
                             .exec(tx)
                             .await?;
                     }
+                    // Promote a last-Admin preserved role to `source = "manual"` so future
+                    // `verify_forward_auth_live_groups` checks never loop 401 on a stale provider row.
+                    if let Some(admin_rid) = promoted_manual_admin_id {
+                        user_roles::Entity::insert(user_roles::ActiveModel {
+                            user_id: Set(uid_str.clone()),
+                            role_id: Set(admin_rid),
+                            source: Set("manual".to_string()),
+                        })
+                        .on_conflict(
+                            sea_orm::sea_query::OnConflict::columns([
+                                user_roles::Column::UserId,
+                                user_roles::Column::RoleId,
+                                user_roles::Column::Source,
+                            ])
+                            .do_nothing()
+                            .to_owned(),
+                        )
+                        .exec(tx)
+                        .await?;
+                    }
 
                     // If user now has no roles at all, assign the configured default role manually.
                     let mut seeded_fallback = Vec::new();
-                    if other_ids.is_empty() && keep_provider_ids.is_empty() && !fallback.is_empty()
+                    if other_ids.is_empty()
+                        && promoted_manual_admin_id.is_none()
+                        && !fallback.is_empty()
                     {
                         seeded_fallback =
                             assign_roles_for_source_tx(tx, &uid_str, "manual", &fallback).await?;
@@ -655,7 +686,7 @@ impl ExternalAuthService {
                             .all(tx)
                             .await?
                     };
-                    let mut desired_ids: BTreeSet<i64> = target_roles.iter().map(|r| r.id).collect();
+                    let desired_ids: BTreeSet<i64> = target_roles.iter().map(|r| r.id).collect();
 
                     let all_user_links = user_roles::Entity::find()
                         .filter(user_roles::Column::UserId.eq(&uid_str))
@@ -667,7 +698,10 @@ impl ExternalAuthService {
                         .map(|ur| ur.role_id)
                         .collect();
 
-                    // Protect last active Admin from accidental demotion during provider role sync.
+                    // Protect last active Admin from accidental demotion during provider role sync
+                    // by promoting the preserved Admin role to `source = "manual"` so subsequent
+                    // `verify_forward_auth_live_groups` checks match `desired_ids` without looping 401.
+                    let mut promoted_manual_admin_id: Option<i64> = None;
                     if let Some(admin_role) = roles::Entity::find()
                         .filter(roles::Column::Name.eq(ROLE_ADMIN))
                         .one(tx)
@@ -684,13 +718,13 @@ impl ExternalAuthService {
                             tracing::warn!(
                                 provider = %provider,
                                 user_id = %uid_str,
-                                "Preserving Admin role during external auth role sync to prevent last-admin lockout"
+                                "Promoting Admin role to manual during external auth role sync to prevent last-admin lockout"
                             );
-                            desired_ids.insert(admin_role.id);
+                            promoted_manual_admin_id = Some(admin_role.id);
                         }
                     }
 
-                    if current_provider_ids == desired_ids {
+                    if current_provider_ids == desired_ids && promoted_manual_admin_id.is_none() {
                         return Ok::<bool, CoreError>(false);
                     }
 
@@ -710,6 +744,24 @@ impl ExternalAuthService {
                             .filter(user_roles::Column::Source.eq(&provider))
                             .exec(tx)
                             .await?;
+                    }
+                    if let Some(admin_rid) = promoted_manual_admin_id {
+                        user_roles::Entity::insert(user_roles::ActiveModel {
+                            user_id: Set(uid_str.clone()),
+                            role_id: Set(admin_rid),
+                            source: Set("manual".to_string()),
+                        })
+                        .on_conflict(
+                            sea_orm::sea_query::OnConflict::columns([
+                                user_roles::Column::UserId,
+                                user_roles::Column::RoleId,
+                                user_roles::Column::Source,
+                            ])
+                            .do_nothing()
+                            .to_owned(),
+                        )
+                        .exec(tx)
+                        .await?;
                     }
                     for added_role_id in &added_ids {
                         user_roles::ActiveModel {

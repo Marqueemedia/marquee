@@ -87,6 +87,10 @@ pub struct AuthPrincipal {
     pub session_provider: Option<String>,
     #[serde(default, skip_serializing)]
     pub session_subject: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub credential_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing)]
+    pub auth_epoch: u64,
 }
 
 impl AuthPrincipal {
@@ -275,6 +279,7 @@ struct CachedSession {
 pub struct SessionStore {
     cache: Cache<String, CachedSession>,
     invalidation_epoch: Arc<AtomicU64>,
+    invalidation_lock: Arc<tokio::sync::RwLock<()>>,
     invalidations: broadcast::Sender<AuthInvalidation>,
 }
 
@@ -288,6 +293,7 @@ impl SessionStore {
                 .support_invalidation_closures()
                 .build(),
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            invalidation_lock: Arc::new(tokio::sync::RwLock::new(())),
             invalidations,
         }
     }
@@ -296,19 +302,37 @@ impl SessionStore {
         self.invalidations.subscribe()
     }
 
-    fn epoch(&self) -> u64 {
+    pub fn epoch(&self) -> u64 {
         self.invalidation_epoch.load(Ordering::Acquire)
     }
 
+    /// Inserts a cached session only while holding the shared invalidation read lock and
+    /// verifying that `epoch()` still equals `expected_epoch`, closing the TOCTOU window where
+    /// a concurrent revocation could complete between the epoch check and `cache.insert`.
+    async fn insert_if_epoch(
+        &self,
+        token_hash: String,
+        entry: CachedSession,
+        expected_epoch: u64,
+    ) {
+        let _guard = self.invalidation_lock.read().await;
+        if self.epoch() == expected_epoch {
+            self.cache.insert(token_hash, entry).await;
+        }
+    }
+
     pub async fn invalidate(&self, token_hash: &str) {
+        let _guard = self.invalidation_lock.write().await;
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate(token_hash).await;
+        self.cache.run_pending_tasks().await;
         let _ = self.invalidations.send(AuthInvalidation::Session {
             token_hash: token_hash.to_string(),
         });
     }
 
     pub async fn invalidate_user(&self, user_id: UserId) {
+        let _guard = self.invalidation_lock.write().await;
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self
             .cache
@@ -318,6 +342,7 @@ impl SessionStore {
     }
 
     pub async fn invalidate_api_key(&self, api_key_id: ApiKeyId, user_id: UserId) {
+        let _guard = self.invalidation_lock.write().await;
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.invalidations.send(AuthInvalidation::ApiKey {
             api_key_id,
@@ -326,6 +351,7 @@ impl SessionStore {
     }
 
     pub async fn invalidate_all(&self) {
+        let _guard = self.invalidation_lock.write().await;
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate_all();
         self.cache.run_pending_tasks().await;
@@ -799,6 +825,8 @@ pub(crate) async fn load_principal_conn<C: ConnectionTrait>(
         session_token_hash: None,
         session_provider: None,
         session_subject: None,
+        credential_expires_at: None,
+        auth_epoch: 0,
     })
 }
 
@@ -862,6 +890,8 @@ mod tests {
             session_token_hash: Some("hash".to_string()),
             session_provider: Some("local".to_string()),
             session_subject: None,
+            credential_expires_at: None,
+            auth_epoch: 0,
         };
         assert!(session_viewer.has(Permission::LibraryView));
         assert!(
@@ -887,6 +917,8 @@ mod tests {
             session_token_hash: None,
             session_provider: None,
             session_subject: None,
+            credential_expires_at: None,
+            auth_epoch: 0,
         };
         assert!(api_admin.enforce(AuthPolicy::SelfServiceSession).is_err());
         assert!(api_admin.enforce(AuthPolicy::SessionAdmin).is_err());
@@ -918,6 +950,8 @@ mod tests {
             session_token_hash: Some("hash-1".to_string()),
             session_provider: Some("local".to_string()),
             session_subject: None,
+            credential_expires_at: None,
+            auth_epoch: 0,
         };
         store
             .cache
@@ -943,6 +977,41 @@ mod tests {
                 api_key_id: ApiKeyId::new(7),
                 user_id: uid
             }
+        );
+
+        // insert_if_epoch must accept matching epoch and reject stale epoch after invalidation.
+        let fresh_epoch = store.epoch();
+        let fresh_entry = CachedSession {
+            principal: AuthPrincipal {
+                user_id: uid,
+                username: "alice".to_string(),
+                email: None,
+                roles: vec!["Admin".to_string()],
+                permissions: BTreeSet::new(),
+                auth_method: AuthMethod::Session,
+                api_key_id: None,
+                session_token_hash: Some("hash-2".to_string()),
+                session_provider: Some("local".to_string()),
+                session_subject: None,
+                credential_expires_at: None,
+                auth_epoch: fresh_epoch,
+            },
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        store
+            .insert_if_epoch("hash-2".to_string(), fresh_entry.clone(), fresh_epoch)
+            .await;
+        assert!(store.cache.get("hash-2").await.is_some());
+
+        store.invalidate_user(uid).await;
+        assert!(store.cache.get("hash-2").await.is_none());
+        // Attempting to re-insert using the pre-invalidation epoch must be silently dropped.
+        store
+            .insert_if_epoch("hash-2".to_string(), fresh_entry, fresh_epoch)
+            .await;
+        assert!(
+            store.cache.get("hash-2").await.is_none(),
+            "stale epoch insert_if_epoch must not resurrect a revoked session"
         );
     }
 }

@@ -484,12 +484,24 @@ pub struct AutomationSettingsView {
     pub has_cross_seed_api_key: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UpdateAutomationSettingsInput {
     #[serde(flatten)]
     pub settings: AutomationSettings,
     /// `None` preserves existing secret; `Some("")` clears it.
     pub cross_seed_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateAutomationSettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAutomationSettingsInput")
+            .field("settings", &self.settings)
+            .field(
+                "cross_seed_api_key",
+                &self.cross_seed_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

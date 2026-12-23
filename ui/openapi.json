@@ -4446,12 +4446,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4523,12 +4517,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4658,12 +4646,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4766,12 +4748,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4863,12 +4839,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4915,12 +4885,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -5202,12 +5166,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -9308,7 +9266,7 @@
       }
     },
     "/api/v1/media-servers/plex/pin/{pin_id}": {
-      "get": {
+      "post": {
         "tags": [
           "MediaServers"
         ],
@@ -14440,7 +14398,7 @@
             }
           },
           "403": {
-            "description": "Missing system.audit permission",
+            "description": "Requires interactive session with system.audit permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -14453,12 +14411,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14601,17 +14553,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -14642,7 +14598,7 @@
             }
           },
           "403": {
-            "description": "Requires interactive session with system.settings and system.users",
+            "description": "Requires interactive Admin session with system.settings and system.users",
             "content": {
               "application/json": {
                 "schema": {
@@ -14762,12 +14718,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }

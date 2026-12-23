@@ -407,9 +407,7 @@ impl ExternalAuthService {
                         }
                         if non_empty_trimmed(ui_claims.email.as_deref()).is_none() {
                             ui_claims.email = id_claims.email;
-                            if ui_claims.email_verified.is_none() {
-                                ui_claims.email_verified = id_claims.email_verified;
-                            }
+                            ui_claims.email_verified = id_claims.email_verified;
                         } else if ui_claims.email_verified.is_none()
                             && ui_claims.email == id_claims.email
                         {

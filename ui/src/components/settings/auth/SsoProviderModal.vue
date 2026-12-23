@@ -484,7 +484,7 @@ function handleSubmit(): void {
           </label>
           <label class="block space-y-1">
             <span class="micro-label">Client ID</span>
-            <input v-model="oidcDraft.client_id" type="text" class="field font-mono text-base sm:text-sm" />
+            <input v-model="oidcDraft.client_id" type="text" autocomplete="off" class="field font-mono text-base sm:text-sm" />
           </label>
           <div class="space-y-1">
             <div class="flex items-center justify-between gap-2">
@@ -519,7 +519,7 @@ function handleSubmit(): void {
                 :disabled="clearOidcSecret"
                 class="field font-mono text-base sm:text-sm pr-9"
                 :placeholder="hasOidcSecret && !clearOidcSecret ? '•••••••• (leave blank to keep)' : activeOidcPreset.secretPlaceholder"
-                autocomplete="off"
+                autocomplete="new-password"
               />
               <button
                 type="button"

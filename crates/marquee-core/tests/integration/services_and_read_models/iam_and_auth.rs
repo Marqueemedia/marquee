@@ -738,6 +738,10 @@ async fn external_auth_audit_hardening_and_role_sync() {
         .db
         .write_tx(|tx| {
             Box::pin(async move {
+                use sea_orm::EntityTrait;
+                marquee_db::entities::settings::Entity::delete_by_id("auth.plex_client_id")
+                    .exec(tx)
+                    .await?;
                 marquee_db::entities::settings::ActiveModel {
                     key: Set("auth.plex_client_id".to_string()),
                     schema_version: Set(1),
@@ -1849,4 +1853,535 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use marquee_core::{
+        AuditContext, AutomationSettings, CreateUserInput, SaveDownloadClientInput,
+        SaveIndexerInput, SaveMediaServerInput, SaveProwlarrConfigInput, SaveRoleInput,
+        SetupRequest, UpdateAuthSettingsInput, UpdateAutomationSettingsInput, UpdateUserInput,
+    };
+    use marquee_db::entities::{user_identities, user_roles, users};
+    use marquee_domain::{DownloadClientType, FreeleechMode, IndexerProtocol, MediaServerType};
+    use marquee_integrations::OidcTokenResponse;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let (runtime, _dir) = boot_runtime().await;
+    let (admin, admin_local_token) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Finding #1: Non-Admin holding `system.settings` + `system.users` CANNOT update auth settings.
+    let delegated_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "AuthDelegate".to_string(),
+                description: None,
+                permissions: vec!["system.settings".to_string(), "system.users".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let delegated = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "auth_delegate".to_string(),
+                email: None,
+                password: Some("DelegatePass123!".to_string()),
+                role_ids: vec![delegated_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let mut cfg = runtime.settings.get_auth().await.unwrap().settings;
+    let non_admin_caps: BTreeSet<String> = ["system.settings".to_string(), "system.users".to_string()]
+        .into_iter()
+        .collect();
+    let err = runtime
+        .settings
+        .update_auth_for_actor_context(
+            UpdateAuthSettingsInput {
+                settings: cfg.clone(),
+                oidc_client_secret: None,
+            },
+            Some(delegated.id),
+            Some(&non_admin_caps),
+        )
+        .await
+        .expect_err("non-Admin with system.settings+system.users must be rejected");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 2. Finding #2: Passwordless SSO-only Admin must be protected from lockout even when
+    //    `local_auth_enabled` stays `true`, and `group_role_map` with empty `group_claim` /
+    //    `groups_header` must NOT satisfy auto_provisions_admin.
+    cfg.oidc.enabled = true;
+    cfg.oidc.issuer_url = "https://idp.example.com".to_string();
+    cfg.oidc.client_id = "marquee-client".to_string();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: cfg.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    // Link an OIDC identity to Admin and clear Admin's password hash (SSO-only Admin).
+    let admin_uid_str = admin.user_id.to_string();
+    let now = chrono::Utc::now();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let uid = admin_uid_str.clone();
+            Box::pin(async move {
+                let row = users::Entity::find_by_id(&uid).one(tx).await?.unwrap();
+                let mut active: users::ActiveModel = row.into();
+                active.password_hash = Set(None);
+                active.update(tx).await?;
+                user_identities::ActiveModel {
+                    user_id: Set(uid),
+                    provider: Set("oidc".to_string()),
+                    provider_issuer: Set("https://idp.example.com".to_string()),
+                    provider_subject: Set("oidc-admin-sub".to_string()),
+                    metadata_json: Set(None),
+                    access_token_enc: Set(None),
+                    token_updated_at: Set(None),
+                    created_at: Set(now.into()),
+                    updated_at: Set(now.into()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Disabling OIDC while `local_auth_enabled == true` must STILL be blocked because the sole
+    // Admin has no password hash!
+    let mut disable_oidc = cfg.clone();
+    disable_oidc.local_auth_enabled = true;
+    disable_oidc.oidc.enabled = false;
+    let lockout_err = runtime
+        .settings
+        .update_auth_for_actor_context(
+            UpdateAuthSettingsInput {
+                settings: disable_oidc,
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            None,
+        )
+        .await
+        .expect_err("disabling sole SSO provider of passwordless Admin must be blocked");
+    assert!(matches!(lockout_err, marquee_core::CoreError::Validation { .. }));
+
+    // Trying to satisfy auto_provisions_admin with `forward_auth.group_role_map` while
+    // `groups_header` is empty (custom mode with blank header) must also fail!
+    let mut bad_fa_map = cfg.clone();
+    bad_fa_map.oidc.enabled = false;
+    bad_fa_map.forward_auth.enabled = true;
+    bad_fa_map.forward_auth.preset = "custom".to_string();
+    bad_fa_map.forward_auth.user_header = "Remote-User".to_string();
+    bad_fa_map.forward_auth.groups_header = "   ".to_string();
+    bad_fa_map.forward_auth.auto_provision = true;
+    bad_fa_map.forward_auth.default_role = "Viewer".to_string();
+    bad_fa_map.forward_auth.group_role_map =
+        BTreeMap::from([("admins".to_string(), "Admin".to_string())]);
+    let bad_fa_err = runtime
+        .settings
+        .update_auth_for_actor_context(
+            UpdateAuthSettingsInput {
+                settings: bad_fa_map,
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            None,
+        )
+        .await
+        .expect_err("forward_auth group_role_map with blank groups_header cannot count as Admin access");
+    assert!(matches!(bad_fa_err, marquee_core::CoreError::Validation { .. }));
+
+    // Same for OIDC group_role_map with blank `group_claim`:
+    // Remove Admin's OIDC identity temporarily so only `auto_provisions_admin` could rescue lockout,
+    // then verify blank `group_claim` fails closed with Validation!
+    runtime
+        .db
+        .write_tx(|tx| {
+            let uid = admin_uid_str.clone();
+            Box::pin(async move {
+                user_identities::Entity::delete_many()
+                    .filter(user_identities::Column::UserId.eq(&uid))
+                    .exec(tx)
+                    .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    let mut bad_oidc_map = cfg.clone();
+    bad_oidc_map.oidc.enabled = true;
+    bad_oidc_map.oidc.issuer_url = "https://other-idp.example.com".to_string();
+    bad_oidc_map.oidc.group_claim = "  ".to_string();
+    bad_oidc_map.oidc.auto_provision = true;
+    bad_oidc_map.oidc.default_role = "Viewer".to_string();
+    bad_oidc_map.oidc.group_role_map =
+        BTreeMap::from([("admins".to_string(), "Admin".to_string())]);
+    let bad_oidc_err = runtime
+        .settings
+        .update_auth_for_actor_context(
+            UpdateAuthSettingsInput {
+                settings: bad_oidc_map,
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            None,
+        )
+        .await
+        .expect_err("oidc group_role_map with blank group_claim cannot count as Admin access");
+    assert!(matches!(bad_oidc_err, marquee_core::CoreError::Validation { .. }));
+    // Restore password on Admin before testing Finding #3 & #15.
+    let admin_pw_hash = runtime
+        .auth
+        .hash_password_for_user("StrongPassword123!")
+        .await
+        .unwrap();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let uid = admin_uid_str.clone();
+            let hash = admin_pw_hash.clone();
+            Box::pin(async move {
+                let row = users::Entity::find_by_id(&uid).one(tx).await?.unwrap();
+                let mut active: users::ActiveModel = row.into();
+                active.password_hash = Set(Some(hash));
+                active.update(tx).await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // 3. Finding #3 & #4: Forward-Auth stale `source = "forward_auth"` roles fail live check when
+    //    `group_role_map` is cleared; last-Admin preserved role promotes to `"manual"` (no 401 loop);
+    //    `revoke_sessions_by_provider("forward_auth")` revokes only forward_auth sessions.
+    let mut fa_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    fa_cfg.forward_auth.enabled = true;
+    fa_cfg.forward_auth.preset = "authelia".to_string();
+    fa_cfg.forward_auth.auto_provision = true;
+    fa_cfg.forward_auth.default_role = "Viewer".to_string();
+    fa_cfg.forward_auth.group_role_map =
+        BTreeMap::from([("ops".to_string(), "AuthDelegate".to_string())]);
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: fa_cfg.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let (fa_principal, fa_token) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "fa_ops_user",
+            Some("fa_ops@example.com"),
+            &["ops".to_string()],
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(fa_principal.roles.contains(&"AuthDelegate".to_string()));
+    assert!(
+        runtime
+            .external_auth
+            .verify_forward_auth_live_groups(fa_principal.user_id, &["ops".to_string()])
+            .await
+            .unwrap()
+    );
+
+    // Clear `group_role_map`: `verify_forward_auth_live_groups` MUST now return `false` while the
+    // stale `source = "forward_auth"` row still exists!
+    let mut fa_cleared = fa_cfg.clone();
+    fa_cleared.forward_auth.group_role_map.clear();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: fa_cleared.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !runtime
+            .external_auth
+            .verify_forward_auth_live_groups(fa_principal.user_id, &[])
+            .await
+            .unwrap(),
+        "stale forward_auth role row must fail verify_forward_auth_live_groups when group_role_map is cleared"
+    );
+
+    // Revoking sessions by provider "forward_auth" revokes `fa_token` while keeping `admin_local_token`.
+    let revoked_count = runtime
+        .auth
+        .revoke_sessions_by_provider("forward_auth")
+        .await
+        .unwrap();
+    assert_eq!(revoked_count, 1);
+    assert!(runtime.auth.authenticate_session(&fa_token).await.is_err());
+    assert!(
+        runtime
+            .auth
+            .authenticate_session(&admin_local_token)
+            .await
+            .is_ok()
+    );
+
+    // Last-Admin promotion: give Admin its Admin role with `source = "forward_auth"`, clear
+    // `group_role_map`, and re-authenticate Admin via forward-auth -> Admin role is promoted to
+    // `source = "manual"` so `verify_forward_auth_live_groups` returns `true` (zero 401 loop!).
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: fa_cleared.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let uid = admin_uid_str.clone();
+            Box::pin(async move {
+                let rows = user_roles::Entity::find()
+                    .filter(user_roles::Column::UserId.eq(&uid))
+                    .all(tx)
+                    .await?;
+                for r in rows {
+                    let rid = r.role_id;
+                    user_roles::Entity::delete_many()
+                        .filter(user_roles::Column::UserId.eq(&uid))
+                        .filter(user_roles::Column::RoleId.eq(rid))
+                        .filter(user_roles::Column::Source.eq(&r.source))
+                        .exec(tx)
+                        .await?;
+                    user_roles::ActiveModel {
+                        user_id: Set(uid.clone()),
+                        role_id: Set(rid),
+                        source: Set("forward_auth".to_string()),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                user_identities::ActiveModel {
+                    user_id: Set(uid),
+                    provider: Set("forward_auth".to_string()),
+                    provider_issuer: Set(String::new()),
+                    provider_subject: Set("admin_fa".to_string()),
+                    metadata_json: Set(None),
+                    access_token_enc: Set(None),
+                    token_updated_at: Set(None),
+                    created_at: Set(now.into()),
+                    updated_at: Set(now.into()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    let (admin_fa_principal, _) = runtime
+        .external_auth
+        .authenticate_forward_auth("admin_fa", None, &[], AuditContext::default())
+        .await
+        .unwrap();
+    assert!(admin_fa_principal.is_effective_admin());
+    assert!(
+        runtime
+            .external_auth
+            .verify_forward_auth_live_groups(admin_fa_principal.user_id, &[])
+            .await
+            .unwrap(),
+        "promoted manual last-Admin role must pass verify_forward_auth_live_groups cleanly"
+    );
+
+    // 4. Finding #15: SQLite Unicode case-insensitive username conflict on `update_user`.
+    let u1 = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "ÜserOne".to_string(),
+                email: None,
+                password: Some("UnicodePass123!".to_string()),
+                role_ids: vec![],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let u2 = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "other_user".to_string(),
+                email: None,
+                password: Some("UnicodePass123!".to_string()),
+                role_ids: vec![],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let uni_err = runtime
+        .iam
+        .update_user(
+            u2.id,
+            UpdateUserInput {
+                username: Some("üserone".to_string()),
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: None,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("Unicode case-folding collision on update_user must fail with 409");
+    assert!(matches!(uni_err, marquee_core::CoreError::Conflict(_)));
+    assert_eq!(u1.username, "ÜserOne");
+
+    // 5. Finding #13a: Redacted Debug on core & integrations secret structs.
+    let dbg_auto = format!(
+        "{:?}",
+        UpdateAutomationSettingsInput {
+            settings: AutomationSettings::default(),
+            cross_seed_api_key: Some("SUPER_SECRET_CROSS_SEED".to_string()),
+        }
+    );
+    assert!(!dbg_auto.contains("SUPER_SECRET_CROSS_SEED"));
+    assert!(dbg_auto.contains("[REDACTED]"));
+
+    let dbg_dc = format!(
+        "{:?}",
+        SaveDownloadClientInput {
+            name: "qbit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://localhost:8080".to_string(),
+            username: Some("u".to_string()),
+            secret: Some("SUPER_SECRET_DC".to_string()),
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        }
+    );
+    assert!(!dbg_dc.contains("SUPER_SECRET_DC"));
+
+    let dbg_idx = format!(
+        "{:?}",
+        SaveIndexerInput {
+            name: "idx".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: "http://localhost:9696".to_string(),
+            api_key: Some("SUPER_SECRET_IDX".to_string()),
+            categories: vec![],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 30,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        }
+    );
+    assert!(!dbg_idx.contains("SUPER_SECRET_IDX"));
+
+    let dbg_prow = format!(
+        "{:?}",
+        SaveProwlarrConfigInput {
+            base_url: "http://prowlarr:9696".to_string(),
+            api_key: Some("SUPER_SECRET_PROWLARR".to_string()),
+            sync_indexers: true,
+            sync_download_clients: false,
+            tag_filter: String::new(),
+        }
+    );
+    assert!(!dbg_prow.contains("SUPER_SECRET_PROWLARR"));
+
+    let dbg_ms = format!(
+        "{:?}",
+        SaveMediaServerInput {
+            name: "Plex".to_string(),
+            server_type: MediaServerType::Plex,
+            base_url: "http://plex:32400".to_string(),
+            api_token: Some("SUPER_SECRET_PLEX_API".to_string()),
+            plex_discovery_token: Some("SUPER_SECRET_PLEX_DISC".to_string()),
+            plex_machine_id: None,
+            allow_insecure_tls: false,
+            enabled: true,
+            notify_on_import: true,
+            notify_on_upgrade: true,
+            notify_on_rename: false,
+            notify_on_delete: false,
+            path_mappings: vec![],
+        }
+    );
+    assert!(!dbg_ms.contains("SUPER_SECRET_PLEX_API"));
+    assert!(!dbg_ms.contains("SUPER_SECRET_PLEX_DISC"));
+
+    let dbg_oidc = format!(
+        "{:?}",
+        OidcTokenResponse {
+            access_token: Some("SUPER_SECRET_ACCESS".to_string()),
+            id_token: Some("SUPER_SECRET_ID".to_string()),
+        }
+    );
+    assert!(!dbg_oidc.contains("SUPER_SECRET_ACCESS"));
+    assert!(!dbg_oidc.contains("SUPER_SECRET_ID"));
 }

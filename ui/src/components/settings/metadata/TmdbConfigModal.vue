@@ -123,7 +123,7 @@ function handleSubmit(): void {
             :type="showKey ? 'text' : 'password'"
             class="field font-mono text-base sm:text-sm pr-10"
             :placeholder="hasTmdbKey ? '•••••••• (leave blank to keep)' : 'Enter TMDB v3 key or v4 read token'"
-            autocomplete="off"
+            autocomplete="new-password"
           />
           <button
             type="button"

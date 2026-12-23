@@ -1,8 +1,9 @@
 //! Self-service API key, active session, and security audit log HTTP routes (`/security/*`).
 //!
 //! Delegates API key lifecycle, session revocation, and audit log queries to `marquee-core::auth`.
-//! Invariants: all API key and session endpoints require an interactive `SessionUser` (rejecting
-//! `AuthMethod::ApiKey`) and scope strictly to the signed-in user; `/security/audit-logs` requires `system.audit`.
+//! Invariants: all `/security/*` endpoints (API keys, sessions, and `/security/audit-logs`)
+//! require an interactive `SessionUser` (rejecting `AuthMethod::ApiKey`); API keys and sessions
+//! scope strictly to the signed-in user, and `/security/audit-logs` requires `system.audit`.
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use marquee_core::{
 use marquee_domain::{ApiKeyId, AuditLogId, SessionId, UserId};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser};
+use crate::middleware::{SESSION_COOKIE_NAME, ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 const MAX_API_KEY_SCOPES: usize = 64;
@@ -431,15 +432,15 @@ async fn revoke_session(
     path = "/security/audit-logs",
     tag = "Security",
     params(AuditLogsQuery),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Paginated security audit logs", body = AuditLogPageDto),
-        (status = 403, description = "Missing system.audit permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session with system.audit permission", body = ErrorEnvelope)
     )
 )]
 async fn list_audit_logs(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Query(q): Query<AuditLogsQuery>,
 ) -> Result<Json<AuditLogPageDto>, ApiError> {
     principal.require_permission("system.audit")?;

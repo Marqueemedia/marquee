@@ -441,7 +441,8 @@ export function sanitizeRedirectPath(raw: unknown): string {
   if (!trimmed || !trimmed.startsWith('/')) return '/';
   if (trimmed.startsWith('//') || trimmed.includes('\\')) return '/';
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) return '/';
-  const pathOnly = trimmed.split(/[?#]/, 1)[0] || '/';
+  const rawPathOnly = trimmed.split(/[?#]/, 1)[0] || '/';
+  const pathOnly = rawPathOnly.toLowerCase().replace(/\/+$/, '') || '/';
   if (
     pathOnly === '/login' ||
     pathOnly === '/setup' ||

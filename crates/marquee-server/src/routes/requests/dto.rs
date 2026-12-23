@@ -470,7 +470,7 @@ pub struct InviteEmailStatusResponse {
     pub public_url_configured: bool,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct UserInviteResponse {
     pub id: UserInviteId,
     pub code: Option<String>,
@@ -494,6 +494,35 @@ pub struct UserInviteResponse {
     pub target_plex_id: Option<String>,
     pub target_plex_username: Option<String>,
     pub target_plex_email: Option<String>,
+}
+
+impl std::fmt::Debug for UserInviteResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserInviteResponse")
+            .field("id", &self.id)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("label", &self.label)
+            .field("role_id", &self.role_id)
+            .field("role_name", &self.role_name)
+            .field("allow_local", &self.allow_local)
+            .field("allow_plex", &self.allow_plex)
+            .field("profile_overrides", &self.profile_overrides)
+            .field("quota_override", &self.quota_override)
+            .field("plex_auto_request_movies", &self.plex_auto_request_movies)
+            .field("plex_auto_request_tv", &self.plex_auto_request_tv)
+            .field("max_uses", &self.max_uses)
+            .field("uses_count", &self.uses_count)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("status", &self.status)
+            .field("created_by_user_id", &self.created_by_user_id)
+            .field("created_by_username", &self.created_by_username)
+            .field("created_at", &self.created_at)
+            .field("target_plex_id", &self.target_plex_id)
+            .field("target_plex_username", &self.target_plex_username)
+            .field("target_plex_email", &self.target_plex_email)
+            .finish()
+    }
 }
 
 impl From<UserInviteView> for UserInviteResponse {

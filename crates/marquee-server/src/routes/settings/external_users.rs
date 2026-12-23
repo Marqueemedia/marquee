@@ -2,7 +2,7 @@
 //!
 //! Delegates server user discovery, link/create access grants, and identity revocation to
 //! `marquee-core::external_auth` and `marquee-core::media_servers`.
-//! Invariants: requires both `system.settings` and `system.users`; interactive `SessionUser` is enforced on Plex listing, grant, and revoke mutations.
+//! Invariants: requires both `system.settings` and `system.users`; interactive `SessionUser` is enforced on all external user discovery, grant, and revoke endpoints.
 
 use std::fmt;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use marquee_core::{
 use marquee_domain::MediaServerId;
 
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{ServerState, SessionUser};
 use crate::middleware::{SessionSystemSettingsAndUsers};
 use crate::proxy::RequestContext;
 
@@ -225,12 +225,12 @@ async fn list_plex_auth_users(
     path = "/settings/auth/jellyfin/users",
     tag = "Settings",
     params(JellyfinAuthUsersQuery),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses((status = 200, description = "Discovered Jellyfin/Emby server users and granted Marquee accounts", body = ExternalAuthUsersResponse))
 )]
 async fn list_jellyfin_auth_users(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Query(q): Query<JellyfinAuthUsersQuery>,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
     principal.require_permission("system.settings")?;

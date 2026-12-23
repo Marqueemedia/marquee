@@ -78,6 +78,7 @@ const SELF_SERVICE_V1_ROUTES: &[(&str, &str)] = &[
 /// Every `/api/v1/*` route enforced via `SessionUser` or `AdminSessionUser` (must reject even an
 /// unscoped Admin API key with `403 Forbidden`).
 const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
+    ("PUT", "/api/v1/auth/me/preferences"),
     ("POST", "/api/v1/auth/change-password"),
     ("GET", "/api/v1/account/plex"),
     ("POST", "/api/v1/account/plex/start"),
@@ -97,14 +98,21 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/import-lists/providers/trakt/oauth/poll"),
     ("GET", "/api/v1/calendar/feed-token"),
     ("POST", "/api/v1/calendar/feed-token/rotate"),
+    ("GET", "/api/v1/iam/roles"),
     ("POST", "/api/v1/iam/roles"),
     ("PATCH", "/api/v1/iam/roles/{id}"),
     ("DELETE", "/api/v1/iam/roles/{id}"),
+    ("GET", "/api/v1/iam/roles/request-policies"),
+    ("GET", "/api/v1/iam/roles/{id}/request-policy"),
     ("PUT", "/api/v1/iam/roles/{id}/request-policy"),
+    ("GET", "/api/v1/iam/users"),
     ("POST", "/api/v1/iam/users"),
+    ("GET", "/api/v1/iam/users/{id}"),
     ("PATCH", "/api/v1/iam/users/{id}"),
     ("DELETE", "/api/v1/iam/users/{id}"),
     ("PUT", "/api/v1/iam/users/{id}/overrides"),
+    ("GET", "/api/v1/iam/users/request-policies"),
+    ("GET", "/api/v1/iam/users/{id}/request-policy"),
     ("PUT", "/api/v1/iam/users/{id}/request-policy"),
     ("GET", "/api/v1/iam/users/{id}/sessions"),
     ("DELETE", "/api/v1/iam/users/{id}/identities/{identity_id}"),
@@ -113,18 +121,21 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/invites"),
     ("DELETE", "/api/v1/invites/{id}"),
     ("POST", "/api/v1/media-servers/plex/pin"),
-    ("GET", "/api/v1/media-servers/plex/pin/{pin_id}"),
+    ("POST", "/api/v1/media-servers/plex/pin/{pin_id}"),
     ("GET", "/api/v1/security/api-keys"),
     ("POST", "/api/v1/security/api-keys"),
     ("PATCH", "/api/v1/security/api-keys/{id}"),
     ("DELETE", "/api/v1/security/api-keys/{id}"),
+    ("GET", "/api/v1/security/audit-logs"),
     ("GET", "/api/v1/security/sessions"),
     ("POST", "/api/v1/security/sessions/revoke-others"),
     ("DELETE", "/api/v1/security/sessions/{id}"),
+    ("GET", "/api/v1/settings/auth"),
     ("PUT", "/api/v1/settings/auth"),
     ("POST", "/api/v1/settings/auth/oidc/test"),
     ("POST", "/api/v1/settings/auth/jellyfin/test"),
     ("POST", "/api/v1/settings/auth/plex/users"),
+    ("GET", "/api/v1/settings/auth/jellyfin/users"),
     ("POST", "/api/v1/settings/auth/providers/{provider}/users/grant"),
     ("DELETE", "/api/v1/settings/auth/providers/{provider}/users/{external_id}"),
     ("PUT", "/api/v1/settings/email"),
@@ -284,20 +295,20 @@ async fn exhaustive_v1_route_auth_matrix_and_session_isolation() {
         );
     }
 
-    // 2. EVERY protected GET and DELETE route must reject a zero-permission session with 403.
+    // 2. EVERY protected GET, POST, PUT, PATCH, and DELETE route must reject a zero-permission
+    //    session with 403 Forbidden (before body deserialization or handler side effects).
     for (method_str, template) in &all_routes {
         if public_set.contains(&(method_str.clone(), template.clone()))
             || self_service_set.contains(&(method_str.clone(), template.clone()))
         {
             continue;
         }
-        if method_str != "GET" && method_str != "DELETE" {
-            continue;
-        }
         let method = Method::from_bytes(method_str.as_bytes()).unwrap();
         let uri = materialize_path(template);
         let body = if template == "/api/v1/downloads/queue/bulk" {
             Some(json!({ "items": [] }))
+        } else if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+            Some(json!({}))
         } else {
             None
         };

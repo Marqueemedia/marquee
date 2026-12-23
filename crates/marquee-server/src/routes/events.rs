@@ -156,12 +156,57 @@ pub async fn sse_events(
     let event_seq = Arc::new(AtomicU64::new(1));
     let rx = state.runtime.events.subscribe();
     let mut inv_rx = state.runtime.auth.sessions().subscribe_invalidations();
+    // Close the subscribe-after-auth TOCTOU window: if any revocation occurred between
+    // `AuthUser` extraction and `subscribe_invalidations()`, re-verify live on `ReadDb`.
+    if state.runtime.auth.sessions().epoch() != principal.auth_epoch
+        && !state
+            .runtime
+            .auth
+            .is_principal_still_valid(&principal)
+            .await?
+    {
+        return Err(ApiError::Unauthorized(
+            "Session or API key has been revoked or expired".to_string(),
+        ));
+    }
+
+    // Enforce credential expiration on long-lived SSE streams, and bound Forward-Auth SSE
+    // streams to 5 minutes so `EventSource` periodically re-validates live proxy headers.
+    const FORWARD_AUTH_SSE_MAX_TTL: Duration = Duration::from_secs(300);
+    let mut max_stream_ttl: Option<Duration> = principal.credential_expires_at.map(|exp| {
+        let remaining = (exp - chrono::Utc::now()).num_milliseconds();
+        if remaining <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(remaining as u64)
+        }
+    });
+    if principal.session_provider.as_deref() == Some("forward_auth") {
+        max_stream_ttl = Some(match max_stream_ttl {
+            Some(existing) => existing.min(FORWARD_AUTH_SSE_MAX_TTL),
+            None => FORWARD_AUTH_SSE_MAX_TTL,
+        });
+    }
+    if max_stream_ttl == Some(Duration::ZERO) {
+        return Err(ApiError::Unauthorized(
+            "Session or API key has expired".to_string(),
+        ));
+    }
+
     let shutdown = state.runtime.shutdown.clone();
 
     let stop_signal = async move {
+        let expiry_sleep = async {
+            match max_stream_ttl {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(expiry_sleep);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = &mut expiry_sleep => break,
                 recv = inv_rx.recv() => {
                     match recv {
                         Ok(AuthInvalidation::All) => break,

@@ -455,7 +455,7 @@ async fn create_plex_pin(
 }
 
 #[utoipa::path(
-    get,
+    post,
     path = "/media-servers/plex/pin/{pin_id}",
     tag = "MediaServers",
     params(("pin_id" = i64, Path, description = "Plex PIN ID")),

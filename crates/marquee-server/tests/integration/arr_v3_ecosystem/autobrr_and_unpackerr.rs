@@ -760,7 +760,38 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
     let series_detail = runtime.targets.get_target(series_target_id).await.unwrap();
     let ep1_id = series_detail.episodes[0].episode_id;
 
-    // Scoped key with `queue.manage` + `queue.view` + `library.view` (NO `system.settings`).
+    // Scoped keys:
+    // - `queue_only_key`: `queue.manage` + `queue.view` + `library.view` (can run parameterless
+    //   CDH polling, MUST be rejected with 403 for path-scoped scans that import/move files).
+    // - `no_delete_key`: adds `library.manage` without `library.delete` (still rejected with 403).
+    // - `unpackerr_key`: `queue.manage` + `library.manage` + `library.delete` (NO `system.settings`).
+    let (_, queue_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "QueueOnlyKey",
+            Some(vec![
+                "queue.manage".to_string(),
+                "queue.view".to_string(),
+                "library.view".to_string(),
+            ]),
+        )
+        .await
+        .unwrap();
+    let (_, no_delete_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "QueueLibManageNoDeleteKey",
+            Some(vec![
+                "queue.manage".to_string(),
+                "queue.view".to_string(),
+                "library.view".to_string(),
+                "library.manage".to_string(),
+            ]),
+        )
+        .await
+        .unwrap();
     let (_, unpackerr_key) = runtime
         .auth
         .create_api_key(
@@ -770,6 +801,8 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
                 "queue.manage".to_string(),
                 "queue.view".to_string(),
                 "library.view".to_string(),
+                "library.manage".to_string(),
+                "library.delete".to_string(),
             ]),
         )
         .await
@@ -829,7 +862,31 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 
-    // 4. Reject path outside configured roots / remote path mappings without `system.settings` -> 403.
+    // 4a. Reject path-scoped scan without `library.manage` + `library.delete` -> 403.
+    for (label, key) in [
+        ("queue.manage-only", &queue_only_key),
+        ("missing library.delete", &no_delete_key),
+    ] {
+        let (st, resp) = arr_req(
+            &app,
+            Method::POST,
+            "/radarr/api/v3/command",
+            Some(key),
+            Some(json!({
+                "name": "DownloadedMoviesScan",
+                "path": unpack_root.to_string_lossy(),
+                "importMode": "Move"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "path-scoped DownloadedMoviesScan must require library.manage + library.delete ({label}): {resp}"
+        );
+    }
+
+    // 4b. Reject path outside configured roots / remote path mappings without `system.settings` -> 403.
     let (st, _) = arr_req(
         &app,
         Method::POST,
@@ -1079,12 +1136,13 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         "imported tracked download must leave active queue"
     );
 
-    // 9. Unscoped DownloadedMoviesScan (no `path`) still uses standard DEDUP_CDH behavior.
+    // 9. Unscoped DownloadedMoviesScan (no `path`) still uses standard DEDUP_CDH behavior
+    //    and works with a `queue.manage`-only key (without `library.manage` / `library.delete`).
     let (st, unscoped_cmd) = arr_req(
         &app,
         Method::POST,
         "/radarr/api/v3/command",
-        Some(&unpackerr_key),
+        Some(&queue_only_key),
         Some(json!({ "name": "DownloadedMoviesScan" })),
     )
     .await;

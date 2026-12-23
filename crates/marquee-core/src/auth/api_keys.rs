@@ -464,6 +464,7 @@ impl AuthService {
         if trimmed.is_empty() {
             return Err(CoreError::Unauthorized("Invalid API key".to_string()));
         }
+        let before_epoch = self.sessions.epoch();
         let hash = sha256_hex(trimmed);
         let Some(key_row) = api_keys::Entity::find()
             .filter(api_keys::Column::KeyHash.eq(&hash))
@@ -473,8 +474,9 @@ impl AuthService {
             return Err(CoreError::Unauthorized("Invalid API key".to_string()));
         };
 
-        if let Some(exp) = key_row.expires_at
-            && exp.with_timezone(&Utc) <= Utc::now()
+        let expires_at = key_row.expires_at.map(|exp| exp.with_timezone(&Utc));
+        if let Some(exp) = expires_at
+            && exp <= Utc::now()
         {
             return Err(CoreError::Unauthorized("API key has expired".to_string()));
         }
@@ -493,6 +495,8 @@ impl AuthService {
 
         let mut principal = load_principal_conn(self.db.read().conn(), &user).await?;
         principal.api_key_id = Some(ApiKeyId::new(key_row.id));
+        principal.credential_expires_at = expires_at;
+        principal.auth_epoch = before_epoch;
         if let Some(scopes_raw) = key_row.scopes_json.as_deref() {
             let Ok(scopes) = serde_json::from_str::<Vec<String>>(scopes_raw) else {
                 return Err(CoreError::Unauthorized(

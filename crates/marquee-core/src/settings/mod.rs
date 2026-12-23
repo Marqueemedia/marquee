@@ -675,53 +675,77 @@ impl SettingsService {
                                 "Missing required permission 'system.users'".into(),
                             ));
                         }
+                        if !actor.is_effective_admin {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can modify authentication provider settings".into(),
+                            ));
+                        }
                     }
 
-                    // Prevent total Admin lockout when an interactive admin disables local password login (MED-5).
-                    if !next_settings.local_auth_enabled && actor_id.is_some() {
-                        let next_policy =
-                            crate::auth::AuthLoginPolicySnapshot::from_auth_settings(&next_settings);
-
-                        let auto_provisions_admin = (next_policy.oidc_issuer.is_some()
-                            && next_settings.oidc.auto_provision
-                            && (next_settings.oidc.default_role == ROLE_ADMIN
-                                || next_settings
-                                    .oidc
-                                    .group_role_map
-                                    .values()
-                                    .any(|r| r == ROLE_ADMIN)))
-                            || (next_policy.plex_usable
-                                && next_settings.plex.auto_provision
-                                && next_settings.plex.default_role == ROLE_ADMIN)
-                            || (next_policy.jellyfin_issuer.is_some()
-                                && next_settings.jellyfin.auto_provision
-                                && next_settings.jellyfin.default_role == ROLE_ADMIN)
-                            || (next_policy.forward_auth_enabled
-                                && next_settings.forward_auth.auto_provision
-                                && (next_settings.forward_auth.default_role == ROLE_ADMIN
-                                    || next_settings
-                                        .forward_auth
-                                        .group_role_map
-                                        .values()
-                                        .any(|r| r == ROLE_ADMIN)));
-
-                        let mut has_usable_external_admin = auto_provisions_admin;
-                        if !has_usable_external_admin
-                            && let Some(ref ar) = admin_role
-                        {
-                            let admin_ids: Vec<String> = user_roles::Entity::find()
-                                .filter(user_roles::Column::RoleId.eq(ar.id))
+                    // Prevent total Admin lockout whenever auth provider settings change (whether
+                    // local auth is disabled or all active Admins rely on passwordless SSO).
+                    if actor_id.is_some()
+                        && let Some(ref ar) = admin_role
+                    {
+                        let admin_ids: Vec<String> = user_roles::Entity::find()
+                            .filter(user_roles::Column::RoleId.eq(ar.id))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|ur| ur.user_id)
+                            .collect();
+                        let active_admins = if admin_ids.is_empty() {
+                            Vec::new()
+                        } else {
+                            users::Entity::find()
+                                .filter(users::Column::Id.is_in(admin_ids))
+                                .filter(users::Column::Disabled.eq(false))
                                 .all(tx)
                                 .await?
-                                .into_iter()
-                                .map(|ur| ur.user_id)
-                                .collect();
-                            if !admin_ids.is_empty() {
-                                let active_admins = users::Entity::find()
-                                    .filter(users::Column::Id.is_in(admin_ids))
-                                    .filter(users::Column::Disabled.eq(false))
-                                    .all(tx)
-                                    .await?;
+                        };
+
+                        if !active_admins.is_empty() {
+                            let next_policy =
+                                crate::auth::AuthLoginPolicySnapshot::from_auth_settings(
+                                    &next_settings,
+                                );
+
+                            let oidc_group_maps_admin =
+                                !next_settings.oidc.group_claim.trim().is_empty()
+                                    && next_settings
+                                        .oidc
+                                        .group_role_map
+                                        .values()
+                                        .any(|r| r == ROLE_ADMIN);
+                            let fa_group_maps_admin = !next_settings
+                                .forward_auth
+                                .effective_headers()
+                                .2
+                                .trim()
+                                .is_empty()
+                                && next_settings
+                                    .forward_auth
+                                    .group_role_map
+                                    .values()
+                                    .any(|r| r == ROLE_ADMIN);
+
+                            let auto_provisions_admin = (next_policy.oidc_issuer.is_some()
+                                && next_settings.oidc.auto_provision
+                                && (next_settings.oidc.default_role == ROLE_ADMIN
+                                    || oidc_group_maps_admin))
+                                || (next_policy.plex_usable
+                                    && next_settings.plex.auto_provision
+                                    && next_settings.plex.default_role == ROLE_ADMIN)
+                                || (next_policy.jellyfin_issuer.is_some()
+                                    && next_settings.jellyfin.auto_provision
+                                    && next_settings.jellyfin.default_role == ROLE_ADMIN)
+                                || (next_policy.forward_auth_enabled
+                                    && next_settings.forward_auth.auto_provision
+                                    && (next_settings.forward_auth.default_role == ROLE_ADMIN
+                                        || fa_group_maps_admin));
+
+                            let mut has_usable_admin = auto_provisions_admin;
+                            if !has_usable_admin {
                                 for admin_user in &active_admins {
                                     if crate::auth::user_has_usable_login_tx(
                                         tx,
@@ -731,18 +755,23 @@ impl SettingsService {
                                     )
                                     .await?
                                     {
-                                        has_usable_external_admin = true;
+                                        has_usable_admin = true;
                                         break;
                                     }
                                 }
                             }
-                        }
 
-                        if !has_usable_external_admin {
-                            return Err(CoreError::validation(
-                                "Cannot disable local authentication until at least one active Admin account has a linked external login identity matching an enabled, configured provider",
-                                Some("local_auth_enabled"),
-                            ));
+                            if !has_usable_admin {
+                                let field = if !next_settings.local_auth_enabled {
+                                    "local_auth_enabled"
+                                } else {
+                                    "auth"
+                                };
+                                return Err(CoreError::validation(
+                                    "This authentication configuration would leave zero active Admin accounts with a usable login method",
+                                    Some(field),
+                                ));
+                            }
                         }
                     }
 

@@ -8,6 +8,8 @@
 //! can never race into the cache; records `auth_provider` + `auth_subject` for continuous
 //! Forward-Auth verification; re-enables `local_auth_enabled` and revokes API keys on CLI recovery.
 
+use std::collections::BTreeSet;
+
 use marquee_db::PgLockExt;
 use chrono::Utc;
 use sea_orm::{
@@ -24,7 +26,7 @@ use crate::error::{CoreError, is_unique_violation};
 use crate::settings::CONFIG_KEY_AUTH;
 
 use super::{
-    AuditContext, AuthPrincipal, AuthService, CachedSession, load_auth_login_policy_tx,
+    AuditContext, AuthMethod, AuthPrincipal, AuthService, CachedSession, load_auth_login_policy_tx,
     load_principal_conn, normalize_and_validate_email, record_audit_tx, validate_username,
 };
 
@@ -228,23 +230,23 @@ impl AuthService {
                     let mut principal = load_principal_conn(tx, &user).await?;
                     principal.session_token_hash = Some(token_hash);
                     principal.session_provider = Some("local".to_string());
+                    principal.credential_expires_at = Some(expires_at.with_timezone(&Utc));
+                    principal.auth_epoch = before_epoch;
                     Ok(principal)
                 })
             })
             .await?;
 
-        if self.sessions.epoch() == before_epoch {
-            self.sessions
-                .cache
-                .insert(
-                    token_hash,
-                    CachedSession {
-                        principal: principal.clone(),
-                        expires_at: expires_at.with_timezone(&Utc),
-                    },
-                )
-                .await;
-        }
+        self.sessions
+            .insert_if_epoch(
+                token_hash,
+                CachedSession {
+                    principal: principal.clone(),
+                    expires_at: expires_at.with_timezone(&Utc),
+                },
+                before_epoch,
+            )
+            .await;
 
         Ok((principal, raw_token))
     }
@@ -396,28 +398,32 @@ impl AuthService {
                     let mut principal = load_principal_conn(tx, &fresh_user).await?;
                     principal.session_token_hash = Some(token_hash);
                     principal.session_provider = Some("local".to_string());
+                    principal.credential_expires_at = Some(expires_at.with_timezone(&Utc));
                     Ok((principal, deleted_prev))
                 })
             })
             .await?;
 
-        if deleted_prev && let Some(ref ph) = prev_hash {
-            self.sessions.invalidate(ph).await;
-        }
-        // If we didn't bump epoch by invalidating a previous session, or if no other invalidation
-        // raced while the write transaction was in flight, populate the session cache.
-        if self.sessions.epoch() == before_epoch || (deleted_prev && self.sessions.epoch() == before_epoch + 1) {
-            self.sessions
-                .cache
-                .insert(
-                    token_hash,
-                    CachedSession {
-                        principal: principal.clone(),
-                        expires_at: expires_at.with_timezone(&Utc),
-                    },
-                )
-                .await;
-        }
+        let expected_epoch = if deleted_prev {
+            if let Some(ref ph) = prev_hash {
+                self.sessions.invalidate(ph).await;
+            }
+            before_epoch + 1
+        } else {
+            before_epoch
+        };
+        let mut principal = principal;
+        principal.auth_epoch = expected_epoch;
+        self.sessions
+            .insert_if_epoch(
+                token_hash,
+                CachedSession {
+                    principal: principal.clone(),
+                    expires_at: expires_at.with_timezone(&Utc),
+                },
+                expected_epoch,
+            )
+            .await;
 
         Ok((principal, raw_token))
     }
@@ -708,17 +714,18 @@ impl AuthService {
         for h in &revoked_hashes {
             self.sessions.invalidate(h).await;
         }
-        if let Some((rh, principal)) = rotated_cache_entry
-            && self.sessions.epoch() == before_epoch
-        {
+        let expected_epoch = before_epoch + revoked_hashes.len() as u64;
+        if let Some((rh, mut principal)) = rotated_cache_entry {
+            principal.credential_expires_at = Some(new_expires.with_timezone(&Utc));
+            principal.auth_epoch = expected_epoch;
             self.sessions
-                .cache
-                .insert(
+                .insert_if_epoch(
                     rh,
                     CachedSession {
                         principal,
                         expires_at: new_expires.with_timezone(&Utc),
                     },
+                    expected_epoch,
                 )
                 .await;
         }
@@ -734,9 +741,13 @@ impl AuthService {
         let token_hash = sha256_hex(raw_token);
         let now = Utc::now();
 
+        let cache_epoch = self.sessions.epoch();
         if let Some(cached) = self.sessions.cache.get(&token_hash).await {
             if cached.expires_at > now {
-                return Ok(cached.principal);
+                let mut principal = cached.principal;
+                principal.credential_expires_at = Some(cached.expires_at);
+                principal.auth_epoch = cache_epoch;
+                return Ok(principal);
             }
             self.sessions.invalidate(&token_hash).await;
         }
@@ -775,21 +786,113 @@ impl AuthService {
         principal.session_token_hash = Some(token_hash.clone());
         principal.session_provider = sess.auth_provider;
         principal.session_subject = sess.auth_subject;
+        principal.credential_expires_at = Some(expires_at);
+        principal.auth_epoch = before_epoch;
 
-        if self.sessions.epoch() == before_epoch {
-            self.sessions
-                .cache
-                .insert(
-                    token_hash,
-                    CachedSession {
-                        principal: principal.clone(),
-                        expires_at,
-                    },
-                )
-                .await;
-        }
+        self.sessions
+            .insert_if_epoch(
+                token_hash,
+                CachedSession {
+                    principal: principal.clone(),
+                    expires_at,
+                },
+                before_epoch,
+            )
+            .await;
 
         Ok(principal)
+    }
+
+    /// Re-verifies on `ReadDb` that an already-authenticated principal (session or API key)
+    /// has not been revoked, expired, disabled, or had its permissions reduced. Used by SSE
+    /// `/api/v1/events` when `SessionStore::epoch()` advances between auth and stream subscribe.
+    pub async fn is_principal_still_valid(
+        &self,
+        principal: &AuthPrincipal,
+    ) -> Result<bool, CoreError> {
+        let conn = self.db.read().conn();
+        let now = Utc::now();
+        let uid_str = principal.user_id.to_string();
+        let Some(user) = users::Entity::find_by_id(&uid_str).one(conn).await? else {
+            return Ok(false);
+        };
+        if user.disabled {
+            return Ok(false);
+        }
+        let mut live = load_principal_conn(conn, &user).await?;
+
+        match principal.auth_method {
+            AuthMethod::Session => {
+                let Some(ref hash) = principal.session_token_hash else {
+                    return Ok(false);
+                };
+                let Some(sess) = sessions::Entity::find()
+                    .filter(sessions::Column::TokenHash.eq(hash))
+                    .filter(sessions::Column::UserId.eq(&uid_str))
+                    .one(conn)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if sess.expires_at.with_timezone(&Utc) <= now {
+                    return Ok(false);
+                }
+            }
+            AuthMethod::ApiKey { .. } => {
+                let Some(key_id) = principal.api_key_id else {
+                    return Ok(false);
+                };
+                let Some(key_row) = api_keys::Entity::find_by_id(key_id.as_i64())
+                    .filter(api_keys::Column::UserId.eq(&uid_str))
+                    .one(conn)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if let Some(exp) = key_row.expires_at
+                    && exp.with_timezone(&Utc) <= now
+                {
+                    return Ok(false);
+                }
+                if let Some(scopes_raw) = key_row.scopes_json.as_deref() {
+                    let Ok(scopes) = serde_json::from_str::<Vec<String>>(scopes_raw) else {
+                        return Ok(false);
+                    };
+                    let allowed: BTreeSet<String> = scopes.into_iter().collect();
+                    live.permissions.retain(|p| allowed.contains(p));
+                }
+            }
+        }
+
+        // Fail closed if any permission held at auth time is no longer granted.
+        Ok(principal
+            .permissions
+            .iter()
+            .all(|p| live.permissions.contains(p)))
+    }
+
+    /// Revokes all persisted interactive sessions issued by `provider` (e.g. `"forward_auth"`)
+    /// inside a write transaction and broadcasts a full cache/SSE invalidation.
+    pub async fn revoke_sessions_by_provider(&self, provider: &str) -> Result<u64, CoreError> {
+        let provider_owned = provider.trim().to_string();
+        if provider_owned.is_empty() {
+            return Ok(0);
+        }
+        let deleted = self
+            .db
+            .write_tx(|tx| {
+                let provider_owned = provider_owned.clone();
+                Box::pin(async move {
+                    let res = sessions::Entity::delete_many()
+                        .filter(sessions::Column::AuthProvider.eq(provider_owned))
+                        .exec(tx)
+                        .await?;
+                    Ok::<u64, CoreError>(res.rows_affected)
+                })
+            })
+            .await?;
+        self.sessions.invalidate_all().await;
+        Ok(deleted)
     }
 
     /// Purges expired interactive sessions and expired personal API keys (IAM-13),
@@ -961,30 +1064,33 @@ impl AuthService {
             })
             .await?;
 
-        if deleted_prev && let Some(ref ph) = prev_hash {
-            self.sessions.invalidate(ph).await;
-        }
+        let expected_epoch = if deleted_prev {
+            if let Some(ref ph) = prev_hash {
+                self.sessions.invalidate(ph).await;
+            }
+            before_epoch + 1
+        } else {
+            before_epoch
+        };
 
-        let Some(principal) = result else {
+        let Some(mut principal) = result else {
             self.record_login_failed(Some(&uid_str), provider, ip.as_deref(), ua.as_deref())
                 .await;
             return Err(CoreError::Unauthorized("Account is disabled".to_string()));
         };
 
-        if self.sessions.epoch() == before_epoch
-            || (deleted_prev && self.sessions.epoch() == before_epoch + 1)
-        {
-            self.sessions
-                .cache
-                .insert(
-                    token_hash,
-                    CachedSession {
-                        principal: principal.clone(),
-                        expires_at,
-                    },
-                )
-                .await;
-        }
+        principal.credential_expires_at = Some(expires_at);
+        principal.auth_epoch = expected_epoch;
+        self.sessions
+            .insert_if_epoch(
+                token_hash,
+                CachedSession {
+                    principal: principal.clone(),
+                    expires_at,
+                },
+                expected_epoch,
+            )
+            .await;
 
         Ok((principal, raw_token))
     }

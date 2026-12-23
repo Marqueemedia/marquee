@@ -123,7 +123,7 @@ pub struct MediaServerView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SaveMediaServerInput {
     pub name: String,
     pub server_type: MediaServerType,
@@ -147,6 +147,29 @@ pub struct SaveMediaServerInput {
     pub notify_on_delete: bool,
     #[serde(default)]
     pub path_mappings: Vec<PathMapping>,
+}
+
+impl std::fmt::Debug for SaveMediaServerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveMediaServerInput")
+            .field("name", &self.name)
+            .field("server_type", &self.server_type)
+            .field("base_url", &self.base_url)
+            .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "plex_discovery_token",
+                &self.plex_discovery_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("plex_machine_id", &self.plex_machine_id)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("enabled", &self.enabled)
+            .field("notify_on_import", &self.notify_on_import)
+            .field("notify_on_upgrade", &self.notify_on_upgrade)
+            .field("notify_on_rename", &self.notify_on_rename)
+            .field("notify_on_delete", &self.notify_on_delete)
+            .field("path_mappings", &self.path_mappings)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {

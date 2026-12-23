@@ -68,12 +68,24 @@ impl OidcDiscoveryDoc {
 }
 
 /// Raw OIDC Token endpoint JSON response.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct OidcTokenResponse {
     #[serde(default)]
     pub access_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+}
+
+impl std::fmt::Debug for OidcTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcTokenResponse")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Parameters for Authorization Code + PKCE token exchange.

@@ -44,6 +44,18 @@ impl InviteService {
         input: AcceptLocalInviteInput,
         audit: AuditContext,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        self.accept_local_invite_with_prev(raw_code, input, audit, None)
+            .await
+    }
+
+    /// Redeems an invite by creating a local account, revoking any prior browser session cookie.
+    pub async fn accept_local_invite_with_prev(
+        &self,
+        raw_code: &str,
+        input: AcceptLocalInviteInput,
+        audit: AuditContext,
+        previous_session_token: Option<&str>,
+    ) -> Result<(AuthPrincipal, String), CoreError> {
         let auth_cfg = self.settings.get_auth().await?.settings;
         if !auth_cfg.local_auth_enabled {
             return Err(CoreError::Forbidden(
@@ -145,12 +157,14 @@ impl InviteService {
             .map(|a| a.settings.session_lifetime_days)
             .unwrap_or(30);
         self.auth
-            .issue_session_for_user(
+            .issue_session_for_user_with_options(
                 new_uid,
                 "local",
+                None,
                 audit.ip_address,
                 audit.user_agent,
                 Some(lifetime_days),
+                previous_session_token,
             )
             .await
     }
@@ -205,6 +219,18 @@ impl InviteService {
         raw_code: &str,
         pin_id: i64,
         audit: AuditContext,
+    ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
+        self.plex_invite_poll_with_prev(raw_code, pin_id, audit, None)
+            .await
+    }
+
+    /// Polls a pending Plex invite PIN, revoking any prior browser session cookie on issuance.
+    pub async fn plex_invite_poll_with_prev(
+        &self,
+        raw_code: &str,
+        pin_id: i64,
+        audit: AuditContext,
+        previous_session_token: Option<&str>,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
         let code = raw_code.trim();
         if code.is_empty() || code.len() > 128 {
@@ -370,12 +396,14 @@ impl InviteService {
             .unwrap_or(30);
         let (principal, session_token) = self
             .auth
-            .issue_session_for_user(
+            .issue_session_for_user_with_options(
                 new_uid,
                 "plex",
+                Some(subject),
                 audit.ip_address,
                 audit.user_agent,
                 Some(lifetime_days),
+                previous_session_token,
             )
             .await?;
 

@@ -235,9 +235,15 @@ async fn update_general(
     };
 
     // Security-sensitive network/framing fields (`trusted_proxies`, `public_url`,
-    // `frame_ancestors`) require an interactive Admin session (F-10).
+    // `frame_ancestors`) require an interactive Admin session (F-10) — compare both persisted DB
+    // values and effective runtime proxy state so env-var fallbacks cannot mask DB wipes.
     let preview_proxy = proxy_snap.apply_general(&next_settings);
-    let security_fields_changed = preview_proxy.trusted_proxies != proxy_snap.trusted_proxies
+    let saved_security_changed = next_settings.public_url.trim()
+        != existing_saved.public_url.trim()
+        || next_settings.trusted_proxies != existing_saved.trusted_proxies
+        || next_settings.frame_ancestors.trim() != existing_saved.frame_ancestors.trim();
+    let security_fields_changed = saved_security_changed
+        || preview_proxy.trusted_proxies != proxy_snap.trusted_proxies
         || preview_proxy.public_origin != proxy_snap.public_origin
         || preview_proxy.base_path != proxy_snap.base_path
         || preview_proxy.frame_ancestors != proxy_snap.frame_ancestors;

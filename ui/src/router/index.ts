@@ -244,13 +244,13 @@ export function createAppRouter() {
     }
 
     if (!auth.initialized) {
-      if (to.path !== '/setup') {
-        return '/setup';
+      if (to.name !== 'setup') {
+        return { name: 'setup' };
       }
       return true;
     }
 
-    if (to.path === '/setup') {
+    if (to.name === 'setup') {
       if (auth.isAuthenticated && auth.hasPermission('system.settings') && to.query.wizard === '1') {
         return true;
       }
@@ -258,7 +258,7 @@ export function createAppRouter() {
     }
 
     if (to.meta.public) {
-      if (to.path === '/login' && auth.isAuthenticated) {
+      if (to.name === 'login' && auth.isAuthenticated) {
         return '/';
       }
       return true;

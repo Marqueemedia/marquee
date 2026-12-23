@@ -364,7 +364,7 @@ onMounted(() => void load());
               :type="crossSeedForm.show_api_key ? 'text' : 'password'"
               class="field font-mono text-base sm:text-sm pr-10"
               :placeholder="automation?.has_cross_seed_api_key ? '•••••••• (leave blank to keep)' : 'Enter X-Api-Key'"
-              autocomplete="off"
+              autocomplete="new-password"
               @input="crossSeedForm.clear_api_key = false"
             />
             <button

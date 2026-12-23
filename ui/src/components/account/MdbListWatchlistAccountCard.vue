@@ -180,7 +180,7 @@ onMounted(() => void loadStatus());
           <input
             v-model="apiKeyInput"
             type="password"
-            autocomplete="off"
+            autocomplete="new-password"
             class="field flex-1 min-w-[200px] text-base sm:text-sm font-mono"
             :placeholder="status.linked ? 'Paste new API key to rotate…' : 'Paste your personal MDBList API key…'"
           />

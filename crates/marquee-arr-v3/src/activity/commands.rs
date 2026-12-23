@@ -955,6 +955,11 @@ async fn handle_downloaded_scan_command(
     let scan_path_opt = match body_obj.get("path") {
         None | Some(Value::Null) => None,
         Some(v) => {
+            // Path-based scan/import mutates the library and may move or replace existing
+            // media files on disk, so unlike parameterless CDH polling it requires both
+            // `library.manage` and `library.delete` permissions.
+            principal.require_permission("library.manage")?;
+            principal.require_permission("library.delete")?;
             let raw = v
                 .as_str()
                 .ok_or_else(|| ArrError::bad_request("path must be a non-empty string"))?;

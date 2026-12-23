@@ -480,13 +480,13 @@ async function submit(): Promise<void> {
       <div v-if="!isBlackhole" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label v-if="showUsername" class="block space-y-1">
           <span class="micro-label">Username</span>
-          <input v-model="form.username" type="text" class="field text-base sm:text-sm" />
+          <input v-model="form.username" type="text" autocomplete="off" class="field text-base sm:text-sm" />
         </label>
         <label v-if="activePreset.needsSecret" class="block space-y-1" :class="showUsername ? '' : 'sm:col-span-2'">
           <span class="micro-label">
             {{ activeSecretLabel }} {{ editing?.has_secret ? '(leave blank to keep)' : '' }}
           </span>
-          <input v-model="form.secret" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
+          <input v-model="form.secret" type="password" class="field font-mono text-base sm:text-sm" autocomplete="new-password" />
         </label>
       </div>
 
