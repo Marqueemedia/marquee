@@ -197,6 +197,33 @@ pub enum RelayOAuthPollResult {
     Authorized(RelayOAuthToken),
 }
 
+/// Poll outcome for Trakt PKCE (`POST /oauth/trakt/poll`).
+#[derive(Clone)]
+pub enum RelayTraktPkcePollResult {
+    Pending,
+    Denied,
+    Expired,
+    Authorized {
+        token: TraktOAuthToken,
+        client_id: Option<String>,
+    },
+}
+
+impl fmt::Debug for RelayTraktPkcePollResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => f.write_str("RelayTraktPkcePollResult::Pending"),
+            Self::Denied => f.write_str("RelayTraktPkcePollResult::Denied"),
+            Self::Expired => f.write_str("RelayTraktPkcePollResult::Expired"),
+            Self::Authorized { client_id, .. } => f
+                .debug_struct("RelayTraktPkcePollResult::Authorized")
+                .field("token", &"[REDACTED]")
+                .field("client_id", &client_id.as_ref().map(|_| "[SET]"))
+                .finish(),
+        }
+    }
+}
+
 /// Client for Marquee's unified Metadata Relay OAuth Broker (`/oauth/*`).
 #[derive(Clone)]
 pub struct RelayOAuthClient {
@@ -327,6 +354,99 @@ impl RelayOAuthClient {
     }
 
     // ── Trakt ─────────────────────────────────────────────────────────────
+
+    pub async fn trakt_start_pkce(&self) -> Result<RelayCallbackStart> {
+        let (status, bytes) = self.post_json_bytes("/oauth/trakt/start", None).await?;
+        if !status.is_success() {
+            return Err(Self::map_error_status("/oauth/trakt/start", status, &bytes));
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            state: String,
+            poll_secret: String,
+            authorize_url: String,
+            #[serde(default = "default_expires")]
+            expires_in: u64,
+            #[serde(default = "default_interval")]
+            interval: u64,
+        }
+        let raw: Raw =
+            serde_json::from_slice(&bytes).context("Invalid relay Trakt PKCE start response")?;
+        if raw.state.trim().is_empty() || raw.poll_secret.trim().is_empty() {
+            bail!("Relay Trakt PKCE start response missing state or poll_secret");
+        }
+        Ok(RelayCallbackStart {
+            state: raw.state,
+            poll_secret: SecretString::from(raw.poll_secret),
+            authorize_url: raw.authorize_url,
+            expires_in: raw.expires_in.clamp(60, 1800),
+            interval: raw.interval.clamp(2, 30),
+        })
+    }
+
+    pub async fn trakt_poll_pkce(
+        &self,
+        state: &str,
+        poll_secret: &str,
+    ) -> Result<RelayTraktPkcePollResult> {
+        let payload = serde_json::json!({
+            "state": state.trim(),
+            "poll_secret": poll_secret.trim(),
+        });
+        let (status, bytes) = self
+            .post_json_bytes("/oauth/trakt/poll", Some(&payload))
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_error_status("/oauth/trakt/poll", status, &bytes));
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            status: String,
+            #[serde(default)]
+            access_token: Option<String>,
+            #[serde(default)]
+            refresh_token: Option<String>,
+            #[serde(default)]
+            expires_in: Option<i64>,
+            #[serde(default)]
+            created_at: Option<i64>,
+            #[serde(default)]
+            client_id: Option<String>,
+        }
+        let raw: Raw =
+            serde_json::from_slice(&bytes).context("Invalid relay Trakt PKCE poll response")?;
+        match raw.status.as_str() {
+            "authorized" => {
+                let access = raw
+                    .access_token
+                    .filter(|s| !s.trim().is_empty())
+                    .context("Relay Trakt PKCE authorized response missing access_token")?;
+                let refresh = raw
+                    .refresh_token
+                    .filter(|s| !s.trim().is_empty())
+                    .context("Relay Trakt PKCE authorized response missing refresh_token")?;
+                let client_id = raw
+                    .client_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Ok(RelayTraktPkcePollResult::Authorized {
+                    token: TraktOAuthToken {
+                        access_token: access,
+                        refresh_token: refresh,
+                        expires_in: raw.expires_in.unwrap_or(86_400),
+                        created_at: raw
+                            .created_at
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+                    },
+                    client_id,
+                })
+            }
+            "pending" => Ok(RelayTraktPkcePollResult::Pending),
+            "denied" => Ok(RelayTraktPkcePollResult::Denied),
+            "expired" => Ok(RelayTraktPkcePollResult::Expired),
+            other => bail!("Unexpected relay Trakt PKCE poll status '{other}'"),
+        }
+    }
 
     pub async fn trakt_start_device(&self) -> Result<TraktDeviceCode> {
         let (status, bytes) = self.post_json_bytes("/oauth/trakt/device/code", None).await?;

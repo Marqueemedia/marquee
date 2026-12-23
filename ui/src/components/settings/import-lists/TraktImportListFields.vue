@@ -6,22 +6,13 @@
  * Emits updates for the shared Trakt config state and opaque server-side `oauthGrantId`
  * (never handling plaintext OAuth tokens in the browser).
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import {
-  Check,
-  CheckCircle2,
-  Copy,
-  ExternalLink,
-  Link2,
-  Loader2,
-} from 'lucide-vue-next';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import {
   browseTraktLists,
-  pollTraktImportListOAuth,
-  startTraktImportListOAuth,
   type TraktListSummary,
 } from '@/api/importLists';
-import { useTraktDeviceAuth } from '@/composables/useTraktDeviceAuth';
+import OAuthConnectCard from '@/components/settings/import-lists/OAuthConnectCard.vue';
+import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
 import { errorMessage } from '@/lib/api';
 import type { TraktFormState } from '@/lib/importListProviders';
 
@@ -32,6 +23,7 @@ const trakt = defineModel<TraktFormState>('trakt', { required: true });
 const props = defineProps<{
   savedListId: string | null;
   hasSavedOauth: boolean;
+  oauthAvailable?: boolean;
   oauthGrantId: string | null;
   oauthUsername: string | null;
 }>();
@@ -50,36 +42,6 @@ const browseItems = ref<TraktListSummary[]>([]);
 let browseSeq = 0;
 let unmounted = false;
 
-const {
-  deviceAuth,
-  polling,
-  copied,
-  beginAuth: beginOAuth,
-  stopPolling,
-  copyCode,
-} = useTraktDeviceAuth({
-  start: startTraktImportListOAuth,
-  poll: async (pollId) => {
-    const res = await pollTraktImportListOAuth(pollId, props.savedListId);
-    if (res.status === 'authorized') {
-      emit('update:oauthGrantId', res.grant_id ?? null);
-      emit('update:oauthUsername', res.username ?? null);
-      if (props.savedListId && !res.grant_id) {
-        emit('oauth-persisted');
-      }
-      return { status: 'complete' };
-    }
-    if (res.status === 'expired' || res.status === 'denied' || res.status === 'slow_down') {
-      return { status: res.status };
-    }
-    return { status: 'pending' };
-  },
-  onError: (msg) => emit('error', msg),
-  startErrorFallback:
-    'Failed to start Trakt OAuth. Configure Trakt Client ID & Secret in Settings → Metadata.',
-  pollErrorFallback: 'Trakt OAuth polling failed.',
-});
-
 const isOAuthConnected = computed(() => Boolean(props.oauthGrantId || props.hasSavedOauth));
 const showPeriod = computed(
   () =>
@@ -92,9 +54,13 @@ const showOAuthSection = computed(
   () => trakt.value.list_kind === 'user' || trakt.value.list_kind === 'custom_list',
 );
 
-watch(showOAuthSection, (visible) => {
-  if (!visible) stopPolling();
-});
+function handleTraktAuthorized(payload: OAuthAuthorizedPayload): void {
+  emit('update:oauthGrantId', payload.grantId);
+  emit('update:oauthUsername', payload.username);
+  if (payload.persisted) {
+    emit('oauth-persisted');
+  }
+}
 
 onBeforeUnmount(() => {
   unmounted = true;
@@ -382,60 +348,20 @@ function handleCustomUrlInput(): void {
       </div>
     </template>
 
-    <!-- OAuth Device Code Authorization (for User Feeds & Private Custom Lists) -->
-    <div v-if="showOAuthSection" class="rounded-ui border border-border bg-bg p-3 space-y-2.5">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5 text-xs">
-          <CheckCircle2 v-if="isOAuthConnected" class="h-3.5 w-3.5 text-ok shrink-0" />
-          <Link2 v-else class="h-3.5 w-3.5 text-muted shrink-0" />
-          <span class="font-medium text-fg">
-            {{
-              oauthUsername
-                ? `Trakt OAuth authorized (@${oauthUsername})`
-                : isOAuthConnected
-                  ? 'Trakt OAuth connected'
-                  : 'Trakt OAuth (required for personal Watchlist, Recommendations & private lists)'
-            }}
-          </span>
-        </div>
-        <button
-          v-if="!deviceAuth"
-          type="button"
-          class="btn btn-sm"
-          :class="isOAuthConnected ? '' : 'btn-primary'"
-          :disabled="polling"
-          @click="beginOAuth"
-        >
-          <Loader2 v-if="polling" class="h-3.5 w-3.5 animate-spin" />
-          <Link2 v-else class="h-3.5 w-3.5" />
-          <span>{{ isOAuthConnected ? 'Re-authorize Trakt' : 'Authenticate with Trakt' }}</span>
-        </button>
-      </div>
-
-      <div v-if="deviceAuth" class="flex flex-wrap items-center gap-2 pt-1">
-        <code class="px-2.5 py-1 rounded-ui border border-border bg-card font-mono text-sm font-bold tracking-widest text-fg">
-          {{ deviceAuth.user_code }}
-        </code>
-        <button type="button" class="btn btn-sm" @click="copyCode">
-          <Check v-if="copied" class="h-3.5 w-3.5 text-ok" />
-          <Copy v-else class="h-3.5 w-3.5" />
-          <span>{{ copied ? 'Copied' : 'Copy' }}</span>
-        </button>
-        <a
-          :href="deviceAuth.verification_url"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="btn btn-primary btn-sm"
-        >
-          <ExternalLink class="h-3.5 w-3.5" />
-          <span>Open trakt.tv/activate</span>
-        </a>
-        <span class="inline-flex items-center gap-1 font-mono text-[11px] text-muted">
-          <Loader2 class="h-3 w-3 animate-spin text-accent" />
-          Waiting…
-        </span>
-        <button type="button" class="btn btn-sm" @click="stopPolling">Cancel</button>
-      </div>
-    </div>
+    <!-- Unified Trakt OAuth (PKCE via Metadata Relay or Device Code via BYO Client Secret) -->
+    <OAuthConnectCard
+      v-if="showOAuthSection"
+      provider="trakt"
+      provider-label="Trakt"
+      :available="Boolean(oauthAvailable)"
+      :saved-list-id="savedListId"
+      :has-saved-secret="hasSavedOauth"
+      :oauth-grant-id="oauthGrantId"
+      :connected-label="oauthUsername ? `@${oauthUsername}` : null"
+      hint="Required for personal Watchlist, Recommendations, and private custom lists. Uses 1-click PKCE via the Metadata Relay (or Device Code if personal Trakt credentials are configured)."
+      unavailable-hint="Enable Use Marquee Relay (or configure personal Trakt Client ID & Secret) in Settings → Metadata to sign in with Trakt."
+      @authorized="handleTraktAuthorized"
+      @error="emit('error', $event)"
+    />
   </div>
 </template>

@@ -763,7 +763,7 @@ impl ImportListService {
                 )
             }
             ImportListProviderType::Trakt => {
-                let trakt_client = self.settings.trakt_client().await?;
+                let trakt_client = self.resolve_trakt_client(override_secret).await?;
                 let access_token = self
                     .resolve_trakt_access_token(
                         &trakt_client,

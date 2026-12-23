@@ -57,8 +57,6 @@ const {
   editingSavedAuthHeader,
   showSecrets,
   clearSecret,
-  traktOAuthGrantId,
-  traktOAuthUsername,
   oauthGrantId,
   oauthUsername,
   browseLoading,
@@ -281,10 +279,11 @@ function requestSave(): void {
           v-model:trakt="form.configs.trakt"
           :saved-list-id="editingId"
           :has-saved-oauth="editingHasSavedSecret"
-          :oauth-grant-id="traktOAuthGrantId"
-          :oauth-username="traktOAuthUsername"
-          @update:oauth-grant-id="traktOAuthGrantId = $event"
-          @update:oauth-username="traktOAuthUsername = $event"
+          :oauth-available="oauthProviders.trakt"
+          :oauth-grant-id="oauthGrantId"
+          :oauth-username="oauthUsername"
+          @update:oauth-grant-id="oauthGrantId = $event"
+          @update:oauth-username="oauthUsername = $event"
           @oauth-persisted="markEditingSecretPersisted"
           @pick-list="pickTraktList"
           @error="modalError = $event"

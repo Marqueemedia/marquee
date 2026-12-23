@@ -267,12 +267,51 @@ impl ImportListService {
         })
     }
 
+    /// Resolves a [`TraktClient`] from Settings → Metadata, or falls back to the public
+    /// `client_id` embedded in a relay-brokered Trakt PKCE OAuth secret JSON when no personal
+    /// Trakt Client ID is configured.
+    pub(super) async fn resolve_trakt_client(
+        &self,
+        raw_secret: Option<&str>,
+    ) -> Result<TraktClient, CoreError> {
+        match self.settings.trakt_client().await {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                if let Some(cid) = extract_trakt_secret_client_id(raw_secret) {
+                    return TraktClient::new(
+                        self.http.clone(),
+                        "",
+                        SecretString::from(cid),
+                        None,
+                    )
+                    .map(|c| c.with_resilience(self.http_resilience.clone()))
+                    .map_err(|e| CoreError::validation(e.to_string(), Some("trakt_client_id")));
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(super) async fn persist_trakt_token_for_list(
         &self,
         list_id: ImportListId,
         token: &TraktOAuthToken,
     ) -> Result<(), CoreError> {
-        let serialized = Zeroizing::new(serde_json::to_string(token).map_err(|e| {
+        let existing_client_id = self
+            .resolve_list_secret(None, Some(list_id), Some(ImportListProviderType::Trakt))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| extract_trakt_secret_client_id(Some(raw.as_str())));
+        let mut val = serde_json::to_value(token).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Serialize Trakt token failed: {e}"))
+        })?;
+        if let Some(cid) = existing_client_id
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("client_id".to_string(), serde_json::Value::String(cid));
+        }
+        let serialized = Zeroizing::new(serde_json::to_string(&val).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!("Serialize Trakt token failed: {e}"))
         })?);
         let aad = import_list_secret_aad(list_id.as_i64());
@@ -504,22 +543,29 @@ impl ImportListService {
         grant_id: Option<&str>,
         saved_list_id: Option<ImportListId>,
     ) -> Result<Vec<TraktListSummary>, CoreError> {
-        let client = self.settings.trakt_client().await?;
         match scope.trim().to_ascii_lowercase().as_str() {
-            "trending" | "popular" | "top" => client
-                .list_public_lists(scope, 30)
-                .await
-                .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string()))),
+            "trending" | "popular" | "top" => {
+                let client = self.settings.trakt_client().await?;
+                client
+                    .list_public_lists(scope, 30)
+                    .await
+                    .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
+            }
             "user" | "mine" => {
                 let clean_gid = grant_id.map(str::trim).filter(|s| !s.is_empty());
                 let (raw_secret, persist_list_id) = if let Some(gid) = clean_gid {
-                    (
-                        Some(
-                            self.resolve_trakt_grant_secret(gid, Some(actor_user_id))
-                                .await?,
-                        ),
-                        None,
-                    )
+                    let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
+                        self.resolve_provider_grant_secret(
+                            gid,
+                            ImportListProviderType::Trakt,
+                            Some(actor_user_id),
+                        )
+                        .await?
+                    } else {
+                        self.resolve_trakt_grant_secret(gid, Some(actor_user_id))
+                            .await?
+                    };
+                    (Some(resolved), None)
                 } else {
                     (
                         self.resolve_list_secret(
@@ -531,6 +577,9 @@ impl ImportListService {
                         saved_list_id,
                     )
                 };
+                let client = self
+                    .resolve_trakt_client(raw_secret.as_deref().map(String::as_str))
+                    .await?;
                 let Some(tok) = self
                     .resolve_trakt_access_token(
                         &client,
@@ -599,4 +648,16 @@ impl ImportListService {
             )),
         }
     }
+}
+
+fn extract_trakt_secret_client_id(raw_secret: Option<&str>) -> Option<String> {
+    let raw = raw_secret.map(str::trim).filter(|s| s.starts_with('{'))?;
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("client_id")
+                .and_then(|c| c.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }

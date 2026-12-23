@@ -56,7 +56,7 @@ pub use plex::{PlexImportConfig, PlexImportListProvider, PlexImportMode, validat
 pub use relay_oauth::{
     RelayCallbackStart, RelayMdbListDeviceStart, RelayOAuthClient, RelayOAuthPollResult,
     RelayOAuthProviders, RelayOAuthToken, RelaySimklPinStart, RelaySimklPollResult,
-    RelayTmdbPollResult, RelayTmdbStart,
+    RelayTmdbPollResult, RelayTmdbStart, RelayTraktPkcePollResult,
 };
 pub use rss_parser::{RssParseOptions, parse_feed_xml};
 pub use simkl::{

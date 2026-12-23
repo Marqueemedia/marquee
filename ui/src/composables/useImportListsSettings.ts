@@ -423,8 +423,7 @@ export function useImportListsSettings() {
       secret_override: wantsClear ? undefined : form.secret_override.trim() || undefined,
       clear_secret: wantsClear ? true : undefined,
       trakt_oauth_grant_id: desc.usesTraktOAuth ? traktOAuthGrantId.value || undefined : undefined,
-      oauth_grant_id:
-        desc.supportsOAuth && !desc.usesTraktOAuth ? oauthGrantId.value || undefined : undefined,
+      oauth_grant_id: desc.supportsOAuth ? oauthGrantId.value || undefined : undefined,
     };
   }
 

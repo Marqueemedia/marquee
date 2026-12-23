@@ -265,7 +265,7 @@ describe('ImportListsSettingsView', () => {
   it('displays Trakt OAuth errors inside the open modal form and stops polling on tab switch', async () => {
     seedAuth(['system.settings', 'system.users']);
     listImportListsMock.mockResolvedValue([]);
-    startTraktImportListOAuthMock.mockRejectedValueOnce(
+    startProviderImportListOAuthMock.mockRejectedValueOnce(
       new Error('Trakt Client Secret must be configured'),
     );
 
@@ -291,7 +291,7 @@ describe('ImportListsSettingsView', () => {
 
     await wrapper
       .findAll('button')
-      .find((b) => b.text().includes('Authenticate with Trakt'))!
+      .find((b) => b.text().includes('Sign in with Trakt'))!
       .trigger('click');
     await flushPromises();
 

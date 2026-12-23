@@ -18,10 +18,10 @@ use marquee_db::entities::import_lists;
 use marquee_domain::{ImportListId, ImportListProviderType, UserId};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::lists::{
-    RelayOAuthPollResult, RelaySimklPollResult, RelayTmdbPollResult,
+    RelayOAuthPollResult, RelaySimklPollResult, RelayTmdbPollResult, RelayTraktPkcePollResult,
 };
 use marquee_integrations::media_servers::PlexTvClient;
-use marquee_integrations::{TraktDevicePollResult, TraktOAuthToken};
+use marquee_integrations::{TraktClient, TraktDevicePollResult, TraktOAuthToken};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
@@ -115,8 +115,9 @@ pub(super) enum PendingProviderOAuthState {
     TraktDirect {
         device_code: SecretString,
     },
-    TraktRelay {
-        device_code: SecretString,
+    TraktRelayPkce {
+        state: String,
+        poll_secret: SecretString,
     },
     Tmdb {
         request_token: SecretString,
@@ -250,19 +251,20 @@ impl ImportListService {
                     });
                 }
                 let relay = self.require_relay_oauth_client().await?;
-                let code = relay
-                    .trakt_start_device()
+                let start = relay
+                    .trakt_start_pkce()
                     .await
                     .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
-                let expires_at = Utc::now() + chrono::Duration::seconds(code.expires_in as i64);
+                let expires_at = Utc::now() + chrono::Duration::seconds(start.expires_in as i64);
                 self.provider_oauth_pending
                     .insert(
                         poll_id.clone(),
                         PendingProviderOAuth {
                             actor_user_id,
                             provider,
-                            state: PendingProviderOAuthState::TraktRelay {
-                                device_code: SecretString::from(code.device_code.clone()),
+                            state: PendingProviderOAuthState::TraktRelayPkce {
+                                state: start.state,
+                                poll_secret: start.poll_secret,
                             },
                             expires_at,
                         },
@@ -270,12 +272,12 @@ impl ImportListService {
                     .await;
                 Ok(ImportListOAuthStart {
                     poll_id,
-                    flow_type: "device_code".to_string(),
-                    authorize_url: None,
-                    verification_url: Some(code.verification_url.clone()),
-                    user_code: Some(code.user_code.clone()),
-                    expires_in: code.expires_in,
-                    interval: code.interval,
+                    flow_type: "browser_redirect".to_string(),
+                    authorize_url: Some(start.authorize_url),
+                    verification_url: None,
+                    user_code: None,
+                    expires_in: start.expires_in,
+                    interval: start.interval,
                 })
             }
             ImportListProviderType::Tmdb => {
@@ -514,21 +516,28 @@ impl ImportListService {
                     })?;
                     (Zeroizing::new(json), None, username)
                 }
-                PendingProviderOAuthState::TraktRelay { ref device_code } => {
+                PendingProviderOAuthState::TraktRelayPkce {
+                    ref state,
+                    ref poll_secret,
+                } => {
                     let relay = self.require_relay_oauth_client().await?;
                     let poll = relay
-                        .trakt_poll_device(device_code.expose_secret())
+                        .trakt_poll_pkce(state, poll_secret.expose_secret())
                         .await
                         .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
-                    let tok = match map_trakt_poll(poll) {
-                        PollOutcome::Terminal(res) => {
+                    let (tok, relay_client_id) = match poll {
+                        RelayTraktPkcePollResult::Pending => return Ok(poll_status("pending")),
+                        RelayTraktPkcePollResult::Denied => {
                             self.provider_oauth_pending.invalidate(clean_id).await;
-                            return Ok(res);
+                            return Ok(poll_status("denied"));
                         }
-                        PollOutcome::Wait(res) => return Ok(res),
-                        PollOutcome::Authorized(tok) => {
+                        RelayTraktPkcePollResult::Expired => {
                             self.provider_oauth_pending.invalidate(clean_id).await;
-                            tok
+                            return Ok(poll_status("expired"));
+                        }
+                        RelayTraktPkcePollResult::Authorized { token, client_id } => {
+                            self.provider_oauth_pending.invalidate(clean_id).await;
+                            (token, client_id)
                         }
                     };
                     let username = if let Ok(client) = self.settings.trakt_client().await {
@@ -537,10 +546,32 @@ impl ImportListService {
                             .await
                             .ok()
                             .map(|p| p.username)
+                    } else if let Some(ref cid) = relay_client_id
+                        && let Ok(client) = TraktClient::new(
+                            self.http.clone(),
+                            "",
+                            SecretString::from(cid.clone()),
+                            None,
+                        )
+                    {
+                        client
+                            .with_resilience(self.http_resilience.clone())
+                            .get_user_settings(&tok.access_token)
+                            .await
+                            .ok()
+                            .map(|p| p.username)
                     } else {
                         None
                     };
-                    let json = serde_json::to_string(&tok).map_err(|e| {
+                    let mut val = serde_json::to_value(&tok).map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!("Serialize Trakt token failed: {e}"))
+                    })?;
+                    if let Some(cid) = relay_client_id
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.insert("client_id".to_string(), serde_json::Value::String(cid));
+                    }
+                    let json = serde_json::to_string(&val).map_err(|e| {
                         CoreError::Internal(anyhow::anyhow!("Serialize Trakt token failed: {e}"))
                     })?;
                     (Zeroizing::new(json), None, username)
