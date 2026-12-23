@@ -1,77 +1,33 @@
-//! Parameterized multi-library movie + series import, routing, and rollup matrix.
+//! Multi-library movie + series import, routing, and rollup matrix.
 //!
-//! Runs a fast 150-movie + 10-show matrix on every default/CI run (exercising all
-//! 8 libraries, all 7 movie routing buckets, dual versions, and multi-episode files)
-//! and preserves the full 3,000-movie + 50-show soak test under `#[ignore]`
-//! (`cargo nextest run -P soak`).
+//! Runs a fast 150-movie + 10-show end-to-end matrix on every default/CI run
+//! (exercising all 8 libraries, all 7 movie routing buckets, priority overrides,
+//! HDR/SDR filters, pinned exclusions, cross/same-library dual versions, and
+//! multi-episode file imports in ~4–5 seconds).
 
 use super::*;
 
-#[derive(Clone, Copy)]
-struct ScalePreset {
-    db_name: &'static str,
-    total_movies: usize,
-    anime_end: usize,
-    kids_end: usize,
-    special_end: usize,
-    uhd_hdr_end: usize,
-    uhd_sdr_end: usize,
-    pinned_end: usize,
-    dual_cross_movies: usize,
-    dual_same_movies: usize,
-    total_shows: usize,
-    uhd_show_start: usize,
-    anime_show_start: usize,
-    dual_cross_shows: usize,
-}
+const DB_NAME: &str = "scale_150_movies_10_shows.sqlite";
+const TOTAL_MOVIES: usize = 150;
+const ANIME_END: usize = 10;
+const KIDS_END: usize = 25;
+const SPECIAL_END: usize = 40;
+const UHD_HDR_END: usize = 75;
+const UHD_SDR_END: usize = 85;
+const PINNED_END: usize = 95;
+const DUAL_CROSS_MOVIES: usize = 6;
+const DUAL_SAME_MOVIES: usize = 6;
+const TOTAL_SHOWS: usize = 10;
+const UHD_SHOW_START: usize = 6;
+const ANIME_SHOW_START: usize = 8;
+const DUAL_CROSS_SHOWS: usize = 2;
 
-impl ScalePreset {
-    /// Fast CI/default scale exercising 100% of routing buckets, priority overrides,
-    /// HDR/SDR filters, pinned exclusions, cross/same-library dual versions, and
-    /// multi-episode imports in ~4–5 seconds.
-    const fn standard() -> Self {
-        Self {
-            db_name: "scale_150_movies_10_shows.sqlite",
-            total_movies: 150,
-            anime_end: 10,
-            kids_end: 25,
-            special_end: 40,
-            uhd_hdr_end: 75,
-            uhd_sdr_end: 85,
-            pinned_end: 95,
-            dual_cross_movies: 6,
-            dual_same_movies: 6,
-            total_shows: 10,
-            uhd_show_start: 6,
-            anime_show_start: 8,
-            dual_cross_shows: 2,
-        }
-    }
-
-    /// Full 3,000-movie + 50-show soak benchmark (`cargo nextest run -P soak`).
-    const fn soak_3000() -> Self {
-        Self {
-            db_name: "scale_3000_movies_50_shows.sqlite",
-            total_movies: 3_000,
-            anime_end: 200,
-            kids_end: 500,
-            special_end: 750,
-            uhd_hdr_end: 1_500,
-            uhd_sdr_end: 1_650,
-            pinned_end: 1_750,
-            dual_cross_movies: 30,
-            dual_same_movies: 30,
-            total_shows: 50,
-            uhd_show_start: 30,
-            anime_show_start: 40,
-            dual_cross_shows: 10,
-        }
-    }
-}
-
-async fn run_multi_library_scale_matrix(preset: ScalePreset) {
+/// Fast end-to-end multi-library routing & multi-version import matrix (150 movies +
+/// 12 dual versions + 10 TV shows + 2 cross-library 4K versions) run in default & CI suites.
+#[tokio::test]
+async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
     let started = Instant::now();
-    let (dir, rt) = test_runtime(preset.db_name, true).await;
+    let (dir, rt) = test_runtime(DB_NAME, true).await;
     let (movie_all_prof, movie_1080_prof, tv_1080_prof, tv_4k_prof) = create_profiles(&rt).await;
 
     // 1. Create 8 libraries (5 Movie + 3 Series).
@@ -161,25 +117,25 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
     std::fs::create_dir_all(&dl_dir).unwrap();
 
     // Deterministic category buckets:
-    //   0..anime_end           -> Anime Movies (ja + Animation, 2160p HDR10 -> tests P10 beats P40!)
-    //   anime_end..kids_end    -> Kids Movies (G/PG + Family, 1080p)
-    //   kids_end..special_end  -> Special Editions (Director's Cut / Extended / IMAX)
-    //   special_end..uhd_hdr   -> 4K HDR Movies (2160p HDR10 / DV / HDR10+)
-    //   uhd_hdr..uhd_sdr       -> 4K SDR Movies (2160p SDR -> stays in Movies, verifies HdrOnly!)
-    //   uhd_sdr..pinned_end    -> Pinned 4K HDR Movies (RoutingMode::Pinned -> stays in Movies!)
-    //   pinned_end..total      -> Standard 1080p Movies -> stays in Movies
-    let mut movie_items = Vec::with_capacity(preset.total_movies);
-    for i in 0..preset.total_movies {
+    //   0..ANIME_END           -> Anime Movies (ja + Animation, 2160p HDR10 -> tests P10 beats P40!)
+    //   ANIME_END..KIDS_END    -> Kids Movies (G/PG + Family, 1080p)
+    //   KIDS_END..SPECIAL_END  -> Special Editions (Director's Cut / Extended / IMAX)
+    //   SPECIAL_END..UHD_HDR   -> 4K HDR Movies (2160p HDR10 / DV / HDR10+)
+    //   UHD_HDR..UHD_SDR       -> 4K SDR Movies (2160p SDR -> stays in Movies, verifies HdrOnly!)
+    //   UHD_SDR..PINNED_END    -> Pinned 4K HDR Movies (RoutingMode::Pinned -> stays in Movies!)
+    //   PINNED_END..TOTAL      -> Standard 1080p Movies -> stays in Movies
+    let mut movie_items = Vec::with_capacity(TOTAL_MOVIES);
+    for i in 0..TOTAL_MOVIES {
         let year = 1980 + (i as i32 % 46);
         let (title, rating, lang, genres): (String, &str, &str, Vec<String>) =
-            if i < preset.anime_end {
+            if i < ANIME_END {
                 (
                     format!("Anime Film {:04}", i + 1),
                     "PG-13",
                     "ja",
                     vec!["Animation".to_string(), "Adventure".to_string()],
                 )
-            } else if i < preset.kids_end {
+            } else if i < KIDS_END {
                 let r = if i % 2 == 0 { "G" } else { "PG" };
                 (
                     format!("Kids Film {:04}", i + 1),
@@ -187,28 +143,28 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
                     "en",
                     vec!["Family".to_string(), "Animation".to_string()],
                 )
-            } else if i < preset.special_end {
+            } else if i < SPECIAL_END {
                 (
                     format!("Special Film {:04}", i + 1),
                     "R",
                     "en",
                     vec!["Sci-Fi".to_string(), "Action".to_string()],
                 )
-            } else if i < preset.uhd_hdr_end {
+            } else if i < UHD_HDR_END {
                 (
                     format!("UltraHD Film {:04}", i + 1),
                     "PG-13",
                     "en",
                     vec!["Action".to_string(), "Thriller".to_string()],
                 )
-            } else if i < preset.uhd_sdr_end {
+            } else if i < UHD_SDR_END {
                 (
                     format!("UHD SDR Film {:04}", i + 1),
                     "PG-13",
                     "en",
                     vec!["Drama".to_string()],
                 )
-            } else if i < preset.pinned_end {
+            } else if i < PINNED_END {
                 (
                     format!("Pinned Film {:04}", i + 1),
                     "R",
@@ -390,10 +346,10 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
         .unwrap();
 
     // 3. Create initial targets in Standard Movies and import all movies.
-    let mut primary_movie_targets = Vec::with_capacity(preset.total_movies);
+    let mut primary_movie_targets = Vec::with_capacity(TOTAL_MOVIES);
     for (i, year, item) in &movie_items {
         let folder = format!("{} ({})", item.title, year);
-        let edition = if *i >= preset.kids_end && *i < preset.special_end {
+        let edition = if *i >= KIDS_END && *i < SPECIAL_END {
             match i % 3 {
                 0 => Some("Director's Cut".to_string()),
                 1 => Some("Extended".to_string()),
@@ -426,7 +382,7 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
             .unwrap();
 
         // Mark pinned bucket as RoutingMode::Pinned before import.
-        if *i >= preset.uhd_sdr_end && *i < preset.pinned_end {
+        if *i >= UHD_SDR_END && *i < PINNED_END {
             rt.targets
                 .update_target(
                     vt.summary.id,
@@ -439,11 +395,11 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
                 .unwrap();
         }
 
-        let filename = if *i < preset.anime_end {
+        let filename = if *i < ANIME_END {
             format!("Anime.Film.{:04}.{}.2160p.WEB-DL.HDR10.x265-GRP.mkv", i + 1, year)
-        } else if *i < preset.kids_end {
+        } else if *i < KIDS_END {
             format!("Kids.Film.{:04}.{}.1080p.BluRay.x264-GRP.mkv", i + 1, year)
-        } else if *i < preset.special_end {
+        } else if *i < SPECIAL_END {
             let ed_tok = match i % 3 {
                 0 => "Directors.Cut",
                 1 => "Extended",
@@ -455,7 +411,7 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
                 year,
                 ed_tok
             )
-        } else if *i < preset.uhd_hdr_end {
+        } else if *i < UHD_HDR_END {
             let hdr_tok = match i % 3 {
                 0 => "HDR10",
                 1 => "DV.HDR10",
@@ -467,9 +423,9 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
                 year,
                 hdr_tok
             )
-        } else if *i < preset.uhd_sdr_end {
+        } else if *i < UHD_SDR_END {
             format!("UHD.SDR.Film.{:04}.{}.2160p.WEB-DL.x265-GRP.mkv", i + 1, year)
-        } else if *i < preset.pinned_end {
+        } else if *i < PINNED_END {
             format!("Pinned.Film.{:04}.{}.2160p.WEB-DL.HDR10.x265-GRP.mkv", i + 1, year)
         } else {
             format!("Standard.Film.{:04}.{}.1080p.WEB-DL.x264-GRP.mkv", i + 1, year)
@@ -498,8 +454,8 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
     }
 
     // 4. Add multi-version second movie targets (cross-library + same-library duals).
-    for offset in 0..preset.dual_cross_movies {
-        let (idx, year, item) = &movie_items[preset.special_end + offset];
+    for offset in 0..DUAL_CROSS_MOVIES {
+        let (idx, year, item) = &movie_items[SPECIAL_END + offset];
         let second_vt = rt
             .targets
             .create_target(CreateVersionTargetInput {
@@ -545,8 +501,8 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
             .unwrap();
     }
 
-    for offset in 0..preset.dual_same_movies {
-        let (idx, year, item) = &movie_items[preset.pinned_end + offset];
+    for offset in 0..DUAL_SAME_MOVIES {
+        let (idx, year, item) = &movie_items[PINNED_END + offset];
         let second_vt = rt
             .targets
             .create_target(CreateVersionTargetInput {
@@ -597,10 +553,10 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
     //    Every 5th standard show imports S01E01E02 as a single multi-episode file.
     let mut expected_series_files: i64 = 0;
 
-    for s in 0..preset.total_shows {
+    for s in 0..TOTAL_SHOWS {
         let year = 2010 + (s as i32 % 16);
-        let is_anime = s >= preset.anime_show_start;
-        let is_4k_primary = (preset.uhd_show_start..preset.anime_show_start).contains(&s);
+        let is_anime = s >= ANIME_SHOW_START;
+        let is_4k_primary = (UHD_SHOW_START..ANIME_SHOW_START).contains(&s);
         let title = if is_anime {
             format!("Anime Show {:02}", s + 1)
         } else if is_4k_primary {
@@ -775,8 +731,8 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
             }
         }
 
-        // First `dual_cross_shows` standard shows also get a cross-library 4K version target.
-        if s < preset.dual_cross_shows {
+        // First `DUAL_CROSS_SHOWS` standard shows also get a cross-library 4K version target.
+        if s < DUAL_CROSS_SHOWS {
             let uhd_vt = rt
                 .targets
                 .create_target(CreateVersionTargetInput {
@@ -828,19 +784,18 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
     }
 
     // 6. Verify dashboard & aggregate counts.
-    let total_dual_movies = preset.dual_cross_movies + preset.dual_same_movies;
+    let total_dual_movies = DUAL_CROSS_MOVIES + DUAL_SAME_MOVIES;
     let dash = rt.read_models.dashboard().await.unwrap();
     assert_eq!(dash.total_libraries, 8);
-    assert_eq!(dash.total_movies, preset.total_movies as u64);
-    assert_eq!(dash.total_series + dash.total_anime, preset.total_shows as u64);
+    assert_eq!(dash.total_movies, TOTAL_MOVIES as u64);
+    assert_eq!(dash.total_series + dash.total_anime, TOTAL_SHOWS as u64);
     assert_eq!(
         dash.total_targets,
-        (preset.total_movies + total_dual_movies + preset.total_shows + preset.dual_cross_shows)
-            as u64
+        (TOTAL_MOVIES + total_dual_movies + TOTAL_SHOWS + DUAL_CROSS_SHOWS) as u64
     );
     assert_eq!(
         dash.total_files,
-        (preset.total_movies + total_dual_movies) as i64 + expected_series_files
+        (TOTAL_MOVIES + total_dual_movies) as i64 + expected_series_files
     );
     assert_eq!(dash.missing_monitored_movies, 0);
     assert_eq!(dash.missing_monitored_episodes, 0);
@@ -848,29 +803,20 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
 
     // 7. Verify exact per-library routing distribution via ReadModelService::browse.
     let mut expected_by_lib = HashMap::new();
-    expected_by_lib.insert(mov_anime.id, preset.anime_end as u64);
-    expected_by_lib.insert(mov_kids.id, (preset.kids_end - preset.anime_end) as u64);
-    expected_by_lib.insert(
-        mov_special.id,
-        (preset.special_end - preset.kids_end) as u64,
-    );
-    expected_by_lib.insert(
-        mov_4k.id,
-        (preset.uhd_hdr_end - preset.special_end) as u64,
-    );
+    expected_by_lib.insert(mov_anime.id, ANIME_END as u64);
+    expected_by_lib.insert(mov_kids.id, (KIDS_END - ANIME_END) as u64);
+    expected_by_lib.insert(mov_special.id, (SPECIAL_END - KIDS_END) as u64);
+    expected_by_lib.insert(mov_4k.id, (UHD_HDR_END - SPECIAL_END) as u64);
     expected_by_lib.insert(
         mov_std.id,
-        ((preset.total_movies - preset.uhd_hdr_end) + total_dual_movies) as u64,
+        ((TOTAL_MOVIES - UHD_HDR_END) + total_dual_movies) as u64,
     );
-    expected_by_lib.insert(tv_std.id, preset.uhd_show_start as u64);
+    expected_by_lib.insert(tv_std.id, UHD_SHOW_START as u64);
     expected_by_lib.insert(
         tv_4k.id,
-        ((preset.anime_show_start - preset.uhd_show_start) + preset.dual_cross_shows) as u64,
+        ((ANIME_SHOW_START - UHD_SHOW_START) + DUAL_CROSS_SHOWS) as u64,
     );
-    expected_by_lib.insert(
-        tv_anime.id,
-        (preset.total_shows - preset.anime_show_start) as u64,
-    );
+    expected_by_lib.insert(tv_anime.id, (TOTAL_SHOWS - ANIME_SHOW_START) as u64);
 
     for (lib_id, expected_total) in expected_by_lib {
         let page = rt
@@ -895,27 +841,17 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
     // 8. Spot-check routed_by_rule_id and real files on disk across all movie buckets.
     let checks: &[(usize, marquee_domain::LibraryId, Option<marquee_domain::RoutingRuleId>, &str)] = &[
         (0, mov_anime.id, Some(rule_anime_mov.id), &mov_anime_rf.path),
+        (ANIME_END, mov_kids.id, Some(rule_kids_mov.id), &mov_kids_rf.path),
         (
-            preset.anime_end,
-            mov_kids.id,
-            Some(rule_kids_mov.id),
-            &mov_kids_rf.path,
-        ),
-        (
-            preset.kids_end,
+            KIDS_END,
             mov_special.id,
             Some(rule_special_mov.id),
             &mov_special_rf.path,
         ),
-        (
-            preset.special_end,
-            mov_4k.id,
-            Some(rule_4k_mov.id),
-            &mov_4k_rf.path,
-        ),
-        (preset.uhd_hdr_end, mov_std.id, None, &mov_std_rf.path), // 4K SDR stays
-        (preset.uhd_sdr_end, mov_std.id, None, &mov_std_rf.path), // Pinned 4K HDR stays
-        (preset.pinned_end, mov_std.id, None, &mov_std_rf.path),  // 1080p stays
+        (SPECIAL_END, mov_4k.id, Some(rule_4k_mov.id), &mov_4k_rf.path),
+        (UHD_HDR_END, mov_std.id, None, &mov_std_rf.path), // 4K SDR stays
+        (UHD_SDR_END, mov_std.id, None, &mov_std_rf.path), // Pinned 4K HDR stays
+        (PINNED_END, mov_std.id, None, &mov_std_rf.path),  // 1080p stays
     ];
     for (idx, expected_lib, expected_rule, expected_root) in checks {
         let vt_id = primary_movie_targets[*idx].1;
@@ -953,28 +889,13 @@ async fn run_multi_library_scale_matrix(preset: ScalePreset) {
     let total_ep_links = media_file_episodes::Entity::find().count(conn).await.unwrap();
     assert_eq!(
         total_ep_links,
-        (preset.total_shows * 8 + preset.dual_cross_shows * 8) as u64
+        (TOTAL_SHOWS * 8 + DUAL_CROSS_SHOWS * 8) as u64
     );
 
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
-        movies = preset.total_movies,
-        shows = preset.total_shows,
+        movies = TOTAL_MOVIES,
+        shows = TOTAL_SHOWS,
         "Imported multi-library movie & series matrix"
     );
-}
-
-/// Fast end-to-end multi-library routing & multi-version import matrix (150 movies +
-/// 12 dual versions + 10 TV shows + 2 cross-library 4K versions) run in default & CI suites.
-#[tokio::test]
-async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
-    run_multi_library_scale_matrix(ScalePreset::standard()).await;
-}
-
-/// Full-scale soak benchmark importing 3,000 movies (+60 second versions) and 50 TV shows
-/// (+10 4K versions). Run explicitly with `cargo nextest run -P soak --run-ignored only`.
-#[tokio::test]
-#[ignore = "3,000-movie soak benchmark; run with `cargo nextest run -P soak --run-ignored only`"]
-async fn import_3000_movies_and_50_shows_with_multi_library_routing_and_versions() {
-    run_multi_library_scale_matrix(ScalePreset::soak_3000()).await;
 }

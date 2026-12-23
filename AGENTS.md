@@ -101,9 +101,6 @@ cargo nextest run -P fast --build-jobs 2 -p marquee-core -E 'test(foo)'
 # Full workspace CI test suite (SQLite + boundary/header/RBAC/OpenAPI guards)
 cargo nextest run -P ci --build-jobs 2 --workspace
 
-# Optional heavy 3,000-movie + 50-show scale soak benchmark (ignored by default)
-cargo nextest run -P soak --run-ignored only
-
 # PostgreSQL 17 dual-DB parity (when TEST_POSTGRES_URL is set)
 cargo nextest run -P ci -p marquee-db -p marquee-core -p marquee-server
 

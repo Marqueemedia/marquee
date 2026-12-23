@@ -1,13 +1,14 @@
 //! Multi-library routing, scale import, conflict policy, and series reconciliation tests.
 //!
 //! Shared library/profile/catalog fixture helpers live here; tests are split into:
-//! - `scale_matrix`: parameterized multi-library movie+series import & routing matrix
-//!   (fast 150-movie CI run + `#[ignore]` 3,000-movie soak run via `-P soak`).
+//! - `scale_matrix`: 150-movie + 10-show end-to-end multi-library import & routing matrix.
+//! - `reconcile_chunking`: fast DB-only >1,000-row `preview_reconcile` SQL chunking guard.
 //! - `conflict_and_rules`: `ImportConflictPolicy`, `VersionFolderLayout`, and routing
 //!   rule condition/upgrade permutations.
 //! - `series_reconcile`: TV show multi-versioning, retag, and reconcile permutations.
 
 mod conflict_and_rules;
+mod reconcile_chunking;
 mod scale_matrix;
 mod series_reconcile;
 

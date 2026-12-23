@@ -121,6 +121,14 @@ http-body-util = "0.1"
 proptest = "1"
 wiremock = "0.6"
 
+# Keep dev/test builds lean and fast: retain file:line backtraces on workspace crates
+# while stripping debuginfo from external dependencies (matching CI's line-tables-only).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Optimize pure cryptographic/hashing crates in dev & test profiles so Argon2/AEAD
 # run at native speed without weakening test security parameters or changing prod code.
 [profile.dev.package.argon2]
