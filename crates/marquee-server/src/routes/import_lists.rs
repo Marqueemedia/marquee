@@ -1,11 +1,11 @@
 //! External import list HTTP routes (`/import-lists/*`).
 //!
-//! Owns DTO mapping, provider testing, MDBList/Trakt browsing, Trakt OAuth Device Flow endpoints,
-//! and manual/bulk sync triggers while delegating all list persistence and sync orchestration to
-//! `marquee-core::import_lists`.
-//! Invariants: all endpoints require `system.settings`; Trakt OAuth start/poll require interactive
-//! `SessionUser`; Trakt browsing uses `POST` (may rotate expiring OAuth refresh tokens); CRUD and
-//! saved-list OAuth re-authorization record audit events.
+//! Owns DTO mapping, provider testing, MDBList/Trakt browsing, unified provider OAuth start/poll
+//! endpoints, and manual/bulk sync triggers while delegating all list persistence and sync
+//! orchestration to `marquee-core::import_lists`.
+//! Invariants: all endpoints require `system.settings`; provider OAuth discovery/start/poll
+//! require interactive `SessionUser`; Trakt browsing uses `POST` (may rotate expiring OAuth
+//! refresh tokens); CRUD and saved-list OAuth re-authorization record audit events.
 
 use std::fmt;
 use std::sync::Arc;
@@ -25,9 +25,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::jobs::{DEDUP_IMPORT_LIST_SYNC_ALL, import_list_sync_dedup_key};
 use marquee_core::{
     CreateImportListInput, EnqueueJobRequest, ImportListOAuthPoll, ImportListOAuthProviders,
-    ImportListOAuthStart, ImportListTestOutcome, ImportListTraktOAuthPoll,
-    ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
-    UpdateImportListInput,
+    ImportListOAuthStart, ImportListTestOutcome, ImportListView, JOB_IMPORT_LIST_SYNC,
+    JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
 };
 use marquee_domain::{
     ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
@@ -360,50 +359,6 @@ impl From<ImportListOAuthPoll> for ImportListOAuthPollResponse {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ImportListTraktOAuthStartResponse {
-    pub poll_id: String,
-    pub user_code: String,
-    pub verification_url: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-impl From<ImportListTraktOAuthStart> for ImportListTraktOAuthStartResponse {
-    fn from(v: ImportListTraktOAuthStart) -> Self {
-        Self {
-            poll_id: v.poll_id,
-            user_code: v.user_code,
-            verification_url: v.verification_url,
-            expires_in: v.expires_in,
-            interval: v.interval,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct ImportListTraktOAuthPollBody {
-    pub poll_id: String,
-    pub saved_list_id: Option<ImportListId>,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ImportListTraktOAuthPollResponse {
-    pub status: String,
-    pub grant_id: Option<String>,
-    pub username: Option<String>,
-}
-
-impl From<ImportListTraktOAuthPoll> for ImportListTraktOAuthPollResponse {
-    fn from(v: ImportListTraktOAuthPoll) -> Self {
-        Self {
-            status: v.status,
-            grant_id: v.grant_id,
-            username: v.username,
-        }
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/import-lists",
@@ -728,74 +683,6 @@ async fn browse_mdblist_lists(
 
 #[utoipa::path(
     post,
-    path = "/import-lists/providers/trakt/oauth/start",
-    tag = "Import Lists",
-    security(("CookieAuth" = [])),
-    responses(
-        (status = 200, description = "Trakt OAuth Device Code created for Import List authorization", body = ImportListTraktOAuthStartResponse),
-        (status = 400, description = "Trakt Client ID / Secret not configured", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
-    )
-)]
-async fn start_trakt_import_list_oauth(
-    State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
-) -> Result<Json<ImportListTraktOAuthStartResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    let started = state
-        .runtime
-        .import_lists
-        .start_trakt_oauth(principal.user_id)
-        .await?;
-    Ok(Json(started.into()))
-}
-
-#[utoipa::path(
-    post,
-    path = "/import-lists/providers/trakt/oauth/poll",
-    tag = "Import Lists",
-    request_body = ImportListTraktOAuthPollBody,
-    security(("CookieAuth" = [])),
-    responses(
-        (status = 200, description = "Trakt OAuth Device Code poll outcome", body = ImportListTraktOAuthPollResponse),
-        (status = 400, description = "Invalid poll_id or saved_list_id", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
-    )
-)]
-async fn poll_trakt_import_list_oauth(
-    State(state): State<Arc<ServerState>>,
-    Extension(ctx): Extension<RequestContext>,
-    SessionSystemSettings(principal): SessionSystemSettings,
-    Json(body): Json<ImportListTraktOAuthPollBody>,
-) -> Result<Json<ImportListTraktOAuthPollResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    let saved_list_id = body.saved_list_id;
-    let polled = state
-        .runtime
-        .import_lists
-        .poll_trakt_oauth(principal.user_id, &body.poll_id, saved_list_id)
-        .await?;
-    if polled.status == "authorized"
-        && let Some(lid) = saved_list_id
-    {
-        state
-            .record_audit(
-                Some(principal.user_id),
-                "import_list.trakt_oauth_updated",
-                Some("import_list"),
-                &ctx,
-                json!({
-                    "import_list_id": lid.as_i64(),
-                    "trakt_username": polled.username,
-                }),
-            )
-            .await;
-    }
-    Ok(Json(polled.into()))
-}
-
-#[utoipa::path(
-    post,
     path = "/import-lists/providers/trakt/browse",
     tag = "Import Lists",
     request_body = BrowseTraktListsBody,
@@ -932,7 +819,5 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(get_import_list_oauth_providers))
         .routes(routes!(start_provider_import_list_oauth))
         .routes(routes!(poll_provider_import_list_oauth))
-        .routes(routes!(start_trakt_import_list_oauth))
-        .routes(routes!(poll_trakt_import_list_oauth))
         .routes(routes!(browse_trakt_lists))
 }

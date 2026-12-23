@@ -516,18 +516,34 @@ impl ImportListService {
                         CoreError::External(redact_secrets_in_text(&e.to_string()))
                     }
                 })?;
-            if let Some(gid) = grant_id.map(str::trim).filter(|s| !s.is_empty())
-                && let Some(existing) = self.trakt_oauth_grants.get(gid).await
-            {
-                self.trakt_oauth_grants
-                    .insert(
-                        gid.to_string(),
-                        AuthorizedImportListTraktGrant {
-                            actor_user_id: existing.actor_user_id,
-                            token: refreshed.clone(),
-                        },
-                    )
-                    .await;
+            if let Some(gid) = grant_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(existing) = self.trakt_oauth_grants.get(gid).await {
+                    self.trakt_oauth_grants
+                        .insert(
+                            gid.to_string(),
+                            AuthorizedImportListTraktGrant {
+                                actor_user_id: existing.actor_user_id,
+                                token: refreshed.clone(),
+                            },
+                        )
+                        .await;
+                }
+                if let Some(mut existing) = self.provider_oauth_grants.get(gid).await
+                    && let Ok(mut val) = serde_json::to_value(&refreshed)
+                {
+                    if let Some(cid) =
+                        extract_trakt_secret_client_id(Some(existing.secret_plain.as_str()))
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.insert("client_id".to_string(), serde_json::Value::String(cid));
+                    }
+                    if let Ok(json) = serde_json::to_string(&val) {
+                        existing.secret_plain = Zeroizing::new(json);
+                        self.provider_oauth_grants
+                            .insert(gid.to_string(), existing)
+                            .await;
+                    }
+                }
             }
             return Ok(Some(SecretString::from(refreshed.access_token.clone())));
         }
@@ -604,10 +620,18 @@ impl ImportListService {
                     {
                         // Re-read the latest secret in case the initial call already rotated it.
                         let retry_secret = if let Some(gid) = clean_gid {
-                            Some(
+                            let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
+                                self.resolve_provider_grant_secret(
+                                    gid,
+                                    ImportListProviderType::Trakt,
+                                    Some(actor_user_id),
+                                )
+                                .await?
+                            } else {
                                 self.resolve_trakt_grant_secret(gid, Some(actor_user_id))
-                                    .await?,
-                            )
+                                    .await?
+                            };
+                            Some(resolved)
                         } else {
                             self.resolve_list_secret(
                                 None,

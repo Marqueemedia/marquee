@@ -12,8 +12,6 @@ export type TestImportListBody = Schema<'TestImportListBody'>;
 export type ImportListTestResponse = Schema<'ImportListTestResponse'>;
 export type MdbListSummary = Schema<'MdbListSummary'>;
 export type TraktListSummary = Schema<'TraktListSummary'>;
-export type ImportListTraktOAuthStartResponse = Schema<'ImportListTraktOAuthStartResponse'>;
-export type ImportListTraktOAuthPollResponse = Schema<'ImportListTraktOAuthPollResponse'>;
 export type ImportListOAuthProvidersResponse = Schema<'ImportListOAuthProvidersResponse'>;
 export type ImportListOAuthStartResponse = Schema<'ImportListOAuthStartResponse'>;
 export type ImportListOAuthPollResponse = Schema<'ImportListOAuthPollResponse'>;
@@ -81,22 +79,6 @@ export function pollProviderImportListOAuth(
 ): Promise<ImportListOAuthPollResponse> {
   return api.post('/api/v1/import-lists/providers/{provider}/oauth/poll', {
     path: { provider },
-    body: {
-      poll_id: pollId,
-      saved_list_id: savedListId != null ? String(savedListId) : null,
-    },
-  });
-}
-
-export function startTraktImportListOAuth(): Promise<ImportListTraktOAuthStartResponse> {
-  return api.post('/api/v1/import-lists/providers/trakt/oauth/start');
-}
-
-export function pollTraktImportListOAuth(
-  pollId: string,
-  savedListId?: string | number | null,
-): Promise<ImportListTraktOAuthPollResponse> {
-  return api.post('/api/v1/import-lists/providers/trakt/oauth/poll', {
     body: {
       poll_id: pollId,
       saved_list_id: savedListId != null ? String(savedListId) : null,

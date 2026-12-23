@@ -592,8 +592,6 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/account/trakt/start"
             | "/account/trakt/poll"
             | "/account/trakt/sync"
-            | "/import-lists/providers/trakt/oauth/start"
-            | "/import-lists/providers/trakt/oauth/poll"
             | "/calendar/feed-token/rotate"
             | "/media-servers/plex/pin"
             | "/settings/auth"
@@ -608,6 +606,8 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
         || path.starts_with("/media-servers/plex/pin/")
         || path.starts_with("/settings/auth/")
         || path.starts_with("/settings/email/")
+        || (path.starts_with("/import-lists/providers/")
+            && (path.ends_with("/oauth/start") || path.ends_with("/oauth/poll")))
         || (path.starts_with("/system/backups/")
             && (path.ends_with("/restore") || path.ends_with("/stage-db-restore")))
 }
@@ -1151,6 +1151,25 @@ mod tests {
         assert!(normalize_origin_header("https://marquee.example.com/path").is_err());
         assert!(normalize_origin_header("https://marquee.example.com?a=1").is_err());
         assert!(normalize_origin_header("javascript://evil").is_err());
+    }
+
+    #[test]
+    fn session_only_mutation_path_covers_all_import_list_oauth_providers() {
+        assert!(is_session_only_mutation_path(
+            "/import-lists/providers/trakt/oauth/start"
+        ));
+        assert!(is_session_only_mutation_path(
+            "/import-lists/providers/trakt/oauth/poll"
+        ));
+        assert!(is_session_only_mutation_path(
+            "/api/v1/import-lists/providers/tmdb/oauth/start"
+        ));
+        assert!(is_session_only_mutation_path(
+            "/api/v1/import-lists/providers/mdblist/oauth/poll"
+        ));
+        assert!(!is_session_only_mutation_path(
+            "/import-lists/providers/trakt/browse"
+        ));
     }
 
     #[test]

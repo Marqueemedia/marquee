@@ -1348,38 +1348,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/import-lists/providers/trakt/oauth/poll": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["poll_trakt_import_list_oauth"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/import-lists/providers/trakt/oauth/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["start_trakt_import_list_oauth"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/import-lists/providers/{provider}/oauth/poll": {
         parameters: {
             query?: never;
@@ -5784,24 +5752,6 @@ export interface components {
             fetched_count: number;
             ok: boolean;
             sample_titles: string[];
-        };
-        ImportListTraktOAuthPollBody: {
-            poll_id: string;
-            saved_list_id?: components["schemas"]["ImportListId"] | null;
-        };
-        ImportListTraktOAuthPollResponse: {
-            grant_id?: string | null;
-            status: string;
-            username?: string | null;
-        };
-        ImportListTraktOAuthStartResponse: {
-            /** Format: int64 */
-            expires_in: number;
-            /** Format: int64 */
-            interval: number;
-            poll_id: string;
-            user_code: string;
-            verification_url: string;
         };
         /** @enum {string} */
         ImportModeDto: "auto" | "hardlink_or_copy" | "copy" | "move";
@@ -12778,86 +12728,6 @@ export interface operations {
             };
             /** @description Trakt Client ID or OAuth not configured */
             400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    poll_trakt_import_list_oauth: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ImportListTraktOAuthPollBody"];
-            };
-        };
-        responses: {
-            /** @description Trakt OAuth Device Code poll outcome */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ImportListTraktOAuthPollResponse"];
-                };
-            };
-            /** @description Invalid poll_id or saved_list_id */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Requires interactive session and system.settings permission */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    start_trakt_import_list_oauth: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Trakt OAuth Device Code created for Import List authorization */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ImportListTraktOAuthStartResponse"];
-                };
-            };
-            /** @description Trakt Client ID / Secret not configured */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Requires interactive session and system.settings permission */
-            403: {
                 headers: {
                     [name: string]: unknown;
                 };

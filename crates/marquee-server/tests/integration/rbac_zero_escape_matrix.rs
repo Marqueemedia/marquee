@@ -97,8 +97,6 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/import-lists/oauth/providers"),
     ("POST", "/api/v1/import-lists/providers/{provider}/oauth/start"),
     ("POST", "/api/v1/import-lists/providers/{provider}/oauth/poll"),
-    ("POST", "/api/v1/import-lists/providers/trakt/oauth/start"),
-    ("POST", "/api/v1/import-lists/providers/trakt/oauth/poll"),
     ("GET", "/api/v1/calendar/feed-token"),
     ("POST", "/api/v1/calendar/feed-token/rotate"),
     ("GET", "/api/v1/iam/roles"),

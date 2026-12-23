@@ -710,3 +710,124 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
         );
     }
 }
+
+#[tokio::test]
+async fn trakt_import_list_oauth_http_routes_to_unified_relay_pkce_flow() {
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let relay = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/trakt/device/code"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            "error": "provider_not_configured"
+        })))
+        .expect(0)
+        .mount(&relay)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/trakt/start"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": "pkce-state-1",
+            "poll_secret": "pkce-secret-1",
+            "authorize_url": "https://trakt.tv/oauth/authorize?client_id=relay-cid&state=pkce-state-1",
+            "expires_in": 300,
+            "interval": 3
+        })))
+        .expect(1)
+        .mount(&relay)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/trakt/poll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "authorized",
+            "access_token": "trakt-pkce-access",
+            "refresh_token": "trakt-pkce-refresh",
+            "expires_in": 86400,
+            "created_at": chrono::Utc::now().timestamp(),
+            "client_id": "relay-public-client-id"
+        })))
+        .expect(1)
+        .mount(&relay)
+        .await;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("trakt_pkce_http.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = marquee_core::connect_migrate_and_bootstrap(&url)
+        .await
+        .expect("connect");
+    let key = Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let rt = Arc::new(marquee_core::AppRuntime::with_options_and_relay(
+        db,
+        key.clone(),
+        key.source,
+        marquee_integrations::HttpClientFactory::new_default(),
+        data_dir,
+        Some(relay.uri()),
+    ));
+    let app = marquee_server::build_router(rt.clone(), marquee_server::ProxyConfig::default());
+
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Verify CSRF guard enforces X-Requested-With on all provider OAuth start routes, even if an API key header is sent.
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/providers/tmdb/oauth/start",
+        &[("Cookie", admin_cookie.as_str()), ("X-Api-Key", "mqk_forged")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // POST /api/v1/import-lists/providers/trakt/oauth/start must hit the unified PKCE handler (never legacy device/code).
+    let (st, _, raw, started) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/providers/trakt/oauth/start",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200 OK, got {st}: {raw}");
+    assert_eq!(started["flow_type"], "browser_redirect");
+    assert_eq!(
+        started["authorize_url"],
+        "https://trakt.tv/oauth/authorize?client_id=relay-cid&state=pkce-state-1"
+    );
+    let poll_id = started["poll_id"].as_str().expect("poll_id");
+
+    let (st, _, raw, polled) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/providers/trakt/oauth/poll",
+        &admin_hdrs,
+        Some(json!({ "poll_id": poll_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200 OK, got {st}: {raw}");
+    assert_eq!(polled["status"], "authorized");
+    assert!(polled["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
+}

@@ -586,7 +586,13 @@ impl ImportListService {
                         .is_some_and(TraktApiError::is_unauthorized) =>
             {
                 let retry_key = if let Some(gid) = clean_gid {
-                    Some(self.resolve_trakt_grant_secret(gid, actor_user_id).await?)
+                    let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
+                        self.resolve_provider_grant_secret(gid, provider, actor_user_id)
+                            .await?
+                    } else {
+                        self.resolve_trakt_grant_secret(gid, actor_user_id).await?
+                    };
+                    Some(resolved)
                 } else {
                     self.resolve_list_secret(override_secret, persist_list_id, Some(provider))
                         .await?

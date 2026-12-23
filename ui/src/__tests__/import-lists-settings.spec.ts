@@ -14,8 +14,6 @@ const testImportListMock = vi.fn();
 const listLibrariesMock = vi.fn();
 const listQualityProfilesMock = vi.fn();
 const listUsersMock = vi.fn();
-const startTraktImportListOAuthMock = vi.fn();
-const pollTraktImportListOAuthMock = vi.fn();
 const getImportListOAuthProvidersMock = vi.fn();
 const startProviderImportListOAuthMock = vi.fn();
 const pollProviderImportListOAuthMock = vi.fn();
@@ -35,8 +33,6 @@ vi.mock('@/api/importLists', () => ({
   getImportListOAuthProviders: (...args: unknown[]) => getImportListOAuthProvidersMock(...args),
   startProviderImportListOAuth: (...args: unknown[]) => startProviderImportListOAuthMock(...args),
   pollProviderImportListOAuth: (...args: unknown[]) => pollProviderImportListOAuthMock(...args),
-  startTraktImportListOAuth: (...args: unknown[]) => startTraktImportListOAuthMock(...args),
-  pollTraktImportListOAuth: (...args: unknown[]) => pollTraktImportListOAuthMock(...args),
 }));
 
 vi.mock('@/api/libraries', () => ({
