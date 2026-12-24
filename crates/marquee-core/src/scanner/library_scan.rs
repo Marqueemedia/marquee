@@ -131,17 +131,11 @@ impl ScannerService {
                 .await?;
             (rfs, targets)
         };
-        let owned_dirs =
-            resolve_owned_target_dirs(&all_root_folders, &all_target_folders).await?;
+        let owned_dirs = resolve_owned_target_dirs(&all_root_folders, &all_target_folders).await?;
         let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
-        let discovered_candidates = discover_library_candidates(
-            &ctx,
-            owned_dirs,
-            recycle_bin,
-            &cancel,
-            &mut report,
-        )
-        .await?;
+        let discovered_candidates =
+            discover_library_candidates(&ctx, owned_dirs, recycle_bin, &cancel, &mut report)
+                .await?;
 
         let total_work = ctx.targets.len() + discovered_candidates.len();
         let total_i32 = i32::try_from(total_work.max(1)).unwrap_or(i32::MAX);
@@ -393,9 +387,9 @@ impl ScannerService {
         };
         let resolved_scan_profile_id = match scan_profile_mode {
             ScanProfileMode::None | ScanProfileMode::BestMatch => None,
-            ScanProfileMode::LibraryDefault => {
-                library.default_quality_profile_id.map(QualityProfileId::new)
-            }
+            ScanProfileMode::LibraryDefault => library
+                .default_quality_profile_id
+                .map(QualityProfileId::new),
             ScanProfileMode::Explicit => library.scan_quality_profile_id.map(QualityProfileId::new),
         };
         let best_match_ctx = if scan_profile_mode == ScanProfileMode::BestMatch {
@@ -629,39 +623,48 @@ impl ScannerService {
         if !skip_fuzzy_tvdb
             && media_type != MediaType::Movie
             && let Some(tvdb) = tvdb_client
-            && let Some(tvdb_id) =
-                search_tvdb_id(tvdb, title_hint, year_hint, embedded_tvdb).await
         {
-            match self
-                .catalog
-                .rematch_media_item_by_external_id_without_rescan(
-                    MediaItemId::new(target.media_item_id),
-                    None,
-                    Some(tvdb_id),
-                    true,
-                    Some(&self.quality),
-                    &self.settings,
-                )
-                .await
-            {
-                Ok(updated) => {
-                    report.tmdb_matched += 1;
-                    tracing::info!(
-                        media_item_id = %updated.id,
-                        original_media_item_id = target.media_item_id,
-                        merged = updated.id.as_i64() != target.media_item_id,
-                        tvdb_id,
-                        folder = %target.folder_path,
-                        "auto-matched previously unmatched series via TVDB"
-                    );
-                    return;
-                }
+            match search_tvdb_id(tvdb, title_hint, year_hint, embedded_tvdb).await {
+                Ok(Some(tvdb_id)) => match self
+                    .catalog
+                    .rematch_media_item_by_external_id_without_rescan(
+                        MediaItemId::new(target.media_item_id),
+                        None,
+                        Some(tvdb_id),
+                        true,
+                        Some(&self.quality),
+                        &self.settings,
+                    )
+                    .await
+                {
+                    Ok(updated) => {
+                        report.tmdb_matched += 1;
+                        tracing::info!(
+                            media_item_id = %updated.id,
+                            original_media_item_id = target.media_item_id,
+                            merged = updated.id.as_i64() != target.media_item_id,
+                            tvdb_id,
+                            folder = %target.folder_path,
+                            "auto-matched previously unmatched series via TVDB"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            media_item_id = target.media_item_id,
+                            tvdb_id,
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "skipping TVDB auto-rematch for existing item"
+                        );
+                    }
+                },
+                Ok(None) => {}
                 Err(err) => {
-                    tracing::debug!(
+                    tracing::warn!(
                         media_item_id = target.media_item_id,
-                        tvdb_id,
+                        title = %title_hint,
                         error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                        "skipping TVDB auto-rematch for existing item"
+                        "TVDB search failed during existing-target rematch"
                     );
                 }
             }
@@ -670,8 +673,26 @@ impl ScannerService {
         let Some(client) = tmdb_client else {
             return;
         };
-        let matched_tid =
-            search_tmdb_id(client, media_type, title_hint, year_hint, embedded_tmdb).await;
+        let matched_tid = match search_tmdb_id(
+            client,
+            media_type,
+            title_hint,
+            year_hint,
+            embedded_tmdb,
+        )
+        .await
+        {
+            Ok(tid) => tid,
+            Err(err) => {
+                tracing::warn!(
+                    media_item_id = target.media_item_id,
+                    title = %title_hint,
+                    error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                    "TMDB search failed during existing-target rematch"
+                );
+                None
+            }
+        };
 
         if let Some(tid) = matched_tid
             && !excluded_tmdb_ids.contains(&tid)
@@ -759,13 +780,14 @@ async fn discover_library_candidates(
         }
         let rf_path = PathBuf::from(&rf.path);
         let rf_check_path = rf_path.clone();
-        let rf_check = tokio::task::spawn_blocking(move || match std::fs::metadata(&rf_check_path) {
-            Ok(meta) if meta.is_dir() => Ok(()),
-            Ok(_) => Err("path is not a directory".to_string()),
-            Err(e) => Err(e.to_string()),
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("probe panicked: {e}")));
+        let rf_check =
+            tokio::task::spawn_blocking(move || match std::fs::metadata(&rf_check_path) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Ok(_) => Err("path is not a directory".to_string()),
+                Err(e) => Err(e.to_string()),
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("probe panicked: {e}")));
         if let Err(reason) = rf_check {
             tracing::warn!(
                 library_id = ctx.library.id,

@@ -25,7 +25,12 @@ fn restore_time_colon_variant(norm: &str) -> Option<String> {
         && tokens[1].parse::<u8>().is_ok_and(|m| m < 60)
     {
         return if tokens.len() >= 3 {
-            Some(format!("{}:{} {}", tokens[0], tokens[1], tokens[2..].join(" ")))
+            Some(format!(
+                "{}:{} {}",
+                tokens[0],
+                tokens[1],
+                tokens[2..].join(" ")
+            ))
         } else {
             Some(format!("{}:{}", tokens[0], tokens[1]))
         };
@@ -101,21 +106,21 @@ pub(super) async fn search_tmdb_id(
     title: &str,
     year: Option<i32>,
     embedded_id: Option<i32>,
-) -> Option<i32> {
+) -> Result<Option<i32>, anyhow::Error> {
     if let Some(tid) = embedded_id {
-        return Some(tid);
+        return Ok(Some(tid));
     }
     let query_variants = build_tmdb_search_queries(title);
 
     // Pass 1: Filtered search (`primary_release_year` / `first_air_date_year`) across query variants.
     for q in &query_variants {
         let hits = if media_type == MediaType::Movie {
-            client.search_movie(q, year).await.unwrap_or_default()
+            client.search_movie(q, year).await?
         } else {
-            client.search_tv(q, year).await.unwrap_or_default()
+            client.search_tv(q, year).await?
         };
         if let Some(tid) = select_best_tmdb_hit(&hits, title, year) {
-            return Some(tid);
+            return Ok(Some(tid));
         }
     }
 
@@ -125,17 +130,17 @@ pub(super) async fn search_tmdb_id(
     if year.is_some() {
         for q in &query_variants {
             let fallback_hits = if media_type == MediaType::Movie {
-                client.search_movie(q, None).await.unwrap_or_default()
+                client.search_movie(q, None).await?
             } else {
-                client.search_tv(q, None).await.unwrap_or_default()
+                client.search_tv(q, None).await?
             };
             if let Some(tid) = select_best_tmdb_hit(&fallback_hits, title, year) {
-                return Some(tid);
+                return Ok(Some(tid));
             }
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// Searches TVDB v4 for the best matching series ID using the same title-normalization
@@ -145,9 +150,9 @@ pub(super) async fn search_tvdb_id(
     title: &str,
     year: Option<i32>,
     embedded_id: Option<i32>,
-) -> Option<i32> {
+) -> Result<Option<i32>, anyhow::Error> {
     if let Some(tid) = embedded_id {
-        return Some(tid);
+        return Ok(Some(tid));
     }
     let query_variants = build_tmdb_search_queries(title);
 
@@ -191,37 +196,36 @@ pub(super) async fn search_tvdb_id(
         };
 
     for q in &query_variants {
-        let hits = to_scored_hits(client.search_series(q, year).await.unwrap_or_default());
+        let hits = to_scored_hits(client.search_series(q, year).await?);
         if let Some(tid) = select_best_tmdb_hit(&hits, title, year) {
-            return Some(tid);
+            return Ok(Some(tid));
         }
     }
 
     if year.is_some() {
         for q in &query_variants {
-            let fallback_hits =
-                to_scored_hits(client.search_series(q, None).await.unwrap_or_default());
+            let fallback_hits = to_scored_hits(client.search_series(q, None).await?);
             if let Some(tid) = select_best_tmdb_hit(&fallback_hits, title, year) {
-                return Some(tid);
+                return Ok(Some(tid));
             }
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn push_folded_latin(out: &mut String, ch: char) {
     match ch {
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' | 'à' | 'á' | 'â' | 'ã' | 'ä'
-        | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
-        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' | 'è' | 'é' | 'ê' | 'ë' | 'ē'
-        | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
-        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' | 'ì' | 'í' | 'î' | 'ï' | 'ĩ'
-        | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö'
-        | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
-        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' | 'ù' | 'ú' | 'û' | 'ü'
-        | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å'
+        | 'ā' | 'ă' | 'ą' => out.push('a'),
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' | 'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ'
+        | 'ė' | 'ę' | 'ě' => out.push('e'),
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' | 'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī'
+        | 'ĭ' | 'į' | 'ı' => out.push('i'),
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø'
+        | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' | 'ù' | 'ú' | 'û' | 'ü' | 'ũ'
+        | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
         'Ñ' | 'Ń' | 'Ņ' | 'Ň' | 'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
         'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' | 'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
         'Ý' | 'Ŷ' | 'Ÿ' | 'ý' | 'ÿ' | 'ŷ' => out.push('y'),
@@ -551,7 +555,10 @@ pub(super) fn select_best_tmdb_hit(
             title_tier: tier,
             order: std::cmp::Reverse(idx),
         };
-        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
             best = Some((score, hit.tmdb_id));
         }
     }
@@ -579,9 +586,18 @@ mod tmdb_matching_tests {
 
     #[test]
     fn distinguishes_same_title_different_year_movies() {
-        let hits = vec![hit(334524, "Gold", Some(2016)), hit(760926, "Gold", Some(2022))];
-        assert_eq!(select_best_tmdb_hit(&hits, "Gold", Some(2016)), Some(334524));
-        assert_eq!(select_best_tmdb_hit(&hits, "Gold", Some(2022)), Some(760926));
+        let hits = vec![
+            hit(334524, "Gold", Some(2016)),
+            hit(760926, "Gold", Some(2022)),
+        ];
+        assert_eq!(
+            select_best_tmdb_hit(&hits, "Gold", Some(2016)),
+            Some(334524)
+        );
+        assert_eq!(
+            select_best_tmdb_hit(&hits, "Gold", Some(2022)),
+            Some(760926)
+        );
 
         // Never fall back to a movie 6 years away when the requested year is missing.
         let only_2016 = vec![hit(334524, "Gold", Some(2016))];
@@ -623,20 +639,34 @@ mod tmdb_matching_tests {
             hit(121, "The Lord of the Rings: The Two Towers", Some(2002)),
             hit(565, "The Ring", Some(2002)),
         ];
-        assert_eq!(select_best_tmdb_hit(&hits, "The Ring", Some(2002)), Some(565));
+        assert_eq!(
+            select_best_tmdb_hit(&hits, "The Ring", Some(2002)),
+            Some(565)
+        );
         assert_eq!(
             select_best_tmdb_hit(&hits, "The Lord of the Rings - The Two Towers", Some(2002)),
             Some(121)
         );
 
         // If TMDB only returns LOTR for a "The Ring" query, reject instead of merging.
-        let only_lotr = vec![hit(121, "The Lord of the Rings: The Two Towers", Some(2002))];
-        assert_eq!(select_best_tmdb_hit(&only_lotr, "The Ring", Some(2002)), None);
+        let only_lotr = vec![hit(
+            121,
+            "The Lord of the Rings: The Two Towers",
+            Some(2002),
+        )];
+        assert_eq!(
+            select_best_tmdb_hit(&only_lotr, "The Ring", Some(2002)),
+            None
+        );
 
         // Reverse: LOTR must never match The Ring when LOTR is absent.
         let only_ring = vec![hit(565, "The Ring", Some(2002))];
         assert_eq!(
-            select_best_tmdb_hit(&only_ring, "The Lord of the Rings: The Two Towers", Some(2002)),
+            select_best_tmdb_hit(
+                &only_ring,
+                "The Lord of the Rings: The Two Towers",
+                Some(2002)
+            ),
             None
         );
     }
@@ -667,7 +697,10 @@ mod tmdb_matching_tests {
         );
 
         let amelie = vec![hit(194, "Amélie", Some(2001))];
-        assert_eq!(select_best_tmdb_hit(&amelie, "Amelie", Some(2001)), Some(194));
+        assert_eq!(
+            select_best_tmdb_hit(&amelie, "Amelie", Some(2001)),
+            Some(194)
+        );
 
         let mut ringu = hit(2671, "The Ring", Some(1998));
         ringu.original_title = Some("Ringu".to_string());
@@ -677,7 +710,10 @@ mod tmdb_matching_tests {
         );
 
         // ±1 year tolerance for festival vs wide theatrical release (Dec 2016 vs Jan 2017)
-        let gold_split = vec![hit(334524, "Gold", Some(2016)), hit(760926, "Gold", Some(2022))];
+        let gold_split = vec![
+            hit(334524, "Gold", Some(2016)),
+            hit(760926, "Gold", Some(2022)),
+        ];
         assert_eq!(
             select_best_tmdb_hit(&gold_split, "Gold", Some(2017)),
             Some(334524)
@@ -764,7 +800,11 @@ mod tmdb_matching_tests {
             "Déjà.Vu.2006.1080p.BluRay.mkv",
         ] {
             let parsed = parse_release_name(disk_name);
-            assert_eq!(parsed.year, Some(2006), "year parse failed for {disk_name:?}");
+            assert_eq!(
+                parsed.year,
+                Some(2006),
+                "year parse failed for {disk_name:?}"
+            );
             assert_eq!(
                 select_best_tmdb_hit(&deja_vu, &parsed.title, parsed.year),
                 Some(7551),
@@ -780,21 +820,38 @@ mod tmdb_matching_tests {
 
         // Middle dots, modifier apostrophes, & vulgar fractions (WALL·E, The Naked Gun 2½ / 33⅓, 8½)
         let walle = vec![hit(10681, "WALL·E", Some(2008))];
-        assert_eq!(select_best_tmdb_hit(&walle, "WALL-E", Some(2008)), Some(10681));
-        assert_eq!(select_best_tmdb_hit(&walle, "WALLE", Some(2008)), Some(10681));
+        assert_eq!(
+            select_best_tmdb_hit(&walle, "WALL-E", Some(2008)),
+            Some(10681)
+        );
+        assert_eq!(
+            select_best_tmdb_hit(&walle, "WALLE", Some(2008)),
+            Some(10681)
+        );
 
-        let naked_gun_2 = vec![hit(36597, "The Naked Gun 2½: The Smell of Fear", Some(1991))];
+        let naked_gun_2 = vec![hit(
+            36597,
+            "The Naked Gun 2½: The Smell of Fear",
+            Some(1991),
+        )];
         assert_eq!(
             select_best_tmdb_hit(&naked_gun_2, "The Naked Gun 2 1-2", Some(1991)),
             Some(36597)
         );
-        let naked_gun_3 = vec![hit(36593, "The Naked Gun 33⅓: The Final Insult", Some(1994))];
+        let naked_gun_3 = vec![hit(
+            36593,
+            "The Naked Gun 33⅓: The Final Insult",
+            Some(1994),
+        )];
         assert_eq!(
             select_best_tmdb_hit(&naked_gun_3, "The Naked Gun 33 1-3", Some(1994)),
             Some(36593)
         );
         let eight_half = vec![hit(422, "8½", Some(1963))];
-        assert_eq!(select_best_tmdb_hit(&eight_half, "8 1-2", Some(1963)), Some(422));
+        assert_eq!(
+            select_best_tmdb_hit(&eight_half, "8 1-2", Some(1963)),
+            Some(422)
+        );
 
         // Unicode modifier apostrophe U+02BC (`Schindlerʼs List`)
         let schindler = vec![hit(424, "Schindler's List", Some(1993))];

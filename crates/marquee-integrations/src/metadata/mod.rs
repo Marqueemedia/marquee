@@ -5,8 +5,8 @@ pub mod imdb;
 pub mod mdblist;
 pub mod tmdb;
 pub mod trakt;
-pub mod tvmaze;
 pub mod tvdb;
+pub mod tvmaze;
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::HeaderMap;
@@ -64,9 +64,7 @@ pub(crate) fn validate_relay_base_url(
         .host_str()
         .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case(official_host));
     if host_is_official || same_url_origin(&clean_base, default_base_url) {
-        bail!(
-            "Keyless relay mode cannot target {official_host} directly; provide an API key"
-        );
+        bail!("Keyless relay mode cannot target {official_host} directly; provide an API key");
     }
     Ok(clean_base)
 }
@@ -116,14 +114,14 @@ pub use tvdb::{
     TvdbSearchResult, TvdbSeasonSummary, TvdbSeriesExtended, TvdbTestOutcome, TvdbUpdateRecord,
     bcp47_to_tvdb_lang, iso2_to_tvdb_country,
 };
-pub use tvmaze::{
-    DEFAULT_TVMAZE_BASE_URL, TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta,
-};
+pub use tvmaze::{DEFAULT_TVMAZE_BASE_URL, TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta};
 
 fn metadata_provider_rps(provider_label: &str) -> u32 {
     match provider_label {
         "tmdb" => 25,
+        "tmdb_relay" => 4,
         "tvdb" => 15,
+        "tvdb_relay" => 4,
         "tvmaze" => 5,
         "anilist" => 3,
         "thexem" => 5,

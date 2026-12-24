@@ -216,7 +216,12 @@ impl TmdbClient {
         let mut sorted_query: Vec<(&str, &str)> = query.to_vec();
         sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
         let clean_etag = if_none_match.map(str::trim).filter(|s| !s.is_empty());
-        let res = send_with_resilience(&self.resilience, "tmdb", || {
+        let provider_label = if self.is_relay() {
+            "tmdb_relay"
+        } else {
+            "tmdb"
+        };
+        let res = send_with_resilience(&self.resilience, provider_label, || {
             let mut req = self.build_get(&client, &url);
             if !sorted_query.is_empty() {
                 req = req.query(&sorted_query);
@@ -468,8 +473,7 @@ pub(super) fn non_empty(val: Option<String>) -> Option<String> {
 }
 
 pub(super) fn non_empty_trimmed(val: Option<String>) -> Option<String> {
-    val.map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 pub(super) fn image_url(base: &str, path: Option<String>) -> Option<String> {
@@ -747,7 +751,10 @@ mod tests {
         assert_eq!(movie.credits[0].name, "Timothée Chalamet");
         assert_eq!(movie.credits[0].credit_type, "cast");
         assert_eq!(movie.credits[2].name, "Denis Villeneuve");
-        assert_eq!(movie.credits[2].job.as_deref(), Some("Director · Screenplay"));
+        assert_eq!(
+            movie.credits[2].job.as_deref(),
+            Some("Director · Screenplay")
+        );
         assert_eq!(movie.credits[3].name, "Hans Zimmer");
         assert_eq!(movie.credits[3].job.as_deref(), Some("Composer"));
 
@@ -758,7 +765,10 @@ mod tests {
         let person = client.person_details(137427).await.unwrap().unwrap();
         assert_eq!(person.imdb_id.as_deref(), Some("nm0898288"));
         assert_eq!(person.credits.len(), 1);
-        assert_eq!(person.credits[0].job.as_deref(), Some("Director · Screenplay"));
+        assert_eq!(
+            person.credits[0].job.as_deref(),
+            Some("Director · Screenplay")
+        );
     }
 
     #[test]
@@ -978,7 +988,10 @@ mod tests {
         .unwrap()
         .with_relay_bearer_token(Some(SecretString::from("private-relay-token".to_string())));
 
-        let first = private_relay.movie_details_conditional(603, None).await.unwrap();
+        let first = private_relay
+            .movie_details_conditional(603, None)
+            .await
+            .unwrap();
         let captured_etag = match first {
             ConditionalFetch::Modified { value, etag } => {
                 assert_eq!(value.title, "The Matrix");

@@ -269,7 +269,9 @@ impl ScannerService {
             &best_match_ctx.simple_profiles,
             &best_match_ctx.ruleset,
             &best_match_ctx.bad_groups,
-            library.default_quality_profile_id.map(QualityProfileId::new),
+            library
+                .default_quality_profile_id
+                .map(QualityProfileId::new),
         ) && let Err(err) = self
             .targets
             .update_target(
@@ -537,10 +539,14 @@ impl ScannerService {
         }
 
         let base = clean_edition
-            .or((mode == ScanLabelMode::Custom).then_some(clean_custom).flatten())
+            .or((mode == ScanLabelMode::Custom)
+                .then_some(clean_custom)
+                .flatten())
             .or(res_label)
-            .or((mode == ScanLabelMode::LibraryName && !clean_library.is_empty())
-                .then_some(clean_library))
+            .or(
+                (mode == ScanLabelMode::LibraryName && !clean_library.is_empty())
+                    .then_some(clean_library),
+            )
             .unwrap_or("Default");
         for idx in 2..=999 {
             let candidate = format!("{base} #{idx}");
@@ -597,8 +603,8 @@ impl ScannerService {
         tmdb: Option<&TmdbClient>,
         excluded_tmdb_ids: &HashSet<i32>,
     ) -> Result<Option<(MediaItemId, bool)>, CoreError> {
-        if let Some(client) = tmdb
-            && let Some(tid) = search_tmdb_id(
+        if let Some(client) = tmdb {
+            let searched_tid = match search_tmdb_id(
                 client,
                 MediaType::Movie,
                 fallback_title,
@@ -606,82 +612,92 @@ impl ScannerService {
                 embedded_tmdb_id,
             )
             .await
-        {
-            if excluded_tmdb_ids.contains(&tid) {
-                tracing::info!(
-                    title = %fallback_title,
-                    tmdb_id = tid,
-                    "skipping excluded movie during library scan"
-                );
-                return Ok(None);
-            }
-            match client.movie_details(tid).await {
-                Ok(details) => {
-                    let mut external_ids = vec![(
-                        ExternalIdProvider::TmdbMovie,
-                        details.tmdb_id.to_string(),
-                    )];
-                    if let Some(ref imdb) = details.imdb_id {
-                        external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    let mut aliases = Vec::new();
-                    if let Some(orig) = details
-                        .original_title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&details.title))
-                    {
-                        aliases.push(UpsertAliasInput {
-                            alias: orig.to_string(),
-                            language: details.original_language.clone(),
-                            source: "tmdb".to_string(),
-                        });
-                    }
-                    let col_tmdb_id = details.collection_tmdb_id;
-                    let item = self
-                        .catalog
-                        .upsert_movie(UpsertMovieInput {
-                            title: details.title,
-                            year: details.year.or(fallback_year),
-                            overview: details.overview,
-                            status: Some(details.status),
-                            poster_url: details.poster_url,
-                            backdrop_url: details.backdrop_url,
-                            runtime_mins: details.runtime_mins,
-                            content_rating: details.content_rating,
-                            original_language: details.original_language,
-                            collection_id: None,
-                            in_cinemas_date: details.in_cinemas_date,
-                            digital_release_date: details.digital_release_date,
-                            physical_release_date: details.physical_release_date,
-                            external_ids,
-                            aliases,
-                            genres: details.genres,
-                            synced_now: true,
-                        })
-                        .await?;
-                    if let Some(col_tid) = col_tmdb_id
-                        && let Err(err) = self
-                            .catalog
-                            .ensure_collection_from_tmdb(client, col_tid)
-                            .await
-                    {
-                        tracing::warn!(
-                            media_item_id = %item.id,
-                            collection_tmdb_id = col_tid,
-                            error = %err,
-                            "failed syncing collection during library scan"
-                        );
-                    }
-                    return Ok(Some((item.id, true)));
-                }
+            {
+                Ok(tid) => tid,
                 Err(err) => {
                     tracing::warn!(
                         title = %fallback_title,
-                        tmdb_id = tid,
-                        error = %err,
-                        "failed fetching TMDB movie details during scan; creating unmatched item"
+                        error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                        "failed searching TMDB for movie during scan; creating unmatched item"
                     );
+                    None
+                }
+            };
+            if let Some(tid) = searched_tid {
+                if excluded_tmdb_ids.contains(&tid) {
+                    tracing::info!(
+                        title = %fallback_title,
+                        tmdb_id = tid,
+                        "skipping excluded movie during library scan"
+                    );
+                    return Ok(None);
+                }
+                match client.movie_details(tid).await {
+                    Ok(details) => {
+                        let mut external_ids =
+                            vec![(ExternalIdProvider::TmdbMovie, details.tmdb_id.to_string())];
+                        if let Some(ref imdb) = details.imdb_id {
+                            external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
+                        }
+                        let mut aliases = Vec::new();
+                        if let Some(orig) = details
+                            .original_title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&details.title))
+                        {
+                            aliases.push(UpsertAliasInput {
+                                alias: orig.to_string(),
+                                language: details.original_language.clone(),
+                                source: "tmdb".to_string(),
+                            });
+                        }
+                        let col_tmdb_id = details.collection_tmdb_id;
+                        let item = self
+                            .catalog
+                            .upsert_movie(UpsertMovieInput {
+                                title: details.title,
+                                year: details.year.or(fallback_year),
+                                overview: details.overview,
+                                status: Some(details.status),
+                                poster_url: details.poster_url,
+                                backdrop_url: details.backdrop_url,
+                                runtime_mins: details.runtime_mins,
+                                content_rating: details.content_rating,
+                                original_language: details.original_language,
+                                collection_id: None,
+                                in_cinemas_date: details.in_cinemas_date,
+                                digital_release_date: details.digital_release_date,
+                                physical_release_date: details.physical_release_date,
+                                external_ids,
+                                aliases,
+                                genres: details.genres,
+                                synced_now: true,
+                            })
+                            .await?;
+                        if let Some(col_tid) = col_tmdb_id
+                            && let Err(err) = self
+                                .catalog
+                                .ensure_collection_from_tmdb(client, col_tid)
+                                .await
+                        {
+                            tracing::warn!(
+                                media_item_id = %item.id,
+                                collection_tmdb_id = col_tid,
+                                error = %err,
+                                "failed syncing collection during library scan"
+                            );
+                        }
+                        return Ok(Some((item.id, true)));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            title = %fallback_title,
+                            tmdb_id = tid,
+                            error = %err,
+                            "failed fetching TMDB movie details during scan; creating unmatched item"
+                        );
+                    }
                 }
             }
         }
@@ -735,177 +751,191 @@ impl ScannerService {
         // fuzzy-searching TVDB and risking cross-wiring).
         let skip_fuzzy_tvdb_for_explicit_tmdb =
             embedded_tvdb_id.is_none() && embedded_tmdb_id.is_some();
-        if !skip_fuzzy_tvdb_for_explicit_tmdb
-            && let Some(tvdb_client) = tvdb
-            && let Some(tvdb_id) = search_tvdb_id(
+        if !skip_fuzzy_tvdb_for_explicit_tmdb && let Some(tvdb_client) = tvdb {
+            let searched_tvdb_id = match search_tvdb_id(
                 tvdb_client,
                 fallback_title,
                 fallback_year,
                 embedded_tvdb_id,
             )
             .await
-        {
-            match tvdb_client.series_extended(tvdb_id).await {
-                Ok(Some(ext)) => {
-                    if let Some(tid) = ext.tmdb_id
-                        && excluded_tmdb_ids.contains(&tid)
-                    {
-                        tracing::info!(
-                            title = %fallback_title,
-                            tvdb_id,
-                            tmdb_id = tid,
-                            "skipping excluded series during library scan"
-                        );
-                        return Ok(None);
-                    }
-                    let effective_ordering = match default_episode_ordering {
-                        EpisodeOrdering::Absolute => EpisodeOrdering::Absolute,
-                        EpisodeOrdering::TmdbAired if tmdb.is_some() => EpisodeOrdering::TmdbAired,
-                        _ => EpisodeOrdering::TvdbAired,
-                    };
-                    let season_type = if effective_ordering == EpisodeOrdering::Absolute {
-                        "absolute"
-                    } else {
-                        "default"
-                    };
-                    let lang = tvdb_client.preferences().preferred_tvdb_episode_lang();
-                    let mut tvdb_eps_ok = false;
-                    let mut tvdb_eps = match tvdb_client
-                        .series_episodes_in_language(tvdb_id, season_type, lang)
-                        .await
-                    {
-                        Ok(eps) => {
-                            tvdb_eps_ok = true;
-                            eps
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                title = %fallback_title,
-                                tvdb_id,
-                                error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                                "failed fetching TVDB episodes during library scan"
-                            );
-                            Vec::new()
-                        }
-                    };
-                    if tvdb_eps.is_empty()
-                        && season_type == "absolute"
-                        && let Ok(fallback_eps) = tvdb_client
-                            .series_episodes_in_language(tvdb_id, "default", lang)
-                            .await
-                    {
-                        tvdb_eps_ok = true;
-                        tvdb_eps = fallback_eps;
-                    }
-                    let season_meta: HashMap<i32, &_> =
-                        ext.seasons.iter().map(|s| (s.season_number, s)).collect();
-                    let mut grouped: BTreeMap<i32, Vec<UpsertEpisodeInput>> = BTreeMap::new();
-                    for ep in tvdb_eps {
-                        grouped
-                            .entry(ep.season_number)
-                            .or_default()
-                            .push(UpsertEpisodeInput {
-                                episode_number: ep.episode_number,
-                                absolute_number: ep.absolute_number,
-                                scene_season_number: None,
-                                scene_episode_number: None,
-                                scene_absolute_number: None,
-                                title: ep.title,
-                                overview: ep.overview,
-                                air_date: ep.air_date,
-                                air_timestamp: None,
-                                runtime_mins: ep.runtime_mins,
-                            });
-                    }
-                    let seasons_input: Vec<UpsertSeasonInput> = grouped
-                        .into_iter()
-                        .map(|(snum, eps)| {
-                            let meta = season_meta.get(&snum);
-                            let air_date = eps.iter().find_map(|e| e.air_date.clone());
-                            UpsertSeasonInput {
-                                season_number: snum,
-                                name: meta.and_then(|m| m.name.clone()),
-                                overview: None,
-                                poster_url: meta.and_then(|m| m.poster_url.clone()),
-                                air_date,
-                                episodes: eps,
-                            }
-                        })
-                        .collect();
-
-                    let mut external_ids = vec![(ExternalIdProvider::Tvdb, ext.tvdb_id.to_string())];
-                    if let Some(tid) = ext.tmdb_id {
-                        external_ids.push((ExternalIdProvider::TmdbTv, tid.to_string()));
-                    }
-                    if let Some(ref imdb) = ext.imdb_id {
-                        external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    let aliases: Vec<UpsertAliasInput> = ext
-                        .aliases
-                        .into_iter()
-                        .filter(|a| !a.eq_ignore_ascii_case(&ext.name))
-                        .map(|alias| UpsertAliasInput {
-                            alias,
-                            language: None,
-                            source: "tvdb".to_string(),
-                        })
-                        .collect();
-
-                    let title = if ext.name.trim().is_empty() {
-                        fallback_title.to_string()
-                    } else {
-                        ext.name
-                    };
-                    let item = self
-                        .catalog
-                        .upsert_series(UpsertSeriesInput {
-                            media_type,
-                            title,
-                            year: ext.year.or(fallback_year),
-                            overview: ext.overview,
-                            status: ext.status,
-                            poster_url: ext.poster_url,
-                            backdrop_url: ext.backdrop_url,
-                            runtime_mins: ext.runtime_mins,
-                            content_rating: ext.content_rating,
-                            original_language: ext.original_language,
-                            series_type,
-                            broadcast_type: None,
-                            network_name: ext.network_name,
-                            episode_ordering: effective_ordering,
-                            tmdb_episode_group_id: None,
-                            external_ids,
-                            aliases,
-                            genres: ext.genres,
-                            synced_now: tvdb_eps_ok && !seasons_input.is_empty(),
-                        })
-                        .await?;
-                    if !seasons_input.is_empty() {
-                        let _ = self
-                            .catalog
-                            .sync_seasons_and_episodes(
-                                item.id,
-                                seasons_input,
-                                Some(&self.quality),
-                            )
-                            .await;
-                    }
-                    return Ok(Some((item.id, true)));
-                }
-                Ok(None) => {}
+            {
+                Ok(id) => id,
                 Err(err) => {
                     tracing::warn!(
                         title = %fallback_title,
-                        tvdb_id,
                         error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                        "failed fetching TVDB series details during scan; falling back"
+                        "failed searching TVDB for series during scan; falling back"
                     );
+                    None
+                }
+            };
+            if let Some(tvdb_id) = searched_tvdb_id {
+                match tvdb_client.series_extended(tvdb_id).await {
+                    Ok(Some(ext)) => {
+                        if let Some(tid) = ext.tmdb_id
+                            && excluded_tmdb_ids.contains(&tid)
+                        {
+                            tracing::info!(
+                                title = %fallback_title,
+                                tvdb_id,
+                                tmdb_id = tid,
+                                "skipping excluded series during library scan"
+                            );
+                            return Ok(None);
+                        }
+                        let effective_ordering = match default_episode_ordering {
+                            EpisodeOrdering::Absolute => EpisodeOrdering::Absolute,
+                            EpisodeOrdering::TmdbAired if tmdb.is_some() => {
+                                EpisodeOrdering::TmdbAired
+                            }
+                            _ => EpisodeOrdering::TvdbAired,
+                        };
+                        let season_type = if effective_ordering == EpisodeOrdering::Absolute {
+                            "absolute"
+                        } else {
+                            "default"
+                        };
+                        let lang = tvdb_client.preferences().preferred_tvdb_episode_lang();
+                        let mut tvdb_eps_ok = false;
+                        let mut tvdb_eps = match tvdb_client
+                            .series_episodes_in_language(tvdb_id, season_type, lang)
+                            .await
+                        {
+                            Ok(eps) => {
+                                tvdb_eps_ok = true;
+                                eps
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    title = %fallback_title,
+                                    tvdb_id,
+                                    error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                                    "failed fetching TVDB episodes during library scan"
+                                );
+                                Vec::new()
+                            }
+                        };
+                        if tvdb_eps.is_empty()
+                            && season_type == "absolute"
+                            && let Ok(fallback_eps) = tvdb_client
+                                .series_episodes_in_language(tvdb_id, "default", lang)
+                                .await
+                        {
+                            tvdb_eps_ok = true;
+                            tvdb_eps = fallback_eps;
+                        }
+                        let season_meta: HashMap<i32, &_> =
+                            ext.seasons.iter().map(|s| (s.season_number, s)).collect();
+                        let mut grouped: BTreeMap<i32, Vec<UpsertEpisodeInput>> = BTreeMap::new();
+                        for ep in tvdb_eps {
+                            grouped
+                                .entry(ep.season_number)
+                                .or_default()
+                                .push(UpsertEpisodeInput {
+                                    episode_number: ep.episode_number,
+                                    absolute_number: ep.absolute_number,
+                                    scene_season_number: None,
+                                    scene_episode_number: None,
+                                    scene_absolute_number: None,
+                                    title: ep.title,
+                                    overview: ep.overview,
+                                    air_date: ep.air_date,
+                                    air_timestamp: None,
+                                    runtime_mins: ep.runtime_mins,
+                                });
+                        }
+                        let seasons_input: Vec<UpsertSeasonInput> = grouped
+                            .into_iter()
+                            .map(|(snum, eps)| {
+                                let meta = season_meta.get(&snum);
+                                let air_date = eps.iter().find_map(|e| e.air_date.clone());
+                                UpsertSeasonInput {
+                                    season_number: snum,
+                                    name: meta.and_then(|m| m.name.clone()),
+                                    overview: None,
+                                    poster_url: meta.and_then(|m| m.poster_url.clone()),
+                                    air_date,
+                                    episodes: eps,
+                                }
+                            })
+                            .collect();
+
+                        let mut external_ids =
+                            vec![(ExternalIdProvider::Tvdb, ext.tvdb_id.to_string())];
+                        if let Some(tid) = ext.tmdb_id {
+                            external_ids.push((ExternalIdProvider::TmdbTv, tid.to_string()));
+                        }
+                        if let Some(ref imdb) = ext.imdb_id {
+                            external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
+                        }
+                        let aliases: Vec<UpsertAliasInput> = ext
+                            .aliases
+                            .into_iter()
+                            .filter(|a| !a.eq_ignore_ascii_case(&ext.name))
+                            .map(|alias| UpsertAliasInput {
+                                alias,
+                                language: None,
+                                source: "tvdb".to_string(),
+                            })
+                            .collect();
+
+                        let title = if ext.name.trim().is_empty() {
+                            fallback_title.to_string()
+                        } else {
+                            ext.name
+                        };
+                        let item = self
+                            .catalog
+                            .upsert_series(UpsertSeriesInput {
+                                media_type,
+                                title,
+                                year: ext.year.or(fallback_year),
+                                overview: ext.overview,
+                                status: ext.status,
+                                poster_url: ext.poster_url,
+                                backdrop_url: ext.backdrop_url,
+                                runtime_mins: ext.runtime_mins,
+                                content_rating: ext.content_rating,
+                                original_language: ext.original_language,
+                                series_type,
+                                broadcast_type: None,
+                                network_name: ext.network_name,
+                                episode_ordering: effective_ordering,
+                                tmdb_episode_group_id: None,
+                                external_ids,
+                                aliases,
+                                genres: ext.genres,
+                                synced_now: tvdb_eps_ok && !seasons_input.is_empty(),
+                            })
+                            .await?;
+                        if !seasons_input.is_empty() {
+                            let _ = self
+                                .catalog
+                                .sync_seasons_and_episodes(
+                                    item.id,
+                                    seasons_input,
+                                    Some(&self.quality),
+                                )
+                                .await;
+                        }
+                        return Ok(Some((item.id, true)));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            title = %fallback_title,
+                            tvdb_id,
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "failed fetching TVDB series details during scan; falling back"
+                        );
+                    }
                 }
             }
         }
 
-        if let Some(client) = tmdb
-            && let Some(tid) = search_tmdb_id(
+        if let Some(client) = tmdb {
+            let searched_tid = match search_tmdb_id(
                 client,
                 media_type,
                 fallback_title,
@@ -913,20 +943,32 @@ impl ScannerService {
                 embedded_tmdb_id,
             )
             .await
-        {
-            if excluded_tmdb_ids.contains(&tid) {
-                tracing::info!(
-                    title = %fallback_title,
-                    tmdb_id = tid,
-                    "skipping excluded series during library scan"
-                );
-                return Ok(None);
-            }
-            match client.tv_details(tid).await {
-                Ok(details) => {
-                    // Fetch season episodes concurrently (bounded semaphore) outside any DB transaction.
-                    let semaphore = tokio::sync::Semaphore::new(MAX_CONCURRENT_SCAN_SEASON_FETCHES);
-                    let seasons_input: Vec<UpsertSeasonInput> =
+            {
+                Ok(tid) => tid,
+                Err(err) => {
+                    tracing::warn!(
+                        title = %fallback_title,
+                        error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                        "failed searching TMDB for series during scan; creating unmatched item"
+                    );
+                    None
+                }
+            };
+            if let Some(tid) = searched_tid {
+                if excluded_tmdb_ids.contains(&tid) {
+                    tracing::info!(
+                        title = %fallback_title,
+                        tmdb_id = tid,
+                        "skipping excluded series during library scan"
+                    );
+                    return Ok(None);
+                }
+                match client.tv_details(tid).await {
+                    Ok(details) => {
+                        // Fetch season episodes concurrently (bounded semaphore) outside any DB transaction.
+                        let semaphore =
+                            tokio::sync::Semaphore::new(MAX_CONCURRENT_SCAN_SEASON_FETCHES);
+                        let seasons_input: Vec<UpsertSeasonInput> =
                         join_all(details.seasons.iter().map(|s| {
                             let sem = &semaphore;
                             async move {
@@ -970,70 +1012,70 @@ impl ScannerService {
                         }))
                         .await;
 
-                    let mut external_ids =
-                        vec![(ExternalIdProvider::TmdbTv, details.tmdb_id.to_string())];
-                    if let Some(tvdb) = details.tvdb_id {
-                        external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
-                    }
-                    if let Some(ref imdb) = details.imdb_id {
-                        external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
-                    }
-                    let mut aliases = Vec::new();
-                    if let Some(orig) = details
-                        .original_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&details.title))
-                    {
-                        aliases.push(UpsertAliasInput {
-                            alias: orig.to_string(),
-                            language: details.original_language.clone(),
-                            source: "tmdb".to_string(),
-                        });
-                    }
-                    let item = self
-                        .catalog
-                        .upsert_series(UpsertSeriesInput {
-                            media_type,
-                            title: details.title,
-                            year: details.year.or(fallback_year),
-                            overview: details.overview,
-                            status: Some(details.status),
-                            poster_url: details.poster_url,
-                            backdrop_url: details.backdrop_url,
-                            runtime_mins: details.runtime_mins,
-                            content_rating: details.content_rating,
-                            original_language: details.original_language,
-                            series_type,
-                            broadcast_type: None,
-                            network_name: details.network_name,
-                            episode_ordering: default_episode_ordering,
-                            tmdb_episode_group_id: None,
-                            external_ids,
-                            aliases,
-                            genres: details.genres,
-                            synced_now: true,
-                        })
-                        .await?;
-                    if !seasons_input.is_empty() {
-                        let _ = self
+                        let mut external_ids =
+                            vec![(ExternalIdProvider::TmdbTv, details.tmdb_id.to_string())];
+                        if let Some(tvdb) = details.tvdb_id {
+                            external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
+                        }
+                        if let Some(ref imdb) = details.imdb_id {
+                            external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
+                        }
+                        let mut aliases = Vec::new();
+                        if let Some(orig) =
+                            details.original_name.as_deref().map(str::trim).filter(|s| {
+                                !s.is_empty() && !s.eq_ignore_ascii_case(&details.title)
+                            })
+                        {
+                            aliases.push(UpsertAliasInput {
+                                alias: orig.to_string(),
+                                language: details.original_language.clone(),
+                                source: "tmdb".to_string(),
+                            });
+                        }
+                        let item = self
                             .catalog
-                            .sync_seasons_and_episodes(
-                                item.id,
-                                seasons_input,
-                                Some(&self.quality),
-                            )
-                            .await;
+                            .upsert_series(UpsertSeriesInput {
+                                media_type,
+                                title: details.title,
+                                year: details.year.or(fallback_year),
+                                overview: details.overview,
+                                status: Some(details.status),
+                                poster_url: details.poster_url,
+                                backdrop_url: details.backdrop_url,
+                                runtime_mins: details.runtime_mins,
+                                content_rating: details.content_rating,
+                                original_language: details.original_language,
+                                series_type,
+                                broadcast_type: None,
+                                network_name: details.network_name,
+                                episode_ordering: default_episode_ordering,
+                                tmdb_episode_group_id: None,
+                                external_ids,
+                                aliases,
+                                genres: details.genres,
+                                synced_now: true,
+                            })
+                            .await?;
+                        if !seasons_input.is_empty() {
+                            let _ = self
+                                .catalog
+                                .sync_seasons_and_episodes(
+                                    item.id,
+                                    seasons_input,
+                                    Some(&self.quality),
+                                )
+                                .await;
+                        }
+                        return Ok(Some((item.id, true)));
                     }
-                    return Ok(Some((item.id, true)));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        title = %fallback_title,
-                        tmdb_id = tid,
-                        error = %err,
-                        "failed fetching TMDB TV details during scan; creating unmatched item"
-                    );
+                    Err(err) => {
+                        tracing::warn!(
+                            title = %fallback_title,
+                            tmdb_id = tid,
+                            error = %err,
+                            "failed fetching TMDB TV details during scan; creating unmatched item"
+                        );
+                    }
                 }
             }
         }
@@ -1142,7 +1184,11 @@ pub(super) fn parse_candidate_hints(candidate: &DiscoveredCandidate) -> Candidat
             .files
             .first()
             .and_then(|f| {
-                let f_leaf = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path);
+                let f_leaf = f
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&f.relative_path);
                 parse_release_name(f_leaf).resolution
             })
             .or_else(|| parent_parsed.as_ref().and_then(|p| p.resolution.clone()))

@@ -294,7 +294,7 @@ impl TvdbClient {
                 let relay_bearer = bearer_token
                     .as_ref()
                     .map(|s| super::strip_bearer_prefix(s.expose_secret()));
-                let res = send_with_resilience(&self.resilience, "tvdb", || {
+                let res = send_with_resilience(&self.resilience, "tvdb_relay", || {
                     let mut req = client
                         .get(&url)
                         .header(reqwest::header::ACCEPT, "application/json")
@@ -401,9 +401,10 @@ impl TvdbClient {
                 if !res.status().is_success() {
                     bail!("TVDB v4 relay returned HTTP {}", res.status());
                 }
-                let _: serde_json::Value = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
-                    .await
-                    .context("TVDB v4 relay /languages returned invalid JSON")?;
+                let _: serde_json::Value =
+                    read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
+                        .await
+                        .context("TVDB v4 relay /languages returned invalid JSON")?;
                 Ok(TvdbTestOutcome {
                     ok: true,
                     mode: "relay".to_string(),
@@ -419,9 +420,8 @@ impl TvdbClient {
                 // prior to `/login` succeeding (so transient network errors don't break live traffic).
                 let lock = self.http.long_session_lock(session_cache_key).await;
                 let _guard = lock.lock().await;
-                let (_token, latency_ms) = self
-                    .login_locked(api_key, pin, session_cache_key)
-                    .await?;
+                let (_token, latency_ms) =
+                    self.login_locked(api_key, pin, session_cache_key).await?;
                 Ok(TvdbTestOutcome {
                     ok: true,
                     mode: if pin.is_some() {
@@ -434,7 +434,6 @@ impl TvdbClient {
             }
         }
     }
-
 }
 
 #[cfg(test)]
@@ -680,7 +679,11 @@ mod tests {
         assert_eq!(hits[0].tvdb_id, 424536);
         assert_eq!(hits[0].name, "Frieren: Beyond Journey's End");
 
-        let by_imdb = relay.find_series_by_remote_id("tt22248376").await.unwrap().unwrap();
+        let by_imdb = relay
+            .find_series_by_remote_id("tt22248376")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(by_imdb.tvdb_id, 424536);
 
         let updates = relay.series_updates(1_700_000_000, 2).await.unwrap();
@@ -730,7 +733,10 @@ mod tests {
         )
         .unwrap();
 
-        let hits = relay.search_series("  Breaking   Bad  ", None).await.unwrap();
+        let hits = relay
+            .search_series("  Breaking   Bad  ", None)
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1);
 
         let ep_updates = relay.episode_updates(1_700_000_400, 2).await.unwrap();
@@ -741,7 +747,10 @@ mod tests {
 
         let received = server.received_requests().await.unwrap();
         let search_req = received.iter().find(|r| r.url.path() == "/search").unwrap();
-        assert_eq!(search_req.url.query(), Some("query=breaking+bad&type=series"));
+        assert_eq!(
+            search_req.url.query(),
+            Some("query=breaking+bad&type=series")
+        );
         assert!(
             search_req
                 .headers
@@ -750,7 +759,10 @@ mod tests {
                 .is_some_and(|v| v.contains("gzip"))
         );
 
-        let updates_req = received.iter().find(|r| r.url.path() == "/updates").unwrap();
+        let updates_req = received
+            .iter()
+            .find(|r| r.url.path() == "/updates")
+            .unwrap();
         assert_eq!(
             updates_req.url.query(),
             Some("page=0&since=1700000400&type=episodes")
@@ -758,7 +770,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_episode_translations_backfill_missing_titles_and_default_season_type_and_remote_ids_work() {
+    async fn partial_episode_translations_backfill_missing_titles_and_default_season_type_and_remote_ids_work()
+     {
         use wiremock::matchers::header;
 
         let server = MockServer::start().await;
@@ -974,7 +987,11 @@ mod tests {
         let outcome = relay.test_connection().await.unwrap();
         assert_eq!(outcome.mode, "relay");
 
-        let ext_first = relay.series_extended_conditional(81189, None).await.unwrap().unwrap();
+        let ext_first = relay
+            .series_extended_conditional(81189, None)
+            .await
+            .unwrap()
+            .unwrap();
         let ext_etag = match ext_first {
             ConditionalFetch::Modified { value, etag } => {
                 assert_eq!(value.name, "Breaking Bad");
