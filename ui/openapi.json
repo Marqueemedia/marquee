@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.9"
+    "version": "2.0.0-rc.10"
   },
   "paths": {
     "/api/v1/account/lists": {

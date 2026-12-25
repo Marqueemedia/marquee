@@ -2223,3 +2223,553 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
         .iter()
         .any(|r| r.contains("Target requires edition 'Director's Cut'")));
 }
+
+#[tokio::test]
+async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_scopes_tv_seasons() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_sweep_audit");
+    let tv_root = dir.path().join("tv_sweep_audit");
+    let bh_dir = dir.path().join("bh_sweep_audit");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+    std::fs::create_dir_all(&bh_dir).unwrap();
+
+    let (lib, _inc_item, prof, active_movie) = setup_movie_target(&rt, &movies_root).await;
+    let rf_id = lib.root_folders[0].id;
+
+    // 1. Add a profile-less monitored movie (must be excluded by SQL filter)
+    let no_prof_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Profileless".to_string(),
+            year: Some(2020),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: no_prof_item.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Profileless (2020)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. Add a pre-air movie (must be skipped without starving the batch)
+    let tomorrow = (chrono::Utc::now() + chrono::Duration::days(5))
+        .format("%Y-%m-%d")
+        .to_string();
+    let future_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "FutureFilm".to_string(),
+            year: Some(2027),
+            overview: None,
+            status: Some("announced".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: Some(tomorrow.clone()),
+            digital_release_date: Some(tomorrow.clone()),
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: future_item.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "FutureFilm (2027)".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // 3. Place an active download claim on active_movie so sweep skips it
+    let now = chrono::Utc::now().fixed_offset();
+    let claim_tid = active_movie.summary.id.as_i64();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let td = tracked_downloads::ActiveModel {
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("ActiveFilm.2024.1080p.WEB-DL".to_string()),
+                    version_target_id: Set(Some(claim_tid)),
+                    state: Set(DownloadState::Downloading.as_str().to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                active_download_claims::ActiveModel {
+                    claim_key: Set(format!("target:{claim_tid}:movie")),
+                    tracked_download_id: Set(td.id),
+                    created_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // 4. Add a valid released movie that MUST be picked and grabbed on missing_upgrade_sweep(1)
+    let ready_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "ReadyFilm".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(120),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "998877".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let ready_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: ready_item.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "ReadyFilm (2024)".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Enable broadcast_pre_air_guard_enabled and configure lazy <caps> returning tmdbid-only support
+    let auto_cfg = marquee_core::settings::AutomationSettings {
+        broadcast_pre_air_guard_enabled: true,
+        ..Default::default()
+    };
+    rt.config_store
+        .set_json(marquee_core::settings::CONFIG_KEY_AUTOMATION, &auto_cfg, 1)
+        .await
+        .unwrap();
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<caps><searching>
+  <search available="yes" supportedParams="q" />
+  <movie-search available="yes" supportedParams="q,tmdbid" />
+  <tv-search available="yes" supportedParams="q,tvdbid,season,ep" />
+</searching></caps>"#,
+        ))
+        .expect(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("tmdbid", "998877"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>ReadyFilm.2024.1080p.WEB-DL.x264-GRP</title>
+  <guid>ready-1</guid>
+  <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+  <link>magnet:?xt=urn:btih:1212121212121212121212121212121212121212</link>
+  <enclosure url="magnet:?xt=urn:btih:1212121212121212121212121212121212121212" length="3000000000" type="application/x-bittorrent" />
+  <torznab:attr name="seeders" value="25" />
+</item></channel></rss>"#,
+        ))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "BH".to_string(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "LazyCaps".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![2000, 5000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Even with profile-less, pre-air, and actively-claimed movies ahead in queue, sweep(1) finds ReadyFilm
+    // AND lazily probes <caps> once to send tmdbid!
+    let sweep = rt
+        .acquisition
+        .missing_upgrade_sweep(1, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(sweep.targets_checked, 1);
+    assert_eq!(sweep.grabs_triggered, 1);
+    let ready_after = version_targets::Entity::find_by_id(ready_target.summary.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ready_after.last_searched_at.is_some());
+
+    // 5. Verify season-scoped TV sweep queries `season=1` when Season 1 has 3 missing episodes
+    let tv_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
+            name: "TV Any".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: false,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: marquee_domain::quality::default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Sweep".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Default,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "ScopedShow".to_string(),
+            year: Some(2020),
+            overview: None,
+            status: Some("ended".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TvdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "556677".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2020-01-01".to_string()),
+                episodes: (1..=3)
+                    .map(|ep| UpsertEpisodeInput {
+                        episode_number: ep,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some(format!("Ep {ep}")),
+                        overview: None,
+                        air_date: Some("2020-01-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    })
+                    .collect(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    rt.targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "ScopedShow (2020)".to_string(),
+            quality_profile_id: Some(tv_prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "556677"))
+        .and(query_param("season", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>ScopedShow.S01.1080p.WEB-DL.x264-GRP</title>
+  <guid>scoped-s01</guid>
+  <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+  <link>magnet:?xt=urn:btih:3434343434343434343434343434343434343434</link>
+  <enclosure url="magnet:?xt=urn:btih:3434343434343434343434343434343434343434" length="4000000000" type="application/x-bittorrent" />
+  <torznab:attr name="seeders" value="15" />
+</item></channel></rss>"#,
+        ))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let tv_sweep = rt
+        .acquisition
+        .missing_upgrade_sweep(1, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(tv_sweep.targets_checked, 1);
+    assert_eq!(tv_sweep.grabs_triggered, 1);
+}
+
+#[tokio::test]
+async fn rss_sync_ranks_candidates_across_feeds_before_grabbing() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_rss_rank");
+    let bh_dir = dir.path().join("bh_rss_rank");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&bh_dir).unwrap();
+    let (_lib, _item, _prof, _target) = setup_movie_target(&rt, &movies_root).await;
+
+    let srv_low = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>Inception.2010.1080p.WEB-DL.x264-LOW</title>
+  <guid>low-1080</guid>
+  <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+  <link>magnet:?xt=urn:btih:5555555555555555555555555555555555555555</link>
+  <enclosure url="magnet:?xt=urn:btih:5555555555555555555555555555555555555555" length="4000000000" type="application/x-bittorrent" />
+  <torznab:attr name="seeders" value="50" />
+</item></channel></rss>"#,
+        ))
+        .mount(&srv_low)
+        .await;
+
+    let srv_high = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>Inception.2010.2160p.UHD.BluRay.REMUX.HEVC-HIGH</title>
+  <guid>high-2160</guid>
+  <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+  <link>magnet:?xt=urn:btih:6666666666666666666666666666666666666666</link>
+  <enclosure url="magnet:?xt=urn:btih:6666666666666666666666666666666666666666" length="40000000000" type="application/x-bittorrent" />
+  <torznab:attr name="seeders" value="5" />
+</item></channel></rss>"#,
+        ))
+        .mount(&srv_high)
+        .await;
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "BH".to_string(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    for (name, priority, uri) in [("LowFeed", 1, srv_low.uri()), ("HighFeed", 2, srv_high.uri())] {
+        rt.acquisition
+            .create_indexer(SaveIndexerInput {
+                name: name.to_string(),
+                protocol: IndexerProtocol::Torznab,
+                base_url: uri,
+                api_key: Some("k".to_string()),
+                categories: vec![2000],
+                enabled: true,
+                enable_rss: true,
+                enable_interactive_search: true,
+                enable_automatic_search: true,
+                priority,
+                rate_limit_per_min: 60,
+                minimum_seeders: 0,
+                use_proxy: false,
+                download_client_id: None,
+                api_path: Some("/api".to_string()),
+                additional_params: None,
+                retention_days: None,
+                allow_insecure_tls: false,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::None,
+                skip_stalled_strikes: false,
+                tag_ids: vec![],
+            })
+            .await
+            .unwrap();
+    }
+
+    let sum = rt
+        .acquisition
+        .rss_sync(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(sum.indexers_polled, 2);
+    assert_eq!(sum.grabs_triggered, 1, "sum={sum:?}");
+
+    let tracked = tracked_downloads::Entity::find()
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].release_title, "Inception.2010.2160p.UHD.BluRay.REMUX.HEVC-HIGH");
+}

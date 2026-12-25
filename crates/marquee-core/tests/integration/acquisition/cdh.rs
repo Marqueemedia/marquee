@@ -602,7 +602,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
             vec![],
         )
         .await;
-    assert!(matches!(ro_res, Err(CoreError::Validation { .. })));
+    assert!(matches!(ro_res, Err(CoreError::Forbidden(_))));
     cfg.read_only_mode = false;
     rt.importer.update_media_management_config(cfg).await.unwrap();
 

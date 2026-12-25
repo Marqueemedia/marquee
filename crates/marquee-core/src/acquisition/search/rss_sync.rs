@@ -1,9 +1,12 @@
-//! Periodic RSS feed polling, catalog matching, watermark persistence, and auto-grab triggering.
+//! Periodic RSS feed polling, cross-feed ranking, watermark persistence, and auto-grab triggering.
 //!
 //! Owns `AcquisitionService::rss_sync`, snapshot preloading on `ReadDb`, lazy per-item hydration,
-//! and RSS watermark advancement. Does *not* own interactive/automatic searches (`target_search`,
-//! `auto_sweep`) or delayed grab execution (`acquisition::grab::delayed`).
-//! Invariants: skips in `read_only_mode`, enforces `max_auto_grabs_per_hour`, and runs RSS HTTP fetches outside write TXs.
+//! collect-then-rank candidate selection across all polled feeds, and RSS watermark advancement.
+//! Does *not* own interactive/automatic searches (`target_search`, `auto_sweep`) or delayed grab
+//! execution (`acquisition::grab::delayed`).
+//! Invariants: skips in `read_only_mode`, enforces `max_auto_grabs_per_hour`, polls all RSS feeds
+//! before ranking/grabbing so superior releases win across feeds, and only advances watermarks
+//! when processing completes without hitting hourly caps or cancellation.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -15,14 +18,8 @@ use marquee_db::entities::{
     media_items, movie_details, tracked_downloads, version_target_episodes, version_target_tags,
     version_targets,
 };
-use marquee_domain::parser::{
-    parse_release_name, release_matches_target_edition, release_matches_target_language,
-};
-use marquee_domain::quality::release_profiles::evaluate_release_profiles_for_media_type;
-use marquee_domain::quality::{
-    CompiledRuleset, QualityProfile, ScoreContext, effective_profile_for_target_language,
-    score_release_with_context,
-};
+use marquee_domain::parser::parse_release_name;
+use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{
     DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, TagId,
     VersionTargetId,
@@ -38,16 +35,16 @@ use tokio_util::sync::CancellationToken;
 use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest, select_delay_profile_for_media_type};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
-use crate::quality::DelayProfileView;
+use crate::quality::{DelayProfileView, PreferredProtocol};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air, should_skip_tba_episodes};
+use super::evaluate::{TargetReleaseEvalInput, evaluate_release_for_target};
 use super::matching::{
-    BlocklistLookup, CatalogMatchIndex, UpgradeTargetContext, candidate_eval_for_upgrade,
-    evaluate_upgrade_over_target, load_effective_quality_profiles, looks_like_tv_release,
-    match_release_to_item_episodes, normalize_candidate_size_bytes, normalize_match_title,
-    release_matches_item_constraints,
+    BlocklistLookup, CatalogMatchIndex, load_effective_quality_profiles, looks_like_tv_release,
+    match_release_to_item_episodes, release_matches_item_constraints,
 };
+use super::query_and_rank::ProtocolRanking;
 use super::{
     RssSyncSummary, indexer_download_protocol, indexer_matches_target_tags,
     parse_protocol_preference,
@@ -57,6 +54,7 @@ struct RssSyncState {
     now: DateTime<Utc>,
     rss_indexers: Vec<indexers::Model>,
     tags_by_indexer: HashMap<i64, Vec<TagId>>,
+    prefer_freeleech_map: HashMap<i64, FreeleechMode>,
     targets_by_item: HashMap<i64, Vec<version_targets::Model>>,
     catalog: CatalogMatchIndex,
     movie_details_by_item: HashMap<i64, movie_details::Model>,
@@ -87,6 +85,22 @@ struct RssLazyCache {
     seadex_by_item: HashMap<i64, Option<marquee_integrations::quality_sync::SeaDexEntry>>,
 }
 
+struct RssCandidateGrab {
+    target_id: i64,
+    is_movie: bool,
+    ep_ids: Vec<i64>,
+    indexer_id: i64,
+    prefers_protocol_override: bool,
+    prefers_protocol_tiebreak: bool,
+    is_season_pack: bool,
+    quality_rank: Option<usize>,
+    custom_format_score: i32,
+    preferred_size_delta_tenths: Option<u32>,
+    is_freeleech: bool,
+    seeders: Option<i32>,
+    grab_req: GrabReleaseRequest,
+}
+
 type RssWatermark = (String, Option<DateTime<FixedOffset>>);
 
 impl AcquisitionService {
@@ -108,7 +122,54 @@ impl AcquisitionService {
         let mut summary = RssSyncSummary::default();
         let mut hourly_grabs = state.initial_hourly_grabs;
 
-        for idx_row in &state.rss_indexers {
+        // Phase 1: Poll all RSS feeds before evaluating/grabbing so better releases win across feeds.
+        let mut polled_feeds: Vec<(usize, Vec<RawRelease>, Option<RssWatermark>)> =
+            Vec::with_capacity(state.rss_indexers.len());
+        for (idx_pos, idx_row) in state.rss_indexers.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::BadRequest("RSS sync cancelled".into()));
+            }
+            if let Some((new_releases, top_watermark)) =
+                self.poll_rss_indexer(idx_row, &mut summary).await
+            {
+                polled_feeds.push((idx_pos, new_releases, top_watermark));
+            }
+        }
+
+        // Phase 2: Evaluate all candidate releases across all polled feeds.
+        let mut candidates: Vec<RssCandidateGrab> = Vec::new();
+        for (idx_pos, new_releases, _) in &polled_feeds {
+            let idx_row = &state.rss_indexers[*idx_pos];
+            let fl_mode = state
+                .prefer_freeleech_map
+                .get(&idx_row.id)
+                .copied()
+                .unwrap_or(FreeleechMode::None);
+            for rel in new_releases {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::BadRequest("RSS sync cancelled".into()));
+                }
+                self.collect_rss_candidates(
+                    idx_row,
+                    fl_mode,
+                    rel,
+                    &state,
+                    &mut lazy,
+                    &mut candidates,
+                )
+                .await?;
+            }
+        }
+
+        // Phase 3: Rank candidates across all feeds using a strict total order.
+        sort_rss_candidates(&mut candidates, &state.prefer_freeleech_map);
+
+        // Phase 4: Grab best-first, skipping inferior releases for already-claimed movies/episodes.
+        let mut covered_movies: HashSet<i64> = HashSet::new();
+        let mut covered_target_eps: HashSet<(i64, i64)> = HashSet::new();
+        let mut capped_out = false;
+
+        for cand in candidates {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("RSS sync cancelled".into()));
             }
@@ -118,56 +179,59 @@ impl AcquisitionService {
                     max_per_hour = state.max_auto_grabs_per_hour,
                     "max_auto_grabs_per_hour cap reached mid-RSS sync; stopping"
                 );
+                capped_out = true;
                 break;
             }
-            let Some((mut new_releases, top_watermark)) =
-                self.poll_rss_indexer(idx_row, &mut summary).await
-            else {
+            if cand.is_movie {
+                if covered_movies.contains(&cand.target_id) {
+                    continue;
+                }
+            } else if cand
+                .ep_ids
+                .iter()
+                .any(|&eid| covered_target_eps.contains(&(cand.target_id, eid)))
+            {
                 continue;
-            };
-
-            if let Some(pref) = state.preferred_protocol {
-                new_releases.sort_by(|a, b| {
-                    let a_pref = a.protocol == pref;
-                    let b_pref = b.protocol == pref;
-                    b_pref.cmp(&a_pref)
-                });
             }
 
-            let fl_mode = idx_row
-                .freeleech_mode
-                .parse::<FreeleechMode>()
-                .unwrap_or(FreeleechMode::None);
-
-            for rel in new_releases {
-                if cancel.is_cancelled() {
-                    return Err(CoreError::BadRequest("RSS sync cancelled".into()));
+            let target_id = cand.target_id;
+            let is_movie = cand.is_movie;
+            let ep_ids = cand.ep_ids;
+            match self.hold_or_grab_release(cand.grab_req).await {
+                Ok(GrabOutcome::Grabbed(_)) => {
+                    summary.grabs_triggered += 1;
+                    hourly_grabs = hourly_grabs.saturating_add(1);
+                    if is_movie {
+                        covered_movies.insert(target_id);
+                    } else {
+                        for eid in ep_ids {
+                            covered_target_eps.insert((target_id, eid));
+                        }
+                    }
                 }
-                if state.max_auto_grabs_per_hour > 0
-                    && hourly_grabs >= state.max_auto_grabs_per_hour
-                {
-                    tracing::info!(
-                        hourly_grabs,
-                        max_per_hour = state.max_auto_grabs_per_hour,
-                        "max_auto_grabs_per_hour cap reached mid-RSS sync; stopping"
-                    );
-                    return Ok(summary);
+                Ok(GrabOutcome::Delayed(_)) => {
+                    summary.delayed_grabs += 1;
+                    hourly_grabs = hourly_grabs.saturating_add(1);
+                    if is_movie {
+                        covered_movies.insert(target_id);
+                    } else {
+                        for eid in ep_ids {
+                            covered_target_eps.insert((target_id, eid));
+                        }
+                    }
                 }
-                self.process_rss_release(
-                    idx_row,
-                    fl_mode,
-                    &rel,
-                    &state,
-                    &mut lazy,
-                    &mut hourly_grabs,
-                    &mut summary,
-                )
-                .await?;
+                Err(CoreError::Conflict(_)) => {}
+                Err(e) => summary.errors.push(redact_urls_in_text(&e.to_string())),
             }
+        }
 
-            if let Some((top_guid, top_pub)) = top_watermark {
-                self.persist_rss_watermark(idx_row.id, top_guid, top_pub)
-                    .await;
+        // Advance watermarks only when all ranked candidates were processed without capping out.
+        if !capped_out && !cancel.is_cancelled() {
+            for (idx_pos, _, top_watermark) in polled_feeds {
+                if let Some((top_guid, top_pub)) = top_watermark {
+                    self.persist_rss_watermark(state.rss_indexers[idx_pos].id, top_guid, top_pub)
+                        .await;
+                }
             }
         }
 
@@ -258,6 +322,7 @@ impl AcquisitionService {
 
             let targets = version_targets::Entity::find()
                 .filter(version_targets::Column::Monitored.eq(true))
+                .filter(version_targets::Column::QualityProfileId.is_not_null())
                 .filter(
                     Condition::any()
                         .add(version_targets::Column::MissingMonitoredCount.gt(0))
@@ -349,11 +414,23 @@ impl AcquisitionService {
         if let Some(pref) = preferred_protocol {
             sort_rss_indexers_by_protocol(&mut rss_indexers, pref);
         }
+        let prefer_freeleech_map: HashMap<i64, FreeleechMode> = rss_indexers
+            .iter()
+            .map(|i| {
+                (
+                    i.id,
+                    i.freeleech_mode
+                        .parse::<FreeleechMode>()
+                        .unwrap_or(FreeleechMode::None),
+                )
+            })
+            .collect();
 
         Ok(Some(RssSyncState {
             now,
             rss_indexers,
             tags_by_indexer,
+            prefer_freeleech_map,
             targets_by_item,
             catalog,
             movie_details_by_item,
@@ -446,15 +523,14 @@ impl AcquisitionService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn process_rss_release(
+    async fn collect_rss_candidates(
         &self,
         idx_row: &indexers::Model,
         fl_mode: FreeleechMode,
         rel: &RawRelease,
         state: &RssSyncState,
         lazy: &mut RssLazyCache,
-        hourly_grabs: &mut usize,
-        summary: &mut RssSyncSummary,
+        out: &mut Vec<RssCandidateGrab>,
     ) -> Result<(), CoreError> {
         if rel.protocol == DownloadProtocol::Torrent
             && idx_row.minimum_seeders > 0
@@ -466,15 +542,7 @@ impl AcquisitionService {
             return Ok(());
         }
         let parsed = parse_release_name(&rel.title);
-        let norm_title = normalize_match_title(&parsed.title);
-        let mut candidate_item_ids: BTreeSet<i64> = state
-            .catalog
-            .alias_map
-            .get(&norm_title)
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
+        let mut candidate_item_ids = state.catalog.find_by_title(&parsed.title);
         let ext_matched_ids = state.catalog.ext_lookup.find_matches(rel);
         candidate_item_ids.extend(ext_matched_ids.iter().copied());
         if candidate_item_ids.is_empty() {
@@ -518,11 +586,6 @@ impl AcquisitionService {
             }
 
             for target in item_targets {
-                if state.max_auto_grabs_per_hour > 0
-                    && *hourly_grabs >= state.max_auto_grabs_per_hour
-                {
-                    return Ok(());
-                }
                 if state.broadcast_pre_air_guard_enabled
                     && item.media_type == "movie"
                     && is_movie_pre_air(
@@ -550,26 +613,11 @@ impl AcquisitionService {
                     continue;
                 }
                 let target_media_type = item.media_type.parse::<MediaType>().ok();
-                if let Some(dp) = select_delay_profile_for_media_type(
+                let delay_profile = select_delay_profile_for_media_type(
                     &state.delay_profiles,
                     tag_ids,
                     target_media_type,
-                ) && ((rel.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
-                    || (rel.protocol == DownloadProtocol::Torrent && !dp.enable_torrent))
-                {
-                    continue;
-                }
-                if !evaluate_release_profiles_for_media_type(
-                    &rel.title,
-                    Some(IndexerId::new(idx_row.id)),
-                    tag_ids,
-                    target_media_type,
-                    &state.ruleset,
-                )
-                .is_empty()
-                {
-                    continue;
-                }
+                );
 
                 self.ensure_rss_target_details_loaded(item, target.id, lazy)
                     .await?;
@@ -622,67 +670,17 @@ impl AcquisitionService {
                     (eps, sp)
                 };
 
-                if let Some(req_lang) = target
-                    .preferred_language
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !release_matches_target_language(&rel.title, &parsed, req_lang)
-                {
-                    continue;
-                }
-                if let Some(req_ed) = target
-                    .edition
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !release_matches_target_edition(&rel.title, &parsed, req_ed)
-                {
-                    continue;
-                }
-
-                let seadex_match = if state.seadex_enabled && item.media_type == "anime" {
+                let seadex_entry = if state.seadex_enabled && item.media_type == "anime" {
                     if let std::collections::hash_map::Entry::Vacant(e) =
                         lazy.seadex_by_item.entry(item.id)
                     {
                         let fetched = self.resolve_seadex_entry_for_item(item, None).await;
                         e.insert(fetched);
                     }
-                    lazy.seadex_by_item
-                        .get(&item.id)
-                        .and_then(|opt| opt.as_ref())
-                        .and_then(|entry| {
-                            marquee_integrations::quality_sync::match_release_to_seadex(
-                                entry,
-                                rel.info_hash.as_deref(),
-                                &parsed,
-                            )
-                        })
+                    lazy.seadex_by_item.get(&item.id).and_then(|opt| opt.as_ref())
                 } else {
                     None
                 };
-
-                let eff_profile = effective_profile_for_target_language(
-                    profile,
-                    target.preferred_language.as_deref(),
-                );
-                let normalized_size = normalize_candidate_size_bytes(rel.size_bytes, ep_ids.len());
-                let ctx = ScoreContext {
-                    size_bytes: normalized_size,
-                    runtime_mins: item.runtime_mins,
-                    indexer_flags: &rel.flags,
-                    original_language: item.original_language.as_deref(),
-                    release_year: item.year,
-                    community_bad_groups: &state.bad_groups,
-                    seadex_match: seadex_match.as_ref(),
-                    seadex_best_bonus: Some(state.seadex_best_bonus),
-                    seadex_preferred_bonus: Some(state.seadex_preferred_bonus),
-                };
-                let eval =
-                    score_release_with_context(&rel.title, eff_profile.as_ref(), &state.ruleset, &ctx);
-                if !eval.accepted {
-                    continue;
-                }
 
                 let target_files = lazy
                     .existing_by_target
@@ -693,39 +691,56 @@ impl AcquisitionService {
                 let empty_mon = HashMap::new();
                 let f_ep_map = lazy.file_ep_by_target.get(&target.id).unwrap_or(&empty_fmap);
                 let ep_mon = target_ep_mon.unwrap_or(&empty_mon);
-                let upgrade_eval = candidate_eval_for_upgrade(
-                    &rel.title,
-                    &eval,
-                    &rel.flags,
-                    normalized_size,
-                    item.runtime_mins,
-                    item.original_language.as_deref(),
-                    &state.bad_groups,
-                    seadex_match.as_ref(),
-                    Some(state.seadex_best_bonus),
-                    Some(state.seadex_preferred_bonus),
-                    eff_profile.as_ref(),
-                    &state.ruleset,
-                );
-                let (upgrade_ok, _, _) = evaluate_upgrade_over_target(
-                    &upgrade_eval,
-                    &UpgradeTargetContext {
-                        matched_ep_ids: &ep_ids,
-                        existing_files: target_files,
-                        file_ep_map: f_ep_map,
-                        target_ep_mon: ep_mon,
-                        runtime_mins: item.runtime_mins,
-                        original_language: item.original_language.as_deref(),
-                        community_bad_groups: &state.bad_groups,
-                        profile: eff_profile.as_ref(),
-                        ruleset: &state.ruleset,
-                        propers_repacks_policy: state.propers_repacks_policy,
-                    },
-                );
-                if !upgrade_ok {
+
+                let eval_out = evaluate_release_for_target(&TargetReleaseEvalInput {
+                    release_title: &rel.title,
+                    parsed: &parsed,
+                    protocol: rel.protocol,
+                    size_bytes: rel.size_bytes,
+                    seeders: rel.seeders,
+                    info_hash: rel.info_hash.as_deref(),
+                    is_freeleech: rel.is_freeleech,
+                    flags: &rel.flags,
+                    indexer_id: Some(IndexerId::new(idx_row.id)),
+                    indexer_min_seeders: idx_row.minimum_seeders,
+                    indexer_freeleech_mode: fl_mode,
+                    is_blocklisted: false, // already checked above
+                    item,
+                    target,
+                    tag_ids,
+                    target_media_type,
+                    matched_ep_ids: &ep_ids,
+                    existing_files: target_files,
+                    file_ep_map: f_ep_map,
+                    target_ep_mon: ep_mon,
+                    profile: Some(profile),
+                    ruleset: &state.ruleset,
+                    delay_profile,
+                    bad_groups: &state.bad_groups,
+                    seadex_entry,
+                    seadex_best_bonus: Some(state.seadex_best_bonus),
+                    seadex_preferred_bonus: Some(state.seadex_preferred_bonus),
+                    propers_repacks_policy: state.propers_repacks_policy,
+                    require_profile: true,
+                });
+                if !eval_out.rejections.is_empty() {
                     continue;
                 }
 
+                let protocol_ranking = match state.preferred_protocol {
+                    Some(pref) => ProtocolRanking::Override(pref),
+                    None => match delay_profile.map(|dp| dp.preferred_protocol) {
+                        Some(PreferredProtocol::Usenet) => {
+                            ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet)
+                        }
+                        Some(PreferredProtocol::Torrent) => {
+                            ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent)
+                        }
+                        _ => ProtocolRanking::None,
+                    },
+                };
+
+                let ep_ids_raw: Vec<i64> = ep_ids.iter().map(|e| e.as_i64()).collect();
                 let grab_req = GrabReleaseRequest {
                     version_target_id: VersionTargetId::new(target.id),
                     episode_ids: ep_ids,
@@ -735,8 +750,8 @@ impl AcquisitionService {
                     indexer_id: Some(IndexerId::new(idx_row.id)),
                     indexer_name: Some(idx_row.name.clone()),
                     download_client_id: None,
-                    quality: Some(eval.quality),
-                    custom_format_score: Some(eval.custom_format_score),
+                    quality: Some(eval_out.eval.quality),
+                    custom_format_score: Some(eval_out.eval.custom_format_score),
                     size_bytes: rel.size_bytes.and_then(|s| i64::try_from(s).ok()),
                     published_at: rel.published_at,
                     info_hash: rel.info_hash.clone(),
@@ -745,18 +760,26 @@ impl AcquisitionService {
                     fallback_triggered: false,
                 };
 
-                match self.hold_or_grab_release(grab_req).await {
-                    Ok(GrabOutcome::Grabbed(_)) => {
-                        summary.grabs_triggered += 1;
-                        *hourly_grabs = hourly_grabs.saturating_add(1);
-                    }
-                    Ok(GrabOutcome::Delayed(_)) => {
-                        summary.delayed_grabs += 1;
-                        *hourly_grabs = hourly_grabs.saturating_add(1);
-                    }
-                    Err(CoreError::Conflict(_)) => {}
-                    Err(e) => summary.errors.push(redact_urls_in_text(&e.to_string())),
-                }
+                let prefers_protocol_override =
+                    matches!(protocol_ranking, ProtocolRanking::Override(pref) if rel.protocol == pref);
+                let prefers_protocol_tiebreak =
+                    matches!(protocol_ranking, ProtocolRanking::Tiebreaker(pref) if rel.protocol == pref);
+
+                out.push(RssCandidateGrab {
+                    target_id: target.id,
+                    is_movie: item.media_type == "movie",
+                    ep_ids: ep_ids_raw,
+                    indexer_id: idx_row.id,
+                    prefers_protocol_override,
+                    prefers_protocol_tiebreak,
+                    is_season_pack,
+                    quality_rank: eval_out.eval.quality_rank,
+                    custom_format_score: eval_out.eval.custom_format_score,
+                    preferred_size_delta_tenths: eval_out.eval.preferred_size_delta_tenths,
+                    is_freeleech: rel.is_freeleech,
+                    seeders: rel.seeders,
+                    grab_req,
+                });
             }
         }
 
@@ -842,6 +865,48 @@ impl AcquisitionService {
     }
 }
 
+fn sort_rss_candidates(
+    candidates: &mut [RssCandidateGrab],
+    prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
+) {
+    candidates.sort_by(|a, b| {
+        b.prefers_protocol_override
+            .cmp(&a.prefers_protocol_override)
+            .then_with(|| b.is_season_pack.cmp(&a.is_season_pack))
+            .then_with(|| {
+                a.quality_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.quality_rank.unwrap_or(usize::MAX))
+            })
+            .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
+            .then_with(|| {
+                a.preferred_size_delta_tenths
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.preferred_size_delta_tenths.unwrap_or(u32::MAX))
+            })
+            .then_with(|| {
+                b.prefers_protocol_tiebreak
+                    .cmp(&a.prefers_protocol_tiebreak)
+            })
+            .then_with(|| {
+                let a_fl = prefer_freeleech_map
+                    .get(&a.indexer_id)
+                    .copied()
+                    .unwrap_or(FreeleechMode::None)
+                    == FreeleechMode::Prefer
+                    && a.is_freeleech;
+                let b_fl = prefer_freeleech_map
+                    .get(&b.indexer_id)
+                    .copied()
+                    .unwrap_or(FreeleechMode::None)
+                    == FreeleechMode::Prefer
+                    && b.is_freeleech;
+                b_fl.cmp(&a_fl)
+            })
+            .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
+    });
+}
+
 fn indexer_matches_preferred_protocol(protocol_str: &str, pref: DownloadProtocol) -> bool {
     indexer_download_protocol(protocol_str) == pref
 }
@@ -869,5 +934,59 @@ mod tests {
         assert!(indexer_matches_preferred_protocol("torznab", DownloadProtocol::Torrent));
         assert!(indexer_matches_preferred_protocol("torrent_rss", DownloadProtocol::Torrent));
         assert!(!indexer_matches_preferred_protocol("newznab", DownloadProtocol::Torrent));
+    }
+
+    #[test]
+    fn sort_rss_candidates_is_total_order_across_mixed_target_protocol_preferences() {
+        let mk = |target_id: i64,
+                  prefers_protocol_override: bool,
+                  prefers_protocol_tiebreak: bool,
+                  seeders: i32| RssCandidateGrab {
+            target_id,
+            is_movie: true,
+            ep_ids: Vec::new(),
+            indexer_id: 1,
+            prefers_protocol_override,
+            prefers_protocol_tiebreak,
+            is_season_pack: false,
+            quality_rank: Some(2),
+            custom_format_score: 100,
+            preferred_size_delta_tenths: Some(5),
+            is_freeleech: false,
+            seeders: Some(seeders),
+            grab_req: GrabReleaseRequest {
+                version_target_id: VersionTargetId::new(target_id),
+                episode_ids: Vec::new(),
+                release_title: format!("T{target_id}"),
+                download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111"
+                    .to_string(),
+                protocol: DownloadProtocol::Torrent,
+                indexer_id: None,
+                indexer_name: None,
+                download_client_id: None,
+                quality: None,
+                custom_format_score: None,
+                size_bytes: None,
+                published_at: None,
+                info_hash: None,
+                is_season_pack: false,
+                bypass_delay: false,
+                fallback_triggered: false,
+            },
+        };
+
+        let mut cands = Vec::new();
+        for i in 0..40 {
+            cands.push(mk(i, i % 5 == 0, i % 2 == 0, (i % 7) as i32));
+        }
+        let fl_map = HashMap::new();
+        sort_rss_candidates(&mut cands, &fl_map);
+        // Override candidates must sort strictly ahead of non-override tiebreak candidates.
+        assert!(cands[0].prefers_protocol_override);
+        assert!(
+            cands
+                .windows(2)
+                .all(|w| w[0].prefers_protocol_override >= w[1].prefers_protocol_override)
+        );
     }
 }

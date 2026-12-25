@@ -7,11 +7,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use chrono::Utc;
 use marquee_db::entities::{
     active_download_claims, download_clients, indexers, tracked_downloads,
 };
-use marquee_domain::parser::is_video_file;
+use marquee_domain::parser::{is_anime_extra_filename, is_video_file};
 use marquee_domain::{
     DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId,
 };
@@ -26,13 +25,15 @@ use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportFileResult, ImportMode};
-use crate::media_fs::{TransferOutcome, ensure_within_root, load_media_management_config};
+use crate::media_fs::{
+    TransferOutcome, ensure_within_root, is_ignored_video_extra_filename,
+    is_probable_sample_filename, load_media_management_config,
+};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::{
-    apply_mapped_path, is_seeding_finished, load_tracked_episodes_map,
-    relocate_base_dir,
-};
+use super::discovery::validate_output_path_safety;
+use super::finalize::FinalizeImportedRequest;
+use super::{apply_mapped_path, load_tracked_episodes_map, relocate_base_dir};
 
 impl AcquisitionService {
     pub async fn manual_import_tracked_download(
@@ -44,9 +45,8 @@ impl AcquisitionService {
     ) -> Result<ImportFileResult, CoreError> {
         let media_cfg = load_media_management_config(&self.config_store).await?;
         if media_cfg.read_only_mode {
-            return Err(CoreError::validation(
-                "Cannot manually import downloads while read_only_mode is enabled",
-                Some("read_only_mode"),
+            return Err(CoreError::Forbidden(
+                "Cannot manually import downloads while read_only_mode is enabled".to_string(),
             ));
         }
 
@@ -120,10 +120,11 @@ impl AcquisitionService {
         } else {
             ImportMode::Move
         };
+        let source_path = safe_file_path.clone();
         let res = self
             .importer
             .import_file(ImportFileRequest {
-                source_path: safe_file_path,
+                source_path,
                 version_target_id: target_id,
                 episode_ids: episode_ids.clone(),
                 mode,
@@ -138,6 +139,64 @@ impl AcquisitionService {
 
         match res {
             Ok(imported) => {
+                // Check if any other non-sample/non-extra video file remains alongside the imported
+                // file (e.g. a multi-episode download) so reassigning the last/only file clears stale
+                // claims. When `live_item` is unavailable, fall back to the file's parent directory
+                // and fail safe (`true`) if the directory cannot be inspected.
+                let has_other_video = if !episode_ids.is_empty() {
+                    let check_file = safe_file_path.clone();
+                    let check_root = live_item
+                        .as_ref()
+                        .and_then(|i| {
+                            i.mapped_output_path
+                                .as_deref()
+                                .or(i.remote_output_path.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from)
+                        })
+                        .or_else(|| safe_file_path.parent().map(Path::to_path_buf));
+                    tokio::task::spawn_blocking(move || {
+                        let Some(root) = check_root else {
+                            return true;
+                        };
+                        let Ok(meta) = std::fs::symlink_metadata(&root) else {
+                            return true;
+                        };
+                        if !meta.is_dir() {
+                            return false;
+                        }
+                        let imported_canon = std::fs::canonicalize(&check_file).ok();
+                        walkdir::WalkDir::new(&root)
+                            .follow_links(false)
+                            .max_depth(6)
+                            .into_iter()
+                            .filter_entry(|e| e.depth() == 0 || !e.file_type().is_symlink())
+                            .filter_map(Result::ok)
+                            .any(|e| {
+                                if e.depth() == 0 || !e.file_type().is_file() {
+                                    return false;
+                                }
+                                let p = e.path();
+                                if !is_video_file(p) {
+                                    return false;
+                                }
+                                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                    is_probable_sample_filename(n)
+                                        || is_ignored_video_extra_filename(n)
+                                        || is_anime_extra_filename(n)
+                                }) {
+                                    return false;
+                                }
+                                std::fs::canonicalize(p).ok() != imported_canon
+                            })
+                    })
+                    .await
+                    .unwrap_or(true)
+                } else {
+                    false
+                };
+
                 let remaining_claims = if !episode_ids.is_empty() {
                     let td_id_raw = td.id;
                     let mut claim_keys: Vec<String> = Vec::with_capacity(episode_ids.len() * 2);
@@ -157,6 +216,24 @@ impl AcquisitionService {
                         .write_tx(|tx| {
                             let claim_keys = claim_keys.clone();
                             Box::pin(async move {
+                                let existing_claims = active_download_claims::Entity::find()
+                                    .filter(
+                                        active_download_claims::Column::TrackedDownloadId
+                                            .eq(td_id_raw),
+                                    )
+                                    .all(tx)
+                                    .await?;
+                                let clear_all = existing_claims.len() <= 1 || !has_other_video;
+                                if clear_all {
+                                    active_download_claims::Entity::delete_many()
+                                        .filter(
+                                            active_download_claims::Column::TrackedDownloadId
+                                                .eq(td_id_raw),
+                                        )
+                                        .exec(tx)
+                                        .await?;
+                                    return Ok::<_, CoreError>(0usize);
+                                }
                                 for chunk in claim_keys.chunks(500) {
                                     active_download_claims::Entity::delete_many()
                                         .filter(
@@ -221,12 +298,6 @@ impl AcquisitionService {
                         }
                         None => None,
                     };
-
-                    let remove_completed = client_row.as_ref().is_some_and(|c| c.remove_completed);
-                    let live_status = live_item
-                        .as_ref()
-                        .map(|i| i.status.to_ascii_lowercase())
-                        .unwrap_or_default();
                     let tracked_eps =
                         load_tracked_episodes_map(self.db.read().conn(), std::slice::from_ref(&td))
                             .await
@@ -238,96 +309,32 @@ impl AcquisitionService {
                     } else {
                         tracked_eps.as_slice()
                     };
-                    let seeding_done = live_item.as_ref().is_some_and(|live| {
-                        is_seeding_finished(live, seeding_eps, &auto_cfg, indexer_opt.as_ref())
-                    });
-
-                    let (event, msg, should_remove_now) = if already_in_place {
-                        (
-                            DownloadEvent::ImportSucceededFinal,
-                            "Manually imported (already in place; skipped client file deletion)",
-                            false,
-                        )
-                    } else if protocol == DownloadProtocol::Torrent
-                        && remove_completed
-                        && live_item.is_some()
-                        && matches!(live_status.as_str(), "seeding" | "completed")
-                        && !seeding_done
-                    {
-                        (
-                            DownloadEvent::ImportSucceededSeeding,
-                            "Manually imported; seeding in torrent client",
-                            false,
-                        )
-                    } else if protocol == DownloadProtocol::Torrent
-                        && remove_completed
-                        && live_item.is_some()
-                        && seeding_done
-                    {
-                        (
-                            DownloadEvent::ImportSucceededFinal,
-                            "Manually imported; seeding goal met",
-                            true,
-                        )
-                    } else {
-                        (
-                            DownloadEvent::ImportSucceededFinal,
-                            "Manually imported",
-                            remove_completed && protocol != DownloadProtocol::Torrent,
-                        )
-                    };
-
-                    let final_state = importing_state
-                        .transition(event)
-                        .unwrap_or(DownloadState::Imported);
-                    let transitioned = self
-                        .transition_simple(
-                            td.id,
+                    let finalize_output_path = live_item
+                        .as_ref()
+                        .and_then(|i| {
+                            i.mapped_output_path
+                                .as_deref()
+                                .or(i.remote_output_path.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from)
+                        })
+                        .unwrap_or_else(|| safe_file_path.clone());
+                    let _ = self
+                        .finalize_imported_tracked_download(FinalizeImportedRequest {
+                            td: &td,
                             importing_state,
-                            final_state,
-                            Some(msg),
-                            Some(Utc::now()),
-                        )
+                            client_row: client_row.as_ref(),
+                            live_item: live_item.as_ref(),
+                            existing_adapter: None,
+                            seeding_eps,
+                            indexer_opt: indexer_opt.as_ref(),
+                            output_path: &finalize_output_path,
+                            any_already_in_place: already_in_place,
+                            auto_cfg: &auto_cfg,
+                            status_prefix: "Manually imported",
+                        })
                         .await?;
-
-                    if transitioned
-                        && should_remove_now
-                        && !already_in_place
-                        && let Some(ref c) = client_row
-                    {
-                        let remove_ext_id = live_item
-                            .as_ref()
-                            .map(|i| i.external_id.clone())
-                            .or_else(|| td.external_id.clone())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        if let Some(ref ext_id) = remove_ext_id
-                            && !self
-                                .has_non_terminal_sibling_for_external_id(td.id, c.id, ext_id)
-                                .await
-                                .unwrap_or(true)
-                            && let Ok(adapter) = self.build_client_adapter(c)
-                            && let Err(err) = adapter.remove(ext_id, true).await
-                        {
-                            tracing::warn!(
-                                tracked_download_id = td.id,
-                                client_name = %c.name,
-                                error = %redact_urls_in_text(&err.to_string()),
-                                "Manual import failed to remove completed download from client after DB commit"
-                            );
-                            if protocol == DownloadProtocol::Torrent {
-                                let _ = self
-                                    .transition_simple(
-                                        td.id,
-                                        final_state,
-                                        DownloadState::ImportedSeeding,
-                                        Some("Manually imported; client cleanup pending retry"),
-                                        None,
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
                 }
                 self.events.publish(DomainEvent::QueueUpdated);
                 Ok(imported)
@@ -383,20 +390,41 @@ impl AcquisitionService {
             if let Some(ref ext_id) = td.external_id
                 && !ext_id.trim().is_empty()
                 && let Ok(adapter) = self.build_client_adapter(c)
-                && let Ok(items) = adapter.list_queue().await
-                && let Some(mut item) = items
-                    .into_iter()
-                    .find(|i| client_external_ids_match(i.client_type, &i.external_id, ext_id))
             {
-                apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);
-                if let Some(p) = item
-                    .mapped_output_path
-                    .clone()
-                    .or_else(|| item.remote_output_path.clone())
-                {
-                    allowed_roots.push(PathBuf::from(p));
+                let ext_trimmed = ext_id.trim().to_string();
+                let found_live = match adapter.list_queue().await {
+                    Ok(items) => items.into_iter().find(|i| {
+                        client_external_ids_match(i.client_type, &i.external_id, &ext_trimmed)
+                    }),
+                    Err(_) => None,
+                };
+                let found_live = match found_live {
+                    Some(item) => Some(item),
+                    None => adapter
+                        .lookup_missing_ids(std::slice::from_ref(&ext_trimmed))
+                        .await
+                        .ok()
+                        .and_then(|items| {
+                            items.into_iter().find(|i| {
+                                client_external_ids_match(
+                                    i.client_type,
+                                    &i.external_id,
+                                    &ext_trimmed,
+                                )
+                            })
+                        }),
+                };
+                if let Some(mut item) = found_live {
+                    apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);
+                    if let Some(p) = item
+                        .mapped_output_path
+                        .clone()
+                        .or_else(|| item.remote_output_path.clone())
+                    {
+                        allowed_roots.push(PathBuf::from(p));
+                    }
+                    matched_live_item = Some(item);
                 }
-                matched_live_item = Some(item);
             }
         }
 
@@ -407,23 +435,41 @@ impl AcquisitionService {
             ));
         }
 
-        let mut confined_path: Option<PathBuf> = None;
-        for root in &allowed_roots {
-            if let Ok(resolved) = ensure_within_root(root, file_path) {
-                confined_path = Some(resolved);
-                break;
+        let file_path_owned = file_path.to_path_buf();
+        let data_dir = self.data_dir.clone();
+        let safe_file_path = tokio::task::spawn_blocking(move || {
+            let mut confined_path: Option<PathBuf> = None;
+            for root in &allowed_roots {
+                if let Ok(resolved) = ensure_within_root(root, &file_path_owned) {
+                    confined_path = Some(resolved);
+                    break;
+                }
+                // For single-file downloads without a Remote Path Mapping or seed_relocate_path,
+                // `allowed_roots` holds the live regular file path itself.
+                if let Ok(root_meta) = std::fs::symlink_metadata(root)
+                    && !root_meta.file_type().is_symlink()
+                    && root_meta.file_type().is_file()
+                    && let Ok(file_meta) = std::fs::symlink_metadata(&file_path_owned)
+                    && !file_meta.file_type().is_symlink()
+                    && file_meta.file_type().is_file()
+                    && let (Ok(root_canon), Ok(file_canon)) = (
+                        std::fs::canonicalize(root),
+                        std::fs::canonicalize(&file_path_owned),
+                    )
+                    && root_canon == file_canon
+                {
+                    confined_path = Some(file_canon);
+                    break;
+                }
             }
-        }
-        let safe_file_path = confined_path.ok_or_else(|| {
-            CoreError::validation(
-                "Manual import file_path escapes allowed download client roots",
-                Some("file_path"),
-            )
-        })?;
-
-        let check_path = safe_file_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let meta = std::fs::symlink_metadata(&check_path).map_err(|e| {
+            let resolved = confined_path.ok_or_else(|| {
+                CoreError::validation(
+                    "Manual import file_path escapes allowed download client roots",
+                    Some("file_path"),
+                )
+            })?;
+            validate_output_path_safety(&resolved, data_dir.as_deref())?;
+            let meta = std::fs::symlink_metadata(&resolved).map_err(|e| {
                 CoreError::validation(
                     format!("Manual import file_path not readable: {e}"),
                     Some("file_path"),
@@ -435,13 +481,13 @@ impl AcquisitionService {
                     Some("file_path"),
                 ));
             }
-            if !is_video_file(&check_path) {
+            if !is_video_file(&resolved) {
                 return Err(CoreError::validation(
                     "Manual import file_path must be a supported video file",
                     Some("file_path"),
                 ));
             }
-            Ok::<_, CoreError>(())
+            Ok::<_, CoreError>(resolved)
         })
         .await
         .map_err(|e| {
@@ -903,5 +949,213 @@ mod tests {
             td_torrent_after.state,
             DownloadState::ImportedSeeding.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn manual_import_without_live_item_preserves_remaining_pack_claims_until_last_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("manual_pack_offline.db").display()
+        );
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+        let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let mut media_cfg = MediaManagementConfig::preset_trash();
+        media_cfg.use_ffprobe = false;
+        rt.importer
+            .update_media_management_config(media_cfg)
+            .await
+            .unwrap();
+
+        let lib_root = dir.path().join("series_lib");
+        let dl_dir = dir.path().join("dl_pack");
+        std::fs::create_dir_all(&lib_root).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let ep1_src = dl_dir.join("Show.S01E01.1080p.WEB-DL.mkv");
+        let ep2_src = dl_dir.join("Show.S01E02.1080p.WEB-DL.mkv");
+        std::fs::write(&ep1_src, b"ep1-bytes").unwrap();
+        std::fs::write(&ep2_src, b"ep2-bytes").unwrap();
+
+        // Register wildcard remote path mapping so validation succeeds even with client unreachable.
+        rt.acquisition
+            .create_remote_path_mapping(crate::SaveRemotePathMappingInput {
+                host: "*".to_string(),
+                remote_path: dl_dir.to_string_lossy().to_string(),
+                local_path: dl_dir.to_string_lossy().to_string(),
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now().fixed_offset();
+        let lib_root_str = lib_root.to_string_lossy().to_string();
+        let (td_id, target_id, ep1_id, ep2_id) = rt
+            .db
+            .write_tx(|tx| {
+                let lib_root_str = lib_root_str.clone();
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set("Series".to_string()),
+                        media_type: Set("series".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set(lib_root_str),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let show = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("Pack Show".to_string()),
+                        sort_title: Set("pack show".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let season = seasons::ActiveModel {
+                        media_item_id: Set(show.id),
+                        season_number: Set(1),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep1 = episodes::ActiveModel {
+                        media_item_id: Set(show.id),
+                        season_id: Set(season.id),
+                        season_number: Set(1),
+                        episode_number: Set(1),
+                        title: Set(Some("One".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep2 = episodes::ActiveModel {
+                        media_item_id: Set(show.id),
+                        season_id: Set(season.id),
+                        season_number: Set(1),
+                        episode_number: Set(2),
+                        title: Set(Some("Two".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target = version_targets::ActiveModel {
+                        media_item_id: Set(show.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("Pack Show (2025)".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let client = download_clients::ActiveModel {
+                        name: Set("OfflineSAB".to_string()),
+                        client_type: Set("sabnzbd".to_string()),
+                        protocol: Set("usenet".to_string()),
+                        base_url: Set("http://127.0.0.1:1".to_string()),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        media_item_id: Set(Some(show.id)),
+                        version_target_id: Set(Some(target.id)),
+                        client_id: Set(Some(client.id)),
+                        external_id: Set(Some("SABnzbd_nzo_offline".to_string())),
+                        protocol: Set("usenet".to_string()),
+                        release_title: Set("Pack.Show.S01.1080p.WEB-DL".to_string()),
+                        state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    for eid in [ep1.id, ep2.id] {
+                        active_download_claims::ActiveModel {
+                            claim_key: Set(format!("target:{}:ep:{eid}", target.id)),
+                            tracked_download_id: Set(td.id),
+                            created_at: Set(now),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                    Ok::<_, crate::error::CoreError>((td.id, target.id, ep1.id, ep2.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        // Import Ep1 while Ep2 is still in the parent folder and live_item is None -> Ep2 claim stays!
+        rt.acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(td_id),
+                ep1_src,
+                VersionTargetId::new(target_id),
+                vec![EpisodeId::new(ep1_id)],
+            )
+            .await
+            .unwrap();
+        let td_mid = tracked_downloads::Entity::find_by_id(td_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(td_mid.state, DownloadState::NeedsManualImport.as_str());
+        let claims_mid = active_download_claims::Entity::find()
+            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(claims_mid.len(), 1);
+        assert_eq!(
+            claims_mid[0].claim_key,
+            format!("target:{target_id}:ep:{ep2_id}")
+        );
+
+        // Import the last remaining file (Ep2) -> clears remaining claims and finalizes!
+        rt.acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(td_id),
+                ep2_src,
+                VersionTargetId::new(target_id),
+                vec![EpisodeId::new(ep2_id)],
+            )
+            .await
+            .unwrap();
+        let td_after = tracked_downloads::Entity::find_by_id(td_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(td_after.state, DownloadState::Imported.as_str());
+        let claims_after = active_download_claims::Entity::find()
+            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert!(claims_after.is_empty());
     }
 }

@@ -1,14 +1,17 @@
 //! Completed Download Handling (CDH), live queue management, and acquisition background job wiring.
 //!
-//! Owns CDH shared helpers (`external_ids_match`, `apply_mapped_path`, seeding-completion checks),
-//! `QueueEntryView`, `CdhCycleSummary`, job constants, and submodule wiring. Does *not* own
-//! poll-cycle control flow (`cycle`), manual import (`manual_import`), or queue mutations (`queue`).
+//! Owns CDH shared helpers (`external_ids_match`, `apply_mapped_path`, seeding-completion checks,
+//! `resolve_relocate_target_for_tracked`), `QueueEntryView`, `CdhCycleSummary`, job constants, and
+//! submodule wiring (`cycle`, `discovery`, `finalize`, `hygiene`, `import_exec`, `jobs`,
+//! `manual_import`, `path_scan`, `polling`, `queue`, `transitions`). Does *not* own poll-cycle
+//! control flow (`cycle`), manual import (`manual_import`), or queue mutations (`queue`).
 //! Invariant: delegates client-specific external-ID matching to `marquee-integrations::downloads`.
 
 mod cycle;
 #[cfg(test)]
 mod cycle_tests;
 mod discovery;
+mod finalize;
 mod hygiene;
 mod import_exec;
 mod jobs;
@@ -173,6 +176,12 @@ pub(super) fn is_seeding_finished(
         return false;
     }
 
+    // Filesystem-only clients (e.g. TorrentBlackhole) never report seed telemetry.
+    if marquee_integrations::downloads::client_capabilities(item.client_type).uses_local_filesystem
+    {
+        return is_paused_or_completed_100;
+    }
+
     let ratio_limit = indexer
         .and_then(|i| i.seed_ratio_limit)
         .or(cfg.default_seed_ratio_limit)
@@ -265,6 +274,28 @@ pub(super) fn resolve_relocate_target(template: &str, category: Option<&str>) ->
     } else {
         trimmed.replace("{category}", clean_cat)
     }
+}
+
+/// Resolves `seed_relocate_path` for a tracked download, preferring `td_category` when it is
+/// present in `live_labels` (Transmission merges all labels into one array) or when
+/// `live_category` is absent.
+pub(super) fn resolve_relocate_target_for_tracked(
+    template: &str,
+    td_category: Option<&str>,
+    live_category: Option<&str>,
+    live_labels: &[String],
+) -> String {
+    let preferred = td_category
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|td_cat| {
+            live_category.map(str::trim).is_none_or(str::is_empty)
+                || live_labels
+                    .iter()
+                    .any(|lbl| lbl.trim().eq_ignore_ascii_case(td_cat))
+        })
+        .or_else(|| live_category.map(str::trim).filter(|s| !s.is_empty()));
+    resolve_relocate_target(template, preferred)
 }
 
 /// Strips any `{category}` placeholder from a `seed_relocate_path` template to obtain the
@@ -760,5 +791,32 @@ mod tests {
         assert_eq!(relocation_timeout_minutes(250 * gib), 180);
         assert_eq!(relocation_moving_ceiling_minutes(0), 180);
         assert_eq!(relocation_moving_ceiling_minutes(100 * gib), 345);
+    }
+
+    #[test]
+    fn torrent_blackhole_is_seeding_finished_even_with_explicit_seed_limits() {
+        let cfg = AutomationSettings {
+            default_seed_ratio_limit: Some(2.0),
+            default_seed_time_limit_mins: Some(1440),
+            ..Default::default()
+        };
+        let mut bh = sample_torrent_item("completed", 100.0, None, None);
+        bh.client_type = DownloadClientType::TorrentBlackhole;
+        assert!(is_seeding_finished(&bh, &[], &cfg, None));
+    }
+
+    #[test]
+    fn resolve_relocate_target_for_tracked_prefers_matching_label_for_transmission() {
+        let labels = vec!["4k".to_string(), "movies".to_string()];
+        assert_eq!(
+            resolve_relocate_target_for_tracked(
+                "/data/seeding/{category}",
+                Some("movies"),
+                Some("4k"),
+                &labels
+            ),
+            "/data/seeding/movies"
+        );
+        assert_eq!(resolve_relocate_target("/{category}", None), "");
     }
 }

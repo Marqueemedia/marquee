@@ -823,9 +823,9 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
         .missing_upgrade_sweep(10, CancellationToken::new())
         .await
         .unwrap();
-    // Movie One skipped by cooldown; Movie Two + Future PreAir Movie returned by query,
-    // Future PreAir Movie skipped before searching -> searches_run == 1, grabs_triggered == 1!
-    assert_eq!(s2.targets_checked, 2);
+    // Movie One skipped by cooldown; Future PreAir Movie skipped before consuming a batch slot
+    // or searching -> only Movie Two is checked/searched/grabbed!
+    assert_eq!(s2.targets_checked, 1);
     assert_eq!(s2.searches_run, 1);
     assert_eq!(s2.grabs_triggered, 1);
 }

@@ -10,12 +10,12 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use marquee_domain::{LibraryId, MediaType, VersionTargetId};
+use marquee_integrations::http::redact_urls_in_text;
 use serde_json::{Value, json};
 
-use crate::acquisition::{DownloadedPathScanRequest, SweepSummary};
+use crate::acquisition::{DownloadedPathScanRequest, SweepMode, SweepScope};
 use crate::importer::ImportMode;
 use crate::jobs::{JobContext, JobHandler};
-use crate::read_models::WantedFilter;
 
 pub struct RssSyncJobHandler;
 #[async_trait]
@@ -161,7 +161,7 @@ async fn run_single_target_search(
             tracing::warn!(
                 media_item_id = %item.id,
                 version_target_id = %spec.target_id,
-                error = %err,
+                error = %redact_urls_in_text(&err.to_string()),
                 "target_search metadata refresh failed; continuing with search"
             );
         }
@@ -299,7 +299,11 @@ impl JobHandler for TargetSearchJobHandler {
                     if ctx.cancel.is_cancelled() {
                         return Err(err);
                     }
-                    errors.push(format!("Target {}: {err}", spec.target_id));
+                    errors.push(format!(
+                        "Target {}: {}",
+                        spec.target_id,
+                        redact_urls_in_text(&err.to_string())
+                    ));
                 }
             }
         }
@@ -371,120 +375,30 @@ impl JobHandler for MissingUpgradeSweepJobHandler {
                     .collect::<Vec<_>>()
             })
             .filter(|v| !v.is_empty());
-        let sweep_mode = ctx
+        let sweep_mode = match ctx
             .payload
             .get("sweep_mode")
             .and_then(Value::as_str)
-            .map(str::trim);
+            .map(str::trim)
+        {
+            Some("missing") => SweepMode::Missing,
+            Some("cutoff") => SweepMode::Cutoff,
+            _ => SweepMode::All,
+        };
+        let scope = SweepScope {
+            library_id,
+            media_types,
+            sweep_mode,
+        };
 
         ctx.report_progress(0, 1, Some("Sweeping missing/cutoff targets".to_string()))
             .await?;
 
-        let summary = if library_id.is_some() || media_types.is_some() || sweep_mode.is_some() {
-            if ctx
-                .runtime
-                .importer
-                .get_media_management_config()
-                .await?
-                .read_only_mode
-            {
-                SweepSummary::default()
-            } else {
-                let page_size = Some(u64::try_from(max_targets.clamp(1, 200)).unwrap_or(25));
-                let filter = WantedFilter {
-                    library_id,
-                    media_type: None,
-                    media_types,
-                    include_unreleased: false,
-                    page: Some(1),
-                    page_size,
-                };
-                let mut target_ids: Vec<VersionTargetId> = Vec::new();
-                let mut seen = HashSet::new();
-                if sweep_mode != Some("cutoff")
-                    && let Ok(missing) = ctx.runtime.read_models.wanted_missing(filter.clone()).await
-                {
-                    for item in missing.items {
-                        if seen.insert(item.version_target_id) {
-                            target_ids.push(item.version_target_id);
-                        }
-                    }
-                }
-                if sweep_mode != Some("missing")
-                    && let Ok(cutoff) = ctx.runtime.read_models.wanted_cutoff(filter).await
-                {
-                    for item in cutoff.items {
-                        if seen.insert(item.version_target_id) {
-                            target_ids.push(item.version_target_id);
-                        }
-                    }
-                }
-                target_ids.truncate(max_targets.max(1));
-
-                let mut summary = SweepSummary {
-                    targets_checked: target_ids.len(),
-                    ..Default::default()
-                };
-                let pace = if target_ids.len() > 1 {
-                    ctx.runtime.acquisition.recommended_bulk_search_pace().await
-                } else {
-                    std::time::Duration::ZERO
-                };
-                let max_concurrent_cap = ctx
-                    .runtime
-                    .settings
-                    .get_automation()
-                    .await
-                    .ok()
-                    .map(|a| a.max_concurrent_downloads)
-                    .filter(|&cap| cap > 0)
-                    .and_then(|cap| u64::try_from(cap).ok());
-                for (idx, tid) in target_ids.into_iter().enumerate() {
-                    if ctx.cancel.is_cancelled() {
-                        anyhow::bail!("Sweep cancelled");
-                    }
-                    if let Some(cap) = max_concurrent_cap
-                        && ctx
-                            .runtime
-                            .acquisition
-                            .active_download_count()
-                            .await
-                            .unwrap_or(0)
-                            >= cap
-                    {
-                        break;
-                    }
-                    if idx > 0 && !pace.is_zero() {
-                        tokio::select! {
-                            _ = ctx.cancel.cancelled() => anyhow::bail!("Sweep cancelled"),
-                            _ = tokio::time::sleep(pace) => {}
-                        }
-                    }
-                    summary.searches_run += 1;
-                    match ctx
-                        .runtime
-                        .acquisition
-                        .auto_search_and_grab_detailed(tid, None, None)
-                        .await
-                    {
-                        Ok(outcome) => {
-                            summary.grabs_triggered += outcome.grabbed;
-                            summary.delayed_grabs += outcome.delayed;
-                            summary.errors.extend(outcome.grab_errors);
-                        }
-                        Err(err) => {
-                            summary.errors.push(format!("Target {tid}: {err}"));
-                        }
-                    }
-                }
-                summary
-            }
-        } else {
-            ctx.runtime
-                .acquisition
-                .missing_upgrade_sweep(max_targets, ctx.cancel.clone())
-                .await?
-        };
+        let summary = ctx
+            .runtime
+            .acquisition
+            .missing_upgrade_sweep_scoped(max_targets, scope, ctx.cancel.clone())
+            .await?;
 
         ctx.report_progress(
             1,

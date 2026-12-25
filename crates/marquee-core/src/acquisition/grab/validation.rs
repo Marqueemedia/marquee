@@ -221,6 +221,7 @@ pub(crate) struct DelayedHoldCandidate {
     pub protocol: Option<DownloadProtocol>,
     pub quality_rank: usize,
     pub cf_score: i32,
+    pub episode_count: usize,
 }
 
 /// Returns `true` when an existing pending delayed hold should be kept instead of
@@ -231,6 +232,12 @@ pub(crate) fn should_keep_existing_delayed_hold(
     global_override: Option<DownloadProtocol>,
     effective_pref: PreferredProtocol,
 ) -> bool {
+    if existing.episode_count > 0
+        && incoming.episode_count > 0
+        && existing.episode_count > incoming.episode_count
+    {
+        return true;
+    }
     if let Some(pref) = global_override {
         let prev_is_pref = existing.protocol == Some(pref);
         let cand_is_pref = incoming.protocol == Some(pref);
@@ -255,6 +262,15 @@ pub(crate) fn should_keep_existing_delayed_hold(
         if cand_is_pref && !prev_is_pref {
             return false;
         }
+        if prev_is_pref && !cand_is_pref {
+            return true;
+        }
+    }
+    if existing.episode_count > 0
+        && incoming.episode_count > 0
+        && incoming.episode_count > existing.episode_count
+    {
+        return false;
     }
     true
 }
@@ -521,7 +537,17 @@ mod tests {
                 protocol: Some(protocol),
                 quality_rank,
                 cf_score,
+                episode_count: 0,
             }
+        };
+        let tv_cand = |protocol: DownloadProtocol,
+                       quality_rank: usize,
+                       cf_score: i32,
+                       episode_count: usize| DelayedHoldCandidate {
+            protocol: Some(protocol),
+            quality_rank,
+            cf_score,
+            episode_count,
         };
         // Under Global Override Usenet, Usenet supersedes Torrent even with lower quality/CF
         assert!(!should_keep_existing_delayed_hold(
@@ -542,6 +568,28 @@ mod tests {
         assert!(!should_keep_existing_delayed_hold(
             cand(DownloadProtocol::Torrent, 2, 100),
             cand(DownloadProtocol::Usenet, 2, 100),
+            None,
+            PreferredProtocol::Usenet,
+        ));
+        // Single episode cannot supersede an existing multi-episode season-pack hold
+        assert!(should_keep_existing_delayed_hold(
+            tv_cand(DownloadProtocol::Torrent, 3, 0, 10),
+            tv_cand(DownloadProtocol::Torrent, 1, 500, 1),
+            None,
+            PreferredProtocol::Torrent,
+        ));
+        // Equal-quality season pack supersedes a single-episode hold
+        assert!(!should_keep_existing_delayed_hold(
+            tv_cand(DownloadProtocol::Torrent, 2, 100, 1),
+            tv_cand(DownloadProtocol::Torrent, 2, 100, 10),
+            None,
+            PreferredProtocol::Torrent,
+        ));
+        // Higher-quality single episode still loses to existing season pack, while equal-tier
+        // non-preferred season pack cannot displace an existing preferred single-episode hold
+        assert!(should_keep_existing_delayed_hold(
+            tv_cand(DownloadProtocol::Usenet, 2, 100, 1),
+            tv_cand(DownloadProtocol::Torrent, 2, 100, 10),
             None,
             PreferredProtocol::Usenet,
         ));

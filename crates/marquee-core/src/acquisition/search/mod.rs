@@ -1,17 +1,20 @@
 //! Indexer search, RSS sync, and missing/upgrade sweep subsystem for `AcquisitionService`.
 //!
 //! Owns search DTOs (`EvaluatedReleaseView`, `TargetSearchResult`, `RssSyncSummary`, `SweepSummary`,
-//! `AutoSearchOutcome`), tag/protocol helpers, and submodule wiring for `target_search`, `query_and_rank`,
-//! `matching`, `auto_sweep`, and `rss_sync`. Does *not* own download submission (`acquisition::grab`).
+//! `SweepMode`, `SweepScope`, `AutoSearchOutcome`), tag/protocol helpers, and submodule wiring for
+//! `target_search`, `query_and_rank`, `evaluate`, `matching`, `push`, `auto_sweep`, and `rss_sync`.
+//! Does *not* own download submission (`acquisition::grab`).
 //! Invariant: `EvaluatedReleaseView::download_url` is skipped during serialization; clients only see `download_url_redacted`.
 
 mod auto_sweep;
+mod evaluate;
 mod matching;
 mod push;
 mod query_and_rank;
 mod rss_sync;
 mod target_search;
 
+pub use self::auto_sweep::{SweepMode, SweepScope};
 pub use self::push::{PushReleaseOutcome, PushReleaseRequest};
 
 use chrono::{DateTime, Utc};
@@ -21,7 +24,7 @@ use serde::Serialize;
 
 pub(crate) use self::matching::{
     CatalogMatchIndex, UpgradeTargetContext, is_candidate_upgrade_over_target,
-    match_release_to_item_episodes, normalized_title_variants,
+    match_release_to_item_episodes,
 };
 
 /// Arr-style indexer tag routing: untagged indexers apply to all targets; tagged indexers

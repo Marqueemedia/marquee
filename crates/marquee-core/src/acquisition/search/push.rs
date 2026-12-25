@@ -14,15 +14,8 @@ use marquee_db::entities::{
     media_file_episodes, media_files, media_items, movie_details, version_target_episodes,
     version_target_tags, version_targets,
 };
-use marquee_domain::parser::{
-    ParsedRelease, parse_release_name, release_matches_target_edition,
-    release_matches_target_language,
-};
-use marquee_domain::quality::release_profiles::evaluate_release_profiles_for_media_type;
-use marquee_domain::quality::{
-    CompiledRuleset, MatchedFormat, QualityProfile, ScoreContext,
-    effective_profile_for_target_language, resolve_quality_name, score_release_with_context,
-};
+use marquee_domain::parser::{ParsedRelease, parse_release_name};
+use marquee_domain::quality::{CompiledRuleset, MatchedFormat, QualityProfile, resolve_quality_name};
 use marquee_domain::{
     DownloadClientId, DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, LibraryId, MediaType,
     TagId, VersionTargetId,
@@ -45,12 +38,11 @@ use crate::quality::DelayProfileView;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air, should_skip_tba_episodes};
+use super::evaluate::{TargetReleaseEvalInput, evaluate_release_for_target};
 use super::indexer_matches_target_tags;
 use super::matching::{
-    BlocklistLookup, CatalogMatchIndex, UpgradeTargetContext, candidate_eval_for_upgrade,
-    evaluate_upgrade_over_target, load_effective_quality_profiles, looks_like_tv_release,
-    match_release_to_item_episodes, normalize_candidate_size_bytes, normalized_title_variants,
-    release_matches_item_constraints,
+    BlocklistLookup, CatalogMatchIndex, load_effective_quality_profiles, looks_like_tv_release,
+    match_release_to_item_episodes, release_matches_item_constraints,
 };
 
 const MAX_PUSH_URL_LEN: usize = 8192;
@@ -576,36 +568,24 @@ impl AcquisitionService {
             .get(&target.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-
-        if eval_state
+        let is_blocklisted = eval_state
             .blocklist
-            .is_blocked(item.id, &ctx.title_lower, ctx.hash_lower.as_deref())
-        {
-            rejections.push("Release is on the download blocklist".to_string());
-        }
+            .is_blocked(item.id, &ctx.title_lower, ctx.hash_lower.as_deref());
 
-        if let Some(ref idx_row) = ctx.matched_indexer {
+        let (indexer_min_seeders, indexer_freeleech_mode) = if let Some(ref idx_row) = ctx.matched_indexer {
             if !indexer_matches_target_tags(&ctx.idx_tags, tag_ids) {
                 rejections.push("Indexer tags do not match target tags".to_string());
             }
-            if ctx.protocol == DownloadProtocol::Torrent
-                && idx_row.minimum_seeders > 0
-                && ctx.seeders.unwrap_or(0) < idx_row.minimum_seeders
-            {
-                rejections.push(format!(
-                    "Insufficient seeders ({} < minimum {})",
-                    ctx.seeders.unwrap_or(0),
-                    idx_row.minimum_seeders
-                ));
-            }
-            let fl_mode = idx_row
-                .freeleech_mode
-                .parse::<FreeleechMode>()
-                .unwrap_or(FreeleechMode::None);
-            if fl_mode == FreeleechMode::Only && !ctx.is_freeleech {
-                rejections.push("Indexer requires freeleech releases only".to_string());
-            }
-        }
+            (
+                idx_row.minimum_seeders,
+                idx_row
+                    .freeleech_mode
+                    .parse::<FreeleechMode>()
+                    .unwrap_or(FreeleechMode::None),
+            )
+        } else {
+            (0, FreeleechMode::None)
+        };
 
         if ctx.auto_cfg.broadcast_pre_air_guard_enabled
             && item.media_type == "movie"
@@ -619,27 +599,11 @@ impl AcquisitionService {
             rejections.push("Movie has not reached minimum availability yet".to_string());
         }
 
-        if let Some(dp) = select_delay_profile_for_media_type(
+        let delay_profile = select_delay_profile_for_media_type(
             &eval_state.delay_profiles,
             tag_ids,
             media_type,
-        ) && ((ctx.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
-            || (ctx.protocol == DownloadProtocol::Torrent && !dp.enable_torrent))
-        {
-            rejections.push(format!(
-                "Delay profile '{}' disables {} downloads",
-                dp.name, ctx.protocol
-            ));
-        }
-
-        let rp_rejections = evaluate_release_profiles_for_media_type(
-            &ctx.title,
-            ctx.effective_indexer_id,
-            tag_ids,
-            media_type,
-            &eval_state.ruleset,
         );
-        rejections.extend(rp_rejections);
 
         let target_ep_mon = eval_state
             .ep_mon_by_target
@@ -692,129 +656,67 @@ impl AcquisitionService {
             (eps, sp)
         };
 
-        if let Some(req_lang) = target
-            .preferred_language
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !release_matches_target_language(&ctx.title, &ctx.parsed, req_lang)
-        {
-            rejections.push(format!("Target requires language '{req_lang}'"));
-        }
-        if let Some(req_ed) = target
-            .edition
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !release_matches_target_edition(&ctx.title, &ctx.parsed, req_ed)
-        {
-            rejections.push(format!("Target requires edition '{req_ed}'"));
-        }
-
-        let seadex_match = if ctx.auto_cfg.seadex_enabled && item.media_type == "anime" {
+        let seadex_entry = if ctx.auto_cfg.seadex_enabled && item.media_type == "anime" {
             if let std::collections::hash_map::Entry::Vacant(e) = seadex_by_item.entry(item.id) {
                 let fetched = self.resolve_seadex_entry_for_item(item, None).await;
                 e.insert(fetched);
             }
-            seadex_by_item
-                .get(&item.id)
-                .and_then(|opt| opt.as_ref())
-                .and_then(|entry| {
-                    marquee_integrations::quality_sync::match_release_to_seadex(
-                        entry,
-                        ctx.info_hash.as_deref(),
-                        &ctx.parsed,
-                    )
-                })
+            seadex_by_item.get(&item.id).and_then(|opt| opt.as_ref())
         } else {
             None
         };
 
-        let normalized_size = normalize_candidate_size_bytes(ctx.size_u64, ep_ids.len());
-        let (quality, quality_rank, matched_formats, custom_format_score) = if let Some(profile) =
-            target
-                .quality_profile_id
-                .and_then(|pid| eval_state.profiles_cache.get(&pid))
-        {
-            let eff_profile = effective_profile_for_target_language(
-                profile,
-                target.preferred_language.as_deref(),
-            );
-            let score_ctx = ScoreContext {
-                size_bytes: normalized_size,
-                runtime_mins: item.runtime_mins,
-                indexer_flags: &ctx.flags,
-                original_language: item.original_language.as_deref(),
-                release_year: item.year,
-                community_bad_groups: &eval_state.bad_groups,
-                seadex_match: seadex_match.as_ref(),
-                seadex_best_bonus: Some(ctx.auto_cfg.seadex_best_bonus),
-                seadex_preferred_bonus: Some(ctx.auto_cfg.seadex_preferred_bonus),
-            };
-            let eval = score_release_with_context(
-                &ctx.title,
-                eff_profile.as_ref(),
-                &eval_state.ruleset,
-                &score_ctx,
-            );
-            rejections.extend(eval.rejection_reasons.clone());
+        let target_files = eval_state
+            .existing_by_target
+            .get(&target.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let f_ep_map = eval_state
+            .file_ep_by_target
+            .get(&target.id)
+            .unwrap_or(&empty_fmap);
+        let profile = target
+            .quality_profile_id
+            .and_then(|pid| eval_state.profiles_cache.get(&pid));
 
-            if item.media_type == "movie" || !ep_ids.is_empty() {
-                let target_files = eval_state
-                    .existing_by_target
-                    .get(&target.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let f_ep_map = eval_state
-                    .file_ep_by_target
-                    .get(&target.id)
-                    .unwrap_or(&empty_fmap);
-                let upgrade_eval = candidate_eval_for_upgrade(
-                    &ctx.title,
-                    &eval,
-                    &ctx.flags,
-                    normalized_size,
-                    item.runtime_mins,
-                    item.original_language.as_deref(),
-                    &eval_state.bad_groups,
-                    seadex_match.as_ref(),
-                    Some(ctx.auto_cfg.seadex_best_bonus),
-                    Some(ctx.auto_cfg.seadex_preferred_bonus),
-                    eff_profile.as_ref(),
-                    &eval_state.ruleset,
-                );
-                let (upgrade_ok, _, upgrade_reason) = evaluate_upgrade_over_target(
-                    &upgrade_eval,
-                    &UpgradeTargetContext {
-                        matched_ep_ids: &ep_ids,
-                        existing_files: target_files,
-                        file_ep_map: f_ep_map,
-                        target_ep_mon,
-                        runtime_mins: item.runtime_mins,
-                        original_language: item.original_language.as_deref(),
-                        community_bad_groups: &eval_state.bad_groups,
-                        profile: eff_profile.as_ref(),
-                        ruleset: &eval_state.ruleset,
-                        propers_repacks_policy: ctx.auto_cfg.propers_repacks_policy,
-                    },
-                );
-                if !upgrade_ok {
-                    rejections.push(upgrade_reason.unwrap_or_else(|| {
-                        "Existing files already meet quality cutoff".to_string()
-                    }));
-                }
-            }
-
-            (
-                eval.quality,
-                eval.quality_rank,
-                eval.matched_formats,
-                eval.custom_format_score,
-            )
-        } else {
-            rejections.push("Target has no quality profile assigned".to_string());
-            (ctx.parsed_quality.clone(), None, Vec::new(), 0)
-        };
+        let eval_out = evaluate_release_for_target(&TargetReleaseEvalInput {
+            release_title: &ctx.title,
+            parsed: &ctx.parsed,
+            protocol: ctx.protocol,
+            size_bytes: ctx.size_u64,
+            seeders: ctx.seeders,
+            info_hash: ctx.info_hash.as_deref(),
+            is_freeleech: ctx.is_freeleech,
+            flags: &ctx.flags,
+            indexer_id: ctx.effective_indexer_id,
+            indexer_min_seeders,
+            indexer_freeleech_mode,
+            is_blocklisted,
+            item,
+            target,
+            tag_ids,
+            target_media_type: media_type,
+            matched_ep_ids: &ep_ids,
+            existing_files: target_files,
+            file_ep_map: f_ep_map,
+            target_ep_mon,
+            profile,
+            ruleset: &eval_state.ruleset,
+            delay_profile,
+            bad_groups: &eval_state.bad_groups,
+            seadex_entry,
+            seadex_best_bonus: Some(ctx.auto_cfg.seadex_best_bonus),
+            seadex_preferred_bonus: Some(ctx.auto_cfg.seadex_preferred_bonus),
+            propers_repacks_policy: ctx.auto_cfg.propers_repacks_policy,
+            require_profile: true,
+        });
+        rejections.extend(eval_out.rejections);
+        let (quality, quality_rank, matched_formats, custom_format_score) = (
+            eval_out.eval.quality,
+            eval_out.eval.quality_rank,
+            eval_out.eval.matched_formats,
+            eval_out.eval.custom_format_score,
+        );
 
         // Active download claim check (matches grab_release / delayed hold guard).
         if rejections.is_empty() && (item.media_type == "movie" || !ep_ids.is_empty()) {
@@ -1059,13 +961,7 @@ impl AcquisitionService {
         let mut candidate_item_ids: BTreeSet<i64> = if !ext_matched_ids.is_empty() {
             ext_matched_ids.iter().copied().collect()
         } else {
-            let mut ids = BTreeSet::new();
-            for variant in normalized_title_variants(&ctx.parsed.title) {
-                if let Some(found) = scope.catalog.alias_map.get(&variant) {
-                    ids.extend(found.iter().copied());
-                }
-            }
-            ids
+            scope.catalog.find_by_title(&ctx.parsed.title)
         };
 
         candidate_item_ids.retain(|item_id| {

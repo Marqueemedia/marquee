@@ -9,8 +9,12 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, tracked_downloads};
-use marquee_domain::{ActivityEventType, DownloadClientType, DownloadEvent, DownloadState};
-use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule, client_capabilities};
+use marquee_domain::{
+    ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId,
+};
+use marquee_integrations::downloads::{
+    DownloadClient, QueueItem, RemotePathMappingRule, client_capabilities,
+};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tokio_util::sync::CancellationToken;
@@ -29,6 +33,7 @@ pub(super) const BLACKHOLE_VANISH_GRACE_SECS: i64 = 7 * 86_400;
 pub(super) struct PolledQueues {
     pub polled_clients: HashMap<i64, bool>,
     pub live_items: HashMap<(i64, String), QueueItem>,
+    pub adapters_by_client: HashMap<i64, Box<dyn DownloadClient>>,
 }
 
 pub(super) fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
@@ -55,6 +60,7 @@ pub(super) fn find_live_item<'a>(
 
 pub(super) fn find_matching_external_id_candidates<'a>(
     td_client_id: i64,
+    client_type: Option<DownloadClientType>,
     release_title: &str,
     expected_category: Option<&str>,
     live_items: &'a HashMap<(i64, String), QueueItem>,
@@ -65,8 +71,10 @@ pub(super) fn find_matching_external_id_candidates<'a>(
         .iter()
         .filter(|((cid, _), item)| {
             *cid == td_client_id
-                && !claimed_ext_ids
-                    .contains(&(td_client_id, item.external_id.to_ascii_lowercase()))
+                && !claimed_ext_ids.iter().any(|(claim_cid, claim_ext)| {
+                    *claim_cid == td_client_id
+                        && external_ids_match(client_type, &item.external_id, claim_ext)
+                })
                 && normalize_match_title(&item.title) == want_title
                 && category_matches(expected_category, item.category.as_deref(), &item.labels)
         })
@@ -85,6 +93,7 @@ impl AcquisitionService {
     ) -> Result<PolledQueues, CoreError> {
         let mut polled_clients: HashMap<i64, bool> = HashMap::new();
         let mut live_items: HashMap<(i64, String), QueueItem> = HashMap::new();
+        let mut adapters_by_client: HashMap<i64, Box<dyn DownloadClient>> = HashMap::new();
 
         for c in clients {
             if cancel.is_cancelled() {
@@ -93,13 +102,14 @@ impl AcquisitionService {
             let adapter = match self.build_client_adapter(c) {
                 Ok(a) => a,
                 Err(e) => {
+                    let msg = redact_urls_in_text(&e.to_string());
                     tracing::warn!(
                         client_id = c.id,
                         client_name = %c.name,
-                        error = %redact_urls_in_text(&e.to_string()),
+                        error = %msg,
                         "CDH failed to initialize download client adapter"
                     );
-                    summary.errors.push(format!("{}: {}", c.name, e));
+                    summary.errors.push(format!("{}: {}", c.name, msg));
                     continue;
                 }
             };
@@ -138,6 +148,7 @@ impl AcquisitionService {
                         }
                     }
                     self.record_client_poll_status(c.id, None, now).await;
+                    adapters_by_client.insert(c.id, adapter);
                 }
                 Err(err) => {
                     let msg = redact_urls_in_text(&err.to_string());
@@ -156,6 +167,7 @@ impl AcquisitionService {
         Ok(PolledQueues {
             polled_clients,
             live_items,
+            adapters_by_client,
         })
     }
 
@@ -194,6 +206,7 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         cur_state: DownloadState,
         client_row: &download_clients::Model,
+        td_eps: &[EpisodeId],
         live_items: &HashMap<(i64, String), QueueItem>,
         claimed_ext_ids: &mut HashSet<(i64, String)>,
         auto_blocklist_on_failure: bool,
@@ -207,8 +220,10 @@ impl AcquisitionService {
         }
 
         let td_client_id = client_row.id;
+        let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
         let candidates = find_matching_external_id_candidates(
             td_client_id,
+            client_type,
             &td.release_title,
             td.category.as_deref(),
             live_items,
@@ -250,7 +265,8 @@ impl AcquisitionService {
             return Ok(None);
         }
 
-        if td.grabbed_at.with_timezone(&Utc) <= Utc::now() - Duration::minutes(10)
+        let timeout_secs = vanish_grace_seconds(client_type).max(600);
+        if td.grabbed_at.with_timezone(&Utc) <= Utc::now() - Duration::seconds(timeout_secs)
             && let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadFailed)
             && self
                 .fail_and_blocklist_tracked(
@@ -258,7 +274,10 @@ impl AcquisitionService {
                     cur_state,
                     client_row,
                     next_state,
-                    "Tracked download has no external_id and could not be matched in client after 10 minutes",
+                    &format!(
+                        "Tracked download has no external_id and could not be matched in client after {} minutes",
+                        timeout_secs / 60
+                    ),
                     ActivityEventType::Failed,
                     auto_blocklist_on_failure,
                 )
@@ -266,6 +285,7 @@ impl AcquisitionService {
         {
             *any_changed = true;
             summary.failed += 1;
+            self.try_trigger_fallback_search(td, td_eps).await;
         }
         Ok(None)
     }

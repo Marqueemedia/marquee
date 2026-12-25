@@ -26,7 +26,7 @@ pub use grab::{
 };
 pub use search::{
     AutoSearchOutcome, EvaluatedReleaseView, IndexerSearchTelemetry, PushReleaseOutcome,
-    PushReleaseRequest, RssSyncSummary, SweepSummary, TargetSearchResult,
+    PushReleaseRequest, RssSyncSummary, SweepMode, SweepScope, SweepSummary, TargetSearchResult,
 };
 pub use types::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
@@ -92,7 +92,7 @@ pub struct AcquisitionService {
     pub(crate) http_resilience: HttpResilience,
     pub(crate) seadex: SeaDexClient,
     pub(crate) grab_url_cache: moka::future::Cache<String, String>,
-    pub(crate) indexer_caps_cache: moka::future::Cache<i64, IndexerCapabilities>,
+    pub(crate) indexer_caps_cache: moka::future::Cache<i64, Option<IndexerCapabilities>>,
     pub(crate) data_dir: Option<PathBuf>,
 }
 

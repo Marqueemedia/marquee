@@ -49,6 +49,31 @@ fn compact_scan_report_json(report: &LibraryScanReport) -> Value {
     })
 }
 
+pub(super) async fn report_scan_progress(
+    progress: Option<&JobContext>,
+    slice: Option<(i32, i32, i32)>,
+    current: i32,
+    total: i32,
+    message: Option<String>,
+) {
+    let Some(ctx) = progress else {
+        return;
+    };
+    if let Some((base, span, grand_total)) = slice {
+        let safe_total = total.max(1) as i64;
+        let clamped_cur = current.clamp(0, total.max(1)) as i64;
+        let offset = (clamped_cur * span.max(0) as i64) / safe_total;
+        let mut mapped = base.saturating_add(i32::try_from(offset).unwrap_or(span));
+        // Keep intermediate libraries strictly below 100% until scan_all completes.
+        if base.saturating_add(span) < grand_total && grand_total > 0 {
+            mapped = mapped.min(grand_total - 1);
+        }
+        let _ = ctx.report_progress(mapped, grand_total, message).await;
+    } else {
+        let _ = ctx.report_progress(current, total, message).await;
+    }
+}
+
 pub struct LibraryScanJobHandler;
 
 #[async_trait]
@@ -187,29 +212,45 @@ impl JobHandler for LibraryScanJobHandler {
                 .all(conn)
                 .await?
         };
+        const PROGRESS_SLICE: i32 = 1_000;
         let total = i32::try_from(enabled_libs.len()).unwrap_or(i32::MAX);
+        let grand_total = total.max(1).saturating_mul(PROGRESS_SLICE);
         let mut reports = Vec::with_capacity(enabled_libs.len());
         for (idx, lib) in enabled_libs.into_iter().enumerate() {
             if ctx.cancel.is_cancelled() {
                 anyhow::bail!("Library scan job cancelled");
             }
-            let current = i32::try_from(idx).unwrap_or(i32::MAX);
-            ctx.report_progress(current, total, Some(format!("Scanning library '{}'", lib.name)))
-                .await?;
+            let base = i32::try_from(idx)
+                .unwrap_or(0)
+                .saturating_mul(PROGRESS_SLICE);
+            let slice = (base, PROGRESS_SLICE, grand_total);
+            report_scan_progress(
+                Some(&ctx),
+                Some(slice),
+                0,
+                1,
+                Some(format!("Scanning library '{}'", lib.name)),
+            )
+            .await;
             let report = ctx
                 .runtime
                 .scanner
-                .scan_library_with_progress(
+                .scan_library_with_slice(
                     LibraryId::new(lib.id),
                     opts,
                     ctx.cancel.clone(),
                     Some(&ctx),
+                    Some(slice),
                 )
                 .await?;
             reports.push(compact_scan_report_json(&report));
         }
-        ctx.report_progress(total, total, Some("All enabled libraries scanned".to_string()))
-            .await?;
+        ctx.report_progress(
+            grand_total,
+            grand_total,
+            Some("All enabled libraries scanned".to_string()),
+        )
+        .await?;
 
         Ok(Some(json!({
             "libraries": reports,

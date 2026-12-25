@@ -12,11 +12,12 @@ use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients,
     tracked_downloads,
 };
+use marquee_db::PgLockExt;
 use marquee_domain::{
     ActivityEventType, DownloadClientId, DownloadClientType, DownloadEvent, DownloadState,
     MediaItemId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{QueueItem, client_external_ids_match};
+use marquee_integrations::downloads::{QueueItem, client_capabilities, client_external_ids_match};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
@@ -28,6 +29,7 @@ use crate::events::DomainEvent;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
+use super::polling::vanish_grace_seconds;
 use super::{
     QueueEntryView, apply_mapped_path, category_matches, external_ids_match,
     load_tracked_episodes_map, normalize_match_title,
@@ -53,14 +55,21 @@ impl AcquisitionService {
         };
         let mappings = self.load_remote_path_rules().await?;
 
-        let mut tracked_by_key: HashMap<(i64, String), TrackedDownloadView> = HashMap::new();
+        let mut tracked_by_client: HashMap<i64, Vec<(String, TrackedDownloadView)>> =
+            HashMap::new();
+        let mut tracked_exact: HashMap<(i64, String), TrackedDownloadView> = HashMap::new();
         for r in active_rows {
             if let (Some(cid), Some(ext_id)) = (r.client_id, r.external_id.clone()) {
+                let norm = ext_id.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
                 let eps = ep_map.get(&r.id).cloned().unwrap_or_default();
-                tracked_by_key.insert(
-                    (cid, ext_id.to_ascii_lowercase()),
-                    model_to_tracked_view(r, eps),
-                );
+                let view = model_to_tracked_view(r, eps);
+                tracked_exact
+                    .entry((cid, norm.clone()))
+                    .or_insert_with(|| view.clone());
+                tracked_by_client.entry(cid).or_default().push((norm, view));
             }
         }
 
@@ -74,19 +83,22 @@ impl AcquisitionService {
                 continue;
             };
             let cid_str = c.id.to_string();
+            let client_tracked = tracked_by_client.get(&c.id);
             for item in &mut items {
                 apply_mapped_path(&c.base_url, &cid_str, item, &mappings);
-                let tracked = tracked_by_key
-                    .get(&(c.id, item.external_id.to_ascii_lowercase()))
+                let item_norm = item.external_id.trim().to_ascii_lowercase();
+                let tracked = tracked_exact
+                    .get(&(c.id, item_norm))
                     .or_else(|| {
-                        tracked_by_key.iter().find_map(|((cid, ext), view)| {
-                            (*cid == c.id
-                                && client_external_ids_match(
+                        client_tracked.and_then(|rows| {
+                            rows.iter().find_map(|(ext, view)| {
+                                client_external_ids_match(
                                     item.client_type,
                                     &item.external_id,
                                     ext,
-                                ))
-                            .then_some(view)
+                                )
+                                .then_some(view)
+                            })
                         })
                     })
                     .cloned();
@@ -167,109 +179,107 @@ impl AcquisitionService {
                 let client_name = client_name.clone();
                 let ext_id_owned = ext_id_owned.clone();
                 Box::pin(async move {
-                    let matched = tracked_downloads::Entity::find()
+                    let matched_rows: Vec<_> = tracked_downloads::Entity::find()
                         .filter(tracked_downloads::Column::ClientId.eq(client_id_raw))
                         .filter(
                             tracked_downloads::Column::State
                                 .is_not_in(["imported", "failed", "removed"]),
                         )
+                        .lock_exclusive_pg(tx)
                         .all(tx)
                         .await?
                         .into_iter()
-                        .find(|t| {
-                            t.external_id
-                                .as_deref()
-                                .is_some_and(|e| {
-                                    external_ids_match(client_type, &ext_id_owned, e)
-                                })
-                        });
+                        .filter(|t| {
+                            t.external_id.as_deref().is_some_and(|e| {
+                                external_ids_match(client_type, &ext_id_owned, e)
+                            })
+                        })
+                        .collect();
 
-                    let Some(td) = matched else {
-                        return Ok::<_, CoreError>(());
-                    };
-                    let td_id = td.id;
-                    let cur_state = td
-                        .state
-                        .parse::<DownloadState>()
-                        .unwrap_or(DownloadState::Queued);
-                    let event = if blocklist {
-                        match cur_state {
-                            DownloadState::Submitting => DownloadEvent::SubmitFailed,
-                            DownloadState::ImportedSeeding => DownloadEvent::SeedingFailed,
-                            _ => DownloadEvent::DownloadFailed,
+                    for td in matched_rows {
+                        let td_id = td.id;
+                        let cur_state = td
+                            .state
+                            .parse::<DownloadState>()
+                            .unwrap_or(DownloadState::Queued);
+                        let event = if blocklist {
+                            match cur_state {
+                                DownloadState::Submitting => DownloadEvent::SubmitFailed,
+                                DownloadState::ImportedSeeding => DownloadEvent::SeedingFailed,
+                                _ => DownloadEvent::DownloadFailed,
+                            }
+                        } else {
+                            DownloadEvent::RemovedFromClient
+                        };
+                        let Ok(next_state) = cur_state.transition(event) else {
+                            continue;
+                        };
+
+                        let res = tracked_downloads::Entity::update_many()
+                            .col_expr(
+                                tracked_downloads::Column::State,
+                                sea_orm::sea_query::Expr::value(next_state.as_str()),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::StatusMessage,
+                                sea_orm::sea_query::Expr::value(if blocklist {
+                                    "Removed and blocklisted by user"
+                                } else {
+                                    "Removed from download client"
+                                }),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::UpdatedAt,
+                                sea_orm::sea_query::Expr::value(now),
+                            )
+                            .filter(tracked_downloads::Column::Id.eq(td_id))
+                            .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
+                            .exec(tx)
+                            .await?;
+                        if res.rows_affected == 0 {
+                            continue;
                         }
-                    } else {
-                        DownloadEvent::RemovedFromClient
-                    };
-                    let Ok(next_state) = cur_state.transition(event) else {
-                        return Ok::<_, CoreError>(());
-                    };
 
-                    let res = tracked_downloads::Entity::update_many()
-                        .col_expr(
-                            tracked_downloads::Column::State,
-                            sea_orm::sea_query::Expr::value(next_state.as_str()),
-                        )
-                        .col_expr(
-                            tracked_downloads::Column::StatusMessage,
-                            sea_orm::sea_query::Expr::value(if blocklist {
-                                "Removed and blocklisted by user"
-                            } else {
-                                "Removed from download client"
-                            }),
-                        )
-                        .col_expr(
-                            tracked_downloads::Column::UpdatedAt,
-                            sea_orm::sea_query::Expr::value(now),
-                        )
-                        .filter(tracked_downloads::Column::Id.eq(td_id))
-                        .filter(
-                            tracked_downloads::Column::State
-                                .is_not_in(["imported", "failed", "removed"]),
-                        )
-                        .exec(tx)
-                        .await?;
-                    if res.rows_affected == 0 {
-                        return Ok::<_, CoreError>(());
-                    }
+                        active_download_claims::Entity::delete_many()
+                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+                            .exec(tx)
+                            .await?;
 
-                    active_download_claims::Entity::delete_many()
-                        .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
-                        .exec(tx)
-                        .await?;
+                        if blocklist {
+                            download_blocklist::ActiveModel {
+                                media_item_id: Set(td.media_item_id),
+                                indexer_name: Set(td.indexer_name.clone()),
+                                protocol: Set(td.protocol.clone()),
+                                release_title: Set(td.release_title.clone()),
+                                download_id: Set(td.external_id.clone()),
+                                reason: Set("Removed and blocklisted from queue".to_string()),
+                                created_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
 
-                    if blocklist {
-                        download_blocklist::ActiveModel {
-                            media_item_id: Set(td.media_item_id),
-                            indexer_name: Set(td.indexer_name.clone()),
-                            protocol: Set(td.protocol.clone()),
-                            release_title: Set(td.release_title.clone()),
-                            download_id: Set(td.external_id.clone()),
-                            reason: Set("Removed and blocklisted from queue".to_string()),
-                            created_at: Set(now),
-                            ..Default::default()
+                            activity_history::ActiveModel {
+                                event_type: Set(ActivityEventType::Blocklisted.as_str().to_string()),
+                                media_item_id: Set(td.media_item_id),
+                                version_target_id: Set(td.version_target_id),
+                                episode_id: Set(None),
+                                tracked_download_id: Set(Some(td_id)),
+                                source_title: Set(td.release_title),
+                                quality: Set(td.quality),
+                                custom_format_score: Set(td.custom_format_score),
+                                protocol: Set(Some(td.protocol)),
+                                indexer_name: Set(td.indexer_name),
+                                download_client_name: Set(Some(client_name.clone())),
+                                details_json: Set(
+                                    json!({ "external_id": td.external_id }).to_string()
+                                ),
+                                created_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
                         }
-                        .insert(tx)
-                        .await?;
-
-                        activity_history::ActiveModel {
-                            event_type: Set(ActivityEventType::Blocklisted.as_str().to_string()),
-                            media_item_id: Set(td.media_item_id),
-                            version_target_id: Set(td.version_target_id),
-                            episode_id: Set(None),
-                            tracked_download_id: Set(Some(td_id)),
-                            source_title: Set(td.release_title),
-                            quality: Set(td.quality),
-                            custom_format_score: Set(td.custom_format_score),
-                            protocol: Set(Some(td.protocol)),
-                            indexer_name: Set(td.indexer_name),
-                            download_client_name: Set(Some(client_name)),
-                            details_json: Set(json!({ "external_id": td.external_id }).to_string()),
-                            created_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
                     }
                     Ok::<_, CoreError>(())
                 })
@@ -407,6 +417,10 @@ impl AcquisitionService {
         let now_utc = now_fixed.with_timezone(&Utc);
         let mut recovered = 0usize;
         for td in stale_submitting {
+            let client_type = td
+                .client_id
+                .and_then(|cid| clients.get(&cid))
+                .and_then(|c| c.client_type.parse::<DownloadClientType>().ok());
             let matched_ext = td.client_id.and_then(|cid| {
                 queues_by_client.get(&cid).and_then(|items| {
                     if let Some(ext) = td.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -423,18 +437,23 @@ impl AcquisitionService {
                             .map(|i| i.external_id.clone());
                     }
                     let want_title = normalize_match_title(&td.release_title);
-                    items
-                        .iter()
-                        .find(|i| {
-                            !claimed_ext.contains(&(cid, i.external_id.to_ascii_lowercase()))
-                                && normalize_match_title(&i.title) == want_title
-                                && category_matches(
-                                    td.category.as_deref(),
-                                    i.category.as_deref(),
-                                    &i.labels,
-                                )
-                        })
-                        .map(|i| i.external_id.clone())
+                    let mut matches = items.iter().filter(|i| {
+                        !claimed_ext.iter().any(|(claim_cid, claim_ext)| {
+                            *claim_cid == cid
+                                && external_ids_match(client_type, &i.external_id, claim_ext)
+                        }) && normalize_match_title(&i.title) == want_title
+                            && category_matches(
+                                td.category.as_deref(),
+                                i.category.as_deref(),
+                                &i.labels,
+                            )
+                    });
+                    let first = matches.next()?;
+                    if matches.next().is_some() {
+                        // Ambiguous duplicate release title in client queue; do not guess.
+                        return None;
+                    }
+                    Some(first.external_id.clone())
                 })
             });
 
@@ -483,6 +502,14 @@ impl AcquisitionService {
                     recovered += 1;
                 }
             } else {
+                // Filesystem-only clients (e.g. Blackhole) only expose completed files, so do not
+                // fail Submitting rows until their vanish grace period (7 days) elapses.
+                if client_type.is_some_and(|ct| client_capabilities(ct).uses_local_filesystem) {
+                    let grace_secs = vanish_grace_seconds(client_type);
+                    if td.grabbed_at.with_timezone(&Utc) > now_utc - Duration::seconds(grace_secs) {
+                        continue;
+                    }
+                }
                 // If the enabled download client failed to poll this cycle, do NOT falsely fail
                 // the Submitting download or drop its active_download_claims unless the 24h hard cap
                 // has elapsed.

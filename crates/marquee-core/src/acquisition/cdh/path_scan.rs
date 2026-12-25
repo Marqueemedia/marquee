@@ -11,10 +11,8 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, PathBuf};
 
-use chrono::Utc;
 use marquee_db::entities::{
-    download_clients, episodes, indexers, libraries, media_items, tracked_downloads,
-    version_targets,
+    download_clients, episodes, indexers, libraries, tracked_downloads, version_targets,
 };
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
@@ -28,23 +26,24 @@ use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
 
-use crate::acquisition::search::{
-    CatalogMatchIndex, match_release_to_item_episodes, normalized_title_variants,
-};
+use crate::acquisition::search::{CatalogMatchIndex, match_release_to_item_episodes};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportMode};
-use crate::media_fs::{TransferOutcome, load_hygiene_policy, load_media_management_config};
+use crate::media_fs::{
+    TransferOutcome, is_probable_sample_filename, load_hygiene_policy, load_media_management_config,
+};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::discovery::{
     DiscoveredDownloadFiles, discover_output_files, match_bare_episode_in_folder,
     validate_output_path_safety,
 };
+use super::finalize::FinalizeImportedRequest;
 use super::{
-    CdhCycleSummary, build_cross_seed_outbox_event, external_ids_match, has_active_unpack_markers,
-    is_seeding_finished, load_tracked_episodes_map,
+    CdhCycleSummary, external_ids_match, has_active_unpack_markers, is_seeding_finished,
+    load_tracked_episodes_map,
 };
 
 /// Parameters for a path-scoped completed download scan (e.g., Unpackerr `DownloadedMoviesScan` /
@@ -60,13 +59,14 @@ pub struct DownloadedPathScanRequest {
 
 /// Resolves the concrete `ImportMode` for a path-scoped scan:
 /// - Explicit `Move`, `Copy`, and `HardlinkOrCopy` are honored verbatim.
-/// - `Auto` preserves seeding safety for active torrent tracked downloads (`HardlinkOrCopy` when
-///   `use_hardlinks` is enabled, else `Copy`), and uses `Move` for Usenet downloads, confirmed
-///   finished torrents, or untracked extracted paths (such as standalone Unpackerr output folders).
+/// - `Auto` preserves seeding safety for torrent tracked downloads: `Move` is only allowed when
+///   `can_move_torrent` is `true` (client removes completed downloads, seeding goal is met, and no
+///   sibling tracked download shares the `external_id`); otherwise uses `HardlinkOrCopy` or `Copy`.
+///   Usenet downloads and untracked extracted paths use `Move`.
 pub(crate) fn resolve_path_scan_import_mode(
     requested: ImportMode,
     tracked_protocol: Option<DownloadProtocol>,
-    torrent_seeding_finished: bool,
+    can_move_torrent: bool,
     media_cfg: &MediaManagementConfig,
 ) -> ImportMode {
     match requested {
@@ -74,7 +74,7 @@ pub(crate) fn resolve_path_scan_import_mode(
         ImportMode::Copy => ImportMode::Copy,
         ImportMode::HardlinkOrCopy => ImportMode::HardlinkOrCopy,
         ImportMode::Auto => match tracked_protocol {
-            Some(DownloadProtocol::Torrent) if !torrent_seeding_finished => {
+            Some(DownloadProtocol::Torrent) if !can_move_torrent => {
                 if media_cfg.use_hardlinks {
                     ImportMode::HardlinkOrCopy
                 } else {
@@ -84,22 +84,6 @@ pub(crate) fn resolve_path_scan_import_mode(
             _ => ImportMode::Move,
         },
     }
-}
-
-fn is_probable_sample_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let stem = lower
-        .rsplit_once('.')
-        .map(|(s, _)| s)
-        .unwrap_or(&lower);
-    stem == "sample"
-        || stem.ends_with(".sample")
-        || stem.ends_with("-sample")
-        || stem.ends_with("_sample")
-        || stem.ends_with(" sample")
-        || stem.starts_with("sample.")
-        || stem.starts_with("sample-")
-        || stem.starts_with("sample_")
 }
 
 impl AcquisitionService {
@@ -191,9 +175,9 @@ impl AcquisitionService {
             return Ok(summary);
         }
 
-        // Attempt to match an active tracked download via `download_client_id` (external hash/ID).
+        // Attempt to match an importable, in-scope tracked download via `download_client_id`.
         if let Some(ref ext_id) = req.download_client_id
-            && let Some(matched) = self.find_tracked_download_by_external_id(ext_id).await?
+            && let Some(matched) = self.find_tracked_download_by_external_id(ext_id, &req).await?
         {
             summary.tracked_checked += 1;
             return self
@@ -218,6 +202,7 @@ impl AcquisitionService {
     async fn find_tracked_download_by_external_id(
         &self,
         ext_id: &str,
+        req: &DownloadedPathScanRequest,
     ) -> Result<Option<(tracked_downloads::Model, Option<download_clients::Model>)>, CoreError> {
         let needle = ext_id.trim();
         if needle.is_empty() {
@@ -225,7 +210,12 @@ impl AcquisitionService {
         }
         let conn = self.db.read().conn();
         let active_rows = tracked_downloads::Entity::find()
-            .filter(tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]))
+            .filter(tracked_downloads::Column::State.is_in([
+                "queued",
+                "downloading",
+                "relocating",
+                "needs_manual_import",
+            ]))
             .filter(tracked_downloads::Column::ExternalId.is_not_null())
             .order_by_desc(tracked_downloads::Column::Id)
             .all(conn)
@@ -241,6 +231,27 @@ impl AcquisitionService {
                 .map(|c| (c.id, c))
                 .collect();
 
+        let target_ids: Vec<i64> = active_rows
+            .iter()
+            .filter_map(|t| t.version_target_id)
+            .collect();
+        let mut target_lib_by_id: HashMap<i64, i64> = HashMap::new();
+        for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            for t in version_targets::Entity::find()
+                .filter(version_targets::Column::Id.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?
+            {
+                target_lib_by_id.insert(t.id, t.library_id);
+            }
+        }
+        let libs_by_id: HashMap<i64, libraries::Model> = libraries::Entity::find()
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|l| (l.id, l))
+            .collect();
+
         for td in active_rows {
             let Some(ref td_ext) = td.external_id else {
                 continue;
@@ -249,9 +260,30 @@ impl AcquisitionService {
             let client_type = client_opt
                 .as_ref()
                 .and_then(|c| c.client_type.parse::<DownloadClientType>().ok());
-            if external_ids_match(client_type, needle, td_ext) {
-                return Ok(Some((td, client_opt)));
+            if !external_ids_match(client_type, needle, td_ext) {
+                continue;
             }
+            if req.library_id.is_some() || !req.media_types.is_empty() {
+                let Some(tid) = td.version_target_id else {
+                    continue;
+                };
+                let Some(&lib_id) = target_lib_by_id.get(&tid) else {
+                    continue;
+                };
+                let Some(lib) = libs_by_id.get(&lib_id) else {
+                    continue;
+                };
+                let lib_ok = req
+                    .library_id
+                    .is_none_or(|req_lib| req_lib.as_i64() == lib.id);
+                let lib_mt = lib.media_type.parse::<MediaType>().ok();
+                let mt_ok = req.media_types.is_empty()
+                    || lib_mt.is_some_and(|mt| req.media_types.contains(&mt));
+                if !lib_ok || !mt_ok {
+                    continue;
+                }
+            }
+            return Ok(Some((td, client_opt)));
         }
         Ok(None)
     }
@@ -372,8 +404,29 @@ impl AcquisitionService {
         let seeding_done = live_item
             .as_ref()
             .is_some_and(|live| is_seeding_finished(live, &td_eps, &auto_cfg, indexer_opt.as_ref()));
-        let effective_mode =
-            resolve_path_scan_import_mode(req.import_mode, Some(protocol), seeding_done, media_cfg);
+        let remove_completed = client_row.as_ref().is_some_and(|c| c.remove_completed);
+        let client_type = client_row
+            .as_ref()
+            .and_then(|c| c.client_type.parse::<DownloadClientType>().ok());
+        let has_sibling = if protocol == DownloadProtocol::Torrent
+            && remove_completed
+            && seeding_done
+            && let Some(ref c) = client_row
+            && let Some(ref ext_id) = td.external_id
+        {
+            self.has_non_terminal_sibling_for_external_id(td.id, c.id, client_type, ext_id)
+                .await
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        let can_move_torrent = remove_completed && seeding_done && !has_sibling;
+        let effective_mode = resolve_path_scan_import_mode(
+            req.import_mode,
+            Some(protocol),
+            can_move_torrent,
+            media_cfg,
+        );
 
         if !self
             .transition_simple(
@@ -473,51 +526,21 @@ impl AcquisitionService {
             return Ok(summary);
         }
 
-        let live_status = live_item
-            .as_ref()
-            .map(|i| i.status.to_ascii_lowercase())
-            .unwrap_or_default();
-        let remove_completed = client_row.as_ref().is_some_and(|c| c.remove_completed);
-        let (event, msg) = if any_already_in_place {
-            (
-                DownloadEvent::ImportSucceededFinal,
-                "Imported via path scan (already in place)",
-            )
-        } else if protocol == DownloadProtocol::Torrent
-            && remove_completed
-            && matches!(live_status.as_str(), "seeding" | "completed")
-            && !seeding_done
-        {
-            (
-                DownloadEvent::ImportSucceededSeeding,
-                "Imported via path scan; seeding in torrent client",
-            )
-        } else {
-            (
-                DownloadEvent::ImportSucceededFinal,
-                "Imported via path scan",
-            )
-        };
-
-        let cross_seed_event = build_cross_seed_outbox_event(
-            td.id,
-            protocol,
-            td.external_id.as_deref(),
-            &req.scan_path,
-            &auto_cfg,
-        );
-
-        if let Ok(final_state) = importing_state.transition(event)
-            && self
-                .transition_simple_with_outbox(
-                    td.id,
-                    importing_state,
-                    final_state,
-                    Some(msg),
-                    Some(Utc::now()),
-                    cross_seed_event,
-                )
-                .await?
+        if self
+            .finalize_imported_tracked_download(FinalizeImportedRequest {
+                td: &td,
+                importing_state,
+                client_row: client_row.as_ref(),
+                live_item: live_item.as_ref(),
+                existing_adapter: None,
+                seeding_eps: &td_eps,
+                indexer_opt: indexer_opt.as_ref(),
+                output_path: &req.scan_path,
+                any_already_in_place,
+                auto_cfg: &auto_cfg,
+                status_prefix: "Imported via path scan",
+            })
+            .await?
         {
             summary.imported += imported_count;
         }
@@ -534,7 +557,7 @@ impl AcquisitionService {
         mut summary: CdhCycleSummary,
     ) -> Result<CdhCycleSummary, CoreError> {
         // Load scoped libraries, targets, items, and aliases on ReadDb.
-        let (targets_by_item, items_by_id, alias_map, episodes_by_item) = {
+        let (targets_by_item, catalog, episodes_by_item) = {
             let conn = self.db.read().conn();
             let allowed_lib_ids: Vec<i64> = libraries::Entity::find()
                 .all(conn)
@@ -586,13 +609,10 @@ impl AcquisitionService {
             }
             let item_ids: Vec<i64> = item_id_set.into_iter().collect();
 
-            let CatalogMatchIndex {
-                items_by_id,
-                alias_map,
-                ..
-            } = CatalogMatchIndex::load(conn, &item_ids, false).await?;
+            let catalog = CatalogMatchIndex::load(conn, &item_ids, false).await?;
 
-            let episodic_ids: Vec<i64> = items_by_id
+            let episodic_ids: Vec<i64> = catalog
+                .items_by_id
                 .values()
                 .filter(|m| m.media_type != "movie")
                 .map(|m| m.id)
@@ -610,7 +630,7 @@ impl AcquisitionService {
                 }
             }
 
-            (targets_by_item, items_by_id, alias_map, episodes_by_item)
+            (targets_by_item, catalog, episodes_by_item)
         };
 
         let scan_dir_name = req
@@ -619,26 +639,24 @@ impl AcquisitionService {
             .and_then(|s| s.to_str())
             .map(str::to_string);
 
-        let match_item_for_parsed = |parsed: &marquee_domain::parser::ParsedRelease| -> Option<&media_items::Model> {
-            for key in normalized_title_variants(&parsed.title) {
-                if let Some(ids) = alias_map.get(&key) {
-                    let best = ids
-                        .iter()
-                        .filter_map(|id| items_by_id.get(id))
-                        .find(|m| {
-                            parsed.year.is_none()
-                                || m.year.is_none()
-                                || m.year
-                                    .zip(parsed.year)
-                                    .is_some_and(|(my, py)| (my - py).abs() <= 1)
-                        })
-                        .or_else(|| ids.first().and_then(|id| items_by_id.get(id)));
-                    if best.is_some() {
-                        return best;
-                    }
-                }
+        let match_item_for_parsed = |parsed: &marquee_domain::parser::ParsedRelease| {
+            let ids = catalog.find_by_title(&parsed.title);
+            let mut compatible = ids
+                .into_iter()
+                .filter_map(|id| catalog.items_by_id.get(&id))
+                .filter(|m| {
+                    parsed.year.is_none()
+                        || m.year.is_none()
+                        || m.year
+                            .zip(parsed.year)
+                            .is_some_and(|(my, py)| (my - py).abs() <= 1)
+                });
+            let first = compatible.next()?;
+            // Refuse to guess when multiple distinct catalog items match equally well.
+            if compatible.next().is_some() {
+                return None;
             }
-            None
+            Some(first)
         };
 
         let non_sample_count = disc

@@ -1,5 +1,21 @@
 [
   {
+    "version": "2.0.0-rc.10",
+    "date": "2026-12-25",
+    "title": "Pipeline Hardening: Library Scanner, Release Search & Completed Download Handling",
+    "new": [],
+    "improved": [
+      "Consolidated release evaluation into a shared search evaluator, added lazy indexer <caps> probing with negative caching, ordered multi-ID fallback (including ID-only searches and Stage 1 movie year appends), cross-feed ranked RSS syncing, and SweepMode-aware scoped backlog sweeps that prioritize missing seasons ahead of upgrade-only seasons",
+      "Consolidated post-import finalization across automatic CDH, manual import, and Unpackerr path scans with per-cycle download-client adapter reuse, stricter single-episode/sample/extra discovery guards, season-pack delayed-hold protection, and hourly caps/max-age bounds on due delayed grabs",
+      "Parallelized disk-scan ffprobe verification with scan-session caching and split oversized scanner, search, and delayed-grab modules into focused submodules"
+    ],
+    "fixed": [
+      "Fixed RSS sync sorting across targets with mixed delay-profile protocol preferences using a strict total order so multi-target feeds cannot panic",
+      "Fixed library scanner multi-part movie collision handling, TVDB episode_ordering persistence, self-healing 24h probe-failed retry, and root-folder walk error/default-tag handling",
+      "Fixed TorrentBlackhole getting stuck in ImportedSeeding under seed limits, false slow/stalled kills on multi-slot Usenet downloads and waiting/allocating client states (SABnzbd Propagating/Fetching, NZBGet FETCHING, Deluge Allocating), Blackhole 5–10m premature timeouts, untracked path-scan wrong-year overwrites, manual-import single-file root checks and multi-episode claim safety when clients are offline, Cross-Seed pack root paths, and PostgreSQL queue-removal CAS races"
+    ]
+  },
+  {
     "version": "2.0.0-rc.9",
     "date": "2026-12-25",
     "title": "Sonarr & Radarr Feature Parity: Per-Media Size Limits, Regional Languages, NFO Sidecars & Client Options",

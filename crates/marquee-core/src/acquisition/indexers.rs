@@ -528,7 +528,9 @@ impl AcquisitionService {
 
         match res {
             Ok(caps) => {
-                self.indexer_caps_cache.insert(row.id, caps.clone()).await;
+                self.indexer_caps_cache
+                    .insert(row.id, Some(caps.clone()))
+                    .await;
                 self.record_indexer_outcome(row.id, true, latency_ms, None, None, false)
                     .await;
                 Ok(caps)
@@ -682,10 +684,43 @@ impl AcquisitionService {
         })?;
         if let Some(eid) = existing_id {
             self.indexer_caps_cache
-                .insert(eid.as_i64(), caps.clone())
+                .insert(eid.as_i64(), Some(caps.clone()))
                 .await;
         }
         Ok(caps)
+    }
+
+    /// Lazily resolves cached `<caps>` for an indexer with negative caching (`None`),
+    /// avoiding repeated `t=caps` requests after restarts without tripping error backoff.
+    pub(super) async fn resolve_indexer_caps(
+        &self,
+        idx_row: &indexers::Model,
+        client: &HttpIndexerClient,
+    ) -> Option<IndexerCapabilities> {
+        if let Some(cached) = self.indexer_caps_cache.get(&idx_row.id).await {
+            return cached;
+        }
+        if idx_row.protocol.eq_ignore_ascii_case("torrent_rss") {
+            self.indexer_caps_cache.insert(idx_row.id, None).await;
+            return None;
+        }
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            client.capabilities(),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(caps)) => {
+                self.indexer_caps_cache
+                    .insert(idx_row.id, Some(caps.clone()))
+                    .await;
+                Some(caps)
+            }
+            _ => {
+                self.indexer_caps_cache.insert(idx_row.id, None).await;
+                None
+            }
+        }
     }
 
     pub async fn reset_indexer_health(&self, id: IndexerId) -> Result<IndexerView, CoreError> {

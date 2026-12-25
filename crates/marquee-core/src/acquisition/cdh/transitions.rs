@@ -11,11 +11,11 @@ use std::collections::HashSet;
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients, episodes,
-    pending_delayed_grabs, tracked_downloads,
+    tracked_downloads,
 };
 use marquee_domain::{
-    ActivityEventType, DownloadEvent, DownloadState, EpisodeId, MediaItemId, TrackedDownloadId,
-    VersionTargetId,
+    ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId, MediaItemId,
+    TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::DownloadClient;
 use marquee_integrations::http::redact_urls_in_text;
@@ -28,23 +28,24 @@ use crate::events::DomainEvent;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
-use super::CdhCycleSummary;
+use super::{CdhCycleSummary, external_ids_match};
 
 const UNPACK_WAIT_WINDOW_MINS: i64 = 45;
 pub(super) const UNPACK_WAIT_STATUS_PREFIX: &str =
     "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_ / .tmp / .!ut)";
 
 impl AcquisitionService {
-    /// Checks whether any other non-terminal tracked download on `client_id` shares `ext_id`.
-    /// Selects only `external_id` to avoid hydrating full `tracked_downloads` rows.
+    /// Checks whether any other non-terminal tracked download on `client_id` shares `ext_id`,
+    /// using client-aware matching (BitTorrent v2 64/40-char hashes and Blackhole stems).
     pub(super) async fn has_non_terminal_sibling_for_external_id(
         &self,
         td_id: i64,
         client_id: i64,
+        client_type: Option<DownloadClientType>,
         ext_id: &str,
     ) -> Result<bool, CoreError> {
-        let ext_lower = ext_id.trim().to_ascii_lowercase();
-        if ext_lower.is_empty() {
+        let ext_trimmed = ext_id.trim();
+        if ext_trimmed.is_empty() {
             return Ok(false);
         }
         let conn = self.db.read().conn();
@@ -65,7 +66,7 @@ impl AcquisitionService {
             .await?;
         Ok(sibling_ext_ids.iter().any(|opt| {
             opt.as_deref()
-                .is_some_and(|e| e.trim().to_ascii_lowercase() == ext_lower)
+                .is_some_and(|e| external_ids_match(client_type, ext_trimmed, e))
         }))
     }
 
@@ -83,8 +84,9 @@ impl AcquisitionService {
         if read_only_mode || !client_row.remove_failed {
             return;
         }
+        let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
         if self
-            .has_non_terminal_sibling_for_external_id(td_id, client_row.id, ext_id)
+            .has_non_terminal_sibling_for_external_id(td_id, client_row.id, client_type, ext_id)
             .await
             .unwrap_or(true)
         {
@@ -595,78 +597,21 @@ impl AcquisitionService {
             (None, None)
         };
 
-        let fallback_started_at = Utc::now().fixed_offset();
-        match self
-            .auto_search_and_grab_detailed(VersionTargetId::new(target_id), season, episode)
+        if let Err(err) = self
+            .auto_search_and_grab_detailed_with_options(
+                VersionTargetId::new(target_id),
+                season,
+                episode,
+                true,
+            )
             .await
         {
-            Ok(outcome) if outcome.grabbed > 0 || outcome.delayed > 0 => {
-                let mark_now = Utc::now().fixed_offset();
-                let grabbed = outcome.grabbed;
-                let delayed = outcome.delayed;
-                let _ = self
-                    .db
-                    .write_tx(|tx| {
-                        Box::pin(async move {
-                            if grabbed > 0 {
-                                tracked_downloads::Entity::update_many()
-                                    .col_expr(
-                                        tracked_downloads::Column::FallbackTriggered,
-                                        sea_orm::sea_query::Expr::value(true),
-                                    )
-                                    .col_expr(
-                                        tracked_downloads::Column::UpdatedAt,
-                                        sea_orm::sea_query::Expr::value(mark_now),
-                                    )
-                                    .filter(
-                                        tracked_downloads::Column::VersionTargetId.eq(target_id),
-                                    )
-                                    .filter(tracked_downloads::Column::Id.gt(td_id))
-                                    .filter(
-                                        tracked_downloads::Column::State
-                                            .is_not_in(["imported", "failed", "removed"]),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                            if delayed > 0 {
-                                pending_delayed_grabs::Entity::update_many()
-                                    .col_expr(
-                                        pending_delayed_grabs::Column::FallbackTriggered,
-                                        sea_orm::sea_query::Expr::value(true),
-                                    )
-                                    .col_expr(
-                                        pending_delayed_grabs::Column::UpdatedAt,
-                                        sea_orm::sea_query::Expr::value(mark_now),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::VersionTargetId
-                                            .eq(target_id),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::CreatedAt
-                                            .gte(fallback_started_at),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::FallbackTriggered.eq(false),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                            Ok::<_, CoreError>(())
-                        })
-                    })
-                    .await;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(
-                    tracked_download_id = td_id,
-                    target_id,
-                    error = %redact_urls_in_text(&err.to_string()),
-                    "CDH automatic fallback search failed"
-                );
-            }
+            tracing::warn!(
+                tracked_download_id = td_id,
+                target_id,
+                error = %redact_urls_in_text(&err.to_string()),
+                "CDH automatic fallback search failed"
+            );
         }
     }
 }

@@ -426,6 +426,7 @@ fn map_nzbget_group_status(raw: &str) -> (&'static str, Option<&'static str>) {
     match raw.trim().to_ascii_uppercase().as_str() {
         "PAUSED" => ("paused", None),
         "QUEUED" => ("queued", None),
+        "FETCHING" => ("queued", Some("Fetching NZB")),
         "LOADING_PARS" => ("verifying", Some("Loading PAR2 files")),
         "VERIFYING_SOURCES" => ("verifying", Some("Verifying files")),
         "VERIFYING_REPAIRED" => ("verifying", Some("Verifying repaired files")),
@@ -694,5 +695,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(id.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn nzbget_group_status_maps_fetching_to_queued() {
+        assert_eq!(
+            map_nzbget_group_status("FETCHING"),
+            ("queued", Some("Fetching NZB"))
+        );
+        assert_eq!(map_nzbget_group_status("DOWNLOADING"), ("downloading", None));
     }
 }

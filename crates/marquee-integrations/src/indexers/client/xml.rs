@@ -138,6 +138,7 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
         movie_search_params: Vec::new(),
         tv_search_params: Vec::new(),
     };
+    let mut seen_caps_root = false;
     let mut seen_cats = HashSet::new();
 
     loop {
@@ -148,6 +149,9 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
                 }
+                if depth == 0 && local.eq_ignore_ascii_case("caps") {
+                    seen_caps_root = true;
+                }
                 apply_caps_element(local, e, &mut caps, &mut seen_cats);
                 depth = depth.saturating_add(1);
             }
@@ -156,6 +160,9 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
                 let local = local_xml_name(qname.as_ref());
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
+                }
+                if depth == 0 && local.eq_ignore_ascii_case("caps") {
+                    seen_caps_root = true;
                 }
                 apply_caps_element(local, e, &mut caps, &mut seen_cats);
             }
@@ -166,6 +173,12 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
             Err(err) => return Err(IndexerError::InvalidXml(err.to_string())),
             _ => {}
         }
+    }
+
+    if !seen_caps_root {
+        return Err(IndexerError::InvalidXml(
+            "Expected <caps> root element".to_string(),
+        ));
     }
 
     Ok(caps)
@@ -537,14 +550,14 @@ fn handle_item_element_attrs(
                     item.imdb_id = Some(format!("tt{digits}"));
                 }
             }
-            "tmdbid" => {
+            "tmdbid" | "tmdb" => {
                 if let Ok(id) = attr_val.parse::<i32>()
                     && id > 0
                 {
                     item.tmdb_id = Some(id);
                 }
             }
-            "tvdbid" => {
+            "tvdbid" | "tvdb" => {
                 if let Ok(id) = attr_val.parse::<i32>()
                     && id > 0
                 {

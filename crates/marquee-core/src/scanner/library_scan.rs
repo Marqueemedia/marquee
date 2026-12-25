@@ -1,8 +1,9 @@
-//! Full-library disk scan orchestration, candidate discovery, and mass-prune safety guards.
+//! Full-library disk scan orchestration and candidate discovery coordination.
 //!
-//! Owns `scan_library_with_progress`, `LibraryScanContext`, owned-directory resolution,
-//! unmounted-NAS / mass-prune circuit breakers, and rematch checks. Does *not* own individual
-//! candidate indexing/TMDB upsert (`scanner::scan_indexing`) or title matching (`scanner::tmdb_match`).
+//! Owns `scan_library_with_progress`, `LibraryScanContext`, and owned-directory resolution.
+//! Delegates mount/mass-prune guards to `scanner::fs_guard`, metadata upsert/rematch to
+//! `scanner::metadata_upsert`, target indexing to `scanner::scan_indexing`, and title scoring
+//! to `scanner::tmdb_match`.
 //! Invariant: never holds DB write transactions across filesystem walking, `ffprobe`, or TMDB HTTP calls.
 
 use std::collections::{HashMap, HashSet};
@@ -12,15 +13,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use marquee_db::entities::{
-    import_exclusions, libraries, media_external_ids, media_files, root_folders, version_targets,
+    import_exclusions, libraries, library_default_tags, root_folders, version_targets,
 };
-use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{
-    EpisodeOrdering, ExternalIdProvider, LibraryId, MediaItemId, MediaType, MinimumAvailability,
-    MonitorPreset, QualityProfileId, RootFolderId, ScanLabelMode, ScanProfileMode, VersionTargetId,
+    EpisodeOrdering, LibraryId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId,
+    RootFolderId, ScanLabelMode, ScanProfileMode, TagId, VersionTargetId,
 };
-use marquee_integrations::metadata::{TmdbClient, TvdbClient};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
@@ -28,14 +27,12 @@ use crate::error::CoreError;
 use crate::jobs::JobContext;
 use crate::media_fs::{load_media_management_config, resolve_target_dir};
 
-use super::discovery::{
-    discover_unmatched_files, extract_embedded_tmdb_id, extract_embedded_tvdb_id,
-    group_discovered_candidates,
-};
+use super::discovery::{discover_unmatched_files, group_discovered_candidates};
+use super::fs_guard::check_roots_empty;
+use super::jobs::report_scan_progress;
 use super::scan_indexing::{merge_target_scan_report, parse_candidate_hints};
-use super::tmdb_match::{search_tmdb_id, search_tvdb_id};
-use super::types::{DiscoveredCandidate, LibraryScanReport, ScanOptions};
-use super::{MAX_UNMATCHED_FILES, SCAN_DB_BATCH_CHUNK, ScannerService};
+use super::types::{DiscoveredCandidate, LibraryScanReport, ScanOptions, ScanSessionCache};
+use super::{MAX_UNMATCHED_FILES, ScannerService};
 
 pub(super) struct BestMatchContext {
     pub(super) simple_profiles: Vec<QualityProfile>,
@@ -54,6 +51,7 @@ pub(super) struct LibraryScanContext {
     pub(super) default_min_avail: MinimumAvailability,
     pub(super) default_episode_ordering: EpisodeOrdering,
     pub(super) resolved_scan_profile_id: Option<QualityProfileId>,
+    pub(super) default_tag_ids: Vec<TagId>,
     pub(super) best_match_ctx: Option<BestMatchContext>,
 }
 
@@ -88,6 +86,18 @@ impl ScannerService {
         cancel: CancellationToken,
         progress: Option<&JobContext>,
     ) -> Result<LibraryScanReport, CoreError> {
+        self.scan_library_with_slice(library_id, opts, cancel, progress, None)
+            .await
+    }
+
+    pub(super) async fn scan_library_with_slice(
+        &self,
+        library_id: LibraryId,
+        opts: ScanOptions,
+        cancel: CancellationToken,
+        progress: Option<&JobContext>,
+        progress_slice: Option<(i32, i32, i32)>,
+    ) -> Result<LibraryScanReport, CoreError> {
         let scan_started = Instant::now();
         let ctx = self.load_library_scan_context(library_id).await?;
         let cfg = load_media_management_config(&self.config_store).await?;
@@ -96,6 +106,51 @@ impl ScannerService {
             self.settings.tvdb_client().await.ok()
         } else {
             None
+        };
+
+        let ffprobe_ok = if cfg.use_ffprobe {
+            self.prober.is_available().await
+        } else {
+            false
+        };
+        let ruleset = if let Some(ref bmc) = ctx.best_match_ctx {
+            Arc::clone(&bmc.ruleset)
+        } else {
+            self.quality.compiled_ruleset().await?
+        };
+        let mut distinct_profile_ids: HashSet<i64> = ctx
+            .targets
+            .iter()
+            .filter_map(|t| t.quality_profile_id)
+            .collect();
+        if let Some(pid) = ctx.resolved_scan_profile_id {
+            distinct_profile_ids.insert(pid.as_i64());
+        }
+        let mut profiles_by_id = HashMap::with_capacity(distinct_profile_ids.len());
+        for pid in distinct_profile_ids {
+            if let Ok(prof) = self
+                .quality
+                .get_domain_profile(QualityProfileId::new(pid))
+                .await
+            {
+                profiles_by_id.insert(pid, prof);
+            }
+        }
+        let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
+        let root_is_empty = check_roots_empty(
+            ctx.root_folders
+                .iter()
+                .map(|rf| (rf.id, PathBuf::from(&rf.path)))
+                .collect(),
+            recycle_bin.clone(),
+        )
+        .await?;
+        let session = ScanSessionCache {
+            cfg,
+            ffprobe_ok,
+            ruleset,
+            profiles_by_id,
+            root_is_empty,
         };
 
         let mut report = LibraryScanReport {
@@ -132,7 +187,6 @@ impl ScannerService {
             (rfs, targets)
         };
         let owned_dirs = resolve_owned_target_dirs(&all_root_folders, &all_target_folders).await?;
-        let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
         let discovered_candidates =
             discover_library_candidates(&ctx, owned_dirs, recycle_bin, &cancel, &mut report)
                 .await?;
@@ -153,18 +207,17 @@ impl ScannerService {
             "starting library scan"
         );
 
-        if let Some(job_ctx) = progress {
-            let _ = job_ctx
-                .report_progress(
-                    0,
-                    total_i32,
-                    Some(format!(
-                        "Scanning '{}' ({} item(s))",
-                        ctx.library.name, total_work
-                    )),
-                )
-                .await;
-        }
+        report_scan_progress(
+            progress,
+            progress_slice,
+            0,
+            total_i32,
+            Some(format!(
+                "Scanning '{}' ({} item(s))",
+                ctx.library.name, total_work
+            )),
+        )
+        .await;
 
         // 1. Rescan existing targets (retrying TMDB match for any unmatched items when TMDB is configured).
         let prune_disabled_roots = if opts.prune_missing && !ctx.targets.is_empty() {
@@ -191,19 +244,18 @@ impl ScannerService {
                 );
                 return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
             }
-            if let Some(job_ctx) = progress {
-                let cur = i32::try_from(processed).unwrap_or(i32::MAX);
-                let _ = job_ctx
-                    .report_progress(
-                        cur,
-                        total_i32,
-                        Some(format!(
-                            "Scanning '{}': {}",
-                            ctx.library.name, target.folder_path
-                        )),
-                    )
-                    .await;
-            }
+            let cur = i32::try_from(processed).unwrap_or(i32::MAX);
+            report_scan_progress(
+                progress,
+                progress_slice,
+                cur,
+                total_i32,
+                Some(format!(
+                    "Scanning '{}': {}",
+                    ctx.library.name, target.folder_path
+                )),
+            )
+            .await;
             if tmdb_client.is_some() || tvdb_client.is_some() {
                 self.maybe_rematch_existing_target(
                     target,
@@ -226,7 +278,12 @@ impl ScannerService {
                 opts
             };
             match self
-                .scan_target_inner(VersionTargetId::new(target.id), target_opts, cancel.clone())
+                .scan_target_inner(
+                    VersionTargetId::new(target.id),
+                    target_opts,
+                    cancel.clone(),
+                    Some(&session),
+                )
                 .await
             {
                 Ok((target_report, target_warnings)) => {
@@ -265,22 +322,22 @@ impl ScannerService {
             }
 
             let hints = parse_candidate_hints(&candidate);
-            if let Some(job_ctx) = progress {
-                let cur = i32::try_from(processed).unwrap_or(i32::MAX);
-                let _ = job_ctx
-                    .report_progress(
-                        cur,
-                        total_i32,
-                        Some(format!(
-                            "Scanning '{}': {}",
-                            ctx.library.name, hints.fallback_title
-                        )),
-                    )
-                    .await;
-            }
+            let cur = i32::try_from(processed).unwrap_or(i32::MAX);
+            report_scan_progress(
+                progress,
+                progress_slice,
+                cur,
+                total_i32,
+                Some(format!(
+                    "Scanning '{}': {}",
+                    ctx.library.name, hints.fallback_title
+                )),
+            )
+            .await;
 
             self.index_discovered_candidate(
                 &ctx,
+                &session,
                 candidate,
                 hints,
                 tmdb_client.as_ref(),
@@ -294,21 +351,20 @@ impl ScannerService {
             processed += 1;
         }
 
-        if let Some(job_ctx) = progress {
-            let _ = job_ctx
-                .report_progress(
-                    total_i32,
-                    total_i32,
-                    Some(format!(
-                        "Scanned '{}' ({} discovered, {} file(s) added, {} unchanged)",
-                        ctx.library.name,
-                        report.items_discovered,
-                        report.files_added,
-                        report.files_unchanged
-                    )),
-                )
-                .await;
-        }
+        report_scan_progress(
+            progress,
+            progress_slice,
+            total_i32,
+            total_i32,
+            Some(format!(
+                "Scanned '{}' ({} discovered, {} file(s) added, {} unchanged)",
+                ctx.library.name,
+                report.items_discovered,
+                report.files_added,
+                report.files_unchanged
+            )),
+        )
+        .await;
 
         tracing::info!(
             library_id = ctx.library.id,
@@ -334,7 +390,7 @@ impl ScannerService {
         &self,
         library_id: LibraryId,
     ) -> Result<LibraryScanContext, CoreError> {
-        let (library, root_folders, targets, excluded_tmdb_ids) = {
+        let (library, root_folders, targets, excluded_tmdb_ids, default_tag_ids) = {
             let conn = self.db.read().conn();
             let library = libraries::Entity::find_by_id(library_id.as_i64())
                 .one(conn)
@@ -362,7 +418,17 @@ impl ScannerService {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            (library, rfs, targets, excluded_tmdb_ids)
+            let default_tag_ids: Vec<TagId> = library_default_tags::Entity::find()
+                .select_only()
+                .column(library_default_tags::Column::TagId)
+                .filter(library_default_tags::Column::LibraryId.eq(library.id))
+                .into_tuple::<i64>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(TagId::new)
+                .collect();
+            (library, rfs, targets, excluded_tmdb_ids, default_tag_ids)
         };
 
         let media_type = MediaType::from_str(&library.media_type).unwrap_or(MediaType::Movie);
@@ -419,317 +485,9 @@ impl ScannerService {
             default_min_avail,
             default_episode_ordering,
             resolved_scan_profile_id,
+            default_tag_ids,
             best_match_ctx,
         })
-    }
-
-    /// Library-level mass-prune circuit breaker: for any root folder owning >= 5
-    /// targets with existing `media_files`, probe expected target paths before
-    /// scanning. If >= 80% appear missing/inaccessible in a single pass, disable
-    /// pruning for that root folder so a degraded/unmounted NAS share cannot wipe
-    /// or unmonitor the library.
-    async fn probe_mass_prune_circuit_breaker(
-        &self,
-        ctx: &LibraryScanContext,
-        report: &mut LibraryScanReport,
-    ) -> Result<HashSet<i64>, CoreError> {
-        const MIN_TARGETS_FOR_BREAKER: usize = 5;
-        const MISSING_THRESHOLD_PCT: usize = 80;
-
-        let target_ids: Vec<i64> = ctx.targets.iter().map(|t| t.id).collect();
-        let targets_with_files: HashSet<i64> = {
-            let conn = self.db.read().conn();
-            let mut with_files = HashSet::new();
-            for chunk in target_ids.chunks(SCAN_DB_BATCH_CHUNK) {
-                let rows: Vec<i64> = media_files::Entity::find()
-                    .select_only()
-                    .column(media_files::Column::VersionTargetId)
-                    .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
-                    .into_tuple()
-                    .all(conn)
-                    .await?;
-                with_files.extend(rows);
-            }
-            with_files
-        };
-
-        let rf_path_by_id: HashMap<i64, String> = ctx
-            .root_folders
-            .iter()
-            .map(|rf| (rf.id, rf.path.clone()))
-            .collect();
-        let mut by_root: HashMap<i64, Vec<String>> = HashMap::new();
-        for t in &ctx.targets {
-            if targets_with_files.contains(&t.id) {
-                by_root
-                    .entry(t.root_folder_id)
-                    .or_default()
-                    .push(t.folder_path.clone());
-            }
-        }
-
-        let probe_specs: Vec<(i64, String, Vec<String>)> = by_root
-            .into_iter()
-            .filter(|(_, folders)| folders.len() >= MIN_TARGETS_FOR_BREAKER)
-            .filter_map(|(rf_id, folders)| {
-                rf_path_by_id
-                    .get(&rf_id)
-                    .map(|rf_path| (rf_id, rf_path.clone(), folders))
-            })
-            .collect();
-
-        if probe_specs.is_empty() {
-            return Ok(HashSet::new());
-        }
-
-        let tripped = tokio::task::spawn_blocking(move || {
-            let mut tripped_roots = Vec::new();
-            for (rf_id, rf_path, folders) in probe_specs {
-                let total = folders.len();
-                let root = Path::new(&rf_path);
-                let mut missing_or_error = 0usize;
-                for folder_rel in &folders {
-                    let accessible = resolve_target_dir(root, folder_rel)
-                        .ok()
-                        .and_then(|dir| std::fs::metadata(&dir).ok())
-                        .is_some();
-                    if !accessible {
-                        missing_or_error += 1;
-                    }
-                }
-                if missing_or_error.saturating_mul(100)
-                    >= total.saturating_mul(MISSING_THRESHOLD_PCT)
-                {
-                    tripped_roots.push((rf_id, rf_path, missing_or_error, total));
-                }
-            }
-            tripped_roots
-        })
-        .await
-        .map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Mass-prune circuit breaker probe panicked: {e}"
-            ))
-        })?;
-
-        let mut prune_disabled_roots = HashSet::new();
-        for (rf_id, rf_path, missing_count, total) in tripped {
-            tracing::error!(
-                library_id = ctx.library.id,
-                library = %ctx.library.name,
-                root_folder_id = rf_id,
-                root_folder = %rf_path,
-                missing_targets = missing_count,
-                total_targets_with_files = total,
-                "mass-prune circuit breaker tripped: >= 80% of targets with media files appear missing or inaccessible; disabling pruning for this root folder"
-            );
-            report.warnings.push(format!(
-                "Mass-prune circuit breaker tripped for root folder '{rf_path}': {missing_count}/{total} targets with media files appear missing or inaccessible; pruning disabled for safety"
-            ));
-            prune_disabled_roots.insert(rf_id);
-        }
-
-        Ok(prune_disabled_roots)
-    }
-
-    async fn load_matched_item_ids(
-        &self,
-        targets: &[version_targets::Model],
-        media_type: MediaType,
-    ) -> HashSet<i64> {
-        let item_ids: Vec<i64> = targets
-            .iter()
-            .map(|t| t.media_item_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let providers: Vec<&str> = if media_type == MediaType::Movie {
-            vec![ExternalIdProvider::TmdbMovie.as_str()]
-        } else {
-            vec![
-                ExternalIdProvider::TmdbTv.as_str(),
-                ExternalIdProvider::Tvdb.as_str(),
-            ]
-        };
-        let conn = self.db.read().conn();
-        let mut matched = HashSet::new();
-        for chunk in item_ids.chunks(500) {
-            if let Ok(rows) = media_external_ids::Entity::find()
-                .select_only()
-                .column(media_external_ids::Column::MediaItemId)
-                .filter(media_external_ids::Column::MediaItemId.is_in(chunk.to_vec()))
-                .filter(media_external_ids::Column::Provider.is_in(providers.clone()))
-                .into_tuple::<i64>()
-                .all(conn)
-                .await
-            {
-                matched.extend(rows);
-            }
-        }
-        matched
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn maybe_rematch_existing_target(
-        &self,
-        target: &version_targets::Model,
-        media_type: MediaType,
-        tmdb_client: Option<&TmdbClient>,
-        tvdb_client: Option<&TvdbClient>,
-        excluded_tmdb_ids: &HashSet<i32>,
-        matched_items: &HashSet<i64>,
-        attempted_rematch_items: &mut HashSet<i64>,
-        report: &mut LibraryScanReport,
-    ) {
-        if matched_items.contains(&target.media_item_id)
-            || !attempted_rematch_items.insert(target.media_item_id)
-        {
-            return;
-        }
-        let leaf_name = target
-            .folder_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&target.folder_path);
-        let parent_name = target
-            .folder_path
-            .rsplit_once('/')
-            .map(|(dir, _)| dir.rsplit('/').next().unwrap_or(dir));
-        let parsed = parse_release_name(leaf_name);
-        let parent_parsed = parent_name.map(parse_release_name);
-        let title_hint = if !parsed.title.trim().is_empty() {
-            parsed.title.as_str()
-        } else if let Some(pt) = parent_parsed
-            .as_ref()
-            .map(|p| p.title.trim())
-            .filter(|t| !t.is_empty())
-        {
-            pt
-        } else {
-            leaf_name
-        };
-        let year_hint = parsed
-            .year
-            .or_else(|| parent_parsed.as_ref().and_then(|p| p.year));
-        let embedded_tvdb = extract_embedded_tvdb_id(leaf_name)
-            .or_else(|| parent_name.and_then(extract_embedded_tvdb_id));
-        let embedded_tmdb = extract_embedded_tmdb_id(leaf_name)
-            .or_else(|| parent_name.and_then(extract_embedded_tmdb_id));
-
-        // Prefer TVDB for Series/Anime when configured (unless an explicit `{tmdb-...}` folder tag
-        // was provided without `{tvdb-...}`). Use the non-rescan rematch variant because this
-        // scanner is already scanning the target inline.
-        let skip_fuzzy_tvdb = embedded_tvdb.is_none() && embedded_tmdb.is_some();
-        if !skip_fuzzy_tvdb
-            && media_type != MediaType::Movie
-            && let Some(tvdb) = tvdb_client
-        {
-            match search_tvdb_id(tvdb, title_hint, year_hint, embedded_tvdb).await {
-                Ok(Some(tvdb_id)) => match self
-                    .catalog
-                    .rematch_media_item_by_external_id_without_rescan(
-                        MediaItemId::new(target.media_item_id),
-                        None,
-                        Some(tvdb_id),
-                        true,
-                        Some(&self.quality),
-                        &self.settings,
-                    )
-                    .await
-                {
-                    Ok(updated) => {
-                        report.tmdb_matched += 1;
-                        tracing::info!(
-                            media_item_id = %updated.id,
-                            original_media_item_id = target.media_item_id,
-                            merged = updated.id.as_i64() != target.media_item_id,
-                            tvdb_id,
-                            folder = %target.folder_path,
-                            "auto-matched previously unmatched series via TVDB"
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            media_item_id = target.media_item_id,
-                            tvdb_id,
-                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                            "skipping TVDB auto-rematch for existing item"
-                        );
-                    }
-                },
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        media_item_id = target.media_item_id,
-                        title = %title_hint,
-                        error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                        "TVDB search failed during existing-target rematch"
-                    );
-                }
-            }
-        }
-
-        let Some(client) = tmdb_client else {
-            return;
-        };
-        let matched_tid = match search_tmdb_id(
-            client,
-            media_type,
-            title_hint,
-            year_hint,
-            embedded_tmdb,
-        )
-        .await
-        {
-            Ok(tid) => tid,
-            Err(err) => {
-                tracing::warn!(
-                    media_item_id = target.media_item_id,
-                    title = %title_hint,
-                    error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                    "TMDB search failed during existing-target rematch"
-                );
-                None
-            }
-        };
-
-        if let Some(tid) = matched_tid
-            && !excluded_tmdb_ids.contains(&tid)
-        {
-            match self
-                .catalog
-                .rematch_media_item_with_settings(
-                    MediaItemId::new(target.media_item_id),
-                    client,
-                    tid,
-                    true,
-                    Some(&self.quality),
-                    Some(&self.settings),
-                )
-                .await
-            {
-                Ok(updated) => {
-                    report.tmdb_matched += 1;
-                    tracing::info!(
-                        media_item_id = %updated.id,
-                        original_media_item_id = target.media_item_id,
-                        merged = updated.id.as_i64() != target.media_item_id,
-                        tmdb_id = tid,
-                        folder = %target.folder_path,
-                        "auto-matched previously unmatched item via TMDB"
-                    );
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        media_item_id = target.media_item_id,
-                        tmdb_id = tid,
-                        error = %err,
-                        "skipping auto-rematch for existing item"
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -806,23 +564,40 @@ async fn discover_library_candidates(
             truncated = true;
             continue;
         }
-        let (found, hit_cap) = discover_unmatched_files(
+        let outcome = discover_unmatched_files(
             RootFolderId::new(rf.id),
+            ctx.media_type,
             rf_path,
             owned_dirs.clone(),
             recycle_bin.clone(),
             discovered_file_budget,
         )
         .await?;
-        discovered_file_budget = discovered_file_budget.saturating_sub(found.len());
-        if hit_cap {
+        if !outcome.walk_errors.is_empty() {
+            let sample = outcome.walk_errors[0].as_str();
+            tracing::warn!(
+                library_id = ctx.library.id,
+                library = %ctx.library.name,
+                root_folder = %rf.path,
+                walk_error_count = outcome.walk_errors.len(),
+                first_error = %sample,
+                "directory walk errors encountered during library discovery"
+            );
+            report.warnings.push(format!(
+                "Root folder '{}' encountered {} discovery walk error(s) (first: {sample})",
+                rf.path,
+                outcome.walk_errors.len()
+            ));
+        }
+        discovered_file_budget = discovered_file_budget.saturating_sub(outcome.files.len());
+        if outcome.hit_cap {
             truncated = true;
         }
 
         discovered_candidates.extend(group_discovered_candidates(
             RootFolderId::new(rf.id),
             ctx.media_type,
-            found,
+            outcome.files,
             &mut report.unmatched_files,
         ));
     }

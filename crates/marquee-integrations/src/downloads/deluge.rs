@@ -467,6 +467,7 @@ pub async fn fetch_queue(
                     "Paused" if progress >= 100.0 => "completed",
                     "Paused" => "paused",
                     "Seeding" => "seeding",
+                    "Allocating" => "queued",
                     "Queued" if progress >= 100.0 => "seeding",
                     "Queued" => "queued",
                     _ => "downloading",
@@ -672,11 +673,11 @@ fn resolve_output_path(save_path: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn fetch_queue_uses_total_seeds_swarm_count_for_deluge() {
-        use wiremock::matchers::{body_string_contains, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let srv = MockServer::start().await;
         Mock::given(method("POST"))
@@ -743,5 +744,63 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, "queued");
         assert_eq!(items[0].seeder_count, Some(31));
+    }
+
+    #[tokio::test]
+    async fn deluge_allocating_maps_to_queued() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/json"))
+            .and(body_string_contains("auth.login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 1,
+                "result": true,
+                "error": null
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/json"))
+            .and(body_string_contains("core.get_torrents_status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 2,
+                "result": {
+                    "4444444444444444444444444444444444444444": {
+                        "name": "Allocating.Deluge.Release",
+                        "state": "Allocating",
+                        "total_size": 5000,
+                        "progress": 0.0,
+                        "download_payload_rate": 0,
+                        "eta": 0,
+                        "ratio": 0.0,
+                        "seeding_time": 0,
+                        "num_seeds": 0,
+                        "total_seeds": 10,
+                        "save_path": "/downloads",
+                        "label": "marqueemovies",
+                        "message": ""
+                    }
+                },
+                "error": null
+            })))
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Deluge,
+            base_url: srv.uri(),
+            username: None,
+            secret: Some("deluge".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let items = fetch_queue(&http, &factory, &conn, "1", "Deluge")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, "queued");
     }
 }

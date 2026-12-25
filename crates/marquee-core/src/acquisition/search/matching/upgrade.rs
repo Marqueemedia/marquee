@@ -1,28 +1,21 @@
-//! Release-to-episode matching, upgrade eligibility scoring, and external-ID/title correlation.
+//! Episode matching, per-episode size normalization, and symmetric on-disk upgrade evaluation.
 //!
-//! Owns `match_release_to_item_episodes`, per-episode size normalization, upgrade comparison
-//! against on-disk `media_files`, and title/external-ID match helpers. Does *not* query indexers
-//! (`query_and_rank`) or mutate DB state (`grab/`).
-//! Invariants: enforces strict scene-first precedence for episodes and strips transient `indexer_flags` in upgrade comparisons.
+//! Owns `match_release_to_item_episodes`, `score_media_file`, `UpgradeTargetContext`,
+//! `evaluate_upgrade_over_target`, `is_candidate_upgrade_over_target`, and `looks_like_tv_release`.
+//! Does *not* own catalog title/external-ID indexing (`matching::catalog_index`).
+//! Invariants: strips transient `indexer_flags` during upgrade comparison, sums multi-part movie
+//! sizes, and guards against proper/repack downgrades under `PreferAndUpgrade`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use marquee_db::entities::{
-    download_blocklist, episodes, media_aliases, media_external_ids, media_files, media_items,
-};
-use marquee_domain::EpisodeId;
-use marquee_domain::parser::ParsedRelease;
+use marquee_db::entities::{episodes, media_files};
+use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::{
     QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade_with_policy,
     score_release_with_context,
 };
-use marquee_domain::PropersRepacksPolicy;
-use marquee_integrations::indexers::{RawRelease, sanitize_indexer_search_query};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
-
-use crate::acquisition::SQL_IN_CHUNK_SIZE;
-use crate::error::CoreError;
-use crate::quality::{QualityService, profile_view_to_domain};
+use marquee_domain::{EpisodeId, PropersRepacksPolicy};
+use marquee_integrations::quality_sync::{SeaDexEntry, match_release_to_seadex};
 
 pub(crate) fn match_release_to_item_episodes(
     media_type: &str,
@@ -140,7 +133,7 @@ pub(crate) fn match_release_to_item_episodes(
 /// Normalize a candidate release's total byte size to a per-episode byte size when the release
 /// covers multiple episodes (e.g., a season pack or multi-episode release), so MB/min and
 /// `SizeSpecification` rules compare apples-to-apples with single-episode `media_files`.
-pub(super) fn normalize_candidate_size_bytes(
+pub(in crate::acquisition::search) fn normalize_candidate_size_bytes(
     size_bytes: Option<u64>,
     matched_episode_count: usize,
 ) -> Option<u64> {
@@ -156,13 +149,14 @@ pub(super) fn normalize_candidate_size_bytes(
 /// non-persisted `indexer_flags` (e.g. `G_Freeleech`, `Internal`) so transient indexer flags
 /// cannot trigger infinite upgrade loops while still contributing to acceptance and ranking.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn candidate_eval_for_upgrade<'a>(
+pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
     raw_title: &str,
     base_eval: &ReleaseEvaluation,
     indexer_flags: &[String],
     size_bytes: Option<u64>,
     runtime_mins: Option<i32>,
     original_language: Option<&'a str>,
+    release_year: Option<i32>,
     community_bad_groups: &'a [String],
     seadex_match: Option<&'a marquee_domain::quality::SeaDexMatch>,
     seadex_best_bonus: Option<i32>,
@@ -178,7 +172,7 @@ pub(super) fn candidate_eval_for_upgrade<'a>(
         runtime_mins,
         indexer_flags: &[],
         original_language,
-        release_year: None,
+        release_year,
         community_bad_groups,
         seadex_match,
         seadex_best_bonus,
@@ -189,11 +183,17 @@ pub(super) fn candidate_eval_for_upgrade<'a>(
     eval
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_media_file(
     f: &media_files::Model,
+    override_size_bytes: Option<u64>,
     runtime_mins: Option<i32>,
     original_language: Option<&str>,
+    release_year: Option<i32>,
     community_bad_groups: &[String],
+    seadex_entry: Option<&SeaDexEntry>,
+    seadex_best_bonus: Option<i32>,
+    seadex_preferred_bonus: Option<i32>,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -202,13 +202,21 @@ fn score_media_file(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&f.relative_path);
+    let seadex_match = seadex_entry.and_then(|entry| {
+        let parsed = parse_release_name(name);
+        match_release_to_seadex(entry, None, &parsed)
+    });
     let ctx = ScoreContext {
-        size_bytes: u64::try_from(f.size_bytes).ok().filter(|&s| s > 0),
+        size_bytes: override_size_bytes
+            .or_else(|| u64::try_from(f.size_bytes).ok().filter(|&s| s > 0)),
         runtime_mins,
         indexer_flags: &[],
         original_language,
+        release_year,
         community_bad_groups,
-        ..Default::default()
+        seadex_match: seadex_match.as_ref(),
+        seadex_best_bonus,
+        seadex_preferred_bonus,
     };
     score_release_with_context(name, profile, ruleset, &ctx)
 }
@@ -238,7 +246,11 @@ pub(crate) struct UpgradeTargetContext<'a> {
     pub target_ep_mon: &'a HashMap<i64, bool>,
     pub runtime_mins: Option<i32>,
     pub original_language: Option<&'a str>,
+    pub release_year: Option<i32>,
     pub community_bad_groups: &'a [String],
+    pub seadex_entry: Option<&'a SeaDexEntry>,
+    pub seadex_best_bonus: Option<i32>,
+    pub seadex_preferred_bonus: Option<i32>,
     pub profile: &'a QualityProfile,
     pub ruleset: &'a marquee_domain::quality::CompiledRuleset,
     pub propers_repacks_policy: PropersRepacksPolicy,
@@ -254,7 +266,11 @@ pub(crate) fn evaluate_upgrade_over_target(
     let target_ep_mon = target_ctx.target_ep_mon;
     let runtime_mins = target_ctx.runtime_mins;
     let original_language = target_ctx.original_language;
+    let release_year = target_ctx.release_year;
     let community_bad_groups = target_ctx.community_bad_groups;
+    let seadex_entry = target_ctx.seadex_entry;
+    let seadex_best_bonus = target_ctx.seadex_best_bonus;
+    let seadex_preferred_bonus = target_ctx.seadex_preferred_bonus;
     let profile = target_ctx.profile;
     let ruleset = target_ctx.ruleset;
     let propers_repacks_policy = target_ctx.propers_repacks_policy;
@@ -262,14 +278,31 @@ pub(crate) fn evaluate_upgrade_over_target(
         if existing_files.is_empty() {
             return (true, false, None);
         }
+        // Multi-part movie splits (CD1/CD2) share the total movie runtime/size budget.
+        let combined_movie_bytes = if existing_files.len() > 1
+            && existing_files.iter().all(|f| f.part_number.is_some())
+        {
+            let total: u64 = existing_files
+                .iter()
+                .filter_map(|f| u64::try_from(f.size_bytes).ok().filter(|&b| b > 0))
+                .sum();
+            (total > 0).then_some(total)
+        } else {
+            None
+        };
         let evals: Vec<ReleaseEvaluation> = existing_files
             .iter()
             .map(|f| {
                 score_media_file(
                     f,
+                    combined_movie_bytes,
                     runtime_mins,
                     original_language,
+                    release_year,
                     community_bad_groups,
+                    seadex_entry,
+                    seadex_best_bonus,
+                    seadex_preferred_bonus,
                     profile,
                     ruleset,
                 )
@@ -308,9 +341,14 @@ pub(crate) fn evaluate_upgrade_over_target(
                     f.id,
                     score_media_file(
                         f,
+                        None,
                         runtime_mins,
                         original_language,
+                        release_year,
                         community_bad_groups,
+                        seadex_entry,
+                        seadex_best_bonus,
+                        seadex_preferred_bonus,
                         profile,
                         ruleset,
                     ),
@@ -345,9 +383,14 @@ pub(crate) fn evaluate_upgrade_over_target(
             continue;
         }
         let cur_rank = best_cur.quality_rank.unwrap_or(usize::MAX);
+        let revision_downgrade = cand_rank == cur_rank
+            && cand_eval.custom_format_score == best_cur.custom_format_score
+            && propers_repacks_policy == PropersRepacksPolicy::PreferAndUpgrade
+            && best_cur.parsed.revision.outranks(&cand_eval.parsed.revision);
         let is_downgrade = cand_rank > cur_rank
             || (cand_rank == cur_rank
-                && cand_eval.custom_format_score < best_cur.custom_format_score);
+                && cand_eval.custom_format_score < best_cur.custom_format_score)
+            || revision_downgrade;
         if is_downgrade {
             return (
                 false,
@@ -376,7 +419,7 @@ pub(crate) fn is_candidate_upgrade_over_target(
     evaluate_upgrade_over_target(cand_eval, target_ctx).0
 }
 
-pub(super) fn looks_like_tv_release(parsed: &ParsedRelease, categories: &[i32]) -> bool {
+pub(in crate::acquisition::search) fn looks_like_tv_release(parsed: &ParsedRelease, categories: &[i32]) -> bool {
     if parsed.season.is_some()
         || parsed.episode.is_some()
         || !parsed.episodes.is_empty()
@@ -395,415 +438,6 @@ pub(super) fn looks_like_tv_release(parsed: &ParsedRelease, categories: &[i32]) 
     false
 }
 
-#[derive(Debug, Default)]
-pub(super) struct ItemExternalIds {
-    pub(super) tmdb_ids: Vec<i32>,
-    pub(super) tvdb_ids: Vec<i32>,
-    pub(super) imdb_ids: Vec<String>,
-}
-
-impl ItemExternalIds {
-    pub(super) fn from_rows(rows: &[media_external_ids::Model]) -> Self {
-        let mut out = Self::default();
-        for ext in rows {
-            match ext.provider.as_str() {
-                "tmdb_movie" | "tmdb_tv" => {
-                    if let Ok(v) = ext.external_id.trim().parse::<i32>() {
-                        out.tmdb_ids.push(v);
-                    }
-                }
-                "tvdb" => {
-                    if let Ok(v) = ext.external_id.trim().parse::<i32>() {
-                        out.tvdb_ids.push(v);
-                    }
-                }
-                "imdb" => {
-                    if let Some(norm) = normalize_imdb_id(&ext.external_id) {
-                        out.imdb_ids.push(norm);
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-}
-
-#[derive(Debug, Default)]
-pub(super) struct ExternalIdLookup {
-    pub(super) tmdb: HashMap<i32, Vec<i64>>,
-    pub(super) tvdb: HashMap<i32, Vec<i64>>,
-    pub(super) imdb: HashMap<String, Vec<i64>>,
-}
-
-impl ExternalIdLookup {
-    pub(super) fn find_matches(&self, rel: &RawRelease) -> HashSet<i64> {
-        let mut out = HashSet::new();
-        if let Some(v) = rel.tmdb_id
-            && let Some(ids) = self.tmdb.get(&v)
-        {
-            out.extend(ids.iter().copied());
-        }
-        if let Some(v) = rel.tvdb_id
-            && let Some(ids) = self.tvdb.get(&v)
-        {
-            out.extend(ids.iter().copied());
-        }
-        if let Some(ref raw_imdb) = rel.imdb_id
-            && let Some(norm) = normalize_imdb_id(raw_imdb)
-            && let Some(ids) = self.imdb.get(&norm)
-        {
-            out.extend(ids.iter().copied());
-        }
-        out
-    }
-}
-
-fn normalize_imdb_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let digits = trimmed.strip_prefix("tt").unwrap_or(&trimmed).trim_start_matches('0');
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some(digits.to_string())
-}
-
-pub(super) fn release_external_id_matches(item: &ItemExternalIds, rel: &RawRelease) -> Option<bool> {
-    let mut compared = false;
-    let mut any_match = false;
-    if let Some(ref raw_imdb) = rel.imdb_id
-        && let Some(norm) = normalize_imdb_id(raw_imdb)
-        && !item.imdb_ids.is_empty()
-    {
-        compared = true;
-        if item.imdb_ids.iter().any(|x| x == &norm) {
-            any_match = true;
-        }
-    }
-    if let Some(v) = rel.tmdb_id
-        && !item.tmdb_ids.is_empty()
-    {
-        compared = true;
-        if item.tmdb_ids.contains(&v) {
-            any_match = true;
-        }
-    }
-    if let Some(v) = rel.tvdb_id
-        && !item.tvdb_ids.is_empty()
-    {
-        compared = true;
-        if item.tvdb_ids.contains(&v) {
-            any_match = true;
-        }
-    }
-    if !compared {
-        None
-    } else {
-        Some(any_match)
-    }
-}
-
-pub(super) fn normalize_match_title(raw: &str) -> String {
-    sanitize_indexer_search_query(raw)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Returns all normalized lookup keys for an item title/alias (canonical normalized form plus an
-/// `and`-omitted variant when present, so both `Dungeons.and.Dragons` and `Dungeons.Dragons` match
-/// `Dungeons & Dragons`).
-pub(crate) fn normalized_title_variants(raw: &str) -> Vec<String> {
-    let norm = normalize_match_title(raw);
-    if norm.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![norm.clone()];
-    if norm.contains(" and ") {
-        let dropped = norm
-            .split_whitespace()
-            .filter(|&w| w != "and")
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !dropped.is_empty() && dropped != norm {
-            out.push(dropped);
-        }
-    }
-    out
-}
-
-/// Validates that a non-ID-matched release's parsed title (and movie year) plausibly matches the
-/// target media item or one of its aliases. Returns `None` on match, or `Some(reason)` on mismatch.
-pub(super) fn release_title_and_year_matches_item(
-    media_type: &str,
-    item_title: &str,
-    item_year: Option<i32>,
-    aliases: &[String],
-    parsed: &ParsedRelease,
-) -> Option<String> {
-    let mut target_norms: Vec<String> = Vec::new();
-    for raw in std::iter::once(item_title).chain(aliases.iter().map(String::as_str)) {
-        for v in normalized_title_variants(raw) {
-            if !target_norms.contains(&v) {
-                target_norms.push(v);
-            }
-        }
-    }
-    if target_norms.is_empty() {
-        return None;
-    }
-
-    let rel_norm = normalize_match_title(&parsed.title);
-    if rel_norm.is_empty() {
-        return Some(format!(
-            "Release title could not be matched to '{}'",
-            item_title.trim()
-        ));
-    }
-    let rel_compact = rel_norm.replace(' ', "");
-    let rel_no_and = if rel_norm.contains(" and ") {
-        Some(
-            rel_norm
-                .split_whitespace()
-                .filter(|&w| w != "and")
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
-    } else {
-        None
-    };
-
-    let title_matched = target_norms.iter().any(|t| {
-        if rel_norm == *t || rel_compact == t.replace(' ', "") {
-            return true;
-        }
-        if let Some(ref r_no_and) = rel_no_and
-            && r_no_and == t
-        {
-            return true;
-        }
-        if let Some(y) = item_year {
-            let with_year = format!("{t} {y}");
-            if rel_norm == with_year {
-                return true;
-            }
-        }
-        false
-    });
-
-    if !title_matched {
-        return Some(format!(
-            "Release title '{}' does not match '{}'",
-            parsed.title.trim(),
-            item_title.trim()
-        ));
-    }
-
-    if media_type == "movie"
-        && let (Some(ry), Some(iy)) = (parsed.year, item_year)
-        && (ry - iy).abs() > 1
-    {
-        return Some(format!(
-            "Release year {ry} does not match expected year {iy}"
-        ));
-    }
-
-    None
-}
-
-/// Shared read-only catalog lookup tables for correlating releases/files against monitored items.
-#[derive(Default)]
-pub(crate) struct CatalogMatchIndex {
-    pub(crate) items_by_id: HashMap<i64, media_items::Model>,
-    pub(crate) alias_map: HashMap<String, Vec<i64>>,
-    pub(super) ext_ids_by_item: HashMap<i64, ItemExternalIds>,
-    pub(super) ext_lookup: ExternalIdLookup,
-}
-
-impl CatalogMatchIndex {
-    /// Loads `media_items`, `media_aliases`, and optionally `media_external_ids` in `SQL_IN_CHUNK_SIZE` chunks.
-    pub(crate) async fn load(
-        conn: &DatabaseConnection,
-        item_ids: &[i64],
-        include_external_ids: bool,
-    ) -> Result<Self, CoreError> {
-        let mut items_by_id: HashMap<i64, media_items::Model> = HashMap::new();
-        for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            for item in media_items::Entity::find()
-                .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
-                .all(conn)
-                .await?
-            {
-                items_by_id.insert(item.id, item);
-            }
-        }
-
-        let mut alias_map: HashMap<String, Vec<i64>> = HashMap::new();
-        for item in items_by_id.values() {
-            for norm in normalized_title_variants(&item.title) {
-                alias_map.entry(norm).or_default().push(item.id);
-            }
-        }
-        for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            for alias in media_aliases::Entity::find()
-                .filter(media_aliases::Column::MediaItemId.is_in(chunk.iter().copied()))
-                .all(conn)
-                .await?
-            {
-                for norm in normalized_title_variants(&alias.alias) {
-                    alias_map.entry(norm).or_default().push(alias.media_item_id);
-                }
-            }
-        }
-
-        let mut ext_ids_by_item: HashMap<i64, ItemExternalIds> = HashMap::new();
-        let mut ext_lookup = ExternalIdLookup::default();
-        if include_external_ids {
-            let mut ext_by_item_rows: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
-            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for row in media_external_ids::Entity::find()
-                    .filter(media_external_ids::Column::MediaItemId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    ext_by_item_rows
-                        .entry(row.media_item_id)
-                        .or_default()
-                        .push(row);
-                }
-            }
-            for (iid, rows) in ext_by_item_rows {
-                let parsed_ext = ItemExternalIds::from_rows(&rows);
-                for v in &parsed_ext.tmdb_ids {
-                    ext_lookup.tmdb.entry(*v).or_default().push(iid);
-                }
-                for v in &parsed_ext.tvdb_ids {
-                    ext_lookup.tvdb.entry(*v).or_default().push(iid);
-                }
-                for v in &parsed_ext.imdb_ids {
-                    ext_lookup.imdb.entry(v.clone()).or_default().push(iid);
-                }
-                ext_ids_by_item.insert(iid, parsed_ext);
-            }
-        }
-
-        Ok(Self {
-            items_by_id,
-            alias_map,
-            ext_ids_by_item,
-            ext_lookup,
-        })
-    }
-}
-
-/// Shared global + per-item download blocklist lookup table (`rss_sync` and `push`).
-#[derive(Default)]
-pub(super) struct BlocklistLookup {
-    titles: HashMap<Option<i64>, HashSet<String>>,
-    hashes: HashMap<Option<i64>, HashSet<String>>,
-}
-
-impl BlocklistLookup {
-    pub(super) async fn load(
-        conn: &DatabaseConnection,
-        item_ids: &[i64],
-    ) -> Result<Self, CoreError> {
-        let mut rows = download_blocklist::Entity::find()
-            .filter(download_blocklist::Column::MediaItemId.is_null())
-            .all(conn)
-            .await?;
-        for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            rows.extend(
-                download_blocklist::Entity::find()
-                    .filter(download_blocklist::Column::MediaItemId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?,
-            );
-        }
-        let mut titles: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
-        let mut hashes: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
-        for b in rows {
-            titles
-                .entry(b.media_item_id)
-                .or_default()
-                .insert(b.release_title.trim().to_ascii_lowercase());
-            if let Some(h) = b.download_id.as_deref() {
-                let h_norm = h.trim().to_ascii_lowercase();
-                if !h_norm.is_empty() {
-                    hashes.entry(b.media_item_id).or_default().insert(h_norm);
-                }
-            }
-        }
-        Ok(Self { titles, hashes })
-    }
-
-    pub(super) fn is_blocked(
-        &self,
-        item_id: i64,
-        title_lower: &str,
-        hash_lower: Option<&str>,
-    ) -> bool {
-        [None, Some(item_id)].into_iter().any(|scope| {
-            self.titles
-                .get(&scope)
-                .is_some_and(|set| set.contains(title_lower))
-                || hash_lower.is_some_and(|h| {
-                    self.hashes
-                        .get(&scope)
-                        .is_some_and(|set| set.contains(h))
-                })
-        })
-    }
-}
-
-/// Verifies a candidate catalog item is compatible with a parsed release (rejecting TV releases
-/// for movies, contradicting external IDs, and unconfirmed `> 1` year mismatches).
-pub(super) fn release_matches_item_constraints(
-    item: &media_items::Model,
-    parsed: &ParsedRelease,
-    looks_like_tv: bool,
-    ext: Option<&ItemExternalIds>,
-    rel: &RawRelease,
-    ext_confirmed: bool,
-) -> bool {
-    if item.media_type == "movie" && looks_like_tv {
-        return false;
-    }
-    if let Some(ext) = ext
-        && release_external_id_matches(ext, rel) == Some(false)
-    {
-        return false;
-    }
-    if !ext_confirmed
-        && let (Some(ry), Some(iy)) = (parsed.year, item.year)
-        && (ry - iy).abs() > 1
-    {
-        return false;
-    }
-    true
-}
-
-/// Loads all quality profiles hydrated with media-type-appropriate global size limits into an ID-keyed cache.
-pub(super) async fn load_effective_quality_profiles(
-    quality: &QualityService,
-) -> Result<HashMap<i64, QualityProfile>, CoreError> {
-    let movie_limits = quality.global_size_limits_for_media_type("movie").await?;
-    let series_limits = quality.global_size_limits_for_media_type("series").await?;
-    let mut profiles_cache: HashMap<i64, QualityProfile> = HashMap::new();
-    for prof in quality.list_profiles().await? {
-        let limits = match prof.media_type {
-            marquee_domain::VirtualMediaType::Series | marquee_domain::VirtualMediaType::Anime => {
-                &series_limits
-            }
-            _ => &movie_limits,
-        };
-        let effective = profile_view_to_domain(&prof).with_global_size_limits(limits);
-        profiles_cache.insert(prof.id.as_i64(), effective);
-    }
-    Ok(profiles_cache)
-}
 
 #[cfg(test)]
 mod tests {
@@ -917,6 +551,7 @@ mod tests {
             None,
             Some(120),
             Some("en"),
+            Some(2024),
             &[],
             None,
             None,
@@ -936,7 +571,11 @@ mod tests {
                 target_ep_mon: &HashMap::new(),
                 runtime_mins: Some(120),
                 original_language: Some("en"),
+                release_year: Some(2024),
                 community_bad_groups: &[],
+                seadex_entry: None,
+                seadex_best_bonus: None,
+                seadex_preferred_bonus: None,
                 profile: &profile,
                 ruleset: &ruleset,
                 propers_repacks_policy: marquee_domain::PropersRepacksPolicy::PreferAndUpgrade,
@@ -987,7 +626,11 @@ mod tests {
                 target_ep_mon: &HashMap::new(),
                 runtime_mins: Some(120),
                 original_language: Some("en"),
+                release_year: Some(2024),
                 community_bad_groups: &bad_groups,
+                seadex_entry: None,
+                seadex_best_bonus: None,
+                seadex_preferred_bonus: None,
                 profile: &profile,
                 ruleset: &ruleset,
                 propers_repacks_policy: marquee_domain::PropersRepacksPolicy::PreferAndUpgrade,
@@ -996,6 +639,124 @@ mod tests {
         assert!(
             ok && is_upg,
             "existing bad-group YTS file must be rejected symmetrically so good NTb release upgrades it"
+        );
+    }
+
+    #[test]
+    fn seadex_best_on_disk_does_not_loop_and_year_cf_and_proper_downgrade_are_symmetric() {
+        use marquee_domain::quality::SeaDexMatch;
+        use marquee_integrations::quality_sync::SeaDexRelease;
+
+        // 1. SeaDex Best symmetry: on-disk release from Best group must NOT trigger upgrade loop.
+        let profile = QualityProfile {
+            id: QualityProfileId::new(3),
+            name: "Anime Best".to_string(),
+            media_type: "anime".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 2000,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let ruleset = CompiledRuleset::default();
+        let seadex_entry = marquee_integrations::quality_sync::SeaDexEntry {
+            anilist_id: 12345,
+            notes: None,
+            releases: vec![SeaDexRelease {
+                id: "sd-1".to_string(),
+                release_group: "SubsPlease".to_string(),
+                info_hash: None,
+                url: None,
+                is_best: true,
+                dual_audio: false,
+                tracker: None,
+            }],
+        };
+        let sd_match = SeaDexMatch {
+            is_best: true,
+            dual_audio: false,
+            release_group: Some("SubsPlease".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let cand = score_release_with_context(
+            "[SubsPlease] Show - 01 (1080p) [WEB].mkv",
+            &profile,
+            &ruleset,
+            &ScoreContext {
+                seadex_match: Some(&sd_match),
+                seadex_best_bonus: Some(1000),
+                seadex_preferred_bonus: Some(500),
+                release_year: Some(2024),
+                ..Default::default()
+            },
+        );
+        let on_disk = make_media_file(1, "[SubsPlease] Show - 01 (1080p) [WEB].mkv", 1_000_000_000);
+        let ep_map = HashMap::from([(1i64, vec![10i64])]);
+        let (ok, is_upg, _) = evaluate_upgrade_over_target(
+            &cand,
+            &UpgradeTargetContext {
+                matched_ep_ids: &[marquee_domain::EpisodeId::new(10)],
+                existing_files: &[on_disk],
+                file_ep_map: &ep_map,
+                target_ep_mon: &HashMap::new(),
+                runtime_mins: Some(24),
+                original_language: Some("ja"),
+                release_year: Some(2024),
+                community_bad_groups: &[],
+                seadex_entry: Some(&seadex_entry),
+                seadex_best_bonus: Some(1000),
+                seadex_preferred_bonus: Some(500),
+                profile: &profile,
+                ruleset: &ruleset,
+                propers_repacks_policy: marquee_domain::PropersRepacksPolicy::PreferAndUpgrade,
+            },
+        );
+        assert!(!ok && !is_upg, "matching SeaDex Best file on disk must not loop");
+
+        // 2. Non-Proper season pack cannot downgrade an existing Proper episode under PreferAndUpgrade.
+        let proper_disk = make_media_file(2, "Show.S01E01.PROPER.1080p.WEB-DL.x264-GRP.mkv", 2_000_000_000);
+        let non_proper_cand = score_release_with_context(
+            "Show.S01.1080p.WEB-DL.x264-GRP",
+            &profile,
+            &ruleset,
+            &ScoreContext {
+                release_year: Some(2024),
+                ..Default::default()
+            },
+        );
+        let ep_map_proper = HashMap::from([(2i64, vec![20i64])]);
+        let (ok_downgrade, _, reason) = evaluate_upgrade_over_target(
+            &non_proper_cand,
+            &UpgradeTargetContext {
+                matched_ep_ids: &[
+                    marquee_domain::EpisodeId::new(20),
+                    marquee_domain::EpisodeId::new(21),
+                ],
+                existing_files: &[proper_disk],
+                file_ep_map: &ep_map_proper,
+                target_ep_mon: &HashMap::new(),
+                runtime_mins: Some(45),
+                original_language: Some("en"),
+                release_year: Some(2024),
+                community_bad_groups: &[],
+                seadex_entry: None,
+                seadex_best_bonus: None,
+                seadex_preferred_bonus: None,
+                profile: &profile,
+                ruleset: &ruleset,
+                propers_repacks_policy: marquee_domain::PropersRepacksPolicy::PreferAndUpgrade,
+            },
+        );
+        assert!(
+            !ok_downgrade && reason.as_deref().is_some_and(|r| r.contains("downgrade")),
+            "expected downgrade rejection for non-Proper over Proper, got ok={ok_downgrade}, reason={reason:?}"
         );
     }
 
@@ -1061,113 +822,4 @@ mod tests {
         assert_eq!(matched_canon, vec![EpisodeId::new(101)]);
     }
 
-    #[test]
-    fn normalize_match_title_aligns_ampersands_apostrophes_and_diacritics() {
-        use super::{normalize_match_title, normalized_title_variants};
-
-        assert_eq!(
-            normalize_match_title("Dungeons & Dragons: Honor Among Thieves"),
-            normalize_match_title("Dungeons.and.Dragons.Honor.Among.Thieves")
-        );
-        assert_eq!(
-            normalize_match_title("Ocean's Eleven"),
-            normalize_match_title("Oceans.Eleven")
-        );
-        assert_eq!(
-            normalize_match_title("Pokémon: Detective Pikachu"),
-            normalize_match_title("Pokemon.Detective.Pikachu")
-        );
-        assert_eq!(
-            normalize_match_title("Amélie"),
-            normalize_match_title("Amelie")
-        );
-        assert_eq!(
-            normalized_title_variants("Dungeons & Dragons: Honor Among Thieves"),
-            vec![
-                "dungeons and dragons honor among thieves".to_string(),
-                "dungeons dragons honor among thieves".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn release_title_and_year_guard_accepts_matches_and_rejects_wrong_movies() {
-        use super::release_title_and_year_matches_item;
-        use marquee_domain::parser::parse_release_name;
-
-        let aliases = vec!["Honor Among Thieves".to_string()];
-
-        // Matching scene release with `and`
-        let ok1 = parse_release_name("Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.BluRay-GRP");
-        assert!(
-            release_title_and_year_matches_item(
-                "movie",
-                "Dungeons & Dragons: Honor Among Thieves",
-                Some(2023),
-                &aliases,
-                &ok1,
-            )
-            .is_none()
-        );
-
-        // Matching scene release that dropped `&`/`and`
-        let ok2 = parse_release_name("Dungeons.Dragons.Honor.Among.Thieves.2023.2160p.WEB-DL-GRP");
-        assert!(
-            release_title_and_year_matches_item(
-                "movie",
-                "Dungeons & Dragons: Honor Among Thieves",
-                Some(2023),
-                &aliases,
-                &ok2,
-            )
-            .is_none()
-        );
-
-        // ±1 year tolerance for festival/wide release mismatch
-        let ok_year_off_one = parse_release_name("Dungeons.and.Dragons.Honor.Among.Thieves.2022.1080p.WEB-DL");
-        assert!(
-            release_title_and_year_matches_item(
-                "movie",
-                "Dungeons & Dragons: Honor Among Thieves",
-                Some(2023),
-                &aliases,
-                &ok_year_off_one,
-            )
-            .is_none()
-        );
-
-        // Alias match
-        let ok_alias = parse_release_name("Honor.Among.Thieves.2023.1080p.WEB-DL-GRP");
-        assert!(
-            release_title_and_year_matches_item(
-                "movie",
-                "Dungeons & Dragons: Honor Among Thieves",
-                Some(2023),
-                &aliases,
-                &ok_alias,
-            )
-            .is_none()
-        );
-
-        // Wrong movie (different title)
-        let bad_title = parse_release_name("Dungeons.and.Dragons.Wrath.of.the.Dragon.God.2005.1080p.BluRay");
-        assert!(
-            release_title_and_year_matches_item(
-                "movie",
-                "Dungeons & Dragons: Honor Among Thieves",
-                Some(2023),
-                &aliases,
-                &bad_title,
-            )
-            .is_some()
-        );
-
-        // Remake with same title but wrong year (Dune 1984 vs Dune 2021)
-        let bad_year = parse_release_name("Dune.1984.1080p.BluRay.x264-GRP");
-        let reason = release_title_and_year_matches_item("movie", "Dune", Some(2021), &[], &bad_year);
-        assert!(
-            reason.as_deref().is_some_and(|r| r.contains("1984") && r.contains("2021")),
-            "expected year mismatch rejection, got {reason:?}"
-        );
-    }
 }

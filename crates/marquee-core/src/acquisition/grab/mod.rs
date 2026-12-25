@@ -693,7 +693,9 @@ impl AcquisitionService {
                     }
                 }
             } else {
-                validate_usenet_dns_target(download_url).await?;
+                if indexer_proxy_url.is_none() {
+                    validate_usenet_dns_target(download_url).await?;
+                }
                 match resolve_nzb_payload_with_proxy(
                     &self.http_factory,
                     download_url,
@@ -743,7 +745,7 @@ impl AcquisitionService {
             })
             .await
             .map_err(|e| {
-                CoreError::BadRequest(format!(
+                CoreError::External(format!(
                     "Download client '{}' rejected grab: {}",
                     client_row.name,
                     redact_urls_in_text(&e.to_string())

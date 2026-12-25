@@ -286,7 +286,9 @@ impl AcquisitionService {
                     match self.update_indexer(m.id, input).await {
                         Ok(updated) => {
                             if let Some(caps) = remote_caps {
-                                self.indexer_caps_cache.insert(updated.id.as_i64(), caps).await;
+                                self.indexer_caps_cache
+                                    .insert(updated.id.as_i64(), Some(caps))
+                                    .await;
                             }
                             summary.indexers_updated += 1;
                             if !stored.synced_indexer_ids.contains(&updated.id.as_i64()) {
@@ -301,7 +303,9 @@ impl AcquisitionService {
                     match self.create_indexer(input).await {
                         Ok(created) => {
                             if let Some(caps) = remote_caps {
-                                self.indexer_caps_cache.insert(created.id.as_i64(), caps).await;
+                                self.indexer_caps_cache
+                                    .insert(created.id.as_i64(), Some(caps))
+                                    .await;
                             }
                             summary.indexers_created += 1;
                             if !stored.synced_indexer_ids.contains(&created.id.as_i64()) {

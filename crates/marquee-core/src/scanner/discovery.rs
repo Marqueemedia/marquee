@@ -20,7 +20,8 @@ use marquee_domain::{EpisodeId, MediaType, RootFolderId};
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    ensure_within_root, is_ignored_dir_name, is_within_recycle_bin, normalize_rel_path,
+    ensure_within_root, is_ignored_dir_name, is_ignored_video_extra_filename,
+    is_within_recycle_bin, normalize_rel_path,
 };
 use super::MAX_SCAN_DEPTH;
 use super::types::{DiscoveredCandidate, DiscoveredVideoFile, UnmatchedFile};
@@ -56,6 +57,78 @@ pub(super) fn extract_movie_part_number(file_name: &str) -> Option<u32> {
         }
     }
     None
+}
+
+fn strip_part_tokens(norm_title: &str) -> String {
+    let toks: Vec<&str> = norm_title.split_whitespace().collect();
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let tok = toks[i];
+        let mut skipped = false;
+        for prefix in ["cd", "part", "pt", "disc", "disk"] {
+            if let Some(rest) = tok.strip_prefix(prefix) {
+                if !rest.is_empty()
+                    && rest.chars().all(|c| c.is_ascii_digit())
+                    && rest.parse::<u32>().is_ok_and(|n| (1..=9).contains(&n))
+                {
+                    skipped = true;
+                    i += 1;
+                    break;
+                }
+                if rest.is_empty()
+                    && let Some(next) = toks.get(i + 1)
+                    && next.chars().all(|c| c.is_ascii_digit())
+                    && next.parse::<u32>().is_ok_and(|n| (1..=9).contains(&n))
+                {
+                    skipped = true;
+                    i += 2;
+                    break;
+                }
+            }
+        }
+        if !skipped {
+            out.push(tok);
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
+fn are_same_movie_parts(files: &[UnmatchedFile]) -> bool {
+    if files.len() < 2 {
+        return false;
+    }
+    let mut part_nums = HashSet::with_capacity(files.len());
+    let mut years = HashSet::new();
+    let mut base_title: Option<String> = None;
+
+    for f in files {
+        let leaf = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path);
+        let Some(part_num) = extract_movie_part_number(leaf) else {
+            return false;
+        };
+        if !part_nums.insert(part_num) {
+            return false;
+        }
+        if let Some(y) = f.parsed_year {
+            years.insert(y);
+            if years.len() > 1 {
+                return false;
+            }
+        }
+        let norm = super::tmdb_match::normalize_match_title(&f.parsed_title);
+        let stripped = strip_part_tokens(&norm);
+        if stripped.is_empty() {
+            return false;
+        }
+        match &base_title {
+            Some(prev) if *prev != stripped => return false,
+            None => base_title = Some(stripped),
+            _ => {}
+        }
+    }
+    true
 }
 
 pub(super) fn format_resolution_label(resolution: Option<&str>) -> Option<&'static str> {
@@ -141,12 +214,9 @@ pub(super) fn group_discovered_candidates(
         }
 
         // Multiple video files inside the same folder:
-        // Keep together only if they are multi-part splits (CD1/CD2, Part 1/Part 2) of one movie.
-        let all_parts = files.iter().all(|f| {
-            let leaf = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path);
-            extract_movie_part_number(leaf).is_some()
-        });
-        if all_parts {
+        // Keep together only if they are genuine multi-part splits (CD1/CD2, Part 1/Part 2) of
+        // the exact same movie (distinct part numbers, same base title, non-conflicting years).
+        if are_same_movie_parts(&files) {
             out.push(DiscoveredCandidate {
                 root_folder_id,
                 folder_rel: parent_dir,
@@ -194,6 +264,14 @@ pub(super) struct DiscoveryOutcome {
     pub(super) walk_errors: Vec<String>,
 }
 
+pub(super) struct UnmatchedDiscoveryOutcome {
+    pub(super) files: Vec<UnmatchedFile>,
+    pub(super) hit_cap: bool,
+    pub(super) walk_errors: Vec<String>,
+}
+
+const MAX_DISCOVERY_WALK_ERRORS: usize = 50;
+
 pub(super) async fn discover_video_files_in_dir(
     root_path: PathBuf,
     target_dir: PathBuf,
@@ -227,6 +305,7 @@ pub(super) async fn discover_video_files_in_dir(
                 && is_video_file(&target_canon)
                 && let Some(file_name) = file_name
                 && !is_anime_extra_filename(&file_name)
+                && !is_ignored_video_extra_filename(&file_name)
             {
                 let size_bytes = match std::fs::metadata(&target_canon) {
                     Ok(m) => i64::try_from(m.len()).unwrap_or(i64::MAX),
@@ -315,7 +394,7 @@ pub(super) async fn discover_video_files_in_dir(
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if is_anime_extra_filename(file_name) {
+            if is_anime_extra_filename(file_name) || is_ignored_video_extra_filename(file_name) {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(&target_canon) else {
@@ -360,11 +439,12 @@ pub(super) async fn discover_video_files_in_dir(
 
 pub(super) async fn discover_unmatched_files(
     root_folder_id: RootFolderId,
+    media_type: MediaType,
     rf_path: PathBuf,
     owned_dirs: HashSet<PathBuf>,
     recycle_bin: Option<PathBuf>,
     max_items: usize,
-) -> Result<(Vec<UnmatchedFile>, bool), CoreError> {
+) -> Result<UnmatchedDiscoveryOutcome, CoreError> {
     tokio::task::spawn_blocking(move || {
         let rf_canon = std::fs::canonicalize(&rf_path).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
@@ -375,6 +455,8 @@ pub(super) async fn discover_unmatched_files(
 
         let mut out = Vec::new();
         let mut hit_cap = false;
+        let mut walk_errors = Vec::new();
+        let mut seen_show_folders: HashSet<String> = HashSet::new();
         let recycle_bin_filter = Arc::new(recycle_bin);
         let owned_dirs_arc = Arc::new(owned_dirs);
         let owned_dirs_filter = owned_dirs_arc.clone();
@@ -386,7 +468,7 @@ pub(super) async fn discover_unmatched_files(
             .process_read_dir(move |_depth, _path, _state, children| {
                 children.retain(|child_res| {
                     let Ok(entry) = child_res else {
-                        return false;
+                        return true;
                     };
                     if entry.file_type().is_symlink() {
                         return false;
@@ -408,7 +490,22 @@ pub(super) async fn discover_unmatched_files(
                 });
             });
 
-        for entry in walker.into_iter().filter_map(Result::ok) {
+        for entry_res in walker {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    if walk_errors.len() < MAX_DISCOVERY_WALK_ERRORS {
+                        walk_errors.push(err.to_string());
+                    }
+                    continue;
+                }
+            };
+            if let Some(err) = entry.read_children.as_ref().and_then(|rc| rc.error()) {
+                if walk_errors.len() < MAX_DISCOVERY_WALK_ERRORS {
+                    walk_errors.push(err.to_string());
+                }
+                continue;
+            }
             if entry.depth() == 0 || !entry.file_type().is_file() {
                 continue;
             }
@@ -422,7 +519,7 @@ pub(super) async fn discover_unmatched_files(
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if is_anime_extra_filename(file_name) {
+            if is_anime_extra_filename(file_name) || is_ignored_video_extra_filename(file_name) {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(&rf_canon) else {
@@ -431,6 +528,15 @@ pub(super) async fn discover_unmatched_files(
             let Ok(relative_path) = normalize_rel_path(rel) else {
                 continue;
             };
+            // For Series/Anime libraries, discovery groups strictly by top-level show folder.
+            // Once an unowned show folder yields one valid video file, skip its remaining episodes
+            // so large multi-thousand-episode libraries never truncate at MAX_UNMATCHED_FILES.
+            if media_type != MediaType::Movie
+                && let Some((first_segment, _)) = relative_path.split_once('/')
+                && !seen_show_folders.insert(first_segment.to_string())
+            {
+                continue;
+            }
             if out.len() >= max_items {
                 hit_cap = true;
                 break;
@@ -459,7 +565,11 @@ pub(super) async fn discover_unmatched_files(
         }
 
         out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        Ok((out, hit_cap))
+        Ok(UnmatchedDiscoveryOutcome {
+            files: out,
+            hit_cap,
+            walk_errors,
+        })
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Unmatched walk task panicked: {e}")))?
@@ -697,5 +807,74 @@ mod tests {
         let parsed = parse_release_name(fname);
         let matched = match_episodes_for_file("series", &parsed, fname, Some("Season 2026"), &eps);
         assert_eq!(matched, vec![EpisodeId::new(42)]);
+    }
+
+    #[test]
+    fn multi_part_grouping_splits_sequels_and_groups_genuine_cd_splits() {
+        let found = vec![
+            // Distinct sequel movies sharing a collection folder must NOT collapse.
+            uf("Dune Collection/Dune Part 1 (2021).mkv", "Dune Part 1", Some(2021)),
+            uf("Dune Collection/Dune Part 2 (2024).mkv", "Dune Part 2", Some(2024)),
+            uf(
+                "HP/Harry Potter and the Deathly Hallows Part 1 (2010).mkv",
+                "Harry Potter and the Deathly Hallows Part 1",
+                Some(2010),
+            ),
+            uf(
+                "HP/Harry Potter and the Deathly Hallows Part 2 (2011).mkv",
+                "Harry Potter and the Deathly Hallows Part 2",
+                Some(2011),
+            ),
+            // Genuine CD1/CD2 split of the exact same movie MUST stay grouped.
+            uf("LOTR (2001)/Lord of the Rings (2001) - CD1.mkv", "Lord of the Rings CD1", Some(2001)),
+            uf("LOTR (2001)/Lord of the Rings (2001) - CD2.mkv", "Lord of the Rings CD2", Some(2001)),
+        ];
+        let mut unmatched = Vec::new();
+        let candidates =
+            group_discovered_candidates(RootFolderId::new(1), MediaType::Movie, found, &mut unmatched);
+
+        assert_eq!(candidates.len(), 5);
+        assert!(candidates.iter().any(|c| c.folder_rel == "Dune Collection/Dune Part 1 (2021).mkv"));
+        assert!(candidates.iter().any(|c| c.folder_rel == "Dune Collection/Dune Part 2 (2024).mkv"));
+        assert!(candidates.iter().any(|c| c.folder_rel.contains("Part 1 (2010).mkv")));
+        assert!(candidates.iter().any(|c| c.folder_rel.contains("Part 2 (2011).mkv")));
+
+        let lotr = candidates.iter().find(|c| c.folder_rel == "LOTR (2001)").unwrap();
+        assert!(!lotr.is_standalone_file);
+        assert_eq!(lotr.files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn discover_unmatched_short_circuits_series_show_folders_and_filters_extras() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tv");
+        std::fs::create_dir_all(root.join("Show A/Season 01")).unwrap();
+        std::fs::write(root.join("Show A/Season 01/Show.A.S01E01.mkv"), b"ep1").unwrap();
+        std::fs::write(root.join("Show A/Season 01/Show.A.S01E02.mkv"), b"ep2").unwrap();
+        std::fs::write(root.join("Show A/Season 01/Show.A.S01E03.mkv"), b"ep3").unwrap();
+        std::fs::write(root.join("Show A/Show.A-trailer.mkv"), b"trailer").unwrap();
+        std::fs::create_dir_all(root.join("Show B/Season 01")).unwrap();
+        std::fs::write(root.join("Show B/Season 01/Show.B.S01E01.mkv"), b"ep1").unwrap();
+        std::fs::write(root.join("Show B/sample.mkv"), b"sample").unwrap();
+
+        let outcome = super::discover_unmatched_files(
+            RootFolderId::new(1),
+            MediaType::Series,
+            root,
+            std::collections::HashSet::new(),
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.hit_cap);
+        assert!(outcome.walk_errors.is_empty());
+        assert_eq!(
+            outcome.files.len(),
+            2,
+            "expected 1 representative file per unowned show folder, got {:?}",
+            outcome.files
+        );
     }
 }

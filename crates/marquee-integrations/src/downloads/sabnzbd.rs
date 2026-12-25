@@ -558,6 +558,7 @@ fn map_sab_queue_status(raw: &str) -> (&'static str, Option<String>) {
     match raw.trim().to_ascii_lowercase().as_str() {
         "paused" => ("paused", None),
         "queued" => ("queued", None),
+        "propagating" | "fetching" | "grabbing" => ("queued", Some(raw.trim().to_string())),
         "verifying" | "quickcheck" => ("verifying", Some(raw.trim().to_string())),
         "repairing" => ("repairing", Some(raw.trim().to_string())),
         "extracting" | "unpacking" | "running" => ("unpacking", Some(raw.trim().to_string())),
@@ -909,5 +910,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r2.as_deref(), Some("nzo_older"));
+    }
+
+    #[test]
+    fn sab_queue_status_maps_waiting_states_to_queued() {
+        assert_eq!(
+            map_sab_queue_status("Propagating"),
+            ("queued", Some("Propagating".to_string()))
+        );
+        assert_eq!(
+            map_sab_queue_status("Fetching"),
+            ("queued", Some("Fetching".to_string()))
+        );
+        assert_eq!(
+            map_sab_queue_status("Grabbing"),
+            ("queued", Some("Grabbing".to_string()))
+        );
+        assert_eq!(map_sab_queue_status("Downloading"), ("downloading", None));
     }
 }

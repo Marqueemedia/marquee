@@ -1,19 +1,18 @@
-//! Single-target filesystem scan, `ffprobe` metadata extraction, and DB reconciliation.
+//! Single-target filesystem scan, concurrent `ffprobe` metadata extraction, and DB reconciliation.
 //!
-//! Owns per-target lock acquisition, NAS/empty-root/walk-error pruning guards, sibling-target
-//! shared-folder isolation, file upsert/prune commits, rollup recomputation, and request
-//! reconciliation (`reconcile_requests_for_target_tx` + `DomainEvent::RequestUpdated`).
-//! Does *not* own library-wide folder discovery (`library_scan`) or media-item deletion.
-//! Invariants: filesystem walks and `ffprobe` run strictly outside DB write transactions;
-//! request reconciliation advances open requests forward and never regresses already-`available`
-//! requests when files are pruned.
+//! Owns per-target lock acquisition, `TargetScanContext`, concurrent `ffprobe` execution, and
+//! commit orchestration with rollup recomputation and `TargetLifecycleHook` notifications.
+//! Does *not* own mount/sentinel safety probes (`scanner::fs_guard`) or batched SQL upsert/prune
+//! helpers (`scanner::persistence`).
+//! Invariants: filesystem walks and `ffprobe` run strictly outside DB write transactions; reuses
+//! `ScanSessionCache` when invoked from a library scan to avoid per-target `ffprobe -version` spawns.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use marquee_db::entities::{
     episodes, media_file_episodes, media_files, media_items, root_folders,
     version_target_episodes, version_targets,
@@ -24,7 +23,7 @@ use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{EpisodeId, MediaItemId, QualityProfileId, VersionTargetId};
 use marquee_integrations::mediainfo::ProbedMediaInfo;
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
@@ -32,37 +31,39 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
-use crate::media_fs::{
-    ExtractedFileMetadata, extract_file_metadata, is_within_recycle_bin,
-    load_media_management_config, resolve_target_dir,
-};
-use super::{
-    PROBE_FAILED_SENTINEL, SCAN_DB_BATCH_CHUNK, ScannerService, is_probe_failed_sentinel,
-};
-use super::discovery::{
-    clean_opt_len_str, discover_video_files_in_dir, match_episodes_for_file,
-};
-use super::types::{DiscoveredVideoFile, ScanOptions, TargetScanReport};
+use crate::media_fs::{extract_file_metadata, load_media_management_config};
 
-struct TargetScanContext {
-    target: version_targets::Model,
-    root_folder: root_folders::Model,
-    media_item: media_items::Model,
-    existing_files: Vec<media_files::Model>,
-    file_ep_map: HashMap<i64, Vec<EpisodeId>>,
-    item_episodes: Vec<episodes::Model>,
-    sibling_owned_paths: HashSet<String>,
+use super::discovery::{
+    discover_video_files_in_dir, extract_movie_part_number, match_episodes_for_file,
+};
+use super::fs_guard::{TargetFsStatus, resolve_target_scan_fs};
+use super::persistence::{
+    PendingScanFile, collect_pruned_files, prune_target_media_files_in_tx,
+    upsert_target_media_files_in_tx,
+};
+use super::types::{DiscoveredVideoFile, ScanOptions, ScanSessionCache, TargetScanReport};
+use super::{
+    SCAN_DB_BATCH_CHUNK, ScannerService, is_probe_failed_sentinel, make_probe_failed_sentinel,
+    should_retry_probe_failed,
+};
+
+const MAX_CONCURRENT_TARGET_PROBES: usize = 16;
+
+pub(super) struct TargetScanContext {
+    pub(super) target: version_targets::Model,
+    pub(super) root_folder: root_folders::Model,
+    pub(super) media_item: media_items::Model,
+    pub(super) existing_files: Vec<media_files::Model>,
+    pub(super) file_ep_map: HashMap<i64, Vec<EpisodeId>>,
+    pub(super) item_episodes: Vec<episodes::Model>,
+    pub(super) sibling_owned_paths: HashSet<String>,
 }
 
-struct PendingScanFile {
-    relative_path: String,
-    size_bytes: i64,
-    part_number: Option<i32>,
-    meta: ExtractedFileMetadata,
+struct PreparedProbeItem {
+    file: DiscoveredVideoFile,
+    existing_idx: Option<usize>,
     source_name: String,
-    media_info_json: Option<String>,
-    episode_ids: Vec<i64>,
-    target_edition: Option<String>,
+    matched_episode_ids: Vec<i64>,
 }
 
 impl ScannerService {
@@ -72,7 +73,7 @@ impl ScannerService {
         opts: ScanOptions,
         cancel: CancellationToken,
     ) -> Result<TargetScanReport, CoreError> {
-        let (report, _warnings) = self.scan_target_inner(target_id, opts, cancel).await?;
+        let (report, _warnings) = self.scan_target_inner(target_id, opts, cancel, None).await?;
         Ok(report)
     }
 
@@ -81,20 +82,37 @@ impl ScannerService {
         target_id: VersionTargetId,
         opts: ScanOptions,
         cancel: CancellationToken,
+        session: Option<&ScanSessionCache>,
     ) -> Result<(TargetScanReport, Vec<String>), CoreError> {
         let _target_lock = self.target_locks.lock_target(target_id).await;
 
         let ctx = self.load_target_scan_context(target_id).await?;
-        let cfg = load_media_management_config(&self.config_store).await?;
+        let owned_cfg;
+        let cfg = if let Some(s) = session {
+            &s.cfg
+        } else {
+            owned_cfg = load_media_management_config(&self.config_store).await?;
+            &owned_cfg
+        };
         let profile = match ctx.target.quality_profile_id {
-            Some(pid) => Some(
-                self.quality
-                    .get_domain_profile(QualityProfileId::new(pid))
-                    .await?,
-            ),
+            Some(pid) => {
+                if let Some(cached) = session.and_then(|s| s.profiles_by_id.get(&pid)) {
+                    Some(cached.clone())
+                } else {
+                    Some(
+                        self.quality
+                            .get_domain_profile(QualityProfileId::new(pid))
+                            .await?,
+                    )
+                }
+            }
             None => None,
         };
-        let ruleset = self.quality.compiled_ruleset().await?;
+        let ruleset = if let Some(s) = session {
+            Arc::clone(&s.ruleset)
+        } else {
+            self.quality.compiled_ruleset().await?
+        };
 
         let mut report = TargetScanReport {
             target_id,
@@ -111,10 +129,13 @@ impl ScannerService {
 
         let root_path = PathBuf::from(&ctx.root_folder.path);
         let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
+        let cached_root_is_empty = session
+            .and_then(|s| s.root_is_empty.get(&ctx.root_folder.id).copied());
         let fs_res = resolve_target_scan_fs(
             root_path.clone(),
             ctx.target.folder_path.clone(),
             recycle_bin.clone(),
+            cached_root_is_empty,
         )
         .await?;
 
@@ -163,7 +184,9 @@ impl ScannerService {
             TargetFsStatus::Present => {}
         }
 
-        let ffprobe_ok = if cfg.use_ffprobe {
+        let ffprobe_ok = if let Some(s) = session {
+            s.ffprobe_ok
+        } else if cfg.use_ffprobe {
             self.prober.is_available().await
         } else {
             false
@@ -189,10 +212,11 @@ impl ScannerService {
             ));
         }
 
-        let mut existing_by_path: HashMap<String, &media_files::Model> = ctx
+        let mut existing_by_path: HashMap<String, usize> = ctx
             .existing_files
             .iter()
-            .map(|f| (f.relative_path.clone(), f))
+            .enumerate()
+            .map(|(i, f)| (f.relative_path.clone(), i))
             .collect();
 
         let discovered: Vec<DiscoveredVideoFile> = if ctx.sibling_owned_paths.is_empty() {
@@ -214,7 +238,7 @@ impl ScannerService {
                 discovered,
                 &ctx,
                 &mut existing_by_path,
-                &cfg,
+                cfg,
                 opts,
                 ffprobe_ok,
                 profile.as_ref(),
@@ -441,7 +465,7 @@ impl ScannerService {
         &self,
         discovered: Vec<DiscoveredVideoFile>,
         ctx: &TargetScanContext,
-        existing_by_path: &mut HashMap<String, &media_files::Model>,
+        existing_by_path: &mut HashMap<String, usize>,
         cfg: &MediaManagementConfig,
         opts: ScanOptions,
         ffprobe_ok: bool,
@@ -450,9 +474,11 @@ impl ScannerService {
         cancel: &CancellationToken,
         report: &mut TargetScanReport,
     ) -> Result<(Vec<PendingScanFile>, HashSet<String>), CoreError> {
+        let now_unix = Utc::now().timestamp();
+        let is_multi_part_movie = ctx.media_item.media_type == "movie" && discovered.len() > 1;
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
         let valid_ep_set: HashSet<i64> = ctx.item_episodes.iter().map(|e| e.id).collect();
-        let mut pending_upserts: Vec<PendingScanFile> = Vec::new();
+        let mut work_items: Vec<PreparedProbeItem> = Vec::new();
 
         for file in discovered {
             if cancel.is_cancelled() {
@@ -460,7 +486,8 @@ impl ScannerService {
             }
             seen_paths.insert(file.relative_path.clone());
 
-            let existing_opt = existing_by_path.remove(&file.relative_path);
+            let existing_idx = existing_by_path.remove(&file.relative_path);
+            let existing_opt = existing_idx.map(|i| &ctx.existing_files[i]);
             let existing_ep_ids: Vec<EpisodeId> = existing_opt
                 .and_then(|e| ctx.file_ep_map.get(&e.id))
                 .cloned()
@@ -469,10 +496,16 @@ impl ScannerService {
                 .filter(|eid| valid_ep_set.contains(&eid.as_i64()))
                 .collect();
 
+            let needs_probe = cfg.use_ffprobe
+                && ffprobe_ok
+                && existing_opt.is_some_and(|e| {
+                    e.media_info_json.is_none()
+                        || should_retry_probe_failed(e.media_info_json.as_deref(), now_unix)
+                });
             let unchanged = existing_opt.is_some_and(|e| {
                 e.size_bytes == file.size_bytes
                     && !opts.force_reprobe
-                    && (!cfg.use_ffprobe || !ffprobe_ok || e.media_info_json.is_some())
+                    && !needs_probe
                     && (ctx.media_item.media_type == "movie" || !existing_ep_ids.is_empty())
             });
             if unchanged {
@@ -483,13 +516,14 @@ impl ScannerService {
             let source_name = existing_opt
                 .and_then(|e| e.original_filename.as_deref())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&file.file_name);
+                .unwrap_or(&file.file_name)
+                .to_string();
 
             let matched_episode_ids: Vec<i64> = if ctx.media_item.media_type != "movie" {
                 if !existing_ep_ids.is_empty() {
                     existing_ep_ids.iter().map(|e| e.as_i64()).collect()
                 } else {
-                    let parsed_for_matching = parse_release_name(source_name);
+                    let parsed_for_matching = parse_release_name(&source_name);
                     let mut ep_ids = match_episodes_for_file(
                         &ctx.media_item.media_type,
                         &parsed_for_matching,
@@ -517,16 +551,51 @@ impl ScannerService {
                 Vec::new()
             };
 
-            let probed = if cfg.use_ffprobe && ffprobe_ok {
-                let p = self.prober.probe_file(&file.abs_path).await;
-                if p.is_some() {
-                    report.files_probed += 1;
-                }
-                p
-            } else {
-                None
-            };
+            work_items.push(PreparedProbeItem {
+                file,
+                existing_idx,
+                source_name,
+                matched_episode_ids,
+            });
+        }
 
+        // Run ffprobe concurrently across changed/new files (still bounded by MediaInfoProber's
+        // shared semaphore) using owned `'static` `(slot, abs_path)` inputs so the future stays `Send`.
+        let mut probed_by_slot: Vec<Option<ProbedMediaInfo>> = vec![None; work_items.len()];
+        if cfg.use_ffprobe && ffprobe_ok && !work_items.is_empty() {
+            let probe_inputs: Vec<(usize, PathBuf)> = work_items
+                .iter()
+                .enumerate()
+                .map(|(slot, item)| (slot, item.file.abs_path.clone()))
+                .collect();
+            let prober = self.prober.clone();
+            let probed_results = stream::iter(probe_inputs)
+                .map(|(slot, abs_path)| {
+                    let prober = prober.clone();
+                    let cancel = cancel.clone();
+                    async move {
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::BadRequest("Scan cancelled".to_string()));
+                        }
+                        let probed = prober.probe_file(&abs_path).await;
+                        Ok::<_, CoreError>((slot, probed))
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_TARGET_PROBES)
+                .collect::<Vec<_>>()
+                .await;
+            for res in probed_results {
+                let (slot, probed) = res?;
+                probed_by_slot[slot] = probed;
+            }
+        }
+
+        let mut pending_upserts = Vec::with_capacity(work_items.len());
+        for (item, probed) in work_items.into_iter().zip(probed_by_slot) {
+            if probed.is_some() {
+                report.files_probed += 1;
+            }
+            let existing_opt = item.existing_idx.map(|i| &ctx.existing_files[i]);
             let existing_real_json = existing_opt
                 .and_then(|e| e.media_info_json.clone())
                 .filter(|s| !is_probe_failed_sentinel(Some(s)));
@@ -539,9 +608,9 @@ impl ScannerService {
             };
 
             let meta = extract_file_metadata(
-                &file.relative_path,
-                Some(source_name),
-                file.size_bytes,
+                &item.file.relative_path,
+                Some(&item.source_name),
+                item.file.size_bytes,
                 ctx.media_item.runtime_mins,
                 ctx.media_item.original_language.as_deref(),
                 probed.as_ref().or(preserved_probed.as_ref()),
@@ -554,10 +623,18 @@ impl ScannerService {
             } else if let Some(prev) = existing_real_json {
                 Some(prev)
             } else if cfg.use_ffprobe && ffprobe_ok {
-                Some(PROBE_FAILED_SENTINEL.to_string())
+                Some(make_probe_failed_sentinel(now_unix))
             } else {
                 existing_opt.and_then(|e| e.media_info_json.clone())
             };
+
+            let part_number = existing_opt
+                .and_then(|e| e.part_number)
+                .or_else(|| {
+                    is_multi_part_movie
+                        .then(|| extract_movie_part_number(&item.file.file_name).map(|n| n as i32))
+                        .flatten()
+                });
 
             if existing_opt.is_some() {
                 report.files_updated += 1;
@@ -566,13 +643,13 @@ impl ScannerService {
             }
 
             pending_upserts.push(PendingScanFile {
-                relative_path: file.relative_path,
-                size_bytes: file.size_bytes,
-                part_number: existing_opt.and_then(|e| e.part_number),
+                relative_path: item.file.relative_path,
+                size_bytes: item.file.size_bytes,
+                part_number,
                 meta,
-                source_name: source_name.to_string(),
+                source_name: item.source_name,
                 media_info_json: final_media_info_json,
-                episode_ids: matched_episode_ids,
+                episode_ids: item.matched_episode_ids,
                 target_edition: ctx.target.edition.clone(),
             });
         }
@@ -655,415 +732,5 @@ impl ScannerService {
             self.events.publish(ev);
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TargetFsStatus {
-    Present,
-    NotFound,
-    Inaccessible(String),
-}
-
-struct TargetScanFsResolution {
-    target_dir: PathBuf,
-    root_is_empty: bool,
-    target_status: TargetFsStatus,
-}
-
-fn is_root_sentinel_entry(
-    entry_name: &str,
-    entry_path: &Path,
-    root_path: &Path,
-    recycle_bin: Option<&Path>,
-) -> bool {
-    let lower = entry_name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "lost+found"
-            | ".keep"
-            | ".gitkeep"
-            | "@eadir"
-            | "#recycle"
-            | "@recycle"
-            | ".ds_store"
-            | "thumbs.db"
-    ) {
-        return true;
-    }
-    if let Some(bin) = recycle_bin {
-        if is_within_recycle_bin(entry_path, Some(bin)) {
-            return true;
-        }
-        if let (Some(bin_parent), Some(bin_name)) = (bin.parent(), bin.file_name()) {
-            let same_parent = bin_parent == root_path
-                || matches!(
-                    (
-                        std::fs::canonicalize(bin_parent),
-                        std::fs::canonicalize(root_path),
-                    ),
-                    (Ok(bp), Ok(rp)) if bp == rp
-                );
-            if same_parent && entry_path.file_name() == Some(bin_name) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn root_has_only_sentinel_or_no_entries(root_path: &Path, recycle_bin: Option<&Path>) -> bool {
-    let Ok(rd) = std::fs::read_dir(root_path) else {
-        return true;
-    };
-    for entry_res in rd {
-        let Ok(entry) = entry_res else {
-            // Read error while enumerating root -> treat as degraded/empty to prevent pruning.
-            return true;
-        };
-        let entry_path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !is_root_sentinel_entry(&name_str, &entry_path, root_path, recycle_bin) {
-            return false;
-        }
-    }
-    true
-}
-
-async fn resolve_target_scan_fs(
-    root_path: PathBuf,
-    target_folder_rel: String,
-    recycle_bin: Option<PathBuf>,
-) -> Result<TargetScanFsResolution, CoreError> {
-    tokio::task::spawn_blocking(move || {
-        let root_meta = match std::fs::metadata(&root_path) {
-            Ok(m) if m.is_dir() => m,
-            Ok(_) => {
-                return Ok(TargetScanFsResolution {
-                    target_dir: root_path.join(&target_folder_rel),
-                    root_is_empty: true,
-                    target_status: TargetFsStatus::Inaccessible(format!(
-                        "root folder '{}' is not a directory",
-                        root_path.display()
-                    )),
-                });
-            }
-            Err(e) => {
-                return Ok(TargetScanFsResolution {
-                    target_dir: root_path.join(&target_folder_rel),
-                    root_is_empty: true,
-                    target_status: TargetFsStatus::Inaccessible(format!(
-                        "root folder '{}': {e}",
-                        root_path.display()
-                    )),
-                });
-            }
-        };
-        let _ = root_meta;
-
-        let root_is_empty =
-            root_has_only_sentinel_or_no_entries(&root_path, recycle_bin.as_deref());
-
-        let target_dir = match resolve_target_dir(&root_path, &target_folder_rel) {
-            Ok(dir) => dir,
-            Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("cannot be inspected:") || msg.contains("is not accessible:") {
-                    return Ok(TargetScanFsResolution {
-                        target_dir: root_path.join(&target_folder_rel),
-                        root_is_empty,
-                        target_status: TargetFsStatus::Inaccessible(msg),
-                    });
-                }
-                return Err(err);
-            }
-        };
-
-        let target_status = match std::fs::metadata(&target_dir) {
-            Ok(_) => TargetFsStatus::Present,
-            Err(e) if e.kind() == ErrorKind::NotFound => TargetFsStatus::NotFound,
-            Err(e) => TargetFsStatus::Inaccessible(format!(
-                "target path '{}': {e}",
-                target_dir.display()
-            )),
-        };
-
-        Ok::<_, CoreError>(TargetScanFsResolution {
-            target_dir,
-            root_is_empty,
-            target_status,
-        })
-    })
-    .await
-    .map_err(|e| CoreError::Internal(anyhow::anyhow!("Scan dir resolution panicked: {e}")))?
-}
-
-fn collect_pruned_files(
-    ctx: &TargetScanContext,
-    can_prune: bool,
-    seen_paths: &HashSet<String>,
-    report: &mut TargetScanReport,
-) -> (Vec<i64>, BTreeSet<i64>) {
-    let mut pruned_ids = Vec::new();
-    let mut pruned_ep_ids = BTreeSet::new();
-    if !can_prune {
-        return (pruned_ids, pruned_ep_ids);
-    }
-    for existing in &ctx.existing_files {
-        if !seen_paths.contains(&existing.relative_path) {
-            if let Some(ep_ids) = ctx.file_ep_map.get(&existing.id) {
-                pruned_ep_ids.extend(ep_ids.iter().map(|e| e.as_i64()));
-            }
-            pruned_ids.push(existing.id);
-            report.files_pruned += 1;
-        }
-    }
-    (pruned_ids, pruned_ep_ids)
-}
-
-async fn upsert_target_media_files_in_tx(
-    tx: &sea_orm::DatabaseTransaction,
-    target_row_id: i64,
-    pending_upserts: Vec<PendingScanFile>,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Result<(), CoreError> {
-    let ep_by_rel: HashMap<String, Vec<i64>> = pending_upserts
-        .iter()
-        .map(|p| (p.relative_path.clone(), p.episode_ids.clone()))
-        .collect();
-    let models: Vec<media_files::ActiveModel> = pending_upserts
-        .into_iter()
-        .map(|p| media_files::ActiveModel {
-            version_target_id: Set(target_row_id),
-            relative_path: Set(p.relative_path),
-            size_bytes: Set(p.size_bytes),
-            part_number: Set(p.part_number),
-            resolution: Set(clean_opt_len_str(p.meta.resolution, 32)),
-            video_codec: Set(clean_opt_len_str(p.meta.video_codec, 32)),
-            hdr_format: Set(clean_opt_len_str(p.meta.hdr_format, 32)),
-            audio_codec: Set(clean_opt_len_str(p.meta.audio_codec, 32)),
-            audio_channels: Set(clean_opt_len_str(p.meta.audio_channels, 16)),
-            audio_languages: Set(clean_opt_len_str(p.meta.audio_languages_csv, 255)),
-            subtitle_languages: Set(clean_opt_len_str(p.meta.subtitle_languages_csv, 255)),
-            release_group: Set(clean_opt_len_str(p.meta.release_group, 64)),
-            quality_source: Set(clean_opt_len_str(p.meta.quality_source, 32)),
-            quality_tier: Set(clean_opt_len_str(p.meta.quality_tier, 64)),
-            custom_format_score: Set(p.meta.custom_format_score),
-            edition: Set(clean_opt_len_str(p.meta.edition.or(p.target_edition), 128)),
-            original_filename: Set(clean_opt_len_str(Some(p.source_name), 512)),
-            revision: Set(clean_opt_len_str(p.meta.revision, 32)),
-            media_info_json: Set(p.media_info_json),
-            discovered_at: Set(now),
-            ..Default::default()
-        })
-        .collect();
-
-    for chunk in models.chunks(SCAN_DB_BATCH_CHUNK) {
-        match media_files::Entity::insert_many(chunk.to_vec())
-            .on_conflict(
-                OnConflict::columns([
-                    media_files::Column::VersionTargetId,
-                    media_files::Column::RelativePath,
-                ])
-                .update_columns([
-                    media_files::Column::SizeBytes,
-                    media_files::Column::PartNumber,
-                    media_files::Column::Resolution,
-                    media_files::Column::VideoCodec,
-                    media_files::Column::HdrFormat,
-                    media_files::Column::AudioCodec,
-                    media_files::Column::AudioChannels,
-                    media_files::Column::AudioLanguages,
-                    media_files::Column::SubtitleLanguages,
-                    media_files::Column::ReleaseGroup,
-                    media_files::Column::QualitySource,
-                    media_files::Column::QualityTier,
-                    media_files::Column::CustomFormatScore,
-                    media_files::Column::Edition,
-                    media_files::Column::OriginalFilename,
-                    media_files::Column::Revision,
-                    media_files::Column::MediaInfoJson,
-                ])
-                .to_owned(),
-            )
-            .exec(tx)
-            .await
-        {
-            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    let all_target_files = media_files::Entity::find()
-        .filter(media_files::Column::VersionTargetId.eq(target_row_id))
-        .all(tx)
-        .await?;
-    let touched_ids: Vec<i64> = all_target_files
-        .iter()
-        .filter(|f| ep_by_rel.contains_key(&f.relative_path))
-        .map(|f| f.id)
-        .collect();
-    for chunk in touched_ids.chunks(SCAN_DB_BATCH_CHUNK) {
-        media_file_episodes::Entity::delete_many()
-            .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
-            .exec(tx)
-            .await?;
-    }
-    let mut join_models: Vec<media_file_episodes::ActiveModel> = Vec::new();
-    for f in &all_target_files {
-        if let Some(ep_ids) = ep_by_rel.get(&f.relative_path) {
-            for &eid in ep_ids {
-                join_models.push(media_file_episodes::ActiveModel {
-                    media_file_id: Set(f.id),
-                    episode_id: Set(eid),
-                });
-            }
-        }
-    }
-    for chunk in join_models.chunks(SCAN_DB_BATCH_CHUNK) {
-        media_file_episodes::Entity::insert_many(chunk.to_vec())
-            .exec(tx)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn prune_target_media_files_in_tx(
-    tx: &sea_orm::DatabaseTransaction,
-    target_row: &version_targets::Model,
-    media_item_type: &str,
-    pruned_ids: Vec<i64>,
-    pruned_ep_ids: BTreeSet<i64>,
-    unmonitor_deleted: bool,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Result<(), CoreError> {
-    for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
-        media_files::Entity::delete_many()
-            .filter(media_files::Column::Id.is_in(chunk.to_vec()))
-            .exec(tx)
-            .await?;
-    }
-    if !unmonitor_deleted {
-        return Ok(());
-    }
-
-    let remaining_files = media_files::Entity::find()
-        .filter(media_files::Column::VersionTargetId.eq(target_row.id))
-        .all(tx)
-        .await?;
-    if media_item_type == "movie" {
-        if remaining_files.is_empty() && target_row.monitored {
-            let mut active: version_targets::ActiveModel = target_row.clone().into();
-            active.monitored = Set(false);
-            active.updated_at = Set(now);
-            active.update(tx).await?;
-        }
-        return Ok(());
-    }
-
-    if pruned_ep_ids.is_empty() {
-        return Ok(());
-    }
-
-    let remaining_ids: Vec<i64> = remaining_files.iter().map(|f| f.id).collect();
-    let still_covered: HashSet<i64> = if remaining_ids.is_empty() {
-        HashSet::new()
-    } else {
-        let mut covered = HashSet::new();
-        for chunk in remaining_ids.chunks(SCAN_DB_BATCH_CHUNK) {
-            let rows = media_file_episodes::Entity::find()
-                .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
-                .all(tx)
-                .await?;
-            covered.extend(rows.into_iter().map(|j| j.episode_id));
-        }
-        covered
-    };
-    let to_unmonitor: Vec<i64> = pruned_ep_ids
-        .into_iter()
-        .filter(|eid| !still_covered.contains(eid))
-        .collect();
-    for chunk in to_unmonitor.chunks(SCAN_DB_BATCH_CHUNK) {
-        version_target_episodes::Entity::update_many()
-            .col_expr(
-                version_target_episodes::Column::Monitored,
-                Expr::value(false),
-            )
-            .filter(version_target_episodes::Column::VersionTargetId.eq(target_row.id))
-            .filter(version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()))
-            .exec(tx)
-            .await?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn resolve_target_scan_fs_ignores_mountpoint_sentinels_and_recycle_bin() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().join("nas-movies");
-        std::fs::create_dir_all(&root).unwrap();
-
-        // Populate mountpoint with only OS/NAS sentinel entries and an in-root recycle bin.
-        std::fs::create_dir_all(root.join("lost+found")).unwrap();
-        std::fs::create_dir_all(root.join("@eaDir")).unwrap();
-        std::fs::create_dir_all(root.join("#recycle")).unwrap();
-        std::fs::create_dir_all(root.join("@Recycle")).unwrap();
-        std::fs::create_dir_all(root.join(".marquee-trash")).unwrap();
-        std::fs::write(root.join(".keep"), b"").unwrap();
-        std::fs::write(root.join(".gitkeep"), b"").unwrap();
-        std::fs::write(root.join(".DS_Store"), b"").unwrap();
-        std::fs::write(root.join("Thumbs.db"), b"").unwrap();
-
-        let res = resolve_target_scan_fs(
-            root.clone(),
-            "Inception (2010)".to_string(),
-            Some(root.join(".marquee-trash")),
-        )
-        .await
-        .expect("resolved");
-        assert!(
-            res.root_is_empty,
-            "mountpoint containing only sentinel entries and recycle bin must be treated as empty"
-        );
-        assert_eq!(res.target_status, TargetFsStatus::NotFound);
-
-        // Adding one real media directory marks root non-empty.
-        std::fs::create_dir_all(root.join("Interstellar (2014)")).unwrap();
-        let res2 = resolve_target_scan_fs(
-            root.clone(),
-            "Inception (2010)".to_string(),
-            Some(root.join(".marquee-trash")),
-        )
-        .await
-        .expect("resolved");
-        assert!(!res2.root_is_empty);
-        assert_eq!(res2.target_status, TargetFsStatus::NotFound);
-    }
-
-    #[tokio::test]
-    async fn resolve_target_scan_fs_classifies_non_notfound_os_error_as_inaccessible() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().join("nas-movies");
-        std::fs::create_dir_all(&root).unwrap();
-        // Create a regular file where an intermediate path component is expected -> ENOTDIR (not NotFound).
-        std::fs::write(root.join("Collection"), b"not-a-dir").unwrap();
-
-        let res = resolve_target_scan_fs(
-            root,
-            "Collection/Inception (2010)".to_string(),
-            None,
-        )
-        .await
-        .expect("resolved");
-        assert!(
-            matches!(res.target_status, TargetFsStatus::Inaccessible(_)),
-            "non-NotFound OS error must be classified as Inaccessible, got {:?}",
-            res.target_status
-        );
     }
 }

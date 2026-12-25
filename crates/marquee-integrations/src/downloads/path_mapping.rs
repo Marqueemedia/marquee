@@ -92,7 +92,7 @@ pub fn apply_remote_path_mappings(
 
         if matches_prefix {
             let len = prefix_trimmed.len();
-            let is_specific = m.host != "*";
+            let is_specific = m.host.trim() != "*";
             if best.is_none_or(|(_, best_len, best_specific)| {
                 len > best_len || (len == best_len && is_specific && !best_specific)
             }) {
@@ -141,4 +141,29 @@ pub fn normalize_client_tags(tags: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_wildcard_host_is_treated_as_less_specific_than_exact_host() {
+        let rules = vec![
+            RemotePathMappingRule {
+                host: " * ".to_string(),
+                remote_path: "/data".to_string(),
+                local_path: "/mnt/wildcard".to_string(),
+            },
+            RemotePathMappingRule {
+                host: "http://qbit:8080".to_string(),
+                remote_path: "/data".to_string(),
+                local_path: "/mnt/exact".to_string(),
+            },
+        ];
+        assert_eq!(
+            apply_remote_path_mappings("http://qbit:8080", "1", "/data/movie.mkv", &rules),
+            "/mnt/exact/movie.mkv"
+        );
+    }
 }

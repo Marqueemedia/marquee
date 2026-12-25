@@ -287,6 +287,7 @@ mod tests {
         let claimed = HashSet::new();
         let c1 = find_matching_external_id_candidates(
             1,
+            Some(DownloadClientType::Qbittorrent),
             "Shared.Release.2025.1080p",
             Some("movies"),
             &live_items,
@@ -297,6 +298,7 @@ mod tests {
 
         let c3 = find_matching_external_id_candidates(
             3,
+            Some(DownloadClientType::Qbittorrent),
             "Shared.Release.2025.1080p",
             Some("movies"),
             &live_items,
@@ -1636,6 +1638,57 @@ mod tests {
         assert!(
             blocklist_rows.is_empty(),
             "auto_blocklist_on_failure=false must prevent auto-blocklisting failed downloads"
+        );
+    }
+
+    #[test]
+    fn secondary_usenet_slot_at_zero_speed_is_not_flagged_while_client_downloads() {
+        let cfg = crate::settings::AutomationSettings {
+            stalled_cleanup_enabled: true,
+            min_download_speed_kbps: 100,
+            max_stalled_mins: 5,
+            ..Default::default()
+        };
+        let mut item = make_queue_item(
+            "10",
+            DownloadClientType::Sabnzbd,
+            "nzo_2",
+            "Show.S01E02.1080p",
+            "downloading",
+        );
+        item.protocol = DownloadProtocol::Usenet;
+        item.download_speed_bps = 0;
+        item.progress_pct = 10.0;
+        item.is_stalled = false;
+        item.seeder_count = None;
+
+        // Without active sibling speed, 0 B/s < 100 KB/s triggers SlowSpeed.
+        assert_eq!(
+            crate::acquisition::cdh::hygiene::classify_slow_or_stalled_with_client_state(
+                "downloading",
+                &item,
+                &cfg,
+                false,
+            ),
+            Some(crate::acquisition::cdh::hygiene::SlowOrStalledReason::SlowSpeed)
+        );
+        // With another slot on the same Usenet client actively downloading, skip eviction.
+        assert_eq!(
+            crate::acquisition::cdh::hygiene::classify_slow_or_stalled_with_client_state(
+                "downloading",
+                &item,
+                &cfg,
+                true,
+            ),
+            None
+        );
+        assert!(
+            crate::acquisition::cdh::hygiene::has_recovered_from_stall_with_client_state(
+                "downloading",
+                &item,
+                &cfg,
+                true,
+            )
         );
     }
 }

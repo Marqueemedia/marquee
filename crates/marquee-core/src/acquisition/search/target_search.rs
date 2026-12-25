@@ -1,10 +1,10 @@
 //! Interactive and automatic indexer search orchestration for `version_targets`.
 //!
-//! Owns `search_target_with_query`, delay-profile/season-pack coordination, and automatic grab
-//! selection. Does *not* own query text sanitization, fallback search execution, or candidate
-//! quality/custom-format ranking (`acquisition::search::query_and_rank`).
-//! Invariant: all indexer HTTP calls run outside DB write transactions; grabbed releases record
-//! active download claims atomically before client submission.
+//! Owns `search_target_with_query`, lazy `<caps>`-guided concurrent indexer querying, fallback text
+//! search execution, and hash/GUID deduplication. Delegates per-release scoring/gating to
+//! `acquisition::search::evaluate`, sorting to `query_and_rank`, and automatic grabbing to
+//! `auto_sweep`.
+//! Invariant: all indexer HTTP calls run outside DB write transactions; read-only (no grab writes).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -16,14 +16,9 @@ use marquee_db::entities::{
     media_aliases, media_external_ids, media_file_episodes, media_files, media_items,
     series_details, version_target_episodes, version_target_tags, version_targets,
 };
-use marquee_domain::parser::{
-    build_target_search_terms, parse_release_name, release_matches_target_edition,
-    release_matches_target_language,
-};
-use marquee_domain::quality::release_profiles::evaluate_release_profiles_for_media_type;
+use marquee_domain::parser::{build_target_search_terms, parse_release_name};
 use marquee_domain::quality::{
-    CompiledRuleset, QualityProfile, ReleaseEvaluation, ScoreContext,
-    effective_profile_for_target_language, score_release_with_context,
+    CompiledRuleset, QualityProfile, effective_profile_for_target_language,
 };
 use marquee_domain::{
     DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, QualityProfileId,
@@ -41,11 +36,10 @@ use crate::error::CoreError;
 use crate::quality::{DelayProfileView, PreferredProtocol};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
+use super::evaluate::{TargetReleaseEvalInput, evaluate_release_for_target};
 use super::matching::{
-    ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
-    evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
-    normalize_candidate_size_bytes, release_external_id_matches,
-    release_title_and_year_matches_item,
+    ItemExternalIds, looks_like_tv_release, match_release_to_item_episodes,
+    release_external_id_matches, release_title_and_year_matches_item,
 };
 use super::query_and_rank::{
     ProtocolRanking, build_search_query_params, sort_evaluated_releases,
@@ -170,12 +164,16 @@ impl AcquisitionService {
                         parts.push(y);
                     }
                 }
-            } else if let Some(s) = season {
-                if let Some(e) = episode {
+            } else if let Some(ref air_date) = query_params.air_date {
+                parts.push(air_date.replace('-', " "));
+            } else if let Some(s) = query_params.season {
+                if let Some(e) = query_params.episode {
                     parts.push(format!("S{:02}E{:02}", s.max(0), e.max(0)));
                 } else {
                     parts.push(format!("S{:02}", s.max(0)));
                 }
+            } else if let Some(abs_ep) = query_params.absolute_episode.filter(|&a| a > 0) {
+                parts.push(format!("{abs_ep:02}"));
             }
             parts.push(mods.clone());
             parts.join(" ")
@@ -286,8 +284,15 @@ impl AcquisitionService {
 
         let mut evaluated = Vec::with_capacity(raw_hits.len());
         let mut seen_hits: HashSet<(i64, String)> = HashSet::with_capacity(raw_hits.len());
+        let mut seen_hashes: HashSet<(i64, String)> = HashSet::new();
         for (idx_row, rel) in raw_hits {
             seen_hits.insert((idx_row.id, rel.guid.clone()));
+            if let Some(ref h) = rel.info_hash {
+                let norm_h = h.trim().to_ascii_lowercase();
+                if !norm_h.is_empty() {
+                    seen_hashes.insert((idx_row.id, norm_h));
+                }
+            }
             evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
         }
 
@@ -304,9 +309,11 @@ impl AcquisitionService {
             text_params.imdb_id = None;
             text_params.tmdb_id = None;
             text_params.tvdb_id = None;
-            if ctx.item.media_type != "movie" && season.is_some() {
+            if ctx.item.media_type != "movie" {
                 text_params.season = None;
                 text_params.episode = None;
+                text_params.air_date = None;
+                text_params.absolute_episode = None;
             }
             if self
                 .run_fallback_text_search(
@@ -314,8 +321,10 @@ impl AcquisitionService {
                     &text_params,
                     &eval_env,
                     &mut seen_hits,
+                    &mut seen_hashes,
                     &mut evaluated,
                     &mut indexer_errors,
+                    &mut indexer_telemetry,
                 )
                 .await
             {
@@ -357,8 +366,10 @@ impl AcquisitionService {
                         &alias_params,
                         &eval_env,
                         &mut seen_hits,
+                        &mut seen_hashes,
                         &mut evaluated,
                         &mut indexer_errors,
+                        &mut indexer_telemetry,
                     )
                     .await
                 {
@@ -633,7 +644,7 @@ impl AcquisitionService {
                     .expect("indexer query semaphore should never be closed");
                 let client = match self.build_indexer_adapter(idx_row) {
                     Ok(c) => {
-                        let cached_caps = self.indexer_caps_cache.get(&idx_row.id).await;
+                        let cached_caps = self.resolve_indexer_caps(idx_row, &c).await;
                         c.with_capabilities(cached_caps)
                     }
                     Err(err) => {
@@ -791,90 +802,50 @@ impl AcquisitionService {
             (eps, sp, r)
         };
 
-        let normalized_size = normalize_candidate_size_bytes(rel.size_bytes, matched_eps.len());
-
-        let seadex_match = env.seadex_entry.as_ref().and_then(|entry| {
-            marquee_integrations::quality_sync::match_release_to_seadex(
-                entry,
-                rel.info_hash.as_deref(),
-                &pre_parsed,
-            )
-        });
-
-        let (eval, mut reasons) = if let Some(prof) = env.profile {
-            let ctx = ScoreContext {
-                size_bytes: normalized_size,
-                runtime_mins: env.ctx.item.runtime_mins,
-                indexer_flags: &rel.flags,
-                original_language: env.ctx.item.original_language.as_deref(),
-                release_year: env.ctx.item.year,
-                community_bad_groups: &env.bad_groups,
-                seadex_match: seadex_match.as_ref(),
-                seadex_best_bonus: env.seadex_best_bonus,
-                seadex_preferred_bonus: env.seadex_preferred_bonus,
-            };
-            let mut e = score_release_with_context(&rel.title, prof, env.ruleset, &ctx);
-            let r = std::mem::take(&mut e.rejection_reasons);
-            (e, r)
-        } else {
-            let quality = marquee_domain::quality::resolve_quality_name(&pre_parsed);
-            (
-                ReleaseEvaluation {
-                    raw_title: rel.title.clone(),
-                    parsed: pre_parsed,
-                    quality,
-                    quality_rank: None,
-                    quality_allowed: true,
-                    matched_formats: Vec::new(),
-                    custom_format_score: 0,
-                    accepted: true,
-                    rejection_reasons: Vec::new(),
-                    preferred_size_delta_tenths: None,
-                },
-                Vec::new(),
-            )
-        };
-
-        if is_blocklisted {
-            reasons.push("Release is on the download blocklist".to_string());
-        }
-        if rel.protocol == DownloadProtocol::Torrent
-            && idx_row.minimum_seeders > 0
-            && rel.seeders.unwrap_or(0) < idx_row.minimum_seeders
-        {
-            reasons.push(format!(
-                "Insufficient seeders ({} < minimum {})",
-                rel.seeders.unwrap_or(0),
-                idx_row.minimum_seeders
-            ));
-        }
         let fl_mode = env
             .prefer_freeleech_map
             .get(&idx_row.id)
             .copied()
             .unwrap_or(FreeleechMode::None);
-        if fl_mode == FreeleechMode::Only && !rel.is_freeleech {
-            reasons.push("Indexer requires freeleech releases only".to_string());
-        }
-
-        if let Some(ref dp) = env.active_delay_profile
-            && ((rel.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
-                || (rel.protocol == DownloadProtocol::Torrent && !dp.enable_torrent))
-        {
-            reasons.push(format!(
-                "Delay profile '{}' disables {} downloads",
-                dp.name, rel.protocol
-            ));
-        }
-
-        let rp_rejections = evaluate_release_profiles_for_media_type(
-            &rel.title,
-            Some(IndexerId::new(idx_row.id)),
-            &env.ctx.tag_ids,
-            env.target_media_type,
-            env.ruleset,
-        );
-        reasons.extend(rp_rejections);
+        let skip_upgrade_for_unmapped = env.ctx.item.media_type != "movie" && matched_eps.is_empty();
+        let eval_out = evaluate_release_for_target(&TargetReleaseEvalInput {
+            release_title: &rel.title,
+            parsed: &pre_parsed,
+            protocol: rel.protocol,
+            size_bytes: rel.size_bytes,
+            seeders: rel.seeders,
+            info_hash: rel.info_hash.as_deref(),
+            is_freeleech: rel.is_freeleech,
+            flags: &rel.flags,
+            indexer_id: Some(IndexerId::new(idx_row.id)),
+            indexer_min_seeders: idx_row.minimum_seeders,
+            indexer_freeleech_mode: fl_mode,
+            is_blocklisted,
+            item: &env.ctx.item,
+            target: &env.ctx.target,
+            tag_ids: &env.ctx.tag_ids,
+            target_media_type: env.target_media_type,
+            matched_ep_ids: &matched_eps,
+            existing_files: &env.ctx.existing_files,
+            file_ep_map: &env.ctx.file_ep_map,
+            target_ep_mon: &env.ctx.target_ep_mon,
+            profile: env.profile,
+            ruleset: env.ruleset,
+            delay_profile: env.active_delay_profile.as_ref(),
+            bad_groups: &env.bad_groups,
+            seadex_entry: env.seadex_entry.as_ref(),
+            seadex_best_bonus: env.seadex_best_bonus,
+            seadex_preferred_bonus: env.seadex_preferred_bonus,
+            propers_repacks_policy: env.propers_repacks_policy,
+            require_profile: false,
+        });
+        let eval = eval_out.eval;
+        let mut reasons = eval_out.rejections;
+        let is_upgrade_candidate = if skip_upgrade_for_unmapped {
+            false
+        } else {
+            eval_out.is_upgrade
+        };
 
         let ext_id_match = release_external_id_matches(&env.item_ext_ids, &rel);
         if ext_id_match == Some(false) {
@@ -892,72 +863,7 @@ impl AcquisitionService {
             reasons.push(mismatch_reason);
         }
 
-        if let Some(req_lang) = env
-            .ctx
-            .target
-            .preferred_language
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !release_matches_target_language(&rel.title, &eval.parsed, req_lang)
-        {
-            reasons.push(format!("Target requires language '{req_lang}'"));
-        }
-
-        if let Some(req_ed) = env
-            .ctx
-            .target
-            .edition
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !release_matches_target_edition(&rel.title, &eval.parsed, req_ed)
-        {
-            reasons.push(format!("Target requires edition '{req_ed}'"));
-        }
-
         reasons.append(&mut ep_reasons);
-
-        let (upgrade_ok, is_upgrade_candidate, upgrade_reason) = if let Some(prof) = env.profile {
-            if env.ctx.item.media_type != "movie" && matched_eps.is_empty() {
-                (true, false, None)
-            } else {
-                let upgrade_eval = candidate_eval_for_upgrade(
-                    &rel.title,
-                    &eval,
-                    &rel.flags,
-                    normalized_size,
-                    env.ctx.item.runtime_mins,
-                    env.ctx.item.original_language.as_deref(),
-                    &env.bad_groups,
-                    seadex_match.as_ref(),
-                    env.seadex_best_bonus,
-                    env.seadex_preferred_bonus,
-                    prof,
-                    env.ruleset,
-                );
-                evaluate_upgrade_over_target(
-                    &upgrade_eval,
-                    &UpgradeTargetContext {
-                        matched_ep_ids: &matched_eps,
-                        existing_files: &env.ctx.existing_files,
-                        file_ep_map: &env.ctx.file_ep_map,
-                        target_ep_mon: &env.ctx.target_ep_mon,
-                        runtime_mins: env.ctx.item.runtime_mins,
-                        original_language: env.ctx.item.original_language.as_deref(),
-                        community_bad_groups: &env.bad_groups,
-                        profile: prof,
-                        ruleset: env.ruleset,
-                        propers_repacks_policy: env.propers_repacks_policy,
-                    },
-                )
-            }
-        } else {
-            (true, false, None)
-        };
-        if !upgrade_ok && let Some(reason) = upgrade_reason {
-            reasons.push(reason);
-        }
 
         let accepted = reasons.is_empty();
         let download_url_redacted = redact_url_secrets(&rel.download_url);
@@ -999,26 +905,55 @@ impl AcquisitionService {
     }
 
     /// Executes a secondary text-only search (language/edition or alias fallback),
-    /// deduplicating against `seen_hits` and appending newly evaluated releases.
-    /// Returns `true` if at least one new unique hit was added.
+    /// deduplicating against `seen_hits` / `seen_hashes`, merging telemetry, and appending
+    /// newly evaluated releases. Returns `true` if at least one new unique hit was added.
+    #[allow(clippy::too_many_arguments)]
     async fn run_fallback_text_search(
         &self,
         eligible_indexers: &[indexers::Model],
         params: &SearchQueryParams,
         eval_env: &TargetEvalEnv<'_>,
         seen_hits: &mut HashSet<(i64, String)>,
+        seen_hashes: &mut HashSet<(i64, String)>,
         evaluated: &mut Vec<EvaluatedReleaseView>,
         indexer_errors: &mut Vec<String>,
+        indexer_telemetry: &mut Vec<IndexerSearchTelemetry>,
     ) -> bool {
-        let (extra_hits, extra_errors, _extra_telemetry) =
+        let (extra_hits, extra_errors, extra_telemetry) =
             self.query_eligible_indexers(eligible_indexers, params).await;
         indexer_errors.extend(extra_errors);
+        for extra in extra_telemetry {
+            if let Some(existing) = indexer_telemetry
+                .iter_mut()
+                .find(|t| t.indexer_id == extra.indexer_id)
+            {
+                existing.result_count = existing.result_count.saturating_add(extra.result_count);
+                existing.latency_ms = existing.latency_ms.saturating_add(extra.latency_ms);
+                if existing.status != "ok" && extra.status == "ok" {
+                    existing.status = "ok".to_string();
+                    existing.error = None;
+                }
+            } else {
+                indexer_telemetry.push(extra);
+            }
+        }
         let mut added_any = false;
         for (idx_row, rel) in extra_hits {
-            if seen_hits.insert((idx_row.id, rel.guid.clone())) {
-                added_any = true;
-                evaluated.push(self.evaluate_target_release(idx_row, rel, eval_env).await);
+            let hash_dup = rel.info_hash.as_deref().is_some_and(|h| {
+                let norm = h.trim().to_ascii_lowercase();
+                !norm.is_empty() && seen_hashes.contains(&(idx_row.id, norm))
+            });
+            if hash_dup || !seen_hits.insert((idx_row.id, rel.guid.clone())) {
+                continue;
             }
+            if let Some(ref h) = rel.info_hash {
+                let norm = h.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    seen_hashes.insert((idx_row.id, norm));
+                }
+            }
+            added_any = true;
+            evaluated.push(self.evaluate_target_release(idx_row, rel, eval_env).await);
         }
         added_any
     }

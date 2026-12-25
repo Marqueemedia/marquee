@@ -1,12 +1,17 @@
 //! Scan options, progress report DTOs, and internal discovery structs for `scanner`.
 //!
-//! Owns `ScanOptions`, `UnmatchedFile`, `TargetScanReport`, `LibraryScanReport`, and crate-private
-//! `DiscoveredVideoFile` / `DiscoveredCandidate`. Does *not* own scan traversal (`scanner::discovery`)
-//! or DB persistence (`scanner::{library_scan,target_scan,scan_indexing}`).
-//! Invariants: pure serializable data types with no DB or filesystem side effects.
+//! Owns `ScanOptions`, `ScanSessionCache`, `UnmatchedFile`, `TargetScanReport`, `LibraryScanReport`,
+//! and crate-private `DiscoveredVideoFile` / `DiscoveredCandidate`. Does *not* own scan traversal
+//! (`scanner::discovery`) or DB persistence (`scanner::{library_scan,target_scan,persistence}`).
+//! Invariants: report/option DTOs are serializable with no DB or filesystem side effects;
+//! `ScanSessionCache` holds per-scan immutable snapshots (`Arc<CompiledRuleset>`, cached profiles).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{LibraryId, MediaItemId, RootFolderId, VersionTargetId};
 use serde::{Deserialize, Serialize};
 
@@ -81,4 +86,14 @@ pub(super) struct DiscoveredCandidate {
     pub(super) is_standalone_file: bool,
     pub(super) is_multi_version_sibling: bool,
     pub(super) files: Vec<UnmatchedFile>,
+}
+
+/// Per-library-scan shared snapshot preventing repeated `ffprobe -version` spawns,
+/// config/ruleset reloads, profile fetches, and root-folder `read_dir` probes across thousands of targets.
+pub(super) struct ScanSessionCache {
+    pub(super) cfg: MediaManagementConfig,
+    pub(super) ffprobe_ok: bool,
+    pub(super) ruleset: Arc<CompiledRuleset>,
+    pub(super) profiles_by_id: HashMap<i64, QualityProfile>,
+    pub(super) root_is_empty: HashMap<i64, bool>,
 }

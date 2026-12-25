@@ -33,7 +33,9 @@ pub use self::query::{
 };
 pub use self::xml::{parse_caps_xml, parse_rss_xml};
 
-use self::query::{merge_unique_releases, parse_daily_air_date, select_primary_media_id};
+use self::query::{
+    append_movie_year_if_missing, merge_unique_releases, parse_daily_air_date, select_media_ids,
+};
 
 const INDEXER_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 const INDEXER_DEFAULT_LIMIT: usize = 100;
@@ -289,8 +291,8 @@ async fn search_indexer_inner(
         None => "search",
     };
 
-    let primary_id = select_primary_media_id(search_type, query, caps);
-    let has_media_id = primary_id.is_some();
+    let media_ids = select_media_ids(search_type, query, caps);
+    let has_media_id = !media_ids.is_empty();
 
     let trimmed_title = query
         .query
@@ -315,37 +317,84 @@ async fn search_indexer_inner(
 
     let mut movie_needs_generic_fallback = skip_typed_movie;
 
-    // Stage 1: Primary search (omit `q` when a supported structured media ID exists).
+    // Stage 1: Primary search — try ordered supported media IDs before falling back to text.
+    // On Stage 1 movie text queries (no media ID, non-raw), append release year to avoid wrong-year floods.
     let mut items = if skip_typed_movie || skip_typed_tv {
         Vec::new()
+    } else if has_media_id {
+        let mut found = Vec::new();
+        for (idx, (id_key, id_val)) in media_ids.iter().enumerate() {
+            match run_indexer_query(
+                http,
+                resilience,
+                config,
+                search_type,
+                query,
+                false,
+                Some((*id_key, id_val.as_str())),
+                false,
+            )
+            .await
+            {
+                Ok(res) if !res.is_empty() => {
+                    found = res;
+                    break;
+                }
+                Ok(_) => {
+                    debug!(
+                        indexer = %config.name,
+                        id_param = *id_key,
+                        "Indexer returned 0 hits for structured media ID; trying next ID or fallback"
+                    );
+                }
+                Err(err)
+                    if (trimmed_title.is_some() || idx + 1 < media_ids.len())
+                        && err.is_fallback_unsupported_param() =>
+                {
+                    debug!(
+                        indexer = %config.name,
+                        id_param = *id_key,
+                        error = %err,
+                        "Indexer rejected structured ID parameter; continuing"
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        found
     } else {
+        let mut stage1_q = query.clone();
+        if search_type == "movie"
+            && !query.raw_query
+            && let Some(title) = trimmed_title
+        {
+            stage1_q.query = Some(append_movie_year_if_missing(title, query.year));
+        }
         match run_indexer_query(
             http,
             resilience,
             config,
             search_type,
-            query,
-            !has_media_id,
-            primary_id.as_ref().map(|(k, v)| (*k, v.as_str())),
+            &stage1_q,
+            true,
+            None,
             false,
         )
         .await
         {
             Ok(res) => res,
             Err(err)
-                if (has_media_id
-                    || search_type == "movie"
-                    || (search_type == "tvsearch" && has_tv_scope))
+                if (search_type == "movie" || (search_type == "tvsearch" && has_tv_scope))
                     && trimmed_title.is_some()
                     && err.is_fallback_unsupported_param() =>
             {
-                if search_type == "movie" && !has_media_id {
+                if search_type == "movie" {
                     movie_needs_generic_fallback = true;
                 }
                 debug!(
                     indexer = %config.name,
                     error = %err,
-                    "Indexer rejected structured ID/type parameter; falling back"
+                    "Indexer rejected typed search parameter; falling back"
                 );
                 Vec::new()
             }
@@ -364,13 +413,9 @@ async fn search_indexer_inner(
     if should_run_stage2 {
         let mut fallback_q = query.clone();
         if search_type == "movie"
-            && let Some(year) = query.year
             && let Some(title) = trimmed_title
         {
-            let year_str = year.to_string();
-            if !title.contains(&year_str) {
-                fallback_q.query = Some(format!("{title} {year_str}"));
-            }
+            fallback_q.query = Some(append_movie_year_if_missing(title, query.year));
         }
         match run_indexer_query(
             http,
@@ -497,12 +542,7 @@ async fn search_indexer_inner(
         if text_q.categories.is_empty() {
             text_q.categories = resolve_search_categories(&[], &config.categories, "movie");
         }
-        if let Some(year) = query.year {
-            let year_str = year.to_string();
-            if !title.contains(&year_str) {
-                text_q.query = Some(format!("{title} {year_str}"));
-            }
-        }
+        text_q.query = Some(append_movie_year_if_missing(title, query.year));
         items = run_indexer_query(
             http,
             resilience,
@@ -723,5 +763,24 @@ mod tests {
         let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].imdb_id, None);
+    }
+
+    #[test]
+    fn parse_caps_requires_caps_root_and_rss_accepts_short_tmdb_tvdb_attrs() {
+        assert!(matches!(
+            parse_caps_xml("<rss><channel></channel></rss>"),
+            Err(IndexerError::InvalidXml(_))
+        ));
+
+        let xml = r#"<rss><channel><item>
+            <title>Test.2024.1080p</title>
+            <enclosure url="https://idx.example/dl/1" length="1000" />
+            <torznab:attr name="tmdb" value="42" />
+            <torznab:attr name="tvdb" value="99" />
+        </item></channel></rss>"#;
+        let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].tmdb_id, Some(42));
+        assert_eq!(items[0].tvdb_id, Some(99));
     }
 }

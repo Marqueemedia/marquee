@@ -1,17 +1,17 @@
 //! Active download hygiene, stall/slow classification, and packed-archive screening for CDH.
 //!
-//! Owns `classify_slow_or_stalled`, stall-recovery hysteresis, active torrent file-list hygiene
-//! screening (`screen_active_torrent_hygiene`), and packed-archive wait/timeout handling.
-//! Does *not* own the main poll cycle (`cycle`) or CAS state-transition persistence (`transitions`).
-//! Invariant: honors `stalled_max_progress_pct` (H&R protection) and never holds DB write
-//! transactions across download-client file-list HTTP calls.
+//! Owns `classify_slow_or_stalled_with_client_state`, `has_recovered_from_stall_with_client_state`,
+//! active torrent file-list hygiene screening (`screen_active_torrent_hygiene`), and packed-archive
+//! wait/timeout handling. Does *not* own the main poll cycle (`cycle`) or CAS persistence (`transitions`).
+//! Invariant: honors `stalled_max_progress_pct` (H&R protection), skips 0 B/s secondary Usenet slots
+//! when another slot is active, and never holds DB write transactions across client HTTP calls.
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, tracked_downloads};
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{ActivityEventType, DownloadEvent, DownloadState, EpisodeId};
-use marquee_integrations::downloads::QueueItem;
+use marquee_integrations::downloads::{DownloadClient, QueueItem};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::acquisition::AcquisitionService;
@@ -50,15 +50,33 @@ pub(super) fn is_download_stalled(status: &str, live: &QueueItem) -> bool {
         && (live.is_stalled || live.seeder_count == Some(0))
 }
 
+#[cfg(test)]
 pub(super) fn classify_slow_or_stalled(
     status: &str,
     live: &QueueItem,
     cfg: &AutomationSettings,
 ) -> Option<SlowOrStalledReason> {
+    classify_slow_or_stalled_with_client_state(status, live, cfg, false)
+}
+
+pub(super) fn classify_slow_or_stalled_with_client_state(
+    status: &str,
+    live: &QueueItem,
+    cfg: &AutomationSettings,
+    client_has_active_usenet_speed: bool,
+) -> Option<SlowOrStalledReason> {
     if live.is_metadata_stalled {
         return Some(SlowOrStalledReason::MetadataStuck);
     }
     if !matches!(status, "downloading" | "stalled") || live.progress_pct >= 100.0 {
+        return None;
+    }
+    // SABnzbd/NZBGet only report aggregate download speed on the first downloading slot; never
+    // evict secondary 0 B/s Usenet slots while the client is actively downloading.
+    if client_has_active_usenet_speed
+        && live.protocol == marquee_domain::DownloadProtocol::Usenet
+        && live.download_speed_bps == 0
+    {
         return None;
     }
     // Progress guard (private-tracker H&R & nearly-complete protection): skip stalled/slow
@@ -87,12 +105,28 @@ pub(super) fn classify_slow_or_stalled(
 /// Returns true only when a previously stalled/slow download has genuinely recovered speed
 /// (above the hysteresis floor) or entered a non-downloading state / protected progress range,
 /// preventing tiny `1-2 KB/s` protocol/DHT blips from resetting `stalled_since` forever.
+#[cfg(test)]
 pub(super) fn has_recovered_from_stall(
     status: &str,
     live: &QueueItem,
     cfg: &AutomationSettings,
 ) -> bool {
+    has_recovered_from_stall_with_client_state(status, live, cfg, false)
+}
+
+pub(super) fn has_recovered_from_stall_with_client_state(
+    status: &str,
+    live: &QueueItem,
+    cfg: &AutomationSettings,
+    client_has_active_usenet_speed: bool,
+) -> bool {
     if !matches!(status, "downloading" | "stalled") {
+        return true;
+    }
+    if client_has_active_usenet_speed
+        && live.protocol == marquee_domain::DownloadProtocol::Usenet
+        && live.download_speed_bps == 0
+    {
         return true;
     }
     let max_prog = cfg.stalled_max_progress_pct.clamp(0, 100);
@@ -117,6 +151,7 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         cur_state: DownloadState,
         client_row: &download_clients::Model,
+        existing_adapter: Option<&dyn DownloadClient>,
         ext_id: &str,
         live_ext_id: &str,
         read_only_mode: bool,
@@ -125,8 +160,16 @@ impl AcquisitionService {
         summary: &mut CdhCycleSummary,
         any_changed: &mut bool,
     ) -> Result<EarlyHygieneResult, CoreError> {
-        let Ok(adapter) = self.build_client_adapter(client_row) else {
-            return Ok(EarlyHygieneResult::Continue);
+        let owned_adapter;
+        let adapter: &dyn DownloadClient = match existing_adapter {
+            Some(a) => a,
+            None => match self.build_client_adapter(client_row) {
+                Ok(a) => {
+                    owned_adapter = a;
+                    owned_adapter.as_ref()
+                }
+                Err(_) => return Ok(EarlyHygieneResult::Continue),
+            },
         };
         let Ok(entries) = adapter.list_files(live_ext_id).await else {
             return Ok(EarlyHygieneResult::Continue);
@@ -177,7 +220,7 @@ impl AcquisitionService {
                     ext_id,
                     live_ext_id,
                     read_only_mode,
-                    Some(adapter.as_ref()),
+                    Some(adapter),
                 )
                 .await;
                 return Ok(EarlyHygieneResult::BlockedAndRemoved);
@@ -212,6 +255,7 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         cur_state: DownloadState,
         client_row: &download_clients::Model,
+        existing_adapter: Option<&dyn DownloadClient>,
         ext_id: &str,
         live: &QueueItem,
         td_eps: &[EpisodeId],
@@ -293,7 +337,7 @@ impl AcquisitionService {
                     ext_id,
                     &live.external_id,
                     media_cfg.read_only_mode,
-                    None,
+                    existing_adapter,
                 )
                 .await;
                 self.try_trigger_fallback_search(td, td_eps).await;

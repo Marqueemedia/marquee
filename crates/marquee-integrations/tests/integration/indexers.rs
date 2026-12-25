@@ -763,11 +763,18 @@ async fn indexer_explicit_proxy_routing_and_ssrf_guard() {
 async fn movie_search_sanitizes_punctuation_preserves_raw_override_and_falls_back_from_201() {
     let srv = MockServer::start().await;
 
-    // Stage 1 ID search returns empty RSS so Stage 2 title fallback runs.
+    // Stage 1 ID searches return empty RSS so Stage 2 title fallback runs.
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("t", "movie"))
         .and(query_param("imdbid", "2906216"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("tmdbid", "493529"))
         .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
         .mount(&srv)
         .await;
@@ -1185,4 +1192,231 @@ async fn caps_guided_single_id_low_yield_supplement_daily_and_anime_absolute_sea
         anime_hits[0].title,
         "[SubsPlease] One Piece - 1080 (1080p).mkv"
     );
+}
+
+#[tokio::test]
+async fn secondary_media_id_fallback_and_stage1_movie_year_append() {
+    // 1. Movie returns 0 hits for imdbid, succeeds on secondary tmdbid before text fallback.
+    let mov_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0334524"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .expect(1)
+        .mount(&mov_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("tmdbid", "334524"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>Gold.2016.1080p.BluRay-GRP</title>
+  <guid>gold-tmdb</guid>
+  <link>https://idx.local/dl/gold.nzb</link>
+</item></channel></rss>"#,
+        ))
+        .expect(1)
+        .mount(&mov_srv)
+        .await;
+
+    let mov_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "sec-mov".to_string(),
+            name: "SecMov".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: mov_srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+
+    let mov_hits = mov_client
+        .search(&SearchQueryParams {
+            query: Some("Gold".to_string()),
+            media_type: Some(MediaType::Movie),
+            year: Some(2016),
+            imdb_id: Some("tt0334524".to_string()),
+            tmdb_id: Some(334524),
+            ..Default::default()
+        })
+        .await
+        .expect("secondary tmdbid fallback");
+    assert_eq!(mov_hits.len(), 1);
+    assert_eq!(mov_hits[0].guid, "gold-tmdb");
+
+    // 2. Stage 1 movie text search without IDs appends year automatically.
+    let txt_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("q", "Gold 2016"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>Gold.2016.1080p.WEB-DL-GRP</title>
+  <guid>gold-text</guid>
+  <link>https://idx.local/dl/gold-text.nzb</link>
+</item></channel></rss>"#,
+        ))
+        .expect(1)
+        .mount(&txt_srv)
+        .await;
+
+    let txt_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "txt-mov".to_string(),
+            name: "TxtMov".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: txt_srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+    let txt_hits = txt_client
+        .search(&SearchQueryParams {
+            query: Some("Gold".to_string()),
+            media_type: Some(MediaType::Movie),
+            year: Some(2016),
+            ..Default::default()
+        })
+        .await
+        .expect("stage 1 movie year append");
+    assert_eq!(txt_hits.len(), 1);
+    assert_eq!(txt_hits[0].guid, "gold-text");
+
+    // 3. TV returns 0 hits for tvdbid, falls back to tmdbid.
+    let tv_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "111"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .expect(1)
+        .mount(&tv_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tmdbid", "222"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>Show.S01E01.1080p.WEB-DL-GRP</title>
+  <guid>tv-tmdb</guid>
+  <link>https://idx.local/dl/tv.nzb</link>
+</item></channel></rss>"#,
+        ))
+        .expect(1)
+        .mount(&tv_srv)
+        .await;
+
+    let tv_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "sec-tv".to_string(),
+            name: "SecTv".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: tv_srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![5000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+    let tv_hits = tv_client
+        .search(&SearchQueryParams {
+            query: Some("Show".to_string()),
+            media_type: Some(MediaType::Series),
+            tvdb_id: Some(111),
+            tmdb_id: Some(222),
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("secondary tv tmdbid fallback");
+    assert_eq!(tv_hits.len(), 1);
+    assert_eq!(tv_hits[0].guid, "tv-tmdb");
+}
+
+#[tokio::test]
+async fn id_only_search_falls_back_to_secondary_media_id_on_unsupported_param() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "0334524"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="201" description="Unsupported function" />"#),
+        )
+        .expect(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("tmdbid", "99999"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item>
+  <title>IdOnly.Movie.2003.1080p.WEB-DL-GRP</title>
+  <guid>id-only-tmdb</guid>
+  <link>https://idx.local/dl/idonly.torrent</link>
+</item></channel></rss>"#,
+        ))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "id-only-fb".to_string(),
+            name: "IdOnlyFb".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+    let hits = client
+        .search(&SearchQueryParams {
+            query: None,
+            media_type: Some(MediaType::Movie),
+            imdb_id: Some("tt0334524".to_string()),
+            tmdb_id: Some(99999),
+            ..Default::default()
+        })
+        .await
+        .expect("id-only fallback from imdbid 201 to tmdbid should succeed");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].guid, "id-only-tmdb");
 }

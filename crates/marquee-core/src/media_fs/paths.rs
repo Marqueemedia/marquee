@@ -850,6 +850,58 @@ pub fn is_ignored_dir_name(name: &str) -> bool {
     )
 }
 
+pub fn is_probable_sample_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&lower);
+    stem == "sample"
+        || stem.ends_with(".sample")
+        || stem.ends_with("-sample")
+        || stem.ends_with("_sample")
+        || stem.ends_with(" sample")
+        || stem.starts_with("sample.")
+        || stem.starts_with("sample-")
+        || stem.starts_with("sample_")
+}
+
+/// Returns `true` for scene sample videos and Plex/Jellyfin inline extra files
+/// (e.g. `Movie (2024)-trailer.mkv`, `Movie (2024) - featurette.mkv`, `trailer.mkv`).
+pub fn is_ignored_video_extra_filename(name: &str) -> bool {
+    if is_probable_sample_filename(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&lower)
+        .trim();
+    if stem == "trailer" {
+        return true;
+    }
+    const EXTRA_SUFFIXES: &[&str] = &[
+        "-behindthescenes",
+        "-deleted",
+        "-featurette",
+        "-interview",
+        "-scene",
+        "-short",
+        "-trailer",
+        "-other",
+        " - behindthescenes",
+        " - deleted",
+        " - featurette",
+        " - interview",
+        " - scene",
+        " - short",
+        " - trailer",
+        " - other",
+    ];
+    EXTRA_SUFFIXES.iter().any(|suffix| stem.ends_with(suffix))
+}
+
 fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
@@ -1101,5 +1153,41 @@ mod tests {
             probe_disk_usage(&missing_leaf).expect("statvfs should walk up to existing ancestor");
         assert_eq!(ancestor_usage.total_bytes, usage.total_bytes);
         assert!(ancestor_usage.available_bytes <= ancestor_usage.total_bytes);
+    }
+
+    #[test]
+    fn ignored_video_extra_filename_matches_samples_and_inline_extras_only() {
+        for ignored in [
+            "Movie (2024)-trailer.mkv",
+            "Movie (2024) - featurette.mkv",
+            "Movie (2024)-behindthescenes.mp4",
+            "Movie (2024)-deleted.mkv",
+            "Movie (2024)-interview.mkv",
+            "Movie (2024)-scene.mkv",
+            "Movie (2024)-short.mkv",
+            "Movie (2024)-other.mkv",
+            "trailer.mkv",
+            "movie-sample.mkv",
+            "sample.mkv",
+            "Movie.2024.1080p.SAMPLE.mkv",
+        ] {
+            assert!(
+                is_ignored_video_extra_filename(ignored),
+                "expected '{ignored}' to be ignored as sample/extra"
+            );
+        }
+
+        for keep in [
+            "The Interview (2014).mkv",
+            "Short Term 12 (2013).mkv",
+            "Trailer Park Boys S01E01.mkv",
+            "The.Sample.Movie.2025.mkv",
+            "Dune (2021) - 1080p.mkv",
+        ] {
+            assert!(
+                !is_ignored_video_extra_filename(keep),
+                "expected '{keep}' not to be ignored as sample/extra"
+            );
+        }
     }
 }

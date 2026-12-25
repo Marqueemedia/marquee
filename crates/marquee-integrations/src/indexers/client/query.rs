@@ -1,8 +1,9 @@
 //! Pure Newznab/Torznab URL building, category resolution, query sanitization, and flag normalization.
 //!
 //! Owns `build_api_url_with_path`, `resolve_search_categories`, `sanitize_indexer_search_query`,
-//! `normalize_torznab_flag`, `select_primary_media_id`, `merge_unique_releases`, and IMDb/date
-//! helpers. Does *not* perform HTTP requests (`client::mod`) or XML parsing (`client::xml`).
+//! `append_movie_year_if_missing`, `normalize_torznab_flag`, `select_media_ids`,
+//! `merge_unique_releases`, and IMDb/date helpers. Does *not* perform HTTP requests
+//! (`client::mod`) or XML parsing (`client::xml`).
 
 use std::collections::HashSet;
 
@@ -231,11 +232,22 @@ pub(super) fn parse_daily_air_date(raw: Option<&str>) -> Option<(&str, &str, &st
     Some((y, m, d))
 }
 
-pub(super) fn select_primary_media_id(
+pub(super) fn append_movie_year_if_missing(title: &str, year: Option<i32>) -> String {
+    if let Some(y) = year {
+        let year_str = y.to_string();
+        if !title.contains(&year_str) {
+            return format!("{title} {year_str}");
+        }
+    }
+    title.to_string()
+}
+
+pub(super) fn select_media_ids(
     search_type: &str,
     query: &SearchQueryParams,
     caps: Option<&IndexerCapabilities>,
-) -> Option<(&'static str, String)> {
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
     match search_type {
         "movie" => {
             let params = caps.map(|c| c.movie_search_params.as_slice()).unwrap_or(&[]);
@@ -245,34 +257,33 @@ pub(super) fn select_primary_media_id(
                 && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Some(digits) = normalize_imdb_digits(imdb)
             {
-                return Some(("imdbid", digits.to_string()));
+                out.push(("imdbid", digits.to_string()));
             }
             if allow_tmdb && let Some(tmdb) = query.tmdb_id {
-                return Some(("tmdbid", tmdb.to_string()));
+                out.push(("tmdbid", tmdb.to_string()));
             }
-            None
         }
         "tvsearch" => {
             let params = caps.map(|c| c.tv_search_params.as_slice()).unwrap_or(&[]);
             let allow_tvdb = params.is_empty() || params.iter().any(|p| p == "tvdbid");
-            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
             let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
+            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
             if allow_tvdb && let Some(tvdb) = query.tvdb_id {
-                return Some(("tvdbid", tvdb.to_string()));
+                out.push(("tvdbid", tvdb.to_string()));
+            }
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
+                out.push(("tmdbid", tmdb.to_string()));
             }
             if allow_imdb
                 && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Some(digits) = normalize_imdb_digits(imdb)
             {
-                return Some(("imdbid", digits.to_string()));
+                out.push(("imdbid", digits.to_string()));
             }
-            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
-                return Some(("tmdbid", tmdb.to_string()));
-            }
-            None
         }
-        _ => None,
+        _ => {}
     }
+    out
 }
 
 pub(super) fn merge_unique_releases(base: &mut Vec<RawRelease>, extra: Vec<RawRelease>) {
