@@ -831,3 +831,337 @@ async fn trakt_import_list_oauth_http_routes_to_unified_relay_pkce_flow() {
     assert_eq!(polled["status"], "authorized");
     assert!(polled["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
 }
+
+#[tokio::test]
+async fn account_lists_and_multi_user_sharing_http_security_and_visibility() {
+    let (_dir, rt, app) = boot_test_env("account_lists_http.sqlite").await;
+
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let (admin_principal, _) = rt
+        .auth
+        .login_local("admin", "AdminPassword123!", None, None)
+        .await
+        .expect("admin login");
+    let (_, admin_api_key) = rt
+        .auth
+        .create_api_key(admin_principal.user_id, "Test Admin Key", None)
+        .await
+        .expect("create api key");
+    let api_hdrs = [("X-Api-Key", admin_api_key.as_str())];
+
+    // Fetch built-in Requester and Viewer role IDs.
+    let (st, _, _, policies) = send(
+        &app,
+        Method::GET,
+        "/api/v1/iam/roles/request-policies",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let role_list = policies.as_array().expect("roles array");
+    let requester_role_id = json_id(
+        &role_list
+            .iter()
+            .find(|r| r["role_name"] == ROLE_REQUESTER)
+            .expect("Requester role")["role_id"],
+    );
+    let viewer_role_id = json_id(
+        &role_list
+            .iter()
+            .find(|r| r["role_name"] == ROLE_VIEWER)
+            .expect("Viewer role")["role_id"],
+    );
+
+    // Create alice (Requester) and bob (Viewer).
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "alice",
+            "password": "AlicePassword123!",
+            "role_ids": [requester_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "bob",
+            "password": "BobPassword123!",
+            "role_ids": [viewer_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, alice_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "alice", "password": "AlicePassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_cookie = alice_cookie.unwrap();
+    let alice_hdrs = [
+        ("Cookie", alice_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let (st, bob_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "bob", "password": "BobPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_cookie = bob_cookie.unwrap();
+    let bob_hdrs = [
+        ("Cookie", bob_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Admin creates a global import list (private by default).
+    let (st, _, raw, global) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Server Picks",
+            "provider": "tmdb",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 777, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 5,
+            "shared_with_users": false,
+            "monitored": false,
+            "search_on_add": false,
+            "max_items_per_sync": 50,
+            "sync_interval_minutes": 60,
+            "tag_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create global failed: {raw}");
+    let global_id = json_id(&global["id"]);
+
+    // API key must be rejected on interactive-session-only endpoints.
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/account/lists".to_string(), None),
+        (
+            Method::POST,
+            "/api/v1/account/lists".to_string(),
+            Some(json!({
+                "name": "Key List",
+                "provider": "tmdb",
+                "enabled": true,
+                "action": "browse_only",
+                "media_filter": "all",
+                "config": { "list_kind": "list", "list_id": 111, "limit": 20 },
+                "show_on_discover": true,
+                "discover_sort_order": 1,
+                "max_items_per_sync": 20,
+                "sync_interval_minutes": 60
+            })),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/account/lists/shared/{global_id}/visibility"),
+            Some(json!({ "hidden": true })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/import-lists/multi-user-sharing".to_string(),
+            Some(json!({ "mode": "share_all" })),
+        ),
+    ] {
+        let (st, _, raw, _) = send(&app, method.clone(), &path, &api_hdrs, body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected API key 403 for {method} {path}, got {st}: {raw}"
+        );
+    }
+
+    // Admin shares global lists via interactive session.
+    let (st, _, raw, shared_status) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/multi-user-sharing",
+        &admin_hdrs,
+        Some(json!({ "mode": "share_all" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "share_all failed: {raw}");
+    assert_eq!(shared_status["show_banner"], false);
+
+    // Viewer (no lists.personal) can GET /account/lists and hide shared global list, but cannot POST /account/lists.
+    let (st, _, raw, overview) = send(
+        &app,
+        Method::GET,
+        "/api/v1/account/lists",
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer GET account lists failed: {raw}");
+    assert_eq!(overview["personal_lists_enabled"], false);
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/account/lists",
+        &bob_hdrs,
+        Some(json!({
+            "name": "Viewer List",
+            "provider": "tmdb",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 222, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 1,
+            "max_items_per_sync": 20,
+            "sync_interval_minutes": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/account/lists/shared/{global_id}/visibility"),
+        &bob_hdrs,
+        Some(json!({ "hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "viewer hide failed: {raw}");
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discover/shelves?shelf=list:{global_id}&page=1"),
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Requester (alice) creates, updates, views on Discover, and deletes a personal list; bob gets 404 on Discover.
+    let (st, _, raw, created) = send(
+        &app,
+        Method::POST,
+        "/api/v1/account/lists",
+        &alice_hdrs,
+        Some(json!({
+            "name": "Alice Shelf",
+            "provider": "tmdb",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 333, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 1,
+            "max_items_per_sync": 25,
+            "sync_interval_minutes": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "alice create failed: {raw}");
+    let alice_list_id = json_id(&created["id"]);
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/account/lists/{alice_list_id}"),
+        &alice_hdrs,
+        Some(json!({
+            "name": "Alice Shelf Updated",
+            "enabled": true,
+            "action": "browse_only",
+            "media_filter": "all",
+            "config": { "list_kind": "list", "list_id": 333, "limit": 20 },
+            "show_on_discover": true,
+            "discover_sort_order": 1,
+            "max_items_per_sync": 25,
+            "sync_interval_minutes": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "alice update failed: {raw}");
+
+    let (st, _, raw, alice_catalog) = send(
+        &app,
+        Method::GET,
+        "/api/v1/discover/shelves/catalog",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "alice catalog failed: {raw}");
+    assert!(
+        alice_catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                s.get("import_list_id")
+                    .filter(|v| !v.is_null())
+                    .map(json_id)
+                    == Some(alice_list_id)
+                    && s["owner_scope"] == "personal"
+            })
+    );
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discover/shelves?shelf=list:{alice_list_id}&page=1"),
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, raw, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/account/lists/{alice_list_id}"),
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "alice delete failed: {raw}");
+}

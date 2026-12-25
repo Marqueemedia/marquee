@@ -5,6 +5,8 @@
 //! or key rotation (`backups/key_rotation.rs`).
 
 use crate::auth::CONFIG_KEY_CALENDAR_FEED_TOKEN;
+use crate::bootstrap::KEY_PERSONAL_LISTS_PERM_BACKFILLED;
+use crate::import_lists::CONFIG_KEY_IMPORT_LISTS_SETTINGS;
 use crate::media_fs::{CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT};
 use crate::quality::CONFIG_KEY_QUALITY_GITHUB_TOKEN;
 use crate::requests::CONFIG_KEY_REQUESTS_SETTINGS;
@@ -140,6 +142,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         triggers_schedule_resync: true,
     },
     SettingDescriptor {
+        key: CONFIG_KEY_IMPORT_LISTS_SETTINGS,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
         key: CONFIG_KEY_QUALITY_GITHUB_TOKEN,
         encrypted: true,
         backup_policy: BackupPolicy::Include,
@@ -207,6 +215,12 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
     },
     SettingDescriptor {
         key: KEY_SERIES_ROLLUPS_V2_BACKFILLED,
+        encrypted: false,
+        backup_policy: BackupPolicy::Include,
+        triggers_schedule_resync: false,
+    },
+    SettingDescriptor {
+        key: KEY_PERSONAL_LISTS_PERM_BACKFILLED,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
         triggers_schedule_resync: false,

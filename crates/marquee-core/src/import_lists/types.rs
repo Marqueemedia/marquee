@@ -31,6 +31,8 @@ pub struct ImportListView {
     pub has_secret_override: bool,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
+    pub owner_user_id: Option<UserId>,
+    pub shared_with_users: bool,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -65,6 +67,8 @@ pub struct CreateImportListInput {
     pub oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
+    #[serde(default)]
+    pub shared_with_users: bool,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -110,6 +114,8 @@ pub struct UpdateImportListInput {
     pub oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
+    #[serde(default)]
+    pub shared_with_users: bool,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -157,6 +163,113 @@ pub struct ImportListSyncOutcome {
     pub errors: usize,
 }
 
+#[derive(Clone, Deserialize)]
+pub struct CreatePersonalImportListInput {
+    pub name: String,
+    pub provider: ImportListProviderType,
+    pub enabled: bool,
+    pub action: ImportListAction,
+    pub media_filter: ImportListMediaFilter,
+    pub config: Value,
+    pub secret_override: Option<SecretString>,
+    #[serde(default)]
+    pub oauth_grant_id: Option<String>,
+    pub show_on_discover: bool,
+    pub discover_sort_order: i32,
+    pub min_rating: Option<f64>,
+    pub min_year: Option<i32>,
+    pub max_items_per_sync: i32,
+    pub sync_interval_minutes: i32,
+}
+
+impl std::fmt::Debug for CreatePersonalImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatePersonalImportListInput")
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("media_filter", &self.media_filter)
+            .field(
+                "secret_override",
+                &self.secret_override.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct UpdatePersonalImportListInput {
+    pub name: String,
+    pub enabled: bool,
+    pub action: ImportListAction,
+    pub media_filter: ImportListMediaFilter,
+    pub config: Value,
+    pub secret_override: Option<SecretString>,
+    #[serde(default)]
+    pub clear_secret: Option<bool>,
+    #[serde(default)]
+    pub oauth_grant_id: Option<String>,
+    pub show_on_discover: bool,
+    pub discover_sort_order: i32,
+    pub min_rating: Option<f64>,
+    pub min_year: Option<i32>,
+    pub max_items_per_sync: i32,
+    pub sync_interval_minutes: i32,
+}
+
+impl std::fmt::Debug for UpdatePersonalImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdatePersonalImportListInput")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("media_filter", &self.media_filter)
+            .field(
+                "secret_override",
+                &self.secret_override.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_secret", &self.clear_secret)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedImportListPreferenceView {
+    pub id: ImportListId,
+    pub name: String,
+    pub provider: ImportListProviderType,
+    pub item_count: i32,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub hidden: bool,
+    pub shared_with_users: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountListsOverview {
+    pub personal_lists_enabled: bool,
+    pub max_personal_lists: i32,
+    pub lists: Vec<ImportListView>,
+    pub shared_lists: Vec<SharedImportListPreferenceView>,
+}
+
+/// Ownership filter enforced when reading, updating, testing, browsing, or re-authorizing
+/// a saved `import_lists` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListOwnerScope {
+    GlobalOnly,
+    OwnedBy(UserId),
+}
+
+impl ListOwnerScope {
+    pub(super) fn matches(self, owner_user_id: Option<&str>) -> bool {
+        match self {
+            Self::GlobalOnly => owner_user_id.is_none(),
+            Self::OwnedBy(uid) => owner_user_id == Some(uid.to_string().as_str()),
+        }
+    }
+}
+
 pub(super) fn model_to_view(
     row: import_lists::Model,
     tag_ids: Vec<TagId>,
@@ -170,6 +283,10 @@ pub(super) fn model_to_view(
     let config = serde_json::from_str(&row.config_json).unwrap_or(Value::Object(Default::default()));
     let request_user_id = row
         .request_user_id
+        .as_deref()
+        .and_then(|s| UserId::from_str(s).ok());
+    let owner_user_id = row
+        .owner_user_id
         .as_deref()
         .and_then(|s| UserId::from_str(s).ok());
     Ok(ImportListView {
@@ -186,6 +303,8 @@ pub(super) fn model_to_view(
             .is_some_and(|s| !s.trim().is_empty()),
         show_on_discover: row.show_on_discover,
         discover_sort_order: row.discover_sort_order,
+        owner_user_id,
+        shared_with_users: row.shared_with_users,
         target_library_id: row.target_library_id.map(LibraryId::new),
         quality_profile_id: row.quality_profile_id.map(QualityProfileId::new),
         root_folder_id: row.root_folder_id.map(RootFolderId::new),

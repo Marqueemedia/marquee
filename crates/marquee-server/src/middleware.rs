@@ -592,6 +592,7 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/account/trakt/start"
             | "/account/trakt/poll"
             | "/account/trakt/sync"
+            | "/import-lists/multi-user-sharing"
             | "/calendar/feed-token/rotate"
             | "/media-servers/plex/pin"
             | "/settings/auth"
@@ -602,6 +603,8 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
         || path.starts_with("/iam/")
         || path == "/invites"
         || path.starts_with("/invites/")
+        || path == "/account/lists"
+        || path.starts_with("/account/lists/")
         || path.starts_with("/security/")
         || path.starts_with("/media-servers/plex/pin/")
         || path.starts_with("/settings/auth/")
@@ -1123,6 +1126,10 @@ define_perm_extractor!(
     pub struct SessionSystemSettings(SessionUser, ["system.settings"]);
 );
 define_perm_extractor!(
+    /// Interactive session principal with `lists.personal`, enforced before JSON body extraction.
+    pub struct SessionPersonalLists(SessionUser, ["lists.personal"]);
+);
+define_perm_extractor!(
     /// Interactive session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
     pub struct SessionSystemSettingsAndUsers(SessionUser, ["system.settings", "system.users"]);
 );
@@ -1169,6 +1176,16 @@ mod tests {
         ));
         assert!(!is_session_only_mutation_path(
             "/import-lists/providers/trakt/browse"
+        ));
+        assert!(is_session_only_mutation_path(
+            "/import-lists/multi-user-sharing"
+        ));
+        assert!(is_session_only_mutation_path("/account/lists"));
+        assert!(is_session_only_mutation_path(
+            "/api/v1/account/lists/shared/42/visibility"
+        ));
+        assert!(is_session_only_mutation_path(
+            "/api/v1/account/lists/providers/trakt/oauth/start"
         ));
     }
 

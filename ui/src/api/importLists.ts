@@ -15,6 +15,8 @@ export type TraktListSummary = Schema<'TraktListSummary'>;
 export type ImportListOAuthProvidersResponse = Schema<'ImportListOAuthProvidersResponse'>;
 export type ImportListOAuthStartResponse = Schema<'ImportListOAuthStartResponse'>;
 export type ImportListOAuthPollResponse = Schema<'ImportListOAuthPollResponse'>;
+export type MultiUserImportListStatusResponse = Schema<'MultiUserImportListStatusResponse'>;
+export type MultiUserSharingMode = Schema<'MultiUserSharingModeDto'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 
 export function listImportLists(signal?: AbortSignal): Promise<ImportListResponse[]> {
@@ -46,6 +48,18 @@ export function syncImportList(id: string | number): Promise<AsyncJobAcceptedRes
 
 export function syncAllImportLists(): Promise<AsyncJobAcceptedResponse> {
   return api.post('/api/v1/import-lists/sync-all');
+}
+
+export function getImportListMultiUserStatus(
+  signal?: AbortSignal,
+): Promise<MultiUserImportListStatusResponse> {
+  return api.get('/api/v1/import-lists/multi-user-status', { signal });
+}
+
+export function applyImportListMultiUserSharing(
+  mode: MultiUserSharingMode,
+): Promise<MultiUserImportListStatusResponse> {
+  return api.post('/api/v1/import-lists/multi-user-sharing', { body: { mode } });
 }
 
 export function browseMdbListLists(

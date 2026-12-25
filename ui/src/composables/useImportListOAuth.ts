@@ -6,6 +6,7 @@
  * so `OAuthConnectCard.vue` and provider field cards stay declarative.
  */
 import { onBeforeUnmount, ref, watch, type Ref } from 'vue';
+import { pollAccountListOAuth, startAccountListOAuth } from '@/api/accountLists';
 import {
   pollProviderImportListOAuth,
   startProviderImportListOAuth,
@@ -24,6 +25,7 @@ export interface OAuthAuthorizedPayload {
 export function useImportListOAuth(options: {
   provider: Ref<ImportListProviderType>;
   savedListId: Ref<string | null | undefined>;
+  scope?: Ref<'admin' | 'account' | undefined>;
   onAuthorized: (payload: OAuthAuthorizedPayload) => void;
   onError?: (message: string) => void;
 }) {
@@ -77,11 +79,18 @@ export function useImportListOAuth(options: {
   async function pollOnce(runId: number, pollId: string, intervalSec: number): Promise<void> {
     if (runId !== activeRun) return;
     try {
-      const res = await pollProviderImportListOAuth(
-        options.provider.value,
-        pollId,
-        options.savedListId.value ?? null,
-      );
+      const res =
+        options.scope?.value === 'account'
+          ? await pollAccountListOAuth(
+              options.provider.value,
+              pollId,
+              options.savedListId.value ?? null,
+            )
+          : await pollProviderImportListOAuth(
+              options.provider.value,
+              pollId,
+              options.savedListId.value ?? null,
+            );
       if (runId !== activeRun) return;
 
       if (res.status === 'authorized') {
@@ -133,7 +142,10 @@ export function useImportListOAuth(options: {
     localError.value = '';
     statusText.value = '';
     try {
-      const started = await startProviderImportListOAuth(options.provider.value);
+      const started =
+        options.scope?.value === 'account'
+          ? await startAccountListOAuth(options.provider.value)
+          : await startProviderImportListOAuth(options.provider.value);
       if (runId !== activeRun) return;
       session.value = started;
       polling.value = true;

@@ -30,9 +30,11 @@ use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 
 impl ImportListService {
+    /// Lists global (admin-managed) import lists where `owner_user_id IS NULL`.
     pub async fn list(&self) -> Result<Vec<ImportListView>, CoreError> {
         let conn = self.db.read().conn();
         let rows = import_lists::Entity::find()
+            .filter(import_lists::Column::OwnerUserId.is_null())
             .order_by_asc(import_lists::Column::DiscoverSortOrder)
             .order_by_asc(import_lists::Column::Name)
             .all(conn)
@@ -53,7 +55,45 @@ impl ImportListService {
         Ok(out)
     }
 
+    /// Lists all enabled import lists (both global and personal) for background sync scheduling.
+    pub(super) async fn list_all_enabled(&self) -> Result<Vec<ImportListView>, CoreError> {
+        let conn = self.db.read().conn();
+        let rows = import_lists::Entity::find()
+            .filter(import_lists::Column::Enabled.eq(true))
+            .order_by_asc(import_lists::Column::DiscoverSortOrder)
+            .order_by_asc(import_lists::Column::Name)
+            .all(conn)
+            .await?;
+        let tag_rows = import_list_tags::Entity::find().all(conn).await?;
+        let mut tags_by_list: HashMap<i64, Vec<TagId>> = HashMap::new();
+        for tr in tag_rows {
+            tags_by_list
+                .entry(tr.import_list_id)
+                .or_default()
+                .push(TagId::new(tr.tag_id));
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let tids = tags_by_list.remove(&r.id).unwrap_or_default();
+            out.push(model_to_view(r, tids)?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a global (admin-managed) import list by ID; returns `NotFound` for personal lists.
     pub async fn get(&self, id: ImportListId) -> Result<ImportListView, CoreError> {
+        let row = self.get_any(id).await?;
+        if row.owner_user_id.is_some() {
+            return Err(CoreError::NotFound(format!(
+                "Import list {} not found",
+                id.as_i64()
+            )));
+        }
+        Ok(row)
+    }
+
+    /// Fetches any import list (global or personal) for internal sync/worker execution.
+    pub(super) async fn get_any(&self, id: ImportListId) -> Result<ImportListView, CoreError> {
         let conn = self.db.read().conn();
         let row = import_lists::Entity::find_by_id(id.as_i64())
             .one(conn)
@@ -198,6 +238,8 @@ impl ImportListService {
                         secret_enc: Set(None),
                         show_on_discover: Set(input.show_on_discover),
                         discover_sort_order: Set(input.discover_sort_order),
+                        owner_user_id: Set(None),
+                        shared_with_users: Set(input.shared_with_users),
                         target_library_id: Set(input.target_library_id.map(|v| v.as_i64())),
                         quality_profile_id: Set(input.quality_profile_id.map(|v| v.as_i64())),
                         root_folder_id: Set(input.root_folder_id.map(|v| v.as_i64())),
@@ -365,6 +407,7 @@ impl ImportListService {
                     )
                     .await?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
+                        .filter(import_lists::Column::OwnerUserId.is_null())
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -436,6 +479,7 @@ impl ImportListService {
                     }
                     am.show_on_discover = Set(input.show_on_discover);
                     am.discover_sort_order = Set(input.discover_sort_order);
+                    am.shared_with_users = Set(input.shared_with_users);
                     am.target_library_id = Set(input.target_library_id.map(|v| v.as_i64()));
                     am.quality_profile_id = Set(input.quality_profile_id.map(|v| v.as_i64()));
                     am.root_folder_id = Set(input.root_folder_id.map(|v| v.as_i64()));
@@ -471,7 +515,9 @@ impl ImportListService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let res = import_lists::Entity::delete_by_id(id.as_i64())
+                    let res = import_lists::Entity::delete_many()
+                        .filter(import_lists::Column::Id.eq(id.as_i64()))
+                        .filter(import_lists::Column::OwnerUserId.is_null())
                         .exec(tx)
                         .await?;
                     Ok::<u64, CoreError>(res.rows_affected)

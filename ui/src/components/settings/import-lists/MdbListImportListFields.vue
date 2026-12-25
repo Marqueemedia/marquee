@@ -17,6 +17,7 @@ const clearSecret = defineModel<boolean>('clearSecret', { required: true });
 defineProps<{
   hasSavedSecret: boolean;
   oauthAvailable?: boolean;
+  oauthScope?: 'admin' | 'account';
   savedListId?: string | null;
   oauthGrantId?: string | null;
   browseLoading: boolean;
@@ -104,6 +105,7 @@ const emit = defineEmits<{
       provider="mdblist"
       provider-label="MDBList"
       :available="Boolean(oauthAvailable)"
+      :oauth-scope="oauthScope"
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedSecret"
       :oauth-grant-id="oauthGrantId"

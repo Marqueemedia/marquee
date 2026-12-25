@@ -6,9 +6,11 @@
 
 mod jobs;
 mod oauth;
+mod personal;
 mod provider_factory;
 mod resolve;
 mod service;
+mod settings;
 mod sync;
 mod trakt_oauth;
 mod types;
@@ -33,10 +35,16 @@ use crate::targets::TargetService;
 
 pub use jobs::ImportListSyncJobHandler;
 pub use oauth::{ImportListOAuthPoll, ImportListOAuthProviders, ImportListOAuthStart};
+pub use settings::{
+    CONFIG_KEY_IMPORT_LISTS_SETTINGS, DEFAULT_MAX_PERSONAL_LISTS_PER_USER, ImportListsSettings,
+    MAX_MAX_PERSONAL_LISTS_PER_USER, MIN_MAX_PERSONAL_LISTS_PER_USER, MultiUserImportListStatus,
+    MultiUserSharingMode,
+};
 pub use trakt_oauth::{ImportListTraktOAuthPoll, ImportListTraktOAuthStart};
 pub use types::{
-    CreateImportListInput, ImportListSyncOutcome, ImportListTestOutcome, ImportListView,
-    UpdateImportListInput,
+    AccountListsOverview, CreateImportListInput, CreatePersonalImportListInput,
+    ImportListSyncOutcome, ImportListTestOutcome, ImportListView, SharedImportListPreferenceView,
+    UpdateImportListInput, UpdatePersonalImportListInput,
 };
 
 pub const JOB_IMPORT_LIST_SYNC: &str = "import_list_sync";

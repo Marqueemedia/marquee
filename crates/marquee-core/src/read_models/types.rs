@@ -294,6 +294,7 @@ pub struct DiscoverShelfCatalogEntry {
     pub builtin: bool,
     pub provider: Option<String>,
     pub import_list_id: Option<ImportListId>,
+    pub owner_scope: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub item_count: Option<i32>,
 }

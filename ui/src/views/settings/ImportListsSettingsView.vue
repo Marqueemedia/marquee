@@ -48,6 +48,8 @@ const {
   lists,
   libraries,
   profiles,
+  multiUserStatus,
+  applyingSharingMode,
   oauthProviders,
   modalOpen,
   editingId,
@@ -84,6 +86,7 @@ const {
   confirmDelete,
   handleSyncOne,
   handleSyncAll,
+  applySharingMode,
   actionLabel,
   providerBadge,
 } = useImportListsSettings();
@@ -111,6 +114,49 @@ function requestSave(): void {
         <button type="button" class="btn btn-primary btn-sm" @click="openCreate">
           <Plus class="h-3.5 w-3.5" />
           <span>Add Import List</span>
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="multiUserStatus.show_banner"
+      data-testid="multi-user-sharing-banner"
+      class="rounded-ui border border-accent/40 bg-accent/10 p-4 space-y-3"
+      role="region"
+      aria-label="Multi-user Import List sharing"
+    >
+      <div class="space-y-1">
+        <p class="text-sm font-semibold text-fg">
+          You now have multiple users — how should your global Import Lists be shared?
+        </p>
+        <p class="text-xs text-muted">
+          For privacy, global lists are currently hidden from non-admin users until you choose. Users can also connect their own lists under Profile → My Lists.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="applyingSharingMode"
+          @click="applySharingMode('share_all')"
+        >
+          Share all with everyone
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="applyingSharingMode"
+          @click="applySharingMode('admin_only')"
+        >
+          Keep private (Admin only)
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="applyingSharingMode"
+          @click="applySharingMode('per_list')"
+        >
+          Choose per list
         </button>
       </div>
     </div>
@@ -159,6 +205,13 @@ function requestSave(): void {
             >
               <Compass class="h-3 w-3" />
               Discover Shelf
+            </span>
+            <span
+              v-if="multiUserStatus.total_active_users > 1"
+              class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip"
+              :class="item.shared_with_users ? 'bg-accent/15 text-accent' : 'bg-obi text-muted'"
+            >
+              {{ item.shared_with_users ? 'Shared' : 'Admin only' }}
             </span>
             <span
               v-if="!item.enabled"
@@ -452,6 +505,10 @@ function requestSave(): void {
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="form.show_on_discover" type="checkbox" class="accent-[var(--accent)]" />
             <span>Show on Discover</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="form.shared_with_users" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Share with all users</span>
           </label>
           <label
             v-if="form.action === 'add_to_library'"

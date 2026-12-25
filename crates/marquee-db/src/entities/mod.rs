@@ -67,6 +67,7 @@ pub mod tracked_download_episodes;
 pub mod tracked_downloads;
 pub mod user_calendar_tokens;
 pub mod user_identities;
+pub mod user_import_list_preferences;
 pub mod user_invites;
 pub mod user_permission_overrides;
 pub mod user_request_profile_grants;

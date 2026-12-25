@@ -1499,9 +1499,9 @@ async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(2))
+    Migrator::down(&conn, Some(3))
         .await
-        .expect("m0025+m0024::down must succeed cleanly");
+        .expect("m0026+m0025+m0024::down must succeed cleanly");
 
     let surviving_count: i64 = conn
         .query_one_raw(Statement::from_string(
@@ -1515,26 +1515,14 @@ async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
         .unwrap();
     assert_eq!(surviving_count, 2, "only mdblist and trakt rows should remain after m0024::down");
 
-    let post_down_tmdb = import_lists::ActiveModel {
-        name: Set("Should Fail After Down".to_string()),
-        provider: Set("tmdb".to_string()),
-        enabled: Set(true),
-        action: Set("browse_only".to_string()),
-        media_filter: Set("all".to_string()),
-        config_json: Set("{}".to_string()),
-        show_on_discover: Set(false),
-        discover_sort_order: Set(100),
-        monitored: Set(true),
-        search_on_add: Set(false),
-        max_items_per_sync: Set(50),
-        sync_interval_minutes: Set(720),
-        last_item_count: Set(0),
-        created_at: Set(now),
-        updated_at: Set(now),
-        ..Default::default()
-    }
-    .insert(&conn)
-    .await;
+    let post_down_tmdb = conn
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO import_lists (name, provider, enabled, action, media_filter, config_json, show_on_discover, discover_sort_order, monitored, search_on_add, max_items_per_sync, sync_interval_minutes, last_item_count, created_at, updated_at) VALUES ('Should Fail After Down', 'tmdb', 1, 'browse_only', 'all', '{{}}', 0, 100, 1, 0, 50, 720, 0, '{now}', '{now}')"
+            ),
+        ))
+        .await;
     assert!(
         post_down_tmdb.is_err(),
         "m0024::down must narrow CHECK constraint back to ('mdblist', 'trakt')"
@@ -1563,6 +1551,7 @@ async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
         config_json: Set(r#"{"username":"dave"}"#.to_string()),
         show_on_discover: Set(false),
         discover_sort_order: Set(100),
+        shared_with_users: Set(false),
         monitored: Set(true),
         search_on_add: Set(false),
         max_items_per_sync: Set(50),
@@ -1636,9 +1625,9 @@ async fn m0025_import_lists_oauth_providers_check_and_rollback_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    Migrator::down(&conn, Some(2))
         .await
-        .expect("m0025::down must succeed cleanly");
+        .expect("m0026 + m0025::down must succeed cleanly");
 
     let surviving: i64 = conn
         .query_one_raw(Statement::from_string(
@@ -1686,6 +1675,165 @@ async fn m0025_import_lists_oauth_providers_check_and_rollback_roundtrip() {
         .await
         .unwrap();
     assert!(fk_rows.is_empty(), "zero FK violations after m0025 roundtrip");
+}
+
+#[tokio::test]
+async fn migration_000026_multi_user_import_lists_roundtrip_and_cascade() {
+    use marquee_db::entities::{import_lists, user_import_list_preferences, users};
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector, Statement,
+        sea_query::OnConflict,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0026_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    let (user_id, list_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let uid = "00000000-0000-0000-0000-000000000099".to_string();
+                users::ActiveModel {
+                    id: Set(uid.clone()),
+                    username: Set("listowner".to_string()),
+                    email: Set(Some("owner@example.test".to_string())),
+                    password_hash: Set(None),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                let personal = import_lists::ActiveModel {
+                    name: Set("Personal List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(true),
+                    discover_sort_order: Set(100),
+                    owner_user_id: Set(Some(uid.clone())),
+                    shared_with_users: Set(false),
+                    monitored: Set(false),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let global = import_lists::ActiveModel {
+                    name: Set("Global List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(true),
+                    discover_sort_order: Set(50),
+                    owner_user_id: Set(None),
+                    shared_with_users: Set(true),
+                    monitored: Set(false),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                // Upsert user preference twice to verify dual-DB OnConflict semantics.
+                user_import_list_preferences::Entity::insert(
+                    user_import_list_preferences::ActiveModel {
+                        user_id: Set(uid.clone()),
+                        import_list_id: Set(global.id),
+                        hidden: Set(true),
+                        updated_at: Set(now),
+                    },
+                )
+                .on_conflict(
+                    OnConflict::columns([
+                        user_import_list_preferences::Column::UserId,
+                        user_import_list_preferences::Column::ImportListId,
+                    ])
+                    .update_columns([
+                        user_import_list_preferences::Column::Hidden,
+                        user_import_list_preferences::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+                )
+                .exec(tx)
+                .await?;
+                assert!(personal.id > 0);
+                Ok::<_, sea_orm::DbErr>((uid, global.id))
+            })
+        })
+        .await
+        .expect("seed personal/global lists and pref");
+
+    // Verify ON DELETE CASCADE removes both personal list and user preference when user is deleted.
+    pools
+        .write_tx(|tx| {
+            let uid = user_id.clone();
+            Box::pin(async move {
+                users::Entity::delete_by_id(uid).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete user cascades");
+    let remaining_lists = import_lists::Entity::find()
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(remaining_lists.len(), 1);
+    assert_eq!(remaining_lists[0].id, list_id);
+    assert!(
+        user_import_list_preferences::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0026::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0026::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0026 roundtrip");
 }
 
 

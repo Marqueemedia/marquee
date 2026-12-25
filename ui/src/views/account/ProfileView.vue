@@ -12,10 +12,8 @@ import { RouterLink, useRouter } from 'vue-router';
 import { CheckCircle2, Mail, Palette } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
+import MyListsSection from '@/components/account/MyListsSection.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
-import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
-import MdbListWatchlistAccountCard from '@/components/account/MdbListWatchlistAccountCard.vue';
-import TraktWatchlistAccountCard from '@/components/account/TraktWatchlistAccountCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   deleteApiKey,
@@ -48,9 +46,6 @@ const busyAction = ref(false);
 
 const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
 const showLocalPasswordCard = computed(() => auth.providers?.local_enabled === true);
-const canManageWatchlistLinks = computed(() =>
-  auth.hasAnyPermission(['requests.create', 'requests.manage', 'library.manage']),
-);
 
 async function loadProfileSecurity(): Promise<void> {
   loading.value = true;
@@ -293,19 +288,7 @@ onMounted(() => {
       </div>
     </section>
 
-    <PlexWatchlistAccountCard
-      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
-      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
-    />
-
-    <MdbListWatchlistAccountCard
-      v-if="canManageWatchlistLinks"
-      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
-      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
-    />
-
-    <TraktWatchlistAccountCard
-      v-if="canManageWatchlistLinks"
+    <MyListsSection
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
       @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
     />

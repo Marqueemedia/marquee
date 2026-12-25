@@ -569,6 +569,16 @@ async fn run_server() -> Result<()> {
 
     let _ = runtime.jobs.recover_all_in_flight_on_startup().await?;
     let _ = runtime.outbox.recover_all_in_flight_on_startup().await?;
+    if let Err(err) = runtime
+        .import_lists
+        .migrate_legacy_watchlist_links_if_needed()
+        .await
+    {
+        tracing::warn!(
+            error = %err,
+            "failed migrating legacy watchlist links into personal import lists"
+        );
+    }
     JobEngine::spawn_workers(runtime.clone());
     OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
 

@@ -15,6 +15,7 @@ const props = defineProps<{
   provider: ImportListProviderType;
   providerLabel: string;
   available: boolean;
+  oauthScope?: 'admin' | 'account';
   savedListId?: string | null;
   hasSavedSecret?: boolean;
   oauthGrantId?: string | null;
@@ -44,6 +45,7 @@ const {
 } = useImportListOAuth({
   provider: toRef(props, 'provider'),
   savedListId: toRef(props, 'savedListId'),
+  scope: toRef(props, 'oauthScope'),
   onAuthorized: (payload) => emit('authorized', payload),
   onError: (msg) => emit('error', msg),
 });

@@ -61,6 +61,7 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
             "requests.auto_approve",
             "requests.unlimited",
             "requests.manage",
+            "lists.personal",
             "system.audit",
         ],
     },
@@ -75,13 +76,14 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
             "calendar.view",
             "requests.create",
             "requests.auto_approve",
+            "lists.personal",
         ],
     },
     BuiltInRoleSpec {
         name: ROLE_REQUESTER,
         description: "Browse libraries and Hero media pages, manage a personal watchlist, and submit quality-profile-gated media requests.",
         is_system: false,
-        permissions: &["library.view", "calendar.view", "requests.create"],
+        permissions: &["library.view", "calendar.view", "requests.create", "lists.personal"],
     },
     BuiltInRoleSpec {
         name: ROLE_VIEWER,
@@ -116,6 +118,7 @@ pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
             Box::pin(async move {
                 acquire_postgres_seed_lock(tx).await?;
                 seed_roles_tx(tx).await?;
+                backfill_personal_lists_permission_tx(tx).await?;
                 seed_instance_client_id_tx(tx).await?;
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
@@ -134,6 +137,48 @@ const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
 const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
 const KEY_SERIES_ROLLUPS_V2_BACKFILLED: &str = "catalog.series_rollups_v2_backfilled";
+pub const KEY_PERSONAL_LISTS_PERM_BACKFILLED: &str = "iam.personal_lists_perm_v1_backfilled";
+
+async fn backfill_personal_lists_permission_tx(tx: &DatabaseTransaction) -> Result<()> {
+    if settings::Entity::find_by_id(KEY_PERSONAL_LISTS_PERM_BACKFILLED)
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let role_rows = roles::Entity::find()
+        .filter(roles::Column::Name.is_in([ROLE_MODERATOR, ROLE_USER, ROLE_REQUESTER]))
+        .all(tx)
+        .await?;
+    for role in role_rows {
+        role_permissions::Entity::insert(role_permissions::ActiveModel {
+            role_id: Set(role.id),
+            permission: Set("lists.personal".to_string()),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                role_permissions::Column::RoleId,
+                role_permissions::Column::Permission,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(tx)
+        .await?;
+    }
+    settings::Entity::insert(settings::ActiveModel {
+        key: Set(KEY_PERSONAL_LISTS_PERM_BACKFILLED.to_string()),
+        schema_version: Set(1),
+        value_text: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(Utc::now().fixed_offset()),
+    })
+    .on_conflict_do_nothing()
+    .exec_without_returning(tx)
+    .await?;
+    Ok(())
+}
 
 async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
     if settings::Entity::find_by_id(KEY_BUILTIN_QUALITY_SEEDED)

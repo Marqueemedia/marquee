@@ -17,6 +17,8 @@ const listUsersMock = vi.fn();
 const getImportListOAuthProvidersMock = vi.fn();
 const startProviderImportListOAuthMock = vi.fn();
 const pollProviderImportListOAuthMock = vi.fn();
+const getImportListMultiUserStatusMock = vi.fn();
+const applyImportListMultiUserSharingMock = vi.fn();
 const browseMdbListListsMock = vi.fn();
 const browseTraktListsMock = vi.fn();
 
@@ -33,6 +35,8 @@ vi.mock('@/api/importLists', () => ({
   getImportListOAuthProviders: (...args: unknown[]) => getImportListOAuthProvidersMock(...args),
   startProviderImportListOAuth: (...args: unknown[]) => startProviderImportListOAuthMock(...args),
   pollProviderImportListOAuth: (...args: unknown[]) => pollProviderImportListOAuthMock(...args),
+  getImportListMultiUserStatus: (...args: unknown[]) => getImportListMultiUserStatusMock(...args),
+  applyImportListMultiUserSharing: (...args: unknown[]) => applyImportListMultiUserSharingMock(...args),
 }));
 
 vi.mock('@/api/libraries', () => ({
@@ -75,6 +79,8 @@ function sampleList(overrides: Partial<ImportListResponse> = {}): ImportListResp
     has_secret_override: false,
     show_on_discover: true,
     discover_sort_order: 50,
+    owner_user_id: null,
+    shared_with_users: false,
     target_library_id: '3',
     quality_profile_id: '7',
     root_folder_id: '9',
@@ -110,6 +116,18 @@ describe('ImportListsSettingsView', () => {
       { id: ADMIN_ID, username: 'admin', disabled: false },
       { id: REQUESTER_ID, username: 'alice', disabled: false },
     ]);
+    getImportListMultiUserStatusMock.mockResolvedValue({
+      show_banner: false,
+      total_active_users: 1,
+      non_admin_active_users: 0,
+      max_personal_lists_per_user: 15,
+    });
+    applyImportListMultiUserSharingMock.mockResolvedValue({
+      show_banner: false,
+      total_active_users: 2,
+      non_admin_active_users: 1,
+      max_personal_lists_per_user: 15,
+    });
     createImportListMock.mockResolvedValue(sampleList());
     updateImportListMock.mockResolvedValue(sampleList());
     deleteImportListMock.mockResolvedValue(undefined);
@@ -884,5 +902,34 @@ describe('ImportListsSettingsView', () => {
       media_scope: 'all',
       limit: 200,
     });
+  });
+
+  it('displays multi-user sharing banner and applies admin selection', async () => {
+    seedAuth(['system.settings', 'system.users']);
+    listImportListsMock.mockResolvedValue([sampleList({ shared_with_users: false })]);
+    getImportListMultiUserStatusMock.mockResolvedValue({
+      show_banner: true,
+      total_active_users: 2,
+      non_admin_active_users: 1,
+      max_personal_lists_per_user: 15,
+    });
+
+    const wrapper = mount(ImportListsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    const banner = wrapper.find('[data-testid="multi-user-sharing-banner"]');
+    expect(banner.exists()).toBe(true);
+    expect(banner.text()).toContain('multiple users');
+    expect(wrapper.text()).toContain('Admin only');
+
+    await banner
+      .findAll('button')
+      .find((b) => b.text().includes('Share all with everyone'))!
+      .trigger('click');
+    await flushPromises();
+
+    expect(applyImportListMultiUserSharingMock).toHaveBeenCalledWith('share_all');
   });
 });

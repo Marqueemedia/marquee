@@ -33,6 +33,11 @@ use crate::settings::{
     CONFIG_KEY_METADATA_SECRETS, EmailSecrets, EmailSettings, GeneralSettings, MetadataSecrets,
     MetadataSettings, validate_and_normalize_email_settings,
 };
+use crate::bootstrap::KEY_PERSONAL_LISTS_PERM_BACKFILLED;
+use crate::import_lists::{
+    CONFIG_KEY_IMPORT_LISTS_SETTINGS, ImportListsSettings, MAX_MAX_PERSONAL_LISTS_PER_USER,
+    MIN_MAX_PERSONAL_LISTS_PER_USER,
+};
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, WatchlistSettings};
 
 use super::settings_registry::{
@@ -807,6 +812,33 @@ pub(super) fn validate_known_setting_json(key: &str, json_text: &str) -> Result<
                 ));
             }
         }
+        CONFIG_KEY_IMPORT_LISTS_SETTINGS => {
+            let parsed: ImportListsSettings = serde_json::from_str(json_text).map_err(|e| {
+                CoreError::validation(
+                    format!("Invalid import_lists.settings payload in backup: {e}"),
+                    Some("content"),
+                )
+            })?;
+            if !matches!(
+                parsed.multi_user_share_prompt.as_str(),
+                "pending" | "resolved"
+            ) {
+                return Err(CoreError::validation(
+                    "import_lists.settings multi_user_share_prompt in backup must be 'pending' or 'resolved'",
+                    Some("content"),
+                ));
+            }
+            if !(MIN_MAX_PERSONAL_LISTS_PER_USER..=MAX_MAX_PERSONAL_LISTS_PER_USER)
+                .contains(&parsed.max_personal_lists_per_user)
+            {
+                return Err(CoreError::validation(
+                    format!(
+                        "import_lists.settings max_personal_lists_per_user in backup must be between {MIN_MAX_PERSONAL_LISTS_PER_USER} and {MAX_MAX_PERSONAL_LISTS_PER_USER}"
+                    ),
+                    Some("content"),
+                ));
+            }
+        }
         CONFIG_KEY_QUALITY_GITHUB_TOKEN => {
             if json_text.chars().any(char::is_control) || json_text.len() > 512 {
                 return Err(CoreError::validation(
@@ -818,7 +850,8 @@ pub(super) fn validate_known_setting_json(key: &str, json_text: &str) -> Result<
         KEY_BUILTIN_QUALITY_SEEDED
         | KEY_ANIME_QUALITY_SEEDED
         | KEY_SIMPLE_STAGE_GROUPS_BACKFILLED
-        | KEY_SERIES_ROLLUPS_V2_BACKFILLED => {
+        | KEY_SERIES_ROLLUPS_V2_BACKFILLED
+        | KEY_PERSONAL_LISTS_PERM_BACKFILLED => {
             if !matches!(json_text.trim(), "true" | "false" | "1" | "0") {
                 return Err(CoreError::validation(
                     format!("Backup seed flag '{key}' has invalid value"),

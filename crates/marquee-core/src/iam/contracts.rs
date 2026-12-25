@@ -104,7 +104,63 @@ fn expand_single_role(role: &roles::Model, raw_perms: &[String]) -> BTreeSet<Str
     })
 }
 
+/// Counts of non-disabled user accounts exposed to sidecars without leaking IAM tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveUserCounts {
+    pub total_active_users: u64,
+    pub non_admin_active_users: u64,
+}
+
 impl IamService {
+    /// Counts active (non-disabled) users and how many do not hold the system `Admin` role.
+    pub(crate) async fn active_user_counts_conn<C: ConnectionTrait>(
+        conn: &C,
+    ) -> Result<ActiveUserCounts, CoreError> {
+        let active_users: Vec<String> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .filter(users::Column::Disabled.eq(false))
+            .into_tuple::<String>()
+            .all(conn)
+            .await?;
+        let total_active_users = active_users.len() as u64;
+        if active_users.is_empty() {
+            return Ok(ActiveUserCounts {
+                total_active_users: 0,
+                non_admin_active_users: 0,
+            });
+        }
+        let admin_role_ids: Vec<i64> = roles::Entity::find()
+            .select_only()
+            .column(roles::Column::Id)
+            .filter(roles::Column::Name.eq(ROLE_ADMIN))
+            .filter(roles::Column::IsSystem.eq(true))
+            .into_tuple::<i64>()
+            .all(conn)
+            .await?;
+        let admin_user_ids: HashSet<String> = if admin_role_ids.is_empty() {
+            HashSet::new()
+        } else {
+            user_roles::Entity::find()
+                .select_only()
+                .column(user_roles::Column::UserId)
+                .filter(user_roles::Column::RoleId.is_in(admin_role_ids))
+                .into_tuple::<String>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        let non_admin_active_users = active_users
+            .iter()
+            .filter(|uid| !admin_user_ids.contains(*uid))
+            .count() as u64;
+        Ok(ActiveUserCounts {
+            total_active_users,
+            non_admin_active_users,
+        })
+    }
+
     /// Single source of truth for batch-loading all users' RBAC summaries (`users`, `roles`,
     /// `role_permissions`, `user_roles`, `user_permission_overrides`).
     pub(crate) async fn batch_user_rbac_summaries_conn<C: ConnectionTrait>(

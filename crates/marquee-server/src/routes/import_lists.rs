@@ -27,7 +27,8 @@ use marquee_core::jobs::{DEDUP_IMPORT_LIST_SYNC_ALL, import_list_sync_dedup_key}
 use marquee_core::{
     CreateImportListInput, EnqueueJobRequest, ImportListOAuthPoll, ImportListOAuthProviders,
     ImportListOAuthStart, ImportListTestOutcome, ImportListView, JOB_IMPORT_LIST_SYNC,
-    JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
+    JOB_IMPORT_LIST_SYNC_ALL, MultiUserImportListStatus, MultiUserSharingMode,
+    UpdateImportListInput,
 };
 use marquee_domain::{
     ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
@@ -54,6 +55,8 @@ pub struct ImportListResponse {
     pub has_secret_override: bool,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
+    pub owner_user_id: Option<UserId>,
+    pub shared_with_users: bool,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -86,6 +89,8 @@ impl From<ImportListView> for ImportListResponse {
             has_secret_override: v.has_secret_override,
             show_on_discover: v.show_on_discover,
             discover_sort_order: v.discover_sort_order,
+            owner_user_id: v.owner_user_id,
+            shared_with_users: v.shared_with_users,
             target_library_id: v.target_library_id,
             quality_profile_id: v.quality_profile_id,
             root_folder_id: v.root_folder_id,
@@ -141,6 +146,8 @@ pub struct CreateImportListBody {
     pub show_on_discover: bool,
     #[serde(default = "default_sort_order")]
     pub discover_sort_order: i32,
+    #[serde(default)]
+    pub shared_with_users: bool,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -194,6 +201,8 @@ pub struct UpdateImportListBody {
     pub show_on_discover: bool,
     #[serde(default = "default_sort_order")]
     pub discover_sort_order: i32,
+    #[serde(default)]
+    pub shared_with_users: bool,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -428,6 +437,7 @@ async fn create_import_list(
                 oauth_grant_id: body.oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
+                shared_with_users: body.shared_with_users,
                 target_library_id: body.target_library_id,
                 quality_profile_id: body.quality_profile_id,
                 root_folder_id: body.root_folder_id,
@@ -518,6 +528,7 @@ async fn update_import_list(
                 oauth_grant_id: body.oauth_grant_id,
                 show_on_discover: body.show_on_discover,
                 discover_sort_order: body.discover_sort_order,
+                shared_with_users: body.shared_with_users,
                 target_library_id: body.target_library_id,
                 quality_profile_id: body.quality_profile_id,
                 root_folder_id: body.root_folder_id,
@@ -829,9 +840,109 @@ async fn poll_provider_import_list_oauth(
     Ok(Json(polled.into()))
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MultiUserImportListStatusResponse {
+    pub show_banner: bool,
+    pub total_active_users: u64,
+    pub non_admin_active_users: u64,
+    pub max_personal_lists_per_user: i32,
+}
+
+impl From<MultiUserImportListStatus> for MultiUserImportListStatusResponse {
+    fn from(v: MultiUserImportListStatus) -> Self {
+        Self {
+            show_banner: v.show_banner,
+            total_active_users: v.total_active_users,
+            non_admin_active_users: v.non_admin_active_users,
+            max_personal_lists_per_user: v.max_personal_lists_per_user,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiUserSharingModeDto {
+    ShareAll,
+    AdminOnly,
+    PerList,
+    Dismiss,
+}
+
+impl From<MultiUserSharingModeDto> for MultiUserSharingMode {
+    fn from(v: MultiUserSharingModeDto) -> Self {
+        match v {
+            MultiUserSharingModeDto::ShareAll => Self::ShareAll,
+            MultiUserSharingModeDto::AdminOnly => Self::AdminOnly,
+            MultiUserSharingModeDto::PerList => Self::PerList,
+            MultiUserSharingModeDto::Dismiss => Self::Dismiss,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MultiUserSharingBody {
+    pub mode: MultiUserSharingModeDto,
+}
+
+#[utoipa::path(
+    get,
+    path = "/import-lists/multi-user-status",
+    tag = "Import Lists",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Multi-user Import List banner status", body = MultiUserImportListStatusResponse)
+    )
+)]
+async fn get_multi_user_status(
+    State(state): State<Arc<ServerState>>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+) -> Result<Json<MultiUserImportListStatusResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let status = state.runtime.import_lists.get_multi_user_status().await?;
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/multi-user-sharing",
+    tag = "Import Lists",
+    request_body = MultiUserSharingBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Updated multi-user Import List sharing status", body = MultiUserImportListStatusResponse),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn apply_multi_user_sharing(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionSystemSettings(principal): SessionSystemSettings,
+    Json(body): Json<MultiUserSharingBody>,
+) -> Result<Json<MultiUserImportListStatusResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let mode_dto = body.mode;
+    let status = state
+        .runtime
+        .import_lists
+        .apply_multi_user_sharing_mode(mode_dto.into())
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "import_list.multi_user_sharing_updated",
+            Some("import_list"),
+            &ctx,
+            json!({ "mode": mode_dto }),
+        )
+        .await;
+    Ok(Json(status.into()))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_import_lists, create_import_list))
+        .routes(routes!(get_multi_user_status))
+        .routes(routes!(apply_multi_user_sharing))
         .routes(routes!(
             get_import_list,
             update_import_list,

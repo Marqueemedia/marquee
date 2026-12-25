@@ -11,6 +11,7 @@ const myanimelist = defineModel<MyAnimeListFormState>('myanimelist', { required:
 
 defineProps<{
   oauthAvailable: boolean;
+  oauthScope?: 'admin' | 'account';
   savedListId?: string | null;
   hasSavedSecret: boolean;
   oauthGrantId?: string | null;
@@ -28,6 +29,7 @@ const emit = defineEmits<{
       provider="myanimelist"
       provider-label="MyAnimeList"
       :available="oauthAvailable"
+      :oauth-scope="oauthScope"
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedSecret"
       :oauth-grant-id="oauthGrantId"

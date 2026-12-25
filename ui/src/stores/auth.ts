@@ -50,6 +50,7 @@ const DEMO_PRINCIPAL: PrincipalResponse = {
     'requests.auto_approve',
     'requests.unlimited',
     'requests.manage',
+    'lists.personal',
   ],
   read_only_mode: false,
   recycle_bin_path: null,

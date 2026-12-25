@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use marquee_db::entities::{
-    import_list_items, import_lists, media_external_ids, media_requests, user_watchlist_items,
-    version_targets,
+    import_list_items, import_lists, media_external_ids, media_requests,
+    user_import_list_preferences, user_watchlist_items, version_targets,
 };
 use marquee_domain::{
     ExternalIdProvider, ImportListId, MediaItemId, MediaType, QualityProfileId, RequestStatus,
@@ -24,6 +24,7 @@ use super::types::{
     DiscoverCreditView, DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView,
     DiscoverShelfCatalogEntry,
 };
+use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 
 const MAX_DISCOVER_PAGE: u32 = 100;
@@ -37,6 +38,30 @@ const ALLOWED_DISCOVER_SHELVES: &[&str] = &[
     "watchlist",
 ];
 
+fn builtin_discover_shelves() -> Vec<DiscoverShelfCatalogEntry> {
+    vec![
+        ("watchlist", "Your Watchlist"),
+        ("trending", "Trending"),
+        ("digital", "Digital / Streaming"),
+        ("theaters", "In Theaters"),
+        ("physical", "4K Blu-ray / Physical"),
+        ("upcoming", "Upcoming"),
+        ("tv", "New TV"),
+    ]
+    .into_iter()
+    .map(|(id, label)| DiscoverShelfCatalogEntry {
+        id: id.to_string(),
+        label: label.to_string(),
+        builtin: true,
+        provider: None,
+        import_list_id: None,
+        owner_scope: None,
+        last_synced_at: None,
+        item_count: None,
+    })
+    .collect()
+}
+
 fn request_status_rank(status: RequestStatus) -> u8 {
     match status {
         RequestStatus::Available => 5,
@@ -49,80 +74,70 @@ fn request_status_rank(status: RequestStatus) -> u8 {
 }
 
 impl ReadModelService {
-    /// Returns all built-in Discover shelves plus enabled Import Lists marked `show_on_discover`.
+    /// Returns all built-in Discover shelves plus enabled Import Lists visible to `actor`
+    /// (global shared lists, admin-only global lists for effective Admins, and `actor`'s own
+    /// personal lists) excluding any list hidden in `user_import_list_preferences`.
     /// Reads exclusively from `ReadDb` (zero network calls).
-    pub async fn list_discover_shelves_catalog(
+    pub async fn list_discover_shelves_catalog_for_actor(
         &self,
+        actor: &AuthPrincipal,
     ) -> Result<Vec<DiscoverShelfCatalogEntry>, CoreError> {
-        let mut out = vec![
-            DiscoverShelfCatalogEntry {
-                id: "watchlist".to_string(),
-                label: "Your Watchlist".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-            DiscoverShelfCatalogEntry {
-                id: "trending".to_string(),
-                label: "Trending".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-            DiscoverShelfCatalogEntry {
-                id: "digital".to_string(),
-                label: "Digital / Streaming".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-            DiscoverShelfCatalogEntry {
-                id: "theaters".to_string(),
-                label: "In Theaters".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-            DiscoverShelfCatalogEntry {
-                id: "physical".to_string(),
-                label: "4K Blu-ray / Physical".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-            DiscoverShelfCatalogEntry {
-                id: "upcoming".to_string(),
-                label: "Upcoming".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-            DiscoverShelfCatalogEntry {
-                id: "tv".to_string(),
-                label: "New TV".to_string(),
-                builtin: true,
-                provider: None,
-                import_list_id: None,
-                last_synced_at: None,
-                item_count: None,
-            },
-        ];
+        let mut out = builtin_discover_shelves();
+        let conn = self.db.read().conn();
+        let uid = actor.user_id.to_string();
+        let is_admin = actor.is_effective_admin();
+
+        let hidden_ids: HashSet<i64> = user_import_list_preferences::Entity::find()
+            .filter(user_import_list_preferences::Column::UserId.eq(&uid))
+            .filter(user_import_list_preferences::Column::Hidden.eq(true))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|p| p.import_list_id)
+            .collect();
 
         let custom_rows = import_lists::Entity::find()
             .filter(import_lists::Column::Enabled.eq(true))
             .filter(import_lists::Column::ShowOnDiscover.eq(true))
+            .order_by_asc(import_lists::Column::DiscoverSortOrder)
+            .order_by_asc(import_lists::Column::Name)
+            .all(conn)
+            .await?;
+
+        for row in custom_rows {
+            if hidden_ids.contains(&row.id) {
+                continue;
+            }
+            let owner_scope = match row.owner_user_id.as_deref() {
+                None if row.shared_with_users || is_admin => "global",
+                Some(owner) if owner == uid => "personal",
+                _ => continue,
+            };
+            out.push(DiscoverShelfCatalogEntry {
+                id: format!("list:{}", row.id),
+                label: row.name,
+                builtin: false,
+                provider: Some(row.provider),
+                import_list_id: Some(ImportListId::new(row.id)),
+                owner_scope: Some(owner_scope.to_string()),
+                last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&chrono::Utc)),
+                item_count: Some(row.last_item_count),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Returns all built-in Discover shelves plus enabled shared global Import Lists marked
+    /// `show_on_discover`. Reads exclusively from `ReadDb` (zero network calls).
+    pub async fn list_discover_shelves_catalog(
+        &self,
+    ) -> Result<Vec<DiscoverShelfCatalogEntry>, CoreError> {
+        let mut out = builtin_discover_shelves();
+
+        let custom_rows = import_lists::Entity::find()
+            .filter(import_lists::Column::Enabled.eq(true))
+            .filter(import_lists::Column::ShowOnDiscover.eq(true))
+            .filter(import_lists::Column::OwnerUserId.is_null())
             .order_by_asc(import_lists::Column::DiscoverSortOrder)
             .order_by_asc(import_lists::Column::Name)
             .all(self.db.read().conn())
@@ -134,6 +149,7 @@ impl ReadModelService {
                 builtin: false,
                 provider: Some(row.provider),
                 import_list_id: Some(ImportListId::new(row.id)),
+                owner_scope: Some("global".to_string()),
                 last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&chrono::Utc)),
                 item_count: Some(row.last_item_count),
             });
@@ -147,6 +163,49 @@ impl ReadModelService {
         page: u32,
     ) -> Result<Vec<DiscoverEntryView>, CoreError> {
         self.discover_shelf_for_user(None, shelf, page).await
+    }
+
+    /// Fetches a Discover shelf enforcing multi-user Import List visibility and per-user hide
+    /// preferences for `list:<id>` shelves (returning `NotFound` when caller cannot view a list).
+    pub async fn discover_shelf_for_actor(
+        &self,
+        actor: &AuthPrincipal,
+        shelf: &str,
+        page: u32,
+    ) -> Result<Vec<DiscoverEntryView>, CoreError> {
+        let shelf_norm = shelf.trim().to_ascii_lowercase();
+        if let Some(list_id) = shelf_norm
+            .strip_prefix("list:")
+            .and_then(|rest| rest.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+        {
+            let conn = self.db.read().conn();
+            let uid = actor.user_id.to_string();
+            let Some(row) = import_lists::Entity::find_by_id(list_id)
+                .filter(import_lists::Column::Enabled.eq(true))
+                .filter(import_lists::Column::ShowOnDiscover.eq(true))
+                .one(conn)
+                .await?
+            else {
+                return Err(CoreError::NotFound("Discover shelf not found".to_string()));
+            };
+            let visible = match row.owner_user_id.as_deref() {
+                None => row.shared_with_users || actor.is_effective_admin(),
+                Some(owner) => owner == uid,
+            };
+            if !visible {
+                return Err(CoreError::NotFound("Discover shelf not found".to_string()));
+            }
+            let hidden = user_import_list_preferences::Entity::find_by_id((uid, list_id))
+                .one(conn)
+                .await?
+                .is_some_and(|p| p.hidden);
+            if hidden {
+                return Err(CoreError::NotFound("Discover shelf not found".to_string()));
+            }
+        }
+        self.discover_shelf_for_user(Some(actor.user_id), shelf, page)
+            .await
     }
 
     pub async fn discover_shelf_for_user(

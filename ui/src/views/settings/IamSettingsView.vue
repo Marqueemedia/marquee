@@ -70,6 +70,7 @@ const PERMISSION_META: PermMeta[] = [
   { key: 'requests.auto_approve', label: 'Auto-Approve Requests', description: 'Automatically approve requests when profile grants inherit approval.', group: 'Requests' },
   { key: 'requests.unlimited', label: 'Unlimited Quota', description: 'Bypass rolling movie and TV request limits.', group: 'Requests' },
   { key: 'requests.manage', label: 'Manage Requests', description: 'Review, approve, decline, and configure request policies.', group: 'Requests' },
+  { key: 'lists.personal', label: 'Personal Import Lists', description: 'Connect personal Trakt, MDBList, Plex, TMDB, Simkl, AniList, MAL, Letterboxd, or RSS lists in Profile.', group: 'Requests' },
   { key: 'system.settings', label: 'System Settings', description: 'Modify instance, quality, indexer, and integration settings.', group: 'System & Security' },
   { key: 'system.users', label: 'Manage Users & Roles', description: 'Create/edit users, roles, and external auth grants.', group: 'System & Security' },
   { key: 'system.audit', label: 'Audit & Logs', description: 'Inspect security audit trails and system logs.', group: 'System & Security' },

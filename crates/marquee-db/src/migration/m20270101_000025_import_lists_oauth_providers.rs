@@ -18,7 +18,7 @@ use super::m20270101_000024_import_lists_expansion::{
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
-const IMPORT_LIST_PROVIDER_CHECK_V4: &str = "provider IN ('mdblist', 'trakt', 'tmdb', 'plex', 'letterboxd', 'custom_json', 'custom_rss', 'simkl', 'anilist', 'myanimelist')";
+pub(super) const IMPORT_LIST_PROVIDER_CHECK_V4: &str = "provider IN ('mdblist', 'trakt', 'tmdb', 'plex', 'letterboxd', 'custom_json', 'custom_rss', 'simkl', 'anilist', 'myanimelist')";
 const OAUTH_PROVIDERS_IN: &str = "('simkl', 'anilist', 'myanimelist')";
 
 #[async_trait::async_trait]

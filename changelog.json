@@ -6,7 +6,8 @@
     "new": [
       "Added 3 new OAuth Import List providers in Settings → Import Lists: Simkl (Watchlist, Watching, Completed, On Hold, Dropped across Movies/TV/Anime), AniList (GraphQL anime lists), and MyAnimeList (v2 anime lists with automatic token refresh)",
       "Added unified 1-click OAuth sign-in across Import List providers: direct Sign in with Plex PIN flow, TMDB v4 personal Watchlist / Favorites / Rated / Private List OAuth, relay-backed Trakt & MDBList OAuth, and live capability discovery via GET /api/v1/import-lists/oauth/providers",
-      "Added zero-network local anime_id_mappings resolution in Import List syncs to map AniList and MyAnimeList IDs directly to TMDB/TVDB/IMDb IDs before spending TMDB lookup budget"
+      "Added zero-network local anime_id_mappings resolution in Import List syncs to map AniList and MyAnimeList IDs directly to TMDB/TVDB/IMDb IDs before spending TMDB lookup budget",
+      "Added Multi-User Import Lists: personal lists for every user with the lists.personal permission (up to 15 per user across all 10 providers, folded into Account Profile → My Lists with automatic migration of legacy MDBList/Trakt watchlist links), private-by-default admin global lists when a second user joins with a one-time sharing banner, and per-user Show/Hide preferences on Discover"
     ],
     "improved": [
       "Added reusable OAuthConnectCard and useImportListOAuth frontend primitives supporting both browser-redirect and device/PIN activation flows with actor-bound server-side grant IDs so plaintext OAuth tokens never reach the browser",

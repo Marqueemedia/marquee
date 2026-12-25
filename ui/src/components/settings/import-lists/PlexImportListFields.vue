@@ -19,6 +19,7 @@ const props = defineProps<{
   hasSavedSecret: boolean;
   savedMode?: 'token' | 'rss' | null;
   isEnabled?: boolean;
+  oauthScope?: 'admin' | 'account';
   savedListId?: string | null;
   oauthGrantId?: string | null;
   oauthUsername?: string | null;
@@ -98,6 +99,7 @@ watch(
       provider="plex"
       provider-label="Plex"
       :available="true"
+      :oauth-scope="oauthScope"
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedSecret && !modeChangedWithSavedSecret"
       :oauth-grant-id="oauthGrantId"

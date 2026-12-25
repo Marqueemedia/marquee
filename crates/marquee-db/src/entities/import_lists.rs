@@ -25,6 +25,8 @@ pub struct Model {
     pub max_items_per_sync: i32,
     pub sync_interval_minutes: i32,
     pub request_user_id: Option<String>,
+    pub owner_user_id: Option<String>,
+    pub shared_with_users: bool,
     pub last_synced_at: Option<DateTimeWithTimeZone>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,

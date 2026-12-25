@@ -21,7 +21,7 @@ marquee-domain ──▶ marquee-db ──────────────�
 | **`marquee-integrations`** | `crates/marquee-integrations/src/` | Pooled SSRF-safe `http/{mod,ssrf,redact}.rs`, `resilience.rs` (RPS/circuit breaker/ETag), `email/{mod,templates}.rs` (rustls SMTP client & templates), `mediainfo.rs` (`ffprobe`), `cross_seed.rs`, `update_check.rs`, pluggable target frameworks (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`), `indexers/`, `metadata/`, `quality_sync/` | Direct DB ownership of core domain entities; `openssl-sys`/`native-tls` |
 | **`marquee-core`** | `crates/marquee-core/src/` | Single source of truth for business rules, write transactions, `AppRuntime` (`runtime.rs`), `bootstrap.rs`, `ConfigStore`, `JobEngine` (`jobs/`), `OutboxDispatcher` (`outbox.rs`), Core Kernel services & 1-way Sidecars | Direct `reqwest` calls; SQL dialect `if/else` outside `marquee-db`; sidecar imports inside Core Kernel |
 | **`marquee-arr-v3`** | `crates/marquee-arr-v3/src/` | Radarr/Sonarr v3 compatibility DTO bridge (`activity/`, `integrations/`, `media/`, `quality/`, `system/`) | Direct SeaORM queries; weaker RBAC than `/api/v1/*` |
-| **`marquee-server`** | `crates/marquee-server/src/` | Axum binary (`main.rs`), `router.rs`, security/CSRF/audit `middleware.rs`, `proxy.rs`, `/api/v1/*` `routes/` (incl. `routes/integrations/{mod,media_servers,notifications}.rs`, `routes/settings/*`, `routes/system/*`), `utoipa` OpenAPI + `openapi_public.rs` + `docs_ui.rs`, embedded `spa.rs` | Business rules; DB writes in `GET` handlers |
+| **`marquee-server`** | `crates/marquee-server/src/` | Axum binary (`main.rs`), `router.rs`, security/CSRF/audit `middleware.rs`, `proxy.rs`, `/api/v1/*` `routes/` (incl. `routes/account_lists.rs`, `routes/integrations/{mod,media_servers,notifications}.rs`, `routes/settings/*`, `routes/system/*`), `utoipa` OpenAPI + `openapi_public.rs` + `docs_ui.rs`, embedded `spa.rs` | Business rules; DB writes in `GET` handlers |
 
 ---
 
@@ -31,7 +31,7 @@ Enforced by [`crates/marquee-core/tests/sidecar_boundaries.rs`](../crates/marque
 
 ### Core Kernel (Never imports Sidecars)
 - **Runtime & Boot:** `runtime.rs` (`AppRuntime`, service wiring, zero `OnceLock` globals), `bootstrap.rs` (default roles, libraries, quality profiles, `ALL_JOB_SPECS` schedules), `config_store.rs` (typed settings + ChaCha20-Poly1305 AAD), `crypto.rs`, `http_cache.rs` (persistent ETag cache), `events.rs` (`DomainEvent`), `hooks.rs` (`RoleDeleteGuard`, `IdentityLifecycleHook`, `TargetLifecycleHook`), `error.rs`.
-- **Auth & Wholly-Owned IAM:** `auth/` (sessions, epoch-checked `SessionStore`, API keys, calendar tokens, audit logs), `iam/` (users, roles, live-DB anti-escalation, lockout guard, `contracts.rs` incl. `get_user_email_notification_target`), `external_auth/` (Plex, Jellyfin/Silo, OIDC, Forward-Auth, login-only `user_identities`).
+- **Auth & Wholly-Owned IAM:** `auth/` (sessions, epoch-checked `SessionStore`, API keys, calendar tokens, audit logs), `iam/` (users, roles, live-DB anti-escalation, lockout guard, `contracts.rs` incl. `get_user_email_notification_target` and `active_user_counts_conn`), `external_auth/` (Plex, Jellyfin/Silo, OIDC, Forward-Auth, login-only `user_identities`).
 - **Libraries, Catalog & Quality:** `libraries/` (libraries, root folders, virtual libraries), `catalog/` (movies, series, seasons, episodes, credits, metadata refresh, anime/IMDb sync jobs), `targets/` (media version targets), `quality/` (quality profiles, custom formats, TRaSH/Profilarr sync), `tags.rs`, `routing/` (routing rules & root resolution).
 - **Files, Acquisition & Jobs:** `media_fs/` (`paths`, `os_primitives`, `transfer`, `recycle_bin`, `metadata`), `scanner/` (library disk scan & match), `importer/` (import pipeline, organize/rename, `cross_seed.rs`), `acquisition/` (indexers, download clients, search/grab, shared `search/matching.rs` `CatalogMatchIndex`/`BlocklistLookup`, real-time release push `search/push.rs`, CDH & Unpackerr path-scoped scan `cdh/path_scan.rs`, blocklist, delayed grabs), `jobs/` (`JobEngine`, `JobSpec` / `ALL_JOB_SPECS`, cancellation drain), `outbox.rs` (`OutboxDispatcher`), `media_servers.rs`, `notifications/` (`service`, `outbox`, `email_outbox`, `validation`, `types`), `settings/` (`mod`, `email`, `metadata`, `types`), `system/` (`mod`, `updates`, `fs_browse`, `changelog`, `logs`, `backups/{mod,settings_registry,validation,key_rotation,db_restore}`), `read_models/` (strictly `ReadDb`-only query projections).
 
@@ -39,7 +39,7 @@ Enforced by [`crates/marquee-core/tests/sidecar_boundaries.rs`](../crates/marque
 - `requests/` — User media requests, quotas, auto-approval, fulfillment orchestration.
 - `invites/` — Encrypted invite codes, role/quota grants, redemption via Core IAM contracts, `email.rs` (`InviteEmailOutboxHandler`).
 - `watchlist/` — User watchlists, Plex Discover / MDBList / Trakt sync, auto-request triggers.
-- `import_lists/` — MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS list sync jobs (`resolve.rs` local DB ID/poster cache + bounded `imdb_id`/`tvdb_id` → `tmdb_id` resolution), anti-exfiltration credential guards (`validation.rs`), OAuth grants & exclusions.
+- `import_lists/` — MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS list sync jobs (`resolve.rs` local DB ID/poster cache + bounded `imdb_id`/`tvdb_id` → `tmdb_id` resolution), anti-exfiltration credential guards (`validation.rs`), OAuth grants & exclusions, `personal.rs` (personal user lists, 15-list cap, per-user shared-list visibility, legacy watchlist migration), and `settings.rs` (multi-user sharing banner & defaults).
 
 ---
 
@@ -68,7 +68,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 - `ui/src/composables/` — Reactive feature state, SSE subscriptions (`useSseEvent.ts`), filtering, selection, detail/action logic.
 - `ui/src/views/` — Route-level page layouts (`account`, `activity`, `auth`, `calendar`, `collections`, `dashboard`, `discover`, `library`, `media`, `people`, `search`, `settings`).
 - `ui/src/components/` — Reusable UI primitives, modals, and feature cards.
-- `ui/src/__tests__/` — 25 Vitest specs (`vmThreads` pool) including `DomainEvent` parity and responsive/a11y guards.
+- `ui/src/__tests__/` — 26 Vitest specs (`vmThreads` pool) including `DomainEvent` parity and responsive/a11y guards.
 
 ---
 
@@ -80,7 +80,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | **Resilience & Rate Limits** | `marquee-integrations/src/resilience.rs` | `HttpResilience::{send_with_retry, send_with_retry_gated, acquire_rate_limit, check_rate_limit, parse_retry_after}` |
 | **Metadata Protocol** | `marquee-integrations/src/metadata/mod.rs` | `ConditionalFetch<T>`, `send_with_resilience`, `strip_bearer_prefix`, `extract_etag_header`, `validate_relay_base_url`, `normalize_search_query` |
 | **Core Catalog, FS & Cache** | `marquee-core/src/{catalog,acquisition,media_fs,http_cache,crypto}.rs` | `catalog::load_known_catalog_posters`, `catalog::refresh::series::persist_refreshed_series`, `acquisition::search::matching::{CatalogMatchIndex, BlocklistLookup}`, `acquisition::cdh::{build_cross_seed_outbox_event, discovery::match_bare_episode_in_folder}`, `media_fs::os_primitives::{rename_noreplace, open_regular_file_nofollow, sync_parent_dir}`, `http_cache::{load_cached_etag, store_cached_etag}`, `SecretKey::{encrypt_with_aad, decrypt_with_aad}` |
-| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `lib/importListProviders.ts`, `composables/{useTraktDeviceAuth,useImportListOAuth,useReleaseAlerts,useCalendarState}.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/{ConfirmModal,WhatsNewModal,DataAttributionsCard}.vue`, `components/library/views/LibrarySecondaryFilters.vue`, `components/calendar/{CalendarEventRow,CalendarEventChip}.vue`, `components/settings/{ChannelSecretField,SmtpSettingsCard,NotificationChannelModal}.vue`, `components/settings/import-lists/*`, `components/settings/system/*` |
+| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `lib/importListProviders.ts`, `api/accountLists.ts`, `composables/{useTraktDeviceAuth,useImportListOAuth,useAccountLists,useReleaseAlerts,useCalendarState}.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/{ConfirmModal,WhatsNewModal,DataAttributionsCard}.vue`, `components/account/MyListsSection.vue`, `components/library/views/LibrarySecondaryFilters.vue`, `components/calendar/{CalendarEventRow,CalendarEventChip}.vue`, `components/settings/{ChannelSecretField,SmtpSettingsCard,NotificationChannelModal}.vue`, `components/settings/import-lists/*`, `components/settings/system/*` |
 
 ---
 
@@ -89,7 +89,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | Invariant Guarded | Test Location |
 | :--- | :--- |
 | Core-vs-Sidecar 1-way boundaries & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
-| Dual SQLite ↔ PostgreSQL 82-table schema & rollup parity | `crates/marquee-db/tests/schema_and_pools/{migrations,parity,rollups}.rs` |
+| Dual SQLite ↔ PostgreSQL 83-table schema & rollup parity | `crates/marquee-db/tests/schema_and_pools/{migrations,parity,rollups}.rs` |
 | Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
 | Arr v3 compatibility & RBAC parity (`/api/v3/*`) | `crates/marquee-server/tests/integration/arr_v3_ecosystem/` |
 | OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |

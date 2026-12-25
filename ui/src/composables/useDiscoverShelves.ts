@@ -8,6 +8,7 @@
  */
 import { computed, ref } from 'vue';
 import { useLocalStorage } from '@vueuse/core';
+import { setSharedListVisibility } from '@/api/accountLists';
 import {
   getDiscoverShelves,
   getDiscoverShelvesCatalog,
@@ -31,6 +32,8 @@ export type ShelfId = string;
 export interface ShelfDef {
   id: ShelfId;
   label: string;
+  import_list_id?: string | null;
+  owner_scope?: string | null;
 }
 
 const DEFAULT_SHELVES: ShelfDef[] = [
@@ -124,13 +127,20 @@ export function useDiscoverShelves(initialFilterQuery = '') {
 
   function toggleShelf(id: ShelfId): void {
     const current = enabledShelves.value;
+    const def = allShelves.value.find((s) => s.id === id);
     if (current.includes(id)) {
       enabledShelves.value = current.filter((x) => x !== id);
       if (focusedShelf.value === id) {
         focusedShelf.value = null;
       }
+      if (def?.owner_scope === 'global' && def.import_list_id) {
+        void setSharedListVisibility(def.import_list_id, true).catch(() => {});
+      }
     } else {
       enabledShelves.value = [...current, id];
+      if (def?.owner_scope === 'global' && def.import_list_id) {
+        void setSharedListVisibility(def.import_list_id, false).catch(() => {});
+      }
       if ((shelfData.value[id]?.length ?? 0) === 0) {
         void loadShelf(id, 1);
       }
@@ -212,7 +222,12 @@ export function useDiscoverShelves(initialFilterQuery = '') {
       const catalog = await getDiscoverShelvesCatalog();
       if (seq === loadSeq && catalog.length > 0) {
         const prevIds = new Set(allShelves.value.map((s) => s.id));
-        allShelves.value = catalog.map((c) => ({ id: c.id, label: c.label }));
+        allShelves.value = catalog.map((c) => ({
+          id: c.id,
+          label: c.label,
+          import_list_id: c.import_list_id ?? null,
+          owner_scope: c.owner_scope ?? null,
+        }));
         // Auto-enable newly configured custom Discover shelves on first discovery.
         const newlyAddedCustom = catalog
           .filter((c) => !c.builtin && !prevIds.has(c.id))

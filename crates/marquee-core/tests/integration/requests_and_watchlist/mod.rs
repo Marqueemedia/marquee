@@ -1,9 +1,10 @@
 //! Integration test suite for `RequestService`, `WatchlistService`, and `InviteService`.
 //!
 //! Shared user, profile, and library fixtures live here; tests are split into
-//! `requests_and_quotas`, `watchlist`, and `invites`.
+//! `requests_and_quotas`, `watchlist`, `invites`, and `personal_lists`.
 
 mod invites;
+mod personal_lists;
 mod requests_and_quotas;
 mod watchlist;
 

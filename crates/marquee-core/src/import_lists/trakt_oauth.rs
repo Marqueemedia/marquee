@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::ImportListService;
+use super::types::ListOwnerScope;
 use super::validation::import_list_secret_aad;
 use crate::error::CoreError;
 
@@ -551,13 +552,49 @@ impl ImportListService {
         Ok(Some(SecretString::from(raw.to_string())))
     }
 
-    /// Browses Trakt lists for the UI picker (`"trending"`, `"popular"`, or `"user"` for OAuth lists).
+    /// Browses Trakt lists for global (admin) import lists.
     pub async fn browse_trakt_lists(
         &self,
         scope: &str,
         actor_user_id: UserId,
         grant_id: Option<&str>,
         saved_list_id: Option<ImportListId>,
+    ) -> Result<Vec<TraktListSummary>, CoreError> {
+        self.browse_trakt_lists_scoped(
+            scope,
+            actor_user_id,
+            grant_id,
+            saved_list_id,
+            ListOwnerScope::GlobalOnly,
+        )
+        .await
+    }
+
+    /// Browses Trakt lists for a personal user import list owned by `actor_user_id`.
+    pub async fn browse_personal_trakt_lists(
+        &self,
+        scope: &str,
+        actor_user_id: UserId,
+        grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+    ) -> Result<Vec<TraktListSummary>, CoreError> {
+        self.browse_trakt_lists_scoped(
+            scope,
+            actor_user_id,
+            grant_id,
+            saved_list_id,
+            ListOwnerScope::OwnedBy(actor_user_id),
+        )
+        .await
+    }
+
+    async fn browse_trakt_lists_scoped(
+        &self,
+        scope: &str,
+        actor_user_id: UserId,
+        grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        owner_scope: ListOwnerScope,
     ) -> Result<Vec<TraktListSummary>, CoreError> {
         match scope.trim().to_ascii_lowercase().as_str() {
             "trending" | "popular" | "top" => {
@@ -576,10 +613,11 @@ impl ImportListService {
                     };
                     Some(resolved)
                 } else {
-                    self.resolve_list_secret(
+                    self.resolve_list_secret_scoped(
                         None,
                         saved_list_id,
                         Some(ImportListProviderType::Trakt),
+                        Some(owner_scope),
                     )
                     .await?
                 };
@@ -608,10 +646,11 @@ impl ImportListService {
                     (Some(resolved), None)
                 } else {
                     (
-                        self.resolve_list_secret(
+                        self.resolve_list_secret_scoped(
                             None,
                             saved_list_id,
                             Some(ImportListProviderType::Trakt),
+                            Some(owner_scope),
                         )
                         .await?,
                         saved_list_id,

@@ -81,6 +81,8 @@ pub enum Permission {
     RequestsUnlimited,
     #[serde(rename = "requests.manage")]
     RequestsManage,
+    #[serde(rename = "lists.personal")]
+    PersonalLists,
     #[serde(rename = "system.settings")]
     SystemSettings,
     #[serde(rename = "system.users")]
@@ -90,7 +92,7 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// All 13 canonical [`Permission`] variants in canonical order.
+    /// All 14 canonical [`Permission`] variants in canonical order.
     pub const ALL: &'static [Permission] = &[
         Self::LibraryView,
         Self::LibraryManage,
@@ -102,6 +104,7 @@ impl Permission {
         Self::RequestsAutoApprove,
         Self::RequestsUnlimited,
         Self::RequestsManage,
+        Self::PersonalLists,
         Self::SystemSettings,
         Self::SystemUsers,
         Self::SystemAudit,
@@ -120,6 +123,7 @@ impl Permission {
             Self::RequestsAutoApprove => "requests.auto_approve",
             Self::RequestsUnlimited => "requests.unlimited",
             Self::RequestsManage => "requests.manage",
+            Self::PersonalLists => "lists.personal",
             Self::SystemSettings => "system.settings",
             Self::SystemUsers => "system.users",
             Self::SystemAudit => "system.audit",
@@ -148,6 +152,7 @@ impl FromStr for Permission {
             "requests.auto_approve" => Ok(Self::RequestsAutoApprove),
             "requests.unlimited" => Ok(Self::RequestsUnlimited),
             "requests.manage" => Ok(Self::RequestsManage),
+            "lists.personal" => Ok(Self::PersonalLists),
             "system.settings" => Ok(Self::SystemSettings),
             "system.users" => Ok(Self::SystemUsers),
             "system.audit" => Ok(Self::SystemAudit),
@@ -180,7 +185,7 @@ pub enum AuthPolicy {
     SessionAdmin,
 }
 
-/// All 13 canonical permissions actively enforced across Marquee's API and scoped API keys.
+/// All 14 canonical permissions actively enforced across Marquee's API and scoped API keys.
 pub const ALL_PERMISSIONS: &[&str] = &[
     // Library & Calendar
     "library.view",
@@ -190,11 +195,12 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     // Downloads & Queue
     "queue.view",
     "queue.manage",
-    // Requests
+    // Requests & Personal Lists
     "requests.create",
     "requests.auto_approve",
     "requests.unlimited",
     "requests.manage",
+    "lists.personal",
     // System & Security
     "system.settings",
     "system.users",
@@ -333,7 +339,7 @@ mod tests {
         assert!(is_builtin_role_case_insensitive("  VIEWER "));
         assert!(!is_builtin_role_case_insensitive("CustomRole"));
 
-        assert_eq!(ALL_PERMISSIONS.len(), 13);
+        assert_eq!(ALL_PERMISSIONS.len(), 14);
         assert_eq!(Permission::ALL.len(), ALL_PERMISSIONS.len());
         for (perm, raw) in Permission::ALL.iter().zip(ALL_PERMISSIONS.iter()) {
             assert_eq!(perm.as_str(), *raw);

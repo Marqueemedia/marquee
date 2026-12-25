@@ -43,6 +43,7 @@ const SIDECAR_ENTITIES: &[&str] = &[
     "import_lists",
     "import_list_items",
     "import_list_tags",
+    "user_import_list_preferences",
 ];
 
 const CORE_FORBIDDEN_IN_SIDECARS_ENTITIES: &[&str] = &[

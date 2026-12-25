@@ -220,6 +220,50 @@ impl ConfigStore {
         self.upsert(key, raw, false, schema_version).await
     }
 
+    /// Upserts a non-encrypted JSON setting inside an existing write transaction.
+    /// Callers MUST invoke [`Self::invalidate_key`] after the transaction commits.
+    pub async fn set_json_in_tx<T: Serialize>(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value: &T,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        if let Some(existing) = settings::Entity::find_by_id(key).one(tx).await?
+            && existing.encrypted
+        {
+            return Err(CoreError::validation(
+                format!("Setting '{key}' is encrypted; use set_secret_json instead of set_json"),
+                Some("key"),
+            ));
+        }
+        let raw = serde_json::to_string(value).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("failed serializing setting '{key}': {e}"))
+        })?;
+        let now = Utc::now().fixed_offset();
+        let model = settings::ActiveModel {
+            key: Set(key.to_string()),
+            schema_version: Set(schema_version),
+            value_text: Set(raw),
+            encrypted: Set(false),
+            updated_at: Set(now),
+        };
+        settings::Entity::insert(model)
+            .on_conflict(
+                OnConflict::column(settings::Column::Key)
+                    .update_columns([
+                        settings::Column::SchemaVersion,
+                        settings::Column::ValueText,
+                        settings::Column::Encrypted,
+                        settings::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
+            .exec_without_returning(tx)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_secret_json<T: Serialize>(
         &self,
         key: &str,

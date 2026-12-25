@@ -10,6 +10,614 @@
     "version": "2.0.0-rc.8"
   },
   "paths": {
+    "/api/v1/account/lists": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "list_account_lists",
+        "responses": {
+          "200": {
+            "description": "Caller's personal lists and visible shared server lists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountListsOverviewResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "create_account_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAccountListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Personal import list created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and lists.personal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/oauth/providers": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "get_account_list_oauth_providers",
+        "responses": {
+          "200": {
+            "description": "Available 1-click OAuth providers for personal lists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListOAuthProvidersResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and lists.personal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/providers/mdblist/browse": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "browse_account_mdblist_lists",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowseMdbListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Available MDBList lists for selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MdbListSummary"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "MDBList API key or OAuth not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/providers/trakt/browse": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "browse_account_trakt_lists",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowseTraktListsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Available Trakt lists for selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TraktListSummary"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Trakt Client ID or OAuth not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/providers/{provider}/oauth/poll": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "poll_account_list_oauth",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Import list provider type",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListProviderType"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportListOAuthPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Personal list OAuth poll outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListOAuthPollResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid poll_id or saved_list_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/providers/{provider}/oauth/start": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "start_account_list_oauth",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "Import list provider type",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListProviderType"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Personal list OAuth flow started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListOAuthStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Provider does not support OAuth or relay is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/shared/{id}/visibility": {
+      "put": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "set_shared_list_visibility",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Shared global import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharedListVisibilityBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Visibility preference saved"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/test": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "test_account_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestImportListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Personal import list connectivity test outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListTestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration or upstream failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/{id}": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "get_account_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Personal import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Personal import list details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "update_account_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Personal import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAccountListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Personal import list updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and lists.personal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "delete_account_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Personal import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Personal import list deleted"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/lists/{id}/sync": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "sync_account_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Personal import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Personal import list sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/account/mdblist": {
       "get": {
         "tags": [
@@ -5368,6 +5976,82 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/multi-user-sharing": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "apply_multi_user_sharing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MultiUserSharingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated multi-user Import List sharing status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultiUserImportListStatusResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/multi-user-status": {
+      "get": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "get_multi_user_status",
+        "responses": {
+          "200": {
+            "description": "Multi-user Import List banner status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultiUserImportListStatusResponse"
                 }
               }
             }
@@ -17972,6 +18656,36 @@
           }
         }
       },
+      "AccountListsOverviewResponse": {
+        "type": "object",
+        "required": [
+          "personal_lists_enabled",
+          "max_personal_lists",
+          "lists",
+          "shared_lists"
+        ],
+        "properties": {
+          "lists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportListResponse"
+            }
+          },
+          "max_personal_lists": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "personal_lists_enabled": {
+            "type": "boolean"
+          },
+          "shared_lists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedImportListPreferenceResponse"
+            }
+          }
+        }
+      },
       "ActivityEventType": {
         "type": "string",
         "enum": [
@@ -20222,6 +20936,73 @@
           }
         }
       },
+      "CreateAccountListBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "provider",
+          "config"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ImportListAction"
+          },
+          "config": {},
+          "discover_sort_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_items_per_sync": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "media_filter": {
+            "$ref": "#/components/schemas/ImportListMediaFilter"
+          },
+          "min_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ImportListProviderType"
+          },
+          "secret_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_on_discover": {
+            "type": "boolean"
+          },
+          "sync_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "CreateApiKeyBody": {
         "type": "object",
         "required": [
@@ -20363,6 +21144,9 @@
               "string",
               "null"
             ]
+          },
+          "shared_with_users": {
+            "type": "boolean"
           },
           "show_on_discover": {
             "type": "boolean"
@@ -21646,6 +22430,12 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "owner_scope": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "type": [
@@ -23740,6 +24530,7 @@
           "has_secret_override",
           "show_on_discover",
           "discover_sort_order",
+          "shared_with_users",
           "monitored",
           "search_on_add",
           "max_items_per_sync",
@@ -23821,6 +24612,16 @@
           "name": {
             "type": "string"
           },
+          "owner_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "provider": {
             "$ref": "#/components/schemas/ImportListProviderType"
           },
@@ -23855,6 +24656,9 @@
             ]
           },
           "search_on_add": {
+            "type": "boolean"
+          },
+          "shared_with_users": {
             "type": "boolean"
           },
           "show_on_discover": {
@@ -26561,6 +27365,54 @@
           "scene",
           "range",
           "prefixed_range"
+        ]
+      },
+      "MultiUserImportListStatusResponse": {
+        "type": "object",
+        "required": [
+          "show_banner",
+          "total_active_users",
+          "non_admin_active_users",
+          "max_personal_lists_per_user"
+        ],
+        "properties": {
+          "max_personal_lists_per_user": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "non_admin_active_users": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "show_banner": {
+            "type": "boolean"
+          },
+          "total_active_users": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MultiUserSharingBody": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/MultiUserSharingModeDto"
+          }
+        }
+      },
+      "MultiUserSharingModeDto": {
+        "type": "string",
+        "enum": [
+          "share_all",
+          "admin_only",
+          "per_list",
+          "dismiss"
         ]
       },
       "NamingPresetsResponse": {
@@ -32961,6 +33813,56 @@
           }
         }
       },
+      "SharedImportListPreferenceResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "item_count",
+          "hidden",
+          "shared_with_users"
+        ],
+        "properties": {
+          "hidden": {
+            "type": "boolean"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ImportListId"
+          },
+          "item_count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ImportListProviderType"
+          },
+          "shared_with_users": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SharedListVisibilityBody": {
+        "type": "object",
+        "required": [
+          "hidden"
+        ],
+        "properties": {
+          "hidden": {
+            "type": "boolean"
+          }
+        }
+      },
       "SiblingTargetInfo": {
         "type": "object",
         "description": "Summary of an existing sibling target in the destination library used for collision checks.",
@@ -34743,6 +35645,75 @@
           }
         }
       },
+      "UpdateAccountListBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "config"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ImportListAction"
+          },
+          "clear_secret": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "config": {},
+          "discover_sort_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_items_per_sync": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "media_filter": {
+            "$ref": "#/components/schemas/ImportListMediaFilter"
+          },
+          "min_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "oauth_grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_on_discover": {
+            "type": "boolean"
+          },
+          "sync_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "UpdateAccountMdbListBody": {
         "type": "object",
         "properties": {
@@ -35328,6 +36299,9 @@
               "string",
               "null"
             ]
+          },
+          "shared_with_users": {
+            "type": "boolean"
           },
           "show_on_discover": {
             "type": "boolean"

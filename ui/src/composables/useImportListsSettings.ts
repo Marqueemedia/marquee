@@ -8,9 +8,11 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { listUsers, type UserResponse } from '@/api/iam';
 import {
+  applyImportListMultiUserSharing,
   browseMdbListLists,
   createImportList,
   deleteImportList,
+  getImportListMultiUserStatus,
   getImportListOAuthProviders,
   listImportLists,
   syncAllImportLists,
@@ -21,6 +23,8 @@ import {
   type ImportListProviderType,
   type ImportListResponse,
   type MdbListSummary,
+  type MultiUserImportListStatusResponse,
+  type MultiUserSharingMode,
   type TraktListSummary,
 } from '@/api/importLists';
 import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
@@ -53,6 +57,13 @@ export function useImportListsSettings() {
   const libraries = ref<LibraryResponse[]>([]);
   const profiles = ref<QualityProfileResponse[]>([]);
   const users = ref<UserResponse[]>([]);
+  const multiUserStatus = ref<MultiUserImportListStatusResponse>({
+    show_banner: false,
+    total_active_users: 1,
+    non_admin_active_users: 0,
+    max_personal_lists_per_user: 15,
+  });
+  const applyingSharingMode = ref(false);
   const oauthProviders = ref<ImportListOAuthProvidersResponse>({
     plex: true,
     trakt: false,
@@ -92,6 +103,7 @@ export function useImportListsSettings() {
     secret_override: '',
     show_on_discover: true,
     discover_sort_order: 100,
+    shared_with_users: false,
     target_library_id: '' as string,
     quality_profile_id: '' as string,
     root_folder_id: null as string | null,
@@ -181,7 +193,7 @@ export function useImportListsSettings() {
     loading.value = true;
     error.value = '';
     try {
-      const [listData, libData, profData, userData, oauthCaps] = await Promise.all([
+      const [listData, libData, profData, userData, oauthCaps, muStatus] = await Promise.all([
         listImportLists(),
         listLibraries().catch(() => [] as LibraryResponse[]),
         listQualityProfiles().catch(() => [] as QualityProfileResponse[]),
@@ -195,16 +207,44 @@ export function useImportListsSettings() {
           myanimelist: false,
           mdblist: false,
         })),
+        getImportListMultiUserStatus().catch(() => ({
+          show_banner: false,
+          total_active_users: 1,
+          non_admin_active_users: 0,
+          max_personal_lists_per_user: 15,
+        })),
       ]);
       lists.value = listData;
       libraries.value = libData;
       profiles.value = profData;
       users.value = userData;
       oauthProviders.value = oauthCaps;
+      multiUserStatus.value = muStatus;
     } catch (err) {
       error.value = errorMessage(err, 'Failed to load import lists.');
     } finally {
       loading.value = false;
+    }
+  }
+
+  async function applySharingMode(mode: MultiUserSharingMode): Promise<void> {
+    applyingSharingMode.value = true;
+    error.value = '';
+    feedback.value = '';
+    try {
+      multiUserStatus.value = await applyImportListMultiUserSharing(mode);
+      if (mode === 'share_all') {
+        feedback.value = 'All global Import Lists are now shared with users.';
+      } else if (mode === 'admin_only') {
+        feedback.value = 'All global Import Lists are kept private (Admin only).';
+      } else if (mode === 'per_list') {
+        feedback.value = 'Use Edit on each list to toggle Shared with all users individually.';
+      }
+      await loadAll();
+    } catch (err) {
+      error.value = errorMessage(err, 'Failed to update multi-user sharing preference.');
+    } finally {
+      applyingSharingMode.value = false;
     }
   }
 
@@ -227,6 +267,7 @@ export function useImportListsSettings() {
     form.secret_override = '';
     form.show_on_discover = true;
     form.discover_sort_order = 100;
+    form.shared_with_users = false;
     form.target_library_id = '';
     form.quality_profile_id = '';
     form.root_folder_id = null;
@@ -308,6 +349,7 @@ export function useImportListsSettings() {
     }
     form.show_on_discover = item.show_on_discover;
     form.discover_sort_order = item.discover_sort_order;
+    form.shared_with_users = item.shared_with_users;
     form.target_library_id = item.target_library_id ?? '';
     form.quality_profile_id = item.quality_profile_id ?? '';
     form.root_folder_id = item.root_folder_id ?? null;
@@ -470,6 +512,7 @@ export function useImportListsSettings() {
         oauth_grant_id: secrets.oauth_grant_id,
         show_on_discover: form.show_on_discover,
         discover_sort_order: Number.isFinite(parsedSortOrder) ? parsedSortOrder : 100,
+        shared_with_users: form.shared_with_users,
         target_library_id: form.target_library_id || null,
         quality_profile_id: form.quality_profile_id || null,
         root_folder_id: form.root_folder_id || null,
@@ -580,6 +623,8 @@ export function useImportListsSettings() {
     lists,
     libraries,
     profiles,
+    multiUserStatus,
+    applyingSharingMode,
     oauthProviders,
     modalOpen,
     editingId,
@@ -616,6 +661,7 @@ export function useImportListsSettings() {
     confirmDelete,
     handleSyncOne,
     handleSyncAll,
+    applySharingMode,
     actionLabel,
     providerBadge,
   };

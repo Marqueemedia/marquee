@@ -11,6 +11,7 @@ const simkl = defineModel<SimklFormState>('simkl', { required: true });
 
 defineProps<{
   oauthAvailable: boolean;
+  oauthScope?: 'admin' | 'account';
   savedListId?: string | null;
   hasSavedSecret: boolean;
   oauthGrantId?: string | null;
@@ -28,6 +29,7 @@ const emit = defineEmits<{
       provider="simkl"
       provider-label="Simkl"
       :available="oauthAvailable"
+      :oauth-scope="oauthScope"
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedSecret"
       :oauth-grant-id="oauthGrantId"

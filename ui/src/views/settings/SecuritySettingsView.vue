@@ -71,6 +71,7 @@ const ALL_SCOPES = [
   'requests.auto_approve',
   'requests.unlimited',
   'requests.manage',
+  'lists.personal',
   'system.settings',
   'system.users',
   'system.audit',

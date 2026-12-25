@@ -32,6 +32,7 @@ pub(super) use grants::{
 };
 
 use super::ImportListService;
+use super::types::ListOwnerScope;
 use crate::error::CoreError;
 
 const PLEX_PIN_EXPIRES_SECS: u64 = 900;
@@ -401,14 +402,49 @@ impl ImportListService {
         }
     }
 
-    /// Polls an in-flight unified OAuth flow. On authorization, keeps tokens server-side under a
-    /// short-lived actor-bound `grant_id` (or persists directly to `saved_list_id.secret_enc`).
+    /// Polls an in-flight unified OAuth flow for global (admin) import lists.
     pub async fn poll_provider_oauth(
         &self,
         actor_user_id: UserId,
         provider: ImportListProviderType,
         poll_id: &str,
         saved_list_id: Option<ImportListId>,
+    ) -> Result<ImportListOAuthPoll, CoreError> {
+        self.poll_provider_oauth_scoped(
+            actor_user_id,
+            provider,
+            poll_id,
+            saved_list_id,
+            ListOwnerScope::GlobalOnly,
+        )
+        .await
+    }
+
+    /// Polls an in-flight unified OAuth flow for a personal user import list owned by `actor_user_id`.
+    pub async fn poll_personal_provider_oauth(
+        &self,
+        actor_user_id: UserId,
+        provider: ImportListProviderType,
+        poll_id: &str,
+        saved_list_id: Option<ImportListId>,
+    ) -> Result<ImportListOAuthPoll, CoreError> {
+        self.poll_provider_oauth_scoped(
+            actor_user_id,
+            provider,
+            poll_id,
+            saved_list_id,
+            ListOwnerScope::OwnedBy(actor_user_id),
+        )
+        .await
+    }
+
+    pub(super) async fn poll_provider_oauth_scoped(
+        &self,
+        actor_user_id: UserId,
+        provider: ImportListProviderType,
+        poll_id: &str,
+        saved_list_id: Option<ImportListId>,
+        scope: ListOwnerScope,
     ) -> Result<ImportListOAuthPoll, CoreError> {
         let clean_id = poll_id.trim();
         if clean_id.is_empty() {
@@ -441,6 +477,12 @@ impl ImportListService {
                 .ok_or_else(|| {
                     CoreError::NotFound(format!("Import list {} not found", lid.as_i64()))
                 })?;
+            if !scope.matches(row.owner_user_id.as_deref()) {
+                return Err(CoreError::NotFound(format!(
+                    "Import list {} not found",
+                    lid.as_i64()
+                )));
+            }
             if row.provider != provider.as_str() {
                 return Err(CoreError::validation(
                     format!("Import list is not a {} provider", provider.as_str()),
@@ -709,7 +751,7 @@ impl ImportListService {
         };
 
         if let Some(lid) = saved_list_id {
-            self.persist_provider_secret_for_list(lid, provider, &secret_plain)
+            self.persist_provider_secret_for_list_scoped(lid, provider, &secret_plain, scope)
                 .await?;
             return Ok(ImportListOAuthPoll {
                 status: "authorized".to_string(),

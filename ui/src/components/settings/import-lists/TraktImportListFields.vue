@@ -7,6 +7,7 @@
  * (never handling plaintext OAuth tokens in the browser).
  */
 import { computed, onBeforeUnmount, ref } from 'vue';
+import { browseAccountTraktLists } from '@/api/accountLists';
 import {
   browseTraktLists,
   type TraktListSummary,
@@ -24,6 +25,7 @@ const props = defineProps<{
   savedListId: string | null;
   hasSavedOauth: boolean;
   oauthAvailable?: boolean;
+  oauthScope?: 'admin' | 'account';
   oauthGrantId: string | null;
   oauthUsername: string | null;
 }>();
@@ -72,10 +74,16 @@ async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void>
   browseLoading.value = true;
   browseError.value = '';
   try {
-    const items = await browseTraktLists(scope, {
-      grantId: props.oauthGrantId,
-      savedListId: props.savedListId,
-    });
+    const items =
+      props.oauthScope === 'account'
+        ? await browseAccountTraktLists(scope, {
+            grantId: props.oauthGrantId,
+            savedListId: props.savedListId,
+          })
+        : await browseTraktLists(scope, {
+            grantId: props.oauthGrantId,
+            savedListId: props.savedListId,
+          });
     if (unmounted || seq !== browseSeq) return;
     browseItems.value = items;
   } catch (err) {
@@ -354,6 +362,7 @@ function handleCustomUrlInput(): void {
       provider="trakt"
       provider-label="Trakt"
       :available="Boolean(oauthAvailable)"
+      :oauth-scope="oauthScope"
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedOauth"
       :oauth-grant-id="oauthGrantId"

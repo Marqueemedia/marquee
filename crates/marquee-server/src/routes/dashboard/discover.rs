@@ -160,6 +160,7 @@ pub struct DiscoverShelfCatalogEntryResponse {
     pub builtin: bool,
     pub provider: Option<String>,
     pub import_list_id: Option<marquee_domain::ImportListId>,
+    pub owner_scope: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub item_count: Option<i32>,
 }
@@ -172,6 +173,7 @@ impl From<marquee_core::DiscoverShelfCatalogEntry> for DiscoverShelfCatalogEntry
             builtin: v.builtin,
             provider: v.provider,
             import_list_id: v.import_list_id,
+            owner_scope: v.owner_scope,
             last_synced_at: v.last_synced_at,
             item_count: v.item_count,
         }
@@ -197,7 +199,7 @@ pub(super) async fn get_discover_shelves_catalog(
     let items = state
         .runtime
         .read_models
-        .list_discover_shelves_catalog()
+        .list_discover_shelves_catalog_for_actor(&principal)
         .await?;
     Ok(Json(items.into_iter().map(Into::into).collect()))
 }
@@ -227,7 +229,7 @@ pub(super) async fn get_discover_shelf(
     let entries = state
         .runtime
         .read_models
-        .discover_shelf_for_user(Some(principal.user_id), shelf, page)
+        .discover_shelf_for_actor(&principal, shelf, page)
         .await?;
     Ok(Json(entries.into_iter().map(Into::into).collect()))
 }

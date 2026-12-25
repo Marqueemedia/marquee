@@ -82,7 +82,7 @@ impl ImportListService {
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<ImportListSyncOutcome>, CoreError> {
-        let lists = self.list().await?;
+        let lists = self.list_all_enabled().await?;
         let now = Utc::now();
         let mut outcomes = Vec::new();
         for list in lists {
@@ -120,7 +120,7 @@ impl ImportListService {
         id: ImportListId,
         cancel: CancellationToken,
     ) -> Result<ImportListSyncOutcome, CoreError> {
-        let list = self.get(id).await?;
+        let list = self.get_any(id).await?;
         let mut outcome = ImportListSyncOutcome {
             import_list_id: id.as_i64(),
             ..Default::default()
@@ -298,9 +298,12 @@ impl ImportListService {
         };
 
         // 6. For CreateRequest lists, resolve and validate the target requester ONCE before the loop
-        //    so disabled or demoted users never generate requests (F-02).
+        //    so disabled or demoted users never generate requests (F-02). For personal lists,
+        //    missing `lists.personal` or `requests.create` gracefully degrades to BrowseOnly.
+        let is_personal = list.owner_user_id.is_some();
+        let mut degraded_notice: Option<String> = None;
         let request_principal = if list.action == ImportListAction::CreateRequest {
-            let Some(uid) = list.request_user_id else {
+            let Some(uid) = list.request_user_id.or(list.owner_user_id) else {
                 let msg = "Import list is missing request_user_id".to_string();
                 outcome.errors += 1;
                 self.record_sync_status(id, "error", Some(msg), cached_count as i32)
@@ -311,7 +314,7 @@ impl ImportListService {
                 });
                 return Ok(outcome);
             };
-            if list.quality_profile_id.is_none() {
+            if !is_personal && list.quality_profile_id.is_none() {
                 let msg = "Import list is missing quality_profile_id".to_string();
                 outcome.errors += 1;
                 self.record_sync_status(id, "error", Some(msg), cached_count as i32)
@@ -324,38 +327,66 @@ impl ImportListService {
             }
             let conn = self.db.read().conn();
             let principal = match IamService::load_active_principal_conn(conn, uid).await? {
-                Some(p) => p,
+                Some(p) => Some(p),
                 None => {
-                    let msg =
-                        "Configured request_user_id user no longer exists or is disabled"
-                            .to_string();
-                    tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
-                    outcome.errors += 1;
-                    self.record_sync_status(id, "error", Some(msg), cached_count as i32)
-                        .await;
-                    self.events.publish(DomainEvent::ImportListSynced {
-                        import_list_id: id,
-                        item_count: cached_count as i32,
-                    });
-                    return Ok(outcome);
+                    if is_personal {
+                        degraded_notice = Some(
+                            "Auto-request skipped: owner account is disabled (synced browse-only)"
+                                .to_string(),
+                        );
+                        None
+                    } else {
+                        let msg =
+                            "Configured request_user_id user no longer exists or is disabled"
+                                .to_string();
+                        tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
+                        outcome.errors += 1;
+                        self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                            .await;
+                        self.events.publish(DomainEvent::ImportListSynced {
+                            import_list_id: id,
+                            item_count: cached_count as i32,
+                        });
+                        return Ok(outcome);
+                    }
                 }
             };
-            if !principal.has_permission("requests.create")
-                && !principal.has_permission("requests.manage")
-            {
-                let msg = "Configured request_user_id no longer holds 'requests.create' or 'requests.manage' permission"
-                    .to_string();
-                tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
-                outcome.errors += 1;
-                self.record_sync_status(id, "error", Some(msg), cached_count as i32)
-                    .await;
-                self.events.publish(DomainEvent::ImportListSynced {
-                    import_list_id: id,
-                    item_count: cached_count as i32,
-                });
-                return Ok(outcome);
+            match principal {
+                Some(p)
+                    if is_personal && !p.has_permission("lists.personal") =>
+                {
+                    degraded_notice = Some(
+                        "Auto-request paused: 'lists.personal' permission was revoked (synced browse-only)"
+                            .to_string(),
+                    );
+                    None
+                }
+                Some(p)
+                    if !p.has_permission("requests.create")
+                        && !p.has_permission("requests.manage") =>
+                {
+                    if is_personal {
+                        degraded_notice = Some(
+                            "Auto-request paused: 'requests.create' permission was revoked (synced browse-only)"
+                                .to_string(),
+                        );
+                        None
+                    } else {
+                        let msg = "Configured request_user_id no longer holds 'requests.create' or 'requests.manage' permission"
+                            .to_string();
+                        tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
+                        outcome.errors += 1;
+                        self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                            .await;
+                        self.events.publish(DomainEvent::ImportListSynced {
+                            import_list_id: id,
+                            item_count: cached_count as i32,
+                        });
+                        return Ok(outcome);
+                    }
+                }
+                other => other,
             }
-            Some(principal)
         } else {
             None
         };
@@ -396,6 +427,10 @@ impl ImportListService {
             match list.action {
                 ImportListAction::BrowseOnly => {}
                 ImportListAction::AddToLibrary => {
+                    if is_personal {
+                        outcome.skipped_filtered += 1;
+                        continue;
+                    }
                     match self.add_item_to_library(&list, item).await {
                         Ok(()) => {
                             additions_this_run += 1;
@@ -414,12 +449,29 @@ impl ImportListService {
                 }
                 ImportListAction::CreateRequest => {
                     let Some(ref principal) = request_principal else {
-                        outcome.errors += 1;
+                        if degraded_notice.is_none() {
+                            outcome.errors += 1;
+                        }
                         continue;
                     };
-                    let Some(profile_id) = list.quality_profile_id else {
-                        outcome.errors += 1;
-                        continue;
+                    let profile_id = if let Some(pid) = list.quality_profile_id {
+                        pid
+                    } else {
+                        let Ok((grants, _)) = crate::requests::resolve_principal_profile_grants_conn(
+                            self.db.read().conn(),
+                            principal,
+                            item.media_type,
+                        )
+                        .await
+                        else {
+                            outcome.errors += 1;
+                            continue;
+                        };
+                        let Some(first) = grants.first() else {
+                            outcome.skipped_filtered += 1;
+                            continue;
+                        };
+                        first.quality_profile_id
                     };
                     let is_tv = matches!(item.media_type, MediaType::Series | MediaType::Anime);
                     let req_input = CreateRequestInput {
@@ -461,8 +513,11 @@ impl ImportListService {
         }
 
         let status = if outcome.errors > 0 { "partial" } else { "ok" };
-        let err_msg = (outcome.errors > 0)
-            .then(|| format!("{} item(s) failed during sync", outcome.errors));
+        let err_msg = if outcome.errors > 0 {
+            Some(format!("{} item(s) failed during sync", outcome.errors))
+        } else {
+            degraded_notice
+        };
         self.record_sync_status(id, status, err_msg, cached_count as i32)
             .await;
         self.events.publish(DomainEvent::ImportListSynced {

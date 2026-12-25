@@ -87,6 +87,7 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "import_lists",
     "import_list_items",
     "import_list_tags",
+    "user_import_list_preferences",
 ];
 
 

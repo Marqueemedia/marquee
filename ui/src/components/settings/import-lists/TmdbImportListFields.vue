@@ -12,6 +12,7 @@ const tmdb = defineModel<TmdbFormState>('tmdb', { required: true });
 
 defineProps<{
   oauthAvailable?: boolean;
+  oauthScope?: 'admin' | 'account';
   savedListId?: string | null;
   hasSavedSecret?: boolean;
   oauthGrantId?: string | null;
@@ -161,6 +162,7 @@ const targetPlaceholder = computed(() => {
       provider="tmdb"
       provider-label="TMDB"
       :available="Boolean(oauthAvailable)"
+      :oauth-scope="oauthScope"
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedSecret"
       :oauth-grant-id="oauthGrantId"

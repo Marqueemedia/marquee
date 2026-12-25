@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use super::ImportListService;
 use super::oauth::{SimklStoredSecret, TmdbV4StoredSecret, is_oauth_unauthorized_error};
-use super::types::ImportListTestOutcome;
+use super::types::{ImportListTestOutcome, ListOwnerScope};
 use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, scrub_secret_message,
     validate_provider_config, validate_provider_secret,
@@ -60,6 +60,55 @@ impl ImportListService {
         saved_list_id: Option<ImportListId>,
         clear_secret: bool,
         actor_user_id: Option<UserId>,
+    ) -> Result<ImportListTestOutcome, CoreError> {
+        self.test_list_scoped(
+            provider,
+            config,
+            override_secret,
+            trakt_oauth_grant_id,
+            saved_list_id,
+            clear_secret,
+            actor_user_id,
+            ListOwnerScope::GlobalOnly,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn test_personal_list(
+        &self,
+        provider: ImportListProviderType,
+        config: &Value,
+        override_secret: Option<&str>,
+        oauth_grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        clear_secret: bool,
+        actor_user_id: UserId,
+    ) -> Result<ImportListTestOutcome, CoreError> {
+        self.test_list_scoped(
+            provider,
+            config,
+            override_secret,
+            oauth_grant_id,
+            saved_list_id,
+            clear_secret,
+            Some(actor_user_id),
+            ListOwnerScope::OwnedBy(actor_user_id),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn test_list_scoped(
+        &self,
+        provider: ImportListProviderType,
+        config: &Value,
+        override_secret: Option<&str>,
+        trakt_oauth_grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        clear_secret: bool,
+        actor_user_id: Option<UserId>,
+        scope: ListOwnerScope,
     ) -> Result<ImportListTestOutcome, CoreError> {
         validate_provider_config(provider, config)?;
         let clean_gid = trakt_oauth_grant_id
@@ -119,7 +168,7 @@ impl ImportListService {
             )
         } else if let Some(lid) = saved_list_id {
             let saved_secret = self
-                .resolve_saved_secret_for_test(provider, config, lid)
+                .resolve_saved_secret_for_test_scoped(provider, config, lid, scope)
                 .await?;
             (saved_secret, Some(lid))
         } else {
@@ -200,6 +249,45 @@ impl ImportListService {
         saved_list_id: Option<ImportListId>,
         secret_override: Option<&str>,
     ) -> Result<Vec<MdbListSummary>, CoreError> {
+        self.browse_mdblist_lists_scoped(
+            scope,
+            actor_user_id,
+            grant_id,
+            saved_list_id,
+            secret_override,
+            ListOwnerScope::GlobalOnly,
+        )
+        .await
+    }
+
+    pub async fn browse_personal_mdblist_lists(
+        &self,
+        scope: &str,
+        actor_user_id: UserId,
+        grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        secret_override: Option<&str>,
+    ) -> Result<Vec<MdbListSummary>, CoreError> {
+        self.browse_mdblist_lists_scoped(
+            scope,
+            actor_user_id,
+            grant_id,
+            saved_list_id,
+            secret_override,
+            ListOwnerScope::OwnedBy(actor_user_id),
+        )
+        .await
+    }
+
+    async fn browse_mdblist_lists_scoped(
+        &self,
+        scope: &str,
+        actor_user_id: UserId,
+        grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        secret_override: Option<&str>,
+        owner_scope: ListOwnerScope,
+    ) -> Result<Vec<MdbListSummary>, CoreError> {
         let normalized_scope = scope.trim().to_ascii_lowercase();
         if !matches!(normalized_scope.as_str(), "user" | "mine" | "top" | "popular") {
             return Err(CoreError::validation(
@@ -223,7 +311,12 @@ impl ImportListService {
             (Some(Zeroizing::new(ov.to_string())), None)
         } else if let Some(lid) = saved_list_id {
             let saved = self
-                .resolve_list_secret(None, Some(lid), Some(ImportListProviderType::MdbList))
+                .resolve_list_secret_scoped(
+                    None,
+                    Some(lid),
+                    Some(ImportListProviderType::MdbList),
+                    Some(owner_scope),
+                )
                 .await?;
             (saved, Some(lid))
         } else {
@@ -306,11 +399,12 @@ impl ImportListService {
         }
     }
 
-    async fn resolve_saved_secret_for_test(
+    async fn resolve_saved_secret_for_test_scoped(
         &self,
         requested_provider: ImportListProviderType,
         requested_config: &Value,
         saved_list_id: ImportListId,
+        scope: ListOwnerScope,
     ) -> Result<Option<Zeroizing<String>>, CoreError> {
         let row = import_lists::Entity::find_by_id(saved_list_id.as_i64())
             .one(self.db.read().conn())
@@ -318,6 +412,12 @@ impl ImportListService {
             .ok_or_else(|| {
                 CoreError::NotFound(format!("Import list {} not found", saved_list_id.as_i64()))
             })?;
+        if !scope.matches(row.owner_user_id.as_deref()) {
+            return Err(CoreError::NotFound(format!(
+                "Import list {} not found",
+                saved_list_id.as_i64()
+            )));
+        }
         ensure_saved_secret_reuse_safe(requested_provider, &row, requested_config)?;
         let Some(enc) = row.secret_enc.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
@@ -338,6 +438,17 @@ impl ImportListService {
         saved_list_id: Option<ImportListId>,
         expected_provider: Option<ImportListProviderType>,
     ) -> Result<Option<Zeroizing<String>>, CoreError> {
+        self.resolve_list_secret_scoped(override_secret, saved_list_id, expected_provider, None)
+            .await
+    }
+
+    pub(super) async fn resolve_list_secret_scoped(
+        &self,
+        override_secret: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        expected_provider: Option<ImportListProviderType>,
+        scope: Option<ListOwnerScope>,
+    ) -> Result<Option<Zeroizing<String>>, CoreError> {
         if let Some(raw) = override_secret.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(Some(Zeroizing::new(raw.to_string())));
         }
@@ -348,6 +459,14 @@ impl ImportListService {
                 .ok_or_else(|| {
                     CoreError::NotFound(format!("Import list {} not found", lid.as_i64()))
                 })?;
+            if let Some(s) = scope
+                && !s.matches(row.owner_user_id.as_deref())
+            {
+                return Err(CoreError::NotFound(format!(
+                    "Import list {} not found",
+                    lid.as_i64()
+                )));
+            }
             if let Some(expected) = expected_provider
                 && row.provider != expected.as_str()
             {

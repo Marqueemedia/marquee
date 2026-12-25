@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::AuthorizedProviderOAuthGrant;
 use crate::error::CoreError;
 use crate::import_lists::ImportListService;
+use crate::import_lists::types::ListOwnerScope;
 use crate::import_lists::validation::import_list_secret_aad;
 
 const OAUTH_REFRESH_LEEWAY_SECS: i64 = 3_600;
@@ -91,6 +92,33 @@ impl ImportListService {
         expected_provider: ImportListProviderType,
         secret_plain: &str,
     ) -> Result<(), CoreError> {
+        self.persist_provider_secret_for_list_inner(list_id, expected_provider, secret_plain, None)
+            .await
+    }
+
+    pub(in crate::import_lists) async fn persist_provider_secret_for_list_scoped(
+        &self,
+        list_id: ImportListId,
+        expected_provider: ImportListProviderType,
+        secret_plain: &str,
+        scope: ListOwnerScope,
+    ) -> Result<(), CoreError> {
+        self.persist_provider_secret_for_list_inner(
+            list_id,
+            expected_provider,
+            secret_plain,
+            Some(scope),
+        )
+        .await
+    }
+
+    async fn persist_provider_secret_for_list_inner(
+        &self,
+        list_id: ImportListId,
+        expected_provider: ImportListProviderType,
+        secret_plain: &str,
+        scope: Option<ListOwnerScope>,
+    ) -> Result<(), CoreError> {
         let aad = import_list_secret_aad(list_id.as_i64());
         let enc = self
             .secret_key
@@ -112,6 +140,14 @@ impl ImportListService {
                                 list_id.as_i64()
                             ))
                         })?;
+                    if let Some(s) = scope
+                        && !s.matches(row.owner_user_id.as_deref())
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Import list {} not found",
+                            list_id.as_i64()
+                        )));
+                    }
                     if row.provider != expected {
                         return Err(CoreError::validation(
                             format!("Import list is not a {expected} provider"),
