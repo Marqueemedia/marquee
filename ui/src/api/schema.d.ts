@@ -1323,9 +1323,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["browse_mdblist_lists"];
+        get?: never;
         put?: never;
-        post?: never;
+        post: operations["browse_mdblist_lists"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4541,6 +4541,13 @@ export interface components {
             statuses: components["schemas"]["FacetBucketResponse"][];
             /** Format: int64 */
             unmonitored_count: number;
+        };
+        BrowseMdbListBody: {
+            grant_id?: string | null;
+            saved_list_id?: components["schemas"]["ImportListId"] | null;
+            /** @description `"user"` (your own lists) or `"top"` (popular public lists). */
+            scope?: string | null;
+            secret_override?: string | null;
         };
         BrowseTargetCardResponse: {
             /** Format: int32 */
@@ -12674,15 +12681,16 @@ export interface operations {
     };
     browse_mdblist_lists: {
         parameters: {
-            query?: {
-                /** @description `"user"` (your own lists) or `"top"` (popular public lists). */
-                scope?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BrowseMdbListBody"];
+            };
+        };
         responses: {
             /** @description Available MDBList lists for selection */
             200: {
@@ -12693,7 +12701,7 @@ export interface operations {
                     "application/json": components["schemas"]["MdbListSummary"][];
                 };
             };
-            /** @description MDBList API key not configured */
+            /** @description MDBList API key or OAuth not configured */
             400: {
                 headers: {
                     [name: string]: unknown;

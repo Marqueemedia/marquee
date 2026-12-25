@@ -50,7 +50,8 @@ pub use letterboxd::{
 };
 pub use mdblist::{MdbListImportConfig, MdbListImportListProvider};
 pub use myanimelist::{
-    DEFAULT_MAL_BASE_URL, MalWatchStatus, MyAnimeListImportConfig, MyAnimeListImportListProvider,
+    DEFAULT_MAL_BASE_URL, MalApiUnauthorizedError, MalWatchStatus, MyAnimeListImportConfig,
+    MyAnimeListImportListProvider,
 };
 pub use plex::{PlexImportConfig, PlexImportListProvider, PlexImportMode, validate_plex_rss_url};
 pub use relay_oauth::{
@@ -203,6 +204,7 @@ pub enum ImportListProviderClient {
         http: HttpClientFactory,
         resilience: HttpResilience,
         access_token: Option<SecretString>,
+        client_id: Option<SecretString>,
         base_url: Option<String>,
     },
     AniList {
@@ -448,6 +450,7 @@ pub fn build_import_list_provider(
                 http,
                 resilience,
                 access_token,
+                client_id,
                 base_url,
             },
         ) => {
@@ -456,6 +459,7 @@ pub fn build_import_list_provider(
             parsed.validate()?;
             Ok(Box::new(
                 SimklImportListProvider::new(http, resilience, parsed, access_token)
+                    .with_client_id(client_id)
                     .with_base_url(base_url),
             ))
         }

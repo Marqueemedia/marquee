@@ -71,8 +71,6 @@ export function useImportListsSettings() {
   const editingSavedAuthHeader = ref<string | null>(null);
   const showSecrets = ref(false);
   const clearSecret = ref(false);
-  const traktOAuthGrantId = ref<string | null>(null);
-  const traktOAuthUsername = ref<string | null>(null);
   const oauthGrantId = ref<string | null>(null);
   const oauthUsername = ref<string | null>(null);
   const browseLoading = ref(false);
@@ -218,8 +216,6 @@ export function useImportListsSettings() {
     editingSavedAuthHeader.value = null;
     showSecrets.value = false;
     clearSecret.value = false;
-    traktOAuthGrantId.value = null;
-    traktOAuthUsername.value = null;
     oauthGrantId.value = null;
     oauthUsername.value = null;
     form.provider = 'mdblist';
@@ -273,8 +269,6 @@ export function useImportListsSettings() {
     form.secret_override = '';
     showSecrets.value = false;
     clearSecret.value = false;
-    traktOAuthGrantId.value = null;
-    traktOAuthUsername.value = null;
     oauthGrantId.value = null;
     oauthUsername.value = null;
     testPreview.value = null;
@@ -330,7 +324,6 @@ export function useImportListsSettings() {
 
   function markEditingSecretPersisted(): void {
     editingHasSavedSecret.value = true;
-    traktOAuthGrantId.value = null;
     oauthGrantId.value = null;
     if (editingId.value) {
       const match = lists.value.find((row) => row.id === editingId.value);
@@ -369,7 +362,11 @@ export function useImportListsSettings() {
     browseLoading.value = true;
     browseError.value = '';
     try {
-      const items = await browseMdbListLists(scope);
+      const items = await browseMdbListLists(scope, {
+        grantId: oauthGrantId.value,
+        savedListId: editingId.value,
+        secretOverride: form.secret_override.trim() || null,
+      });
       if (unmounted || seq !== browseSeq) return;
       browseItems.value = items;
     } catch (err) {
@@ -377,7 +374,7 @@ export function useImportListsSettings() {
       browseItems.value = [];
       browseError.value = errorMessage(
         err,
-        'Could not load MDBList lists. Make sure your MDBList API key is saved in Settings → Metadata.',
+        'Could not load MDBList lists. Connect MDBList via OAuth or enter an MDBList API key.',
       );
     } finally {
       if (!unmounted && seq === browseSeq) {
@@ -406,7 +403,6 @@ export function useImportListsSettings() {
   function buildSecretFields(): {
     secret_override: string | undefined;
     clear_secret: boolean | undefined;
-    trakt_oauth_grant_id: string | undefined;
     oauth_grant_id: string | undefined;
   } {
     const desc = activeProvider.value;
@@ -414,7 +410,6 @@ export function useImportListsSettings() {
       return {
         secret_override: undefined,
         clear_secret: undefined,
-        trakt_oauth_grant_id: undefined,
         oauth_grant_id: undefined,
       };
     }
@@ -422,7 +417,6 @@ export function useImportListsSettings() {
     return {
       secret_override: wantsClear ? undefined : form.secret_override.trim() || undefined,
       clear_secret: wantsClear ? true : undefined,
-      trakt_oauth_grant_id: desc.usesTraktOAuth ? traktOAuthGrantId.value || undefined : undefined,
       oauth_grant_id: desc.supportsOAuth ? oauthGrantId.value || undefined : undefined,
     };
   }
@@ -440,7 +434,6 @@ export function useImportListsSettings() {
         config: serializeProviderConfig(form.provider, form.configs),
         secret_override: secrets.secret_override,
         clear_secret: secrets.clear_secret,
-        trakt_oauth_grant_id: secrets.trakt_oauth_grant_id,
         oauth_grant_id: secrets.oauth_grant_id,
         saved_list_id: editingId.value ?? undefined,
       });
@@ -474,7 +467,6 @@ export function useImportListsSettings() {
         media_filter: form.media_filter,
         config: serializeProviderConfig(form.provider, form.configs),
         secret_override: secrets.secret_override,
-        trakt_oauth_grant_id: secrets.trakt_oauth_grant_id,
         oauth_grant_id: secrets.oauth_grant_id,
         show_on_discover: form.show_on_discover,
         discover_sort_order: Number.isFinite(parsedSortOrder) ? parsedSortOrder : 100,
@@ -597,8 +589,6 @@ export function useImportListsSettings() {
     editingSavedAuthHeader,
     showSecrets,
     clearSecret,
-    traktOAuthGrantId,
-    traktOAuthUsername,
     oauthGrantId,
     oauthUsername,
     browseLoading,

@@ -107,7 +107,7 @@ const emit = defineEmits<{
       :saved-list-id="savedListId"
       :has-saved-secret="hasSavedSecret"
       :oauth-grant-id="oauthGrantId"
-      hint="Sign in with MDBList via OAuth, or leave unconnected to use your Settings → Metadata API key."
+      hint="Sign in with MDBList via OAuth, or enter a personal MDBList API key below."
       @authorized="emit('authorized', $event)"
       @error="emit('error', $event)"
     />
@@ -118,11 +118,11 @@ const emit = defineEmits<{
       v-model="secretOverride"
       v-model:show-secrets="showSecrets"
       v-model:clear-value="clearSecret"
-      label="Per-List MDBList API Key Override (Optional)"
+      label="MDBList API Key (Optional)"
       :configured="hasSavedSecret"
       clearable
-      placeholder="Leave blank to use Settings → Metadata key"
-      hint="Stored encrypted; only needed if this list belongs to a different MDBList account."
+      placeholder="Optional personal MDBList API key"
+      hint="Stored encrypted; use if not signing in with MDBList OAuth."
     />
   </div>
 </template>

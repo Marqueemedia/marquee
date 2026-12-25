@@ -9,6 +9,7 @@
 //! `MediaType::Anime`, and emits `mal_id` for zero-API local mapping.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -32,6 +33,22 @@ pub const DEFAULT_MAL_BASE_URL: &str = "https://api.myanimelist.net/v2";
 const MAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAL_PAGE_SIZE: usize = 100;
 const MAL_MAX_PAGES: usize = 5;
+
+/// Typed error returned when MyAnimeList rejects an OAuth Bearer token with HTTP 401/403.
+#[derive(Debug)]
+pub struct MalApiUnauthorizedError(pub u16);
+
+impl fmt::Display for MalApiUnauthorizedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MyAnimeList rejected the OAuth token (HTTP {}) — please reconnect MyAnimeList",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for MalApiUnauthorizedError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -222,10 +239,7 @@ impl MyAnimeListImportListProvider {
 
         let status = res.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            bail!(
-                "MyAnimeList rejected the OAuth token (HTTP {}) — please reconnect MyAnimeList",
-                status.as_u16()
-            );
+            return Err(MalApiUnauthorizedError(status.as_u16()).into());
         }
         if !status.is_success() {
             bail!("MyAnimeList returned HTTP {}", status.as_u16());

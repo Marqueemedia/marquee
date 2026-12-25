@@ -3027,3 +3027,183 @@ async fn import_lists_w5_audit_remediation_guards() {
         "non-Trakt saved_list_id must fail before polling Trakt"
     );
 }
+
+#[tokio::test]
+async fn import_list_oauth_providers_require_secret_on_enable_and_clear() {
+    use marquee_core::{CoreError, CreateImportListInput, UpdateImportListInput};
+    use marquee_domain::{ImportListAction, ImportListMediaFilter, ImportListProviderType};
+    use secrecy::SecretString;
+    use serde_json::json;
+
+    let (_dir, rt) = test_runtime_without_ffprobe("import_lists_oauth_enable_guard.sqlite", false).await;
+    let (admin, _requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    for provider in [
+        ImportListProviderType::Simkl,
+        ImportListProviderType::AniList,
+        ImportListProviderType::MyAnimeList,
+    ] {
+        let cfg = match provider {
+            ImportListProviderType::Simkl => {
+                json!({ "list_kind": "plan_to_watch", "media_scope": "all", "limit": 50 })
+            }
+            ImportListProviderType::AniList => json!({ "status": "planning", "limit": 50 }),
+            ImportListProviderType::MyAnimeList => json!({ "status": "plan_to_watch", "limit": 50 }),
+            _ => unreachable!(),
+        };
+
+        // Disabled without OAuth succeeds.
+        let disabled = rt
+            .import_lists
+            .create_for_actor(
+                CreateImportListInput {
+                    name: format!("Disabled {}", provider.as_str()),
+                    provider,
+                    enabled: false,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::All,
+                    config: cfg.clone(),
+                    secret_override: None,
+                    trakt_oauth_grant_id: None,
+                    oauth_grant_id: None,
+                    show_on_discover: false,
+                    discover_sort_order: 100,
+                    target_library_id: None,
+                    quality_profile_id: None,
+                    root_folder_id: None,
+                    monitored: true,
+                    search_on_add: false,
+                    min_rating: None,
+                    min_year: None,
+                    max_items_per_sync: 20,
+                    sync_interval_minutes: 360,
+                    request_user_id: None,
+                    tag_ids: vec![],
+                },
+                Some(&admin),
+            )
+            .await
+            .expect("disabled OAuth provider list without secret should save");
+
+        // Enabling without OAuth must be rejected on update_for_actor.
+        let err = rt
+            .import_lists
+            .update_for_actor(
+                disabled.id,
+                UpdateImportListInput {
+                    name: disabled.name.clone(),
+                    enabled: true,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::All,
+                    config: cfg.clone(),
+                    secret_override: None,
+                    clear_secret: None,
+                    trakt_oauth_grant_id: None,
+                    oauth_grant_id: None,
+                    show_on_discover: false,
+                    discover_sort_order: 100,
+                    target_library_id: None,
+                    quality_profile_id: None,
+                    root_folder_id: None,
+                    monitored: true,
+                    search_on_add: false,
+                    min_rating: None,
+                    min_year: None,
+                    max_items_per_sync: 20,
+                    sync_interval_minutes: 360,
+                    request_user_id: None,
+                    tag_ids: vec![],
+                },
+                Some(&admin),
+            )
+            .await
+            .expect_err("enabling OAuth provider without secret must fail");
+        assert!(matches!(err, CoreError::Validation { .. }));
+
+        // Creating enabled WITH secret succeeds, and clearing while remaining enabled fails.
+        let enabled = rt
+            .import_lists
+            .create_for_actor(
+                CreateImportListInput {
+                    name: format!("Enabled {}", provider.as_str()),
+                    provider,
+                    enabled: true,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::All,
+                    config: cfg.clone(),
+                    secret_override: Some(SecretString::from("test-oauth-tok".to_string())),
+                    trakt_oauth_grant_id: None,
+                    oauth_grant_id: None,
+                    show_on_discover: false,
+                    discover_sort_order: 100,
+                    target_library_id: None,
+                    quality_profile_id: None,
+                    root_folder_id: None,
+                    monitored: true,
+                    search_on_add: false,
+                    min_rating: None,
+                    min_year: None,
+                    max_items_per_sync: 20,
+                    sync_interval_minutes: 360,
+                    request_user_id: None,
+                    tag_ids: vec![],
+                },
+                Some(&admin),
+            )
+            .await
+            .expect("enabled OAuth provider with secret should save");
+
+        let clear_err = rt
+            .import_lists
+            .update_for_actor(
+                enabled.id,
+                UpdateImportListInput {
+                    name: enabled.name.clone(),
+                    enabled: true,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::All,
+                    config: cfg,
+                    secret_override: None,
+                    clear_secret: Some(true),
+                    trakt_oauth_grant_id: None,
+                    oauth_grant_id: None,
+                    show_on_discover: false,
+                    discover_sort_order: 100,
+                    target_library_id: None,
+                    quality_profile_id: None,
+                    root_folder_id: None,
+                    monitored: true,
+                    search_on_add: false,
+                    min_rating: None,
+                    min_year: None,
+                    max_items_per_sync: 20,
+                    sync_interval_minutes: 360,
+                    request_user_id: None,
+                    tag_ids: vec![],
+                },
+                Some(&admin),
+            )
+            .await
+            .expect_err("clearing secret while enabled must fail");
+        assert!(matches!(clear_err, CoreError::Validation { .. }));
+    }
+}
+
+#[tokio::test]
+async fn import_list_mal_and_mdblist_oauth_helpers_classify_unauthorized_for_refresh_retry() {
+    let mal_err: anyhow::Error = marquee_integrations::MalApiUnauthorizedError(401).into();
+    assert!(mal_err
+        .downcast_ref::<marquee_integrations::MalApiUnauthorizedError>()
+        .is_some());
+
+    let mdb_err: anyhow::Error = marquee_integrations::MdbListApiError {
+        kind: marquee_integrations::MdbListApiErrorKind::Unauthorized,
+        message: "MDBList rejected".to_string(),
+    }
+    .into();
+    assert!(
+        mdb_err
+            .downcast_ref::<marquee_integrations::MdbListApiError>()
+            .is_some_and(marquee_integrations::MdbListApiError::is_unauthorized)
+    );
+}

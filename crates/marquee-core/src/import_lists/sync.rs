@@ -15,21 +15,22 @@ use marquee_db::entities::{
     root_folders,
 };
 use marquee_domain::{
-    ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter,
-    ImportListProviderType, LibraryId, MediaType, MinimumAvailability, MonitorPreset, QueueClass,
-    RequestSource, RootFolderId, RoutingStage, SeriesType, SourceKind,
+    ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter, LibraryId,
+    MediaType, MinimumAvailability, MonitorPreset, QueueClass, RequestSource, RootFolderId,
+    RoutingStage, SeriesType, SourceKind,
 };
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::lists::import_list_capabilities;
-use marquee_integrations::{ExternalListItem, TraktApiError};
+use marquee_integrations::ExternalListItem;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::ImportListService;
+use super::oauth::is_oauth_unauthorized_error;
 use super::resolve::{ResolvedListItem, load_local_resolution_cache, resolve_external_items};
-use super::service::scrub_secret_message;
 use super::types::ImportListSyncOutcome;
+use super::validation::scrub_secret_message;
 use crate::acquisition::JOB_TARGET_SEARCH;
 use crate::catalog::{UpsertMovieInput, UpsertSeriesInput};
 use crate::error::CoreError;
@@ -149,16 +150,12 @@ impl ImportListService {
             }
         };
 
-        // 1. Fetch remote items outside any DB write transaction (with 1x OAuth refresh retry for Trakt).
+        // 1. Fetch remote items outside any DB write transaction (with 1x OAuth refresh retry
+        // for Trakt, MyAnimeList, and OAuth-connected MDBList).
         let fetch_cap = import_list_capabilities(list.provider).max_items_per_sync as usize;
         let raw_items: Vec<ExternalListItem> = match provider.fetch_items(fetch_cap).await {
             Ok(items) => items,
-            Err(e)
-                if list.provider == ImportListProviderType::Trakt
-                    && secret.is_some()
-                    && e.downcast_ref::<TraktApiError>()
-                        .is_some_and(TraktApiError::is_unauthorized) =>
-            {
+            Err(e) if secret.is_some() && is_oauth_unauthorized_error(list.provider, &e) => {
                 // Re-read the stored secret in case proactive refresh rotated it prior to this 401.
                 let latest_secret = self
                     .resolve_list_secret(None, Some(id), Some(list.provider))

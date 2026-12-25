@@ -840,4 +840,49 @@ describe('ImportListsSettingsView', () => {
       limit: 200,
     });
   });
+
+  it('serializes Simkl default list_kind as plan_to_watch and forwards MDBList browse secret context', async () => {
+    seedAuth(['system.settings', 'system.users']);
+    listImportListsMock.mockResolvedValue([]);
+    browseMdbListListsMock.mockResolvedValue([
+      { id: 123, name: 'Top 100', url: 'https://mdblist.com/lists/u/top-100', item_count: 100 },
+    ]);
+
+    const wrapper = mount(ImportListsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    await wrapper.findAll('button').find((b) => b.text().includes('Add Import List'))!.trigger('click');
+    await flushPromises();
+
+    // Forward pasted secret_override when browsing MDBList lists
+    const keyInput = wrapper.find('#mdblist-api-key-override');
+    await keyInput.setValue('my-mdb-key');
+    await wrapper.findAll('button').find((b) => b.text().trim() === 'My Lists')!.trigger('click');
+    await flushPromises();
+
+    expect(browseMdbListListsMock).toHaveBeenCalledWith('user', {
+      grantId: null,
+      savedListId: null,
+      secretOverride: 'my-mdb-key',
+    });
+
+    // Switch to Simkl and submit default form
+    await wrapper.find('button[data-provider="simkl"]').trigger('click');
+    await flushPromises();
+    const simklNameInput = wrapper.find('input[placeholder*="Simkl"]');
+    await simklNameInput.setValue('My Simkl Watchlist');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(createImportListMock).toHaveBeenCalledTimes(1);
+    const [simklBody] = createImportListMock.mock.calls[0]!;
+    expect(simklBody.provider).toBe('simkl');
+    expect(simklBody.config).toEqual({
+      list_kind: 'plan_to_watch',
+      media_scope: 'all',
+      limit: 200,
+    });
+  });
 });

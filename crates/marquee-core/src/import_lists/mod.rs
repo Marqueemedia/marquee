@@ -6,6 +6,7 @@
 
 mod jobs;
 mod oauth;
+mod provider_factory;
 mod resolve;
 mod service;
 mod sync;
@@ -60,6 +61,7 @@ pub struct ImportListService {
     trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
     provider_oauth_pending: Cache<String, oauth::PendingProviderOAuth>,
     provider_oauth_grants: Cache<String, oauth::AuthorizedProviderOAuthGrant>,
+    oauth_providers_cache: Cache<String, marquee_integrations::lists::RelayOAuthProviders>,
 }
 
 impl ImportListService {
@@ -97,6 +99,10 @@ impl ImportListService {
             .max_capacity(256)
             .time_to_live(Duration::from_secs(900))
             .build();
+        let oauth_providers_cache = Cache::builder()
+            .max_capacity(8)
+            .time_to_live(Duration::from_secs(300))
+            .build();
         Self {
             db,
             secret_key,
@@ -115,6 +121,7 @@ impl ImportListService {
             trakt_refresh_locks,
             provider_oauth_pending,
             provider_oauth_grants,
+            oauth_providers_cache,
         }
     }
 

@@ -4,22 +4,23 @@
 //! endpoints, and manual/bulk sync triggers while delegating all list persistence and sync
 //! orchestration to `marquee-core::import_lists`.
 //! Invariants: all endpoints require `system.settings`; provider OAuth discovery/start/poll
-//! require interactive `SessionUser`; Trakt browsing uses `POST` (may rotate expiring OAuth
-//! refresh tokens); CRUD and saved-list OAuth re-authorization record audit events.
+//! require interactive `SessionUser`; MDBList and Trakt browsing use `POST` (may carry secret
+//! overrides or rotate expiring OAuth refresh tokens); CRUD and saved-list OAuth re-authorization
+//! record audit events.
 
 use std::fmt;
 use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use utoipa::{IntoParams, ToSchema};
+use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::jobs::{DEDUP_IMPORT_LIST_SYNC_ALL, import_list_sync_dedup_key};
@@ -270,10 +271,28 @@ impl From<ImportListTestOutcome> for ImportListTestResponse {
     }
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct BrowseMdbListQuery {
+#[derive(Default, Deserialize, ToSchema)]
+pub struct BrowseMdbListBody {
     /// `"user"` (your own lists) or `"top"` (popular public lists).
     pub scope: Option<String>,
+    pub grant_id: Option<String>,
+    pub saved_list_id: Option<ImportListId>,
+    #[schema(value_type = Option<String>)]
+    pub secret_override: Option<SecretString>,
+}
+
+impl fmt::Debug for BrowseMdbListBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowseMdbListBody")
+            .field("scope", &self.scope)
+            .field("grant_id", &self.grant_id)
+            .field("saved_list_id", &self.saved_list_id)
+            .field(
+                "secret_override",
+                &self.secret_override.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -656,27 +675,33 @@ async fn sync_all_import_lists(
 }
 
 #[utoipa::path(
-    get,
+    post,
     path = "/import-lists/providers/mdblist/browse",
     tag = "Import Lists",
-    params(BrowseMdbListQuery),
+    request_body = BrowseMdbListBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Available MDBList lists for selection", body = [MdbListSummary]),
-        (status = 400, description = "MDBList API key not configured", body = ErrorEnvelope)
+        (status = 400, description = "MDBList API key or OAuth not configured", body = ErrorEnvelope)
     )
 )]
 async fn browse_mdblist_lists(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
-    Query(query): Query<BrowseMdbListQuery>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+    JsonObject(body): JsonObject<BrowseMdbListBody>,
 ) -> Result<Json<Vec<MdbListSummary>>, ApiError> {
     principal.require_permission("system.settings")?;
-    let scope = query.scope.as_deref().unwrap_or("user");
+    let scope = body.scope.as_deref().unwrap_or("user");
     let items = state
         .runtime
         .import_lists
-        .browse_mdblist_lists(scope)
+        .browse_mdblist_lists(
+            scope,
+            principal.user_id,
+            body.grant_id.as_deref(),
+            body.saved_list_id,
+            body.secret_override.as_ref().map(|s| s.expose_secret()),
+        )
         .await?;
     Ok(Json(items))
 }

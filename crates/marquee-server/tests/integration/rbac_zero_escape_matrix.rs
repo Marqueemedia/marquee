@@ -576,7 +576,11 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
         (Method::DELETE, "/api/v1/account/trakt", None),
         (Method::POST, "/api/v1/account/trakt/sync", None),
         (Method::GET, "/api/v1/import-lists", None),
-        (Method::GET, "/api/v1/import-lists/providers/mdblist/browse", None),
+        (
+            Method::POST,
+            "/api/v1/import-lists/providers/mdblist/browse",
+            Some(json!({ "scope": "top" })),
+        ),
         (
             Method::POST,
             "/api/v1/import-lists/providers/trakt/browse",

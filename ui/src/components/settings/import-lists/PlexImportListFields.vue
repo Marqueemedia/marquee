@@ -29,10 +29,12 @@ const emit = defineEmits<{
   error: [message: string];
 }>();
 
-const hasAuth = computed(() => Boolean(props.oauthGrantId || (props.hasSavedSecret && !modeChangedWithSavedSecret.value)));
-
 const modeChangedWithSavedSecret = computed(
   () => props.hasSavedSecret && Boolean(props.savedMode) && props.savedMode !== plex.value.mode,
+);
+
+const hasAuth = computed(() =>
+  Boolean(props.oauthGrantId || (props.hasSavedSecret && !modeChangedWithSavedSecret.value)),
 );
 
 watch(

@@ -52,7 +52,7 @@ Each multi-provider directory keeps its trait, declarative `*Capabilities`, shar
 | Download Clients | `downloads/` | `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs` |
 | Media Servers | `media_servers/` | `plex/{mod,cloud,watchlist}.rs`, `jellyfin.rs`, `silo.rs` |
 | Notifications | `notifications/` | `discord.rs`, `ntfy.rs`, `gotify.rs`, `pushover.rs`, `telegram.rs`, `webhook.rs`, `apprise.rs`, `custom_script.rs`, `email.rs` |
-| Import Lists | `lists/` | `http_fetch.rs`, `relay_oauth.rs`, `rss_parser/{mod,extract}.rs`, `mdblist.rs`, `trakt.rs`, `tmdb.rs`, `plex.rs`, `simkl.rs`, `anilist.rs`, `myanimelist.rs`, `letterboxd.rs`, `custom_json.rs`, `custom_rss.rs` |
+| Import Lists | `lists/` | `http_fetch.rs`, `relay_oauth/{mod,types}.rs`, `rss_parser/{mod,extract}.rs`, `mdblist.rs`, `trakt.rs`, `tmdb.rs`, `plex.rs`, `simkl.rs`, `anilist.rs`, `myanimelist.rs`, `letterboxd.rs`, `custom_json.rs`, `custom_rss.rs` |
 | Auth Providers | `auth_providers/` | `oidc.rs` (plus Plex/Jellyfin/Silo helpers in `media_servers/`) |
 | Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/{mod,movies,tv,discover,v4,dto}.rs`, `tvdb/{mod,series,episodes,search,dto,lang}.rs`, `trakt/{mod,oauth,feeds,dto}.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
 

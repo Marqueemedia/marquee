@@ -3,7 +3,7 @@
  * active-provider payload serialization.
  *
  * Centralizes provider metadata (labels, badges, descriptions, capabilities) and config
- * transforms for all 7 supported providers so `useImportListsSettings.ts` and
+ * transforms for all 10 supported providers so `useImportListsSettings.ts` and
  * `ImportListsSettingsView.vue` stay free of provider switchboards.
  */
 import type { ImportListProviderType } from '@/api/importLists';
@@ -74,7 +74,7 @@ export interface CustomFeedFormState {
 }
 
 export interface SimklFormState {
-  list_kind: 'watchlist' | 'watching' | 'completed' | 'hold' | 'dropped';
+  list_kind: 'plan_to_watch' | 'watching' | 'completed' | 'hold' | 'dropped' | 'all';
   media_scope: 'all' | 'movies' | 'shows' | 'anime';
   limit: number;
 }
@@ -119,7 +119,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     id: 'mdblist',
     label: 'MDBList',
     badge: 'MDBList',
-    description: 'Dynamic or static lists from mdblist.com using OAuth, your Metadata API key, or a per-list override.',
+    description: 'Dynamic or static lists from mdblist.com using 1-click OAuth or a per-list API key.',
     namePlaceholder: 'Top Sci-Fi Movies',
     supportsBrowsePicker: true,
     supportsSecretOverride: true,
@@ -287,7 +287,7 @@ export function createDefaultProviderConfigs(): ImportListProviderConfigs {
       limit: 200,
     },
     simkl: {
-      list_kind: 'watchlist',
+      list_kind: 'plan_to_watch',
       media_scope: 'all',
       limit: 200,
     },
@@ -480,11 +480,15 @@ export function hydrateProviderConfig(
     }
     case 'simkl': {
       const s = target.simkl;
-      const lk = typeof rawConfig.list_kind === 'string' ? rawConfig.list_kind : 'watchlist';
+      const lk = typeof rawConfig.list_kind === 'string' ? rawConfig.list_kind : 'plan_to_watch';
       s.list_kind =
-        lk === 'watching' || lk === 'completed' || lk === 'hold' || lk === 'dropped'
+        lk === 'watching' ||
+        lk === 'completed' ||
+        lk === 'hold' ||
+        lk === 'dropped' ||
+        lk === 'all'
           ? lk
-          : 'watchlist';
+          : 'plan_to_watch';
       const ms = typeof rawConfig.media_scope === 'string' ? rawConfig.media_scope : 'all';
       s.media_scope = ms === 'movies' || ms === 'shows' || ms === 'anime' ? ms : 'all';
       s.limit = clampLimit(rawConfig.limit, 200);

@@ -2,8 +2,8 @@
 /**
  * Metadata providers and rating/anime sync settings view (`/settings/metadata`).
  *
- * Delegates TheTVDB, TMDB, Marquee Relay, TVmaze, MDBList, and Trakt form state, connectivity
- * tests, and manual sync actions to `useMetadataSettingsForm` alongside `TvdbConfigModal` and
+ * Delegates TheTVDB, TMDB, Marquee Relay, and TVmaze form state, connectivity tests, and
+ * manual sync actions to `useMetadataSettingsForm` alongside `TvdbConfigModal` and
  * `TmdbConfigModal`. Route requires `system.settings`.
  */
 import { computed, onMounted, ref } from 'vue';
@@ -24,9 +24,7 @@ import {
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
-import MdbListConfigCard from '@/components/settings/metadata/MdbListConfigCard.vue';
 import TmdbConfigModal from '@/components/settings/metadata/TmdbConfigModal.vue';
-import TraktConfigCard from '@/components/settings/metadata/TraktConfigCard.vue';
 import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
 import {
@@ -36,9 +34,7 @@ import {
 
 const tmdbModalOpen = ref(false);
 const tvdbModalOpen = ref(false);
-const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist' | 'trakt_secret' | null>(
-  null,
-);
+const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | null>(null);
 const clearSecretError = ref<string | null>(null);
 
 const {
@@ -50,9 +46,6 @@ const {
   hasTmdbKey,
   hasTvdbKey,
   hasTvdbPin,
-  hasMdbListKey,
-  hasTraktSecret,
-  hasSavedTraktClientId,
   relayAvailable,
   tmdbMode,
   tvdbMode,
@@ -63,7 +56,6 @@ const {
   runTest,
   handleSyncAnime,
   handleSyncImdbRatings,
-  handleSyncMdbListRatings,
 } = useMetadataSettingsForm();
 
 function modeBadgeLabel(mode: string, fallbackDisabled: string): string {
@@ -91,8 +83,6 @@ const headerStatusSummary = computed(() => {
 const clearModalTitle = computed(() => {
   if (pendingClearSecret.value === 'tvdb') return 'Clear Stored TheTVDB API Key?';
   if (pendingClearSecret.value === 'tvdb_pin') return 'Clear Stored TheTVDB Subscriber PIN?';
-  if (pendingClearSecret.value === 'mdblist') return 'Clear Stored MDBList API Key?';
-  if (pendingClearSecret.value === 'trakt_secret') return 'Clear Stored Trakt Client Secret?';
   return 'Clear Stored TMDB Credential?';
 });
 
@@ -102,12 +92,6 @@ const clearModalMessage = computed(() => {
   }
   if (pendingClearSecret.value === 'tvdb_pin') {
     return 'Remove the stored TheTVDB Subscriber PIN? Your saved TheTVDB API Key will remain unchanged.';
-  }
-  if (pendingClearSecret.value === 'mdblist') {
-    return 'Remove the stored MDBList API Key? MDBList ratings sync and MDBList import lists will stop working until a new key is saved.';
-  }
-  if (pendingClearSecret.value === 'trakt_secret') {
-    return 'Remove the stored Trakt Client Secret? Public Trakt charts will still work, but OAuth Device Flow for personal watchlists and private lists will be disabled.';
   }
   return 'Remove the stored TMDB API Key / Read Token? If the Marquee Metadata Relay is enabled, Movie & Discover metadata will automatically fall back to the relay.';
 });
@@ -188,9 +172,7 @@ async function handleToggleSource(
   }
 }
 
-function requestClearSecret(
-  kind: 'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist' | 'trakt_secret',
-): void {
+function requestClearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin'): void {
   clearSecretError.value = null;
   pendingClearSecret.value = kind;
 }
@@ -541,34 +523,6 @@ onMounted(() => void load());
               </div>
             </div>
           </div>
-
-          <!-- MDBList Integration Card -->
-          <MdbListConfigCard
-            v-model:api-key="form.mdblist_api_key"
-            v-model:daily-budget="form.mdblist_daily_request_budget"
-            v-model:ratings-sync-enabled="form.mdblist_ratings_sync_enabled"
-            v-model:ratings-ttl-days="form.mdblist_ratings_ttl_days"
-            :has-key="hasMdbListKey"
-            :saving="saving"
-            :testing="testing"
-            @test="runTest('mdblist')"
-            @sync-ratings="handleSyncMdbListRatings"
-            @request-clear-key="requestClearSecret('mdblist')"
-            @save="saveSection('mdblist')"
-          />
-
-          <!-- Trakt Integration Card -->
-          <TraktConfigCard
-            v-model:client-id="form.trakt_client_id"
-            v-model:client-secret="form.trakt_client_secret"
-            :has-saved-client-id="hasSavedTraktClientId"
-            :has-secret="hasTraktSecret"
-            :saving="saving"
-            :testing="testing"
-            @test="runTest('trakt')"
-            @request-clear-secret="requestClearSecret('trakt_secret')"
-            @save="saveSection('trakt')"
-          />
         </div>
       </section>
 

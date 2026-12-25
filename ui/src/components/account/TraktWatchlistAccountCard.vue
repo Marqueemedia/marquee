@@ -196,7 +196,7 @@ onMounted(() => void loadStatus());
         >
           <AlertTriangle class="h-4 w-4 shrink-0 text-warn mt-0.5" />
           <span>
-            Trakt OAuth is not configured yet. An administrator needs to add a Trakt Client ID &amp; Client Secret in <strong>Settings → Metadata</strong>.
+            Trakt OAuth is not configured yet. Enable the Marquee Relay or contact your administrator to enable Trakt linking.
           </span>
         </div>
 

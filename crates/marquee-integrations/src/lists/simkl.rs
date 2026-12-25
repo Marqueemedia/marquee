@@ -34,6 +34,7 @@ const SIMKL_TIMEOUT: Duration = Duration::from_secs(20);
 #[serde(rename_all = "snake_case")]
 pub enum SimklListKind {
     #[default]
+    #[serde(alias = "watchlist")]
     PlanToWatch,
     Watching,
     Completed,
@@ -174,6 +175,7 @@ pub struct SimklImportListProvider {
     resilience: HttpResilience,
     config: SimklImportConfig,
     access_token: Option<SecretString>,
+    client_id: Option<SecretString>,
     base_url: String,
 }
 
@@ -189,8 +191,14 @@ impl SimklImportListProvider {
             resilience,
             config,
             access_token,
+            client_id: None,
             base_url: DEFAULT_SIMKL_BASE_URL.to_string(),
         }
+    }
+
+    pub fn with_client_id(mut self, client_id: Option<SecretString>) -> Self {
+        self.client_id = client_id.filter(|c| !c.expose_secret().trim().is_empty());
+        self
     }
 
     pub fn with_base_url(mut self, base_url: Option<String>) -> Self {
@@ -223,15 +231,24 @@ impl SimklImportListProvider {
 
     async fn fetch_raw(&self) -> Result<RawSimklAllItems> {
         let token = self.require_token()?.to_string();
+        let client_id = self
+            .client_id
+            .as_ref()
+            .map(|c| c.expose_secret().trim().to_string())
+            .filter(|c| !c.is_empty());
         let path = self.build_endpoint_path();
         let url = format!("{}{}", self.base_url, path);
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let res = send_with_resilience(&self.resilience, "simkl", || {
-            client
+            let mut req = client
                 .get(&url)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .bearer_auth(&token)
-                .timeout(SIMKL_TIMEOUT)
+                .timeout(SIMKL_TIMEOUT);
+            if let Some(ref cid) = client_id {
+                req = req.header("simkl-api-key", cid);
+            }
+            req
         })
         .await
         .map_err(|e| {
@@ -349,6 +366,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/sync/all-items/plantowatch"))
             .and(header("authorization", "Bearer simkl-secret-tok"))
+            .and(header("simkl-api-key", "simkl-app-cid"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "movies": [
                     { "movie": { "title": "Dune", "year": 2021, "ids": { "tmdb": "438631", "imdb": "tt1160419" } } }
@@ -369,6 +387,7 @@ mod tests {
             SimklImportConfig::default(),
             Some(SecretString::from("simkl-secret-tok".to_string())),
         )
+        .with_client_id(Some(SecretString::from("simkl-app-cid".to_string())))
         .with_base_url(Some(server.uri()));
 
         let items = provider.fetch_items(50).await.expect("fetch simkl items");
@@ -378,5 +397,20 @@ mod tests {
         assert_eq!(items[2].media_type, MediaType::Anime);
         assert_eq!(items[2].mal_id, Some(52991));
         assert_eq!(items[2].anilist_id, Some(154587));
+    }
+
+    #[test]
+    fn simkl_config_deserializes_plan_to_watch_and_watchlist_alias() {
+        let canonical: SimklImportConfig =
+            serde_json::from_value(json!({ "list_kind": "plan_to_watch" })).expect("canonical");
+        assert_eq!(canonical.list_kind, SimklListKind::PlanToWatch);
+
+        let legacy_alias: SimklImportConfig =
+            serde_json::from_value(json!({ "list_kind": "watchlist" })).expect("alias");
+        assert_eq!(legacy_alias.list_kind, SimklListKind::PlanToWatch);
+
+        let all_kind: SimklImportConfig =
+            serde_json::from_value(json!({ "list_kind": "all" })).expect("all");
+        assert_eq!(all_kind.list_kind, SimklListKind::All);
     }
 }

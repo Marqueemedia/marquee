@@ -1,6 +1,6 @@
 /**
- * Generic Import Lists management (MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS)
- * + list pickers & Trakt OAuth.
+ * Generic Import Lists management (MDBList, Trakt, TMDB, Plex, Letterboxd, Simkl, AniList,
+ * MyAnimeList, Custom JSON & RSS) + list pickers & unified OAuth.
  */
 import { api, type Schema } from '@/lib/http';
 
@@ -50,11 +50,21 @@ export function syncAllImportLists(): Promise<AsyncJobAcceptedResponse> {
 
 export function browseMdbListLists(
   scope: 'user' | 'top' = 'user',
-  signal?: AbortSignal,
+  options?: {
+    grantId?: string | null;
+    savedListId?: string | number | null;
+    secretOverride?: string | null;
+    signal?: AbortSignal;
+  },
 ): Promise<MdbListSummary[]> {
-  return api.get('/api/v1/import-lists/providers/mdblist/browse', {
-    query: { scope },
-    signal,
+  return api.post('/api/v1/import-lists/providers/mdblist/browse', {
+    body: {
+      scope,
+      grant_id: options?.grantId || null,
+      saved_list_id: options?.savedListId != null ? String(options.savedListId) : null,
+      secret_override: options?.secretOverride?.trim() || null,
+    },
+    signal: options?.signal,
   });
 }
 

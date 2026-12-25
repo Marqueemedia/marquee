@@ -1,16 +1,20 @@
 //! HTTP client for Marquee's unified Metadata Relay OAuth Broker (`/oauth/*`).
 //!
-//! Owns [`RelayOAuthClient`] and typed DTOs for relay capability discovery (`GET /oauth/providers`),
-//! stateless Device Code / PIN / `request_token` flows (Trakt, TMDB v4, Simkl, MDBList), and
-//! short-TTL Callback + atomic one-time Poll flows (AniList, MyAnimeList).
-//! Does *not* own DB persistence, token encryption, or list syncing (`marquee-core::import_lists`).
+//! Owns [`RelayOAuthClient`] and response parsers for relay capability discovery
+//! (`GET /oauth/providers`), stateless Device Code / PIN / `request_token` flows (Trakt, TMDB v4,
+//! Simkl, MDBList), and short-TTL Callback + atomic one-time Poll flows (AniList, MyAnimeList).
+//! DTO types live in `relay_oauth::types`. Does *not* own DB persistence, token encryption, or
+//! list syncing (`marquee-core::import_lists`).
 //!
 //! # Security Invariants
 //! - Uses pooled `HttpClientFactory::get_or_build_no_redirects(false, None)` and `validate_base_url`.
-//! - Wraps all returned tokens and `poll_secret` values in `SecretString` with redacted `Debug`.
+//! - Uses a tighter 5s timeout for `/oauth/providers` capability discovery so degraded relays do
+//!   not stall page loads.
 //! - Never auto-retries rotating refresh-token calls (`trakt_refresh`, `mdblist_refresh`,
 //!   `mal_refresh`) — paces via `HttpResilience::acquire_rate_limit` only.
 //! - Redacts all secrets and URLs on every error path.
+
+mod types;
 
 use std::fmt;
 use std::time::Duration;
@@ -18,8 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use serde::Deserialize;
 
 use crate::http::{
     HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_bytes, redact_secrets_in_text,
@@ -28,201 +31,14 @@ use crate::http::{
 use crate::metadata::{TraktDeviceCode, TraktDevicePollResult, TraktOAuthToken};
 use crate::resilience::HttpResilience;
 
+pub use types::{
+    RelayCallbackStart, RelayMdbListDeviceStart, RelayOAuthPollResult, RelayOAuthProviders,
+    RelayOAuthToken, RelaySimklPinStart, RelaySimklPollResult, RelayTmdbPollResult, RelayTmdbStart,
+    RelayTraktPkcePollResult,
+};
+
 const RELAY_OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Capability flags returned by `GET {relay}/oauth/providers`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct RelayOAuthProviders {
-    #[serde(default)]
-    pub trakt: bool,
-    #[serde(default)]
-    pub tmdb: bool,
-    #[serde(default)]
-    pub simkl: bool,
-    #[serde(default)]
-    pub anilist: bool,
-    #[serde(default)]
-    pub mal: bool,
-    #[serde(default)]
-    pub mdblist: bool,
-}
-
-/// Generic OAuth token bundle returned by relay poll/refresh endpoints.
-#[derive(Clone)]
-pub struct RelayOAuthToken {
-    pub access_token: SecretString,
-    pub refresh_token: Option<SecretString>,
-    pub expires_in: Option<i64>,
-    pub token_type: Option<String>,
-}
-
-impl fmt::Debug for RelayOAuthToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayOAuthToken")
-            .field("access_token", &"[REDACTED]")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("expires_in", &self.expires_in)
-            .field("token_type", &self.token_type)
-            .finish()
-    }
-}
-
-/// Start response for `POST /oauth/tmdb/start`.
-#[derive(Clone)]
-pub struct RelayTmdbStart {
-    pub request_token: SecretString,
-    pub authorize_url: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-impl fmt::Debug for RelayTmdbStart {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayTmdbStart")
-            .field("request_token", &"[REDACTED]")
-            .field("authorize_url", &redact_url_secrets(&self.authorize_url))
-            .field("expires_in", &self.expires_in)
-            .field("interval", &self.interval)
-            .finish()
-    }
-}
-
-/// Poll outcome for `POST /oauth/tmdb/poll`.
-#[derive(Clone)]
-pub enum RelayTmdbPollResult {
-    Pending,
-    Expired,
-    Authorized {
-        access_token: SecretString,
-        account_id: String,
-    },
-}
-
-impl fmt::Debug for RelayTmdbPollResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => f.write_str("RelayTmdbPollResult::Pending"),
-            Self::Expired => f.write_str("RelayTmdbPollResult::Expired"),
-            Self::Authorized { account_id, .. } => f
-                .debug_struct("RelayTmdbPollResult::Authorized")
-                .field("access_token", &"[REDACTED]")
-                .field("account_id", account_id)
-                .finish(),
-        }
-    }
-}
-
-/// Start response for `POST /oauth/simkl/pin/start`.
-#[derive(Debug, Clone)]
-pub struct RelaySimklPinStart {
-    pub user_code: String,
-    pub verification_url: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-/// Poll outcome for `POST /oauth/simkl/pin/poll`.
-#[derive(Clone)]
-pub enum RelaySimklPollResult {
-    Pending,
-    Expired,
-    Authorized { access_token: SecretString },
-}
-
-impl fmt::Debug for RelaySimklPollResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => f.write_str("RelaySimklPollResult::Pending"),
-            Self::Expired => f.write_str("RelaySimklPollResult::Expired"),
-            Self::Authorized { .. } => f.write_str("RelaySimklPollResult::Authorized([REDACTED])"),
-        }
-    }
-}
-
-/// Start response for `POST /oauth/mdblist/device/code`.
-#[derive(Clone)]
-pub struct RelayMdbListDeviceStart {
-    pub device_code: SecretString,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub verification_uri_complete: Option<String>,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-impl fmt::Debug for RelayMdbListDeviceStart {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayMdbListDeviceStart")
-            .field("device_code", &"[REDACTED]")
-            .field("user_code", &self.user_code)
-            .field("verification_uri", &self.verification_uri)
-            .field("expires_in", &self.expires_in)
-            .field("interval", &self.interval)
-            .finish()
-    }
-}
-
-/// Start response for `POST /oauth/{anilist,mal}/start`.
-#[derive(Clone)]
-pub struct RelayCallbackStart {
-    pub state: String,
-    pub poll_secret: SecretString,
-    pub authorize_url: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-impl fmt::Debug for RelayCallbackStart {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayCallbackStart")
-            .field("state", &"[REDACTED]")
-            .field("poll_secret", &"[REDACTED]")
-            .field("authorize_url", &redact_url_secrets(&self.authorize_url))
-            .field("expires_in", &self.expires_in)
-            .field("interval", &self.interval)
-            .finish()
-    }
-}
-
-/// Normalized poll outcome for MDBList, AniList, and MyAnimeList.
-#[derive(Debug, Clone)]
-pub enum RelayOAuthPollResult {
-    Pending,
-    SlowDown,
-    Denied,
-    Expired,
-    Authorized(RelayOAuthToken),
-}
-
-/// Poll outcome for Trakt PKCE (`POST /oauth/trakt/poll`).
-#[derive(Clone)]
-pub enum RelayTraktPkcePollResult {
-    Pending,
-    Denied,
-    Expired,
-    Authorized {
-        token: TraktOAuthToken,
-        client_id: Option<String>,
-    },
-}
-
-impl fmt::Debug for RelayTraktPkcePollResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => f.write_str("RelayTraktPkcePollResult::Pending"),
-            Self::Denied => f.write_str("RelayTraktPkcePollResult::Denied"),
-            Self::Expired => f.write_str("RelayTraktPkcePollResult::Expired"),
-            Self::Authorized { client_id, .. } => f
-                .debug_struct("RelayTraktPkcePollResult::Authorized")
-                .field("token", &"[REDACTED]")
-                .field("client_id", &client_id.as_ref().map(|_| "[SET]"))
-                .finish(),
-        }
-    }
-}
+const RELAY_OAUTH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Client for Marquee's unified Metadata Relay OAuth Broker (`/oauth/*`).
 #[derive(Clone)]
@@ -268,10 +84,10 @@ impl RelayOAuthClient {
         &self.base_url
     }
 
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply_auth(&self, req: reqwest::RequestBuilder, timeout: Duration) -> reqwest::RequestBuilder {
         let req = req
             .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(RELAY_OAUTH_TIMEOUT);
+            .timeout(timeout);
         if let Some(ref tok) = self.bearer_token {
             req.bearer_auth(tok.expose_secret().trim())
         } else {
@@ -287,7 +103,7 @@ impl RelayOAuthClient {
         self.resilience.acquire_rate_limit("relay:oauth", 5).await;
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self.apply_auth(client.post(&url));
+        let mut req = self.apply_auth(client.post(&url), RELAY_OAUTH_TIMEOUT);
         if let Some(b) = body {
             req = req.json(b);
         } else {
@@ -336,7 +152,7 @@ impl RelayOAuthClient {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/oauth/providers", self.base_url);
         let res = self
-            .apply_auth(client.get(&url))
+            .apply_auth(client.get(&url), RELAY_OAUTH_DISCOVERY_TIMEOUT)
             .send()
             .await
             .map_err(|e| {
@@ -682,6 +498,8 @@ impl RelayOAuthClient {
             status: String,
             #[serde(default)]
             access_token: Option<String>,
+            #[serde(default)]
+            client_id: Option<String>,
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay Simkl PIN poll response")?;
@@ -691,8 +509,13 @@ impl RelayOAuthClient {
                     .access_token
                     .filter(|s| !s.trim().is_empty())
                     .context("Relay Simkl authorized response missing access_token")?;
+                let client_id = raw
+                    .client_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 Ok(RelaySimklPollResult::Authorized {
                     access_token: SecretString::from(tok),
+                    client_id,
                 })
             }
             "pending" => Ok(RelaySimklPollResult::Pending),
@@ -913,172 +736,4 @@ fn parse_generic_token_response(bytes: &[u8], label: &str) -> Result<RelayOAuthT
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use wiremock::matchers::{body_json, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    #[tokio::test]
-    async fn relay_oauth_client_covers_discovery_device_pin_tmdb_callback_and_redaction() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/oauth/providers"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "trakt": true,
-                "tmdb": true,
-                "simkl": true,
-                "anilist": true,
-                "mal": true,
-                "mdblist": false
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/tmdb/start"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "request_token": "req-tok-secret",
-                "authorize_url": "https://www.themoviedb.org/auth/access?request_token=req-tok-secret",
-                "expires_in": 900,
-                "interval": 3
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/tmdb/poll"))
-            .and(body_json(json!({ "request_token": "req-tok-secret" })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "status": "authorized",
-                "access_token": "tmdb-v4-super-secret",
-                "account_id": "acct-42"
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/simkl/pin/start"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "user_code": "AB12C",
-                "verification_url": "https://simkl.com/pin",
-                "expires_in": 900,
-                "interval": 5
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/simkl/pin/poll"))
-            .and(body_json(json!({ "user_code": "AB12C" })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "status": "authorized",
-                "access_token": "simkl-secret-tok"
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/mal/start"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "state": "st-mal-1",
-                "poll_secret": "poll-secret-mal",
-                "authorize_url": "https://myanimelist.net/v1/oauth2/authorize?state=st-mal-1",
-                "expires_in": 300,
-                "interval": 3
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/mal/poll"))
-            .and(body_json(json!({ "state": "st-mal-1", "poll_secret": "wrong" })))
-            .respond_with(
-                ResponseTemplate::new(403).set_body_json(json!({ "error": "invalid_poll_secret" })),
-            )
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/mal/poll"))
-            .and(body_json(json!({ "state": "st-mal-1", "poll_secret": "poll-secret-mal" })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "status": "authorized",
-                "access_token": "mal-access-secret",
-                "refresh_token": "mal-refresh-secret",
-                "expires_in": 2678400,
-                "token_type": "Bearer"
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/oauth/mdblist/device/code"))
-            .respond_with(
-                ResponseTemplate::new(503)
-                    .set_body_json(json!({ "error": "provider_not_configured" })),
-            )
-            .mount(&server)
-            .await;
-
-        let client = RelayOAuthClient::new(HttpClientFactory::new_default(), &server.uri(), None)
-            .expect("client");
-
-        let providers = client.fetch_providers().await.expect("providers");
-        assert!(providers.trakt && providers.tmdb && providers.simkl && providers.anilist && providers.mal);
-        assert!(!providers.mdblist);
-
-        let tmdb_start = client.tmdb_start().await.expect("tmdb start");
-        assert!(!format!("{tmdb_start:?}").contains("req-tok-secret"));
-        match client
-            .tmdb_poll(tmdb_start.request_token.expose_secret())
-            .await
-            .expect("tmdb poll")
-        {
-            RelayTmdbPollResult::Authorized {
-                access_token,
-                account_id,
-            } => {
-                assert_eq!(access_token.expose_secret(), "tmdb-v4-super-secret");
-                assert_eq!(account_id, "acct-42");
-            }
-            other => panic!("unexpected TMDB poll: {other:?}"),
-        }
-
-        let simkl_start = client.simkl_start_pin().await.expect("simkl start");
-        assert_eq!(simkl_start.user_code, "AB12C");
-        match client.simkl_poll_pin("AB12C").await.expect("simkl poll") {
-            RelaySimklPollResult::Authorized { access_token } => {
-                assert_eq!(access_token.expose_secret(), "simkl-secret-tok");
-            }
-            other => panic!("unexpected Simkl poll: {other:?}"),
-        }
-
-        let mal_start = client.callback_start("mal").await.expect("mal start");
-        assert!(!format!("{mal_start:?}").contains("poll-secret-mal"));
-        assert!(client.callback_poll("mal", "st-mal-1", "wrong").await.is_err());
-        match client
-            .callback_poll("mal", "st-mal-1", mal_start.poll_secret.expose_secret())
-            .await
-            .expect("mal poll")
-        {
-            RelayOAuthPollResult::Authorized(tok) => {
-                assert_eq!(tok.access_token.expose_secret(), "mal-access-secret");
-                assert_eq!(
-                    tok.refresh_token.as_ref().map(|s| s.expose_secret()),
-                    Some("mal-refresh-secret")
-                );
-                assert!(!format!("{tok:?}").contains("mal-access-secret"));
-                assert!(!format!("{tok:?}").contains("mal-refresh-secret"));
-            }
-            other => panic!("unexpected MAL poll: {other:?}"),
-        }
-
-        let mdb_err = client
-            .mdblist_start_device()
-            .await
-            .expect_err("unconfigured mdblist must return error");
-        assert!(mdb_err.to_string().contains("not configured"));
-    }
-}
+mod tests;

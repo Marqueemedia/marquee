@@ -40,11 +40,12 @@ const emit = defineEmits<{
       <label class="block space-y-1">
         <span class="micro-label">Simkl List</span>
         <select v-model="simkl.list_kind" class="field text-base sm:text-sm">
-          <option value="watchlist">Plan to Watch (Watchlist)</option>
+          <option value="plan_to_watch">Plan to Watch (Watchlist)</option>
           <option value="watching">Watching</option>
           <option value="completed">Completed</option>
           <option value="hold">On Hold</option>
           <option value="dropped">Dropped</option>
+          <option value="all">All Statuses</option>
         </select>
       </label>
 

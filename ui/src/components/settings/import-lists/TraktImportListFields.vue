@@ -358,8 +358,8 @@ function handleCustomUrlInput(): void {
       :has-saved-secret="hasSavedOauth"
       :oauth-grant-id="oauthGrantId"
       :connected-label="oauthUsername ? `@${oauthUsername}` : null"
-      hint="Required for personal Watchlist, Recommendations, and private custom lists. Uses 1-click PKCE via the Metadata Relay (or Device Code if personal Trakt credentials are configured)."
-      unavailable-hint="Enable Use Marquee Relay (or configure personal Trakt Client ID & Secret) in Settings → Metadata to sign in with Trakt."
+      hint="Required for personal Watchlist, Recommendations, and private custom lists. Uses 1-click PKCE via the Marquee Relay."
+      unavailable-hint="Enable Use Marquee Relay in Settings → Metadata to sign in with Trakt."
       @authorized="handleTraktAuthorized"
       @error="emit('error', $event)"
     />

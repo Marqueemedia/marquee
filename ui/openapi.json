@@ -5422,25 +5422,21 @@
       }
     },
     "/api/v1/import-lists/providers/mdblist/browse": {
-      "get": {
+      "post": {
         "tags": [
           "Import Lists"
         ],
         "operationId": "browse_mdblist_lists",
-        "parameters": [
-          {
-            "name": "scope",
-            "in": "query",
-            "description": "`\"user\"` (your own lists) or `\"top\"` (popular public lists).",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowseMdbListBody"
+              }
             }
-          }
-        ],
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Available MDBList lists for selection",
@@ -5456,7 +5452,7 @@
             }
           },
           "400": {
-            "description": "MDBList API key not configured",
+            "description": "MDBList API key or OAuth not configured",
             "content": {
               "application/json": {
                 "schema": {
@@ -18969,6 +18965,40 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "BrowseMdbListBody": {
+        "type": "object",
+        "properties": {
+          "grant_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved_list_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportListId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"user\"` (your own lists) or `\"top\"` (popular public lists)."
+          },
+          "secret_override": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

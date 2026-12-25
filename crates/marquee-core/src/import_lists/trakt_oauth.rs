@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::ImportListService;
-use super::service::import_list_secret_aad;
+use super::validation::import_list_secret_aad;
 use crate::error::CoreError;
 
 const IMPORT_LIST_TRAKT_REFRESH_LEEWAY_SECS: i64 = 3_600;
@@ -561,7 +561,31 @@ impl ImportListService {
     ) -> Result<Vec<TraktListSummary>, CoreError> {
         match scope.trim().to_ascii_lowercase().as_str() {
             "trending" | "popular" | "top" => {
-                let client = self.settings.trakt_client().await?;
+                let clean_gid = grant_id.map(str::trim).filter(|s| !s.is_empty());
+                let raw_secret = if let Some(gid) = clean_gid {
+                    let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
+                        self.resolve_provider_grant_secret(
+                            gid,
+                            ImportListProviderType::Trakt,
+                            Some(actor_user_id),
+                        )
+                        .await?
+                    } else {
+                        self.resolve_trakt_grant_secret(gid, Some(actor_user_id))
+                            .await?
+                    };
+                    Some(resolved)
+                } else {
+                    self.resolve_list_secret(
+                        None,
+                        saved_list_id,
+                        Some(ImportListProviderType::Trakt),
+                    )
+                    .await?
+                };
+                let client = self
+                    .resolve_trakt_client(raw_secret.as_deref().map(String::as_str))
+                    .await?;
                 client
                     .list_public_lists(scope, 30)
                     .await

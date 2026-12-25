@@ -134,7 +134,7 @@ function requestSave(): void {
       <ListPlus class="h-7 w-7 mx-auto text-muted" />
       <p class="text-sm font-medium text-fg">No import lists configured yet</p>
       <p class="text-xs text-muted max-w-md mx-auto">
-        Add TMDB charts, Letterboxd RSS feeds, system-wide Plex watchlists, Custom JSON/RSS feeds, or connect MDBList and Trakt in Settings → Metadata.
+        Add TMDB charts, MDBList or Trakt lists, Letterboxd RSS feeds, system-wide Plex watchlists, or Custom JSON/RSS feeds.
       </p>
     </div>
 
