@@ -852,6 +852,7 @@ async fn upsert_target_media_files_in_tx(
             custom_format_score: Set(p.meta.custom_format_score),
             edition: Set(clean_opt_len_str(p.meta.edition.or(p.target_edition), 128)),
             original_filename: Set(clean_opt_len_str(Some(p.source_name), 512)),
+            revision: Set(clean_opt_len_str(p.meta.revision, 32)),
             media_info_json: Set(p.media_info_json),
             discovered_at: Set(now),
             ..Default::default()
@@ -881,6 +882,7 @@ async fn upsert_target_media_files_in_tx(
                     media_files::Column::CustomFormatScore,
                     media_files::Column::Edition,
                     media_files::Column::OriginalFilename,
+                    media_files::Column::Revision,
                     media_files::Column::MediaInfoJson,
                 ])
                 .to_owned(),

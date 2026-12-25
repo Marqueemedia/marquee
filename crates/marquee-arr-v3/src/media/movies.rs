@@ -370,6 +370,7 @@ pub async fn add_movie(
                 quality_profile_id,
                 monitored,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability,

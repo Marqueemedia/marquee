@@ -76,7 +76,7 @@ fn notification_to_arr_json(n: &NotificationChannelView) -> Value {
         "implementationName": impl_name,
         "configContract": contract,
         "fields": fields,
-        "tags": [],
+        "tags": n.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
     })
 }
 
@@ -202,6 +202,18 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let tag_ids: Vec<marquee_domain::TagId> = obj
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .filter(|v| *v > 0)
+                .map(marquee_domain::TagId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(SaveNotificationChannelInput {
         name,
         channel_type,
@@ -230,6 +242,7 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         on_request_approved: false,
         on_request_declined: false,
         on_request_available: false,
+        tag_ids,
         config,
         secrets: has_secrets.then_some(ChannelSecretConfig {
             webhook_url,

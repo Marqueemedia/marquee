@@ -32,6 +32,8 @@ pub struct TagResponse {
     pub indexers: u64,
     pub download_clients: u64,
     pub import_lists: u64,
+    pub notification_channels: u64,
+    pub media_servers: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -45,6 +47,8 @@ impl From<TagSummary> for TagResponse {
             indexers: s.indexers,
             download_clients: s.download_clients,
             import_lists: s.import_lists,
+            notification_channels: s.notification_channels,
+            media_servers: s.media_servers,
             total_usages: s.total_usages,
             created_at: s.created_at,
         }

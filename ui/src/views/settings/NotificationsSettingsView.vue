@@ -17,6 +17,7 @@ import {
   updateNotificationChannel,
   type NotificationChannelResponse,
 } from '@/api/integrations';
+import { listTags, type TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { NOTIFICATION_CHANNEL_PROVIDERS } from '@/lib/integrationDescriptors';
@@ -33,6 +34,12 @@ const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 const channels = ref<NotificationChannelResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
+const tagNameMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const t of tags.value) map[String(t.id)] = t.name;
+  return map;
+});
 const testingId = ref<string | null>(null);
 const togglingId = ref<string | null>(null);
 
@@ -57,7 +64,12 @@ async function load(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    channels.value = await listNotificationChannels();
+    const [ch, tagList] = await Promise.all([
+      listNotificationChannels(),
+      listTags().catch(() => [] as TagResponse[]),
+    ]);
+    channels.value = ch;
+    tags.value = tagList;
   } catch (err) {
     error.value =
       err instanceof ApiClientError ? err.message : 'Failed to load notification channels.';
@@ -116,6 +128,7 @@ async function toggleEnabled(c: NotificationChannelResponse): Promise<void> {
       on_request_approved: c.on_request_approved,
       on_request_declined: c.on_request_declined,
       on_request_available: c.on_request_available,
+      tag_ids: c.tag_ids ?? [],
       config: c.config,
       secrets: null,
     });
@@ -223,6 +236,15 @@ onMounted(() => void load());
                 {{ activeTriggerCount(c) }} triggers
               </span>
             </div>
+            <div v-if="c.tag_ids && c.tag_ids.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <span
+                v-for="tid in c.tag_ids"
+                :key="String(tid)"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-fg rounded-chip"
+              >
+                #{{ tagNameMap[String(tid)] ?? tid }}
+              </span>
+            </div>
             <div v-if="c.last_sent_at" class="font-mono text-[11px] text-muted">
               Last sent {{ formatRelative(c.last_sent_at) }}
               <template v-if="c.last_status"> · {{ c.last_status }}</template>
@@ -278,6 +300,7 @@ onMounted(() => void load());
       <NotificationChannelModal
         :open="modalOpen"
         :editing="editingChannel"
+        :tags="tags"
         @close="modalOpen = false"
         @saved="handleSaved"
       />

@@ -18,7 +18,7 @@ use marquee_domain::parser::{
     ParsedRelease, parse_release_name, release_matches_target_edition,
     release_matches_target_language,
 };
-use marquee_domain::quality::release_profiles::evaluate_release_profiles;
+use marquee_domain::quality::release_profiles::evaluate_release_profiles_for_media_type;
 use marquee_domain::quality::{
     CompiledRuleset, MatchedFormat, QualityProfile, ScoreContext,
     effective_profile_for_target_language, resolve_quality_name, score_release_with_context,
@@ -37,10 +37,11 @@ use serde::Serialize;
 
 use crate::acquisition::grab::{
     GrabOutcome, GrabReleaseRequest, build_claim_keys, dedup_episode_ids,
-    validate_grab_download_url,
+    select_delay_profile_for_media_type, validate_grab_download_url,
 };
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, clean_opt, validate_required_name};
 use crate::error::CoreError;
+use crate::quality::DelayProfileView;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air};
@@ -216,6 +217,7 @@ struct PushScopeSnapshot {
 
 struct PushEvalState {
     ruleset: Arc<CompiledRuleset>,
+    delay_profiles: Vec<DelayProfileView>,
     profiles_cache: HashMap<i64, QualityProfile>,
     bad_groups: Vec<String>,
     tags_by_target: HashMap<i64, Vec<TagId>>,
@@ -426,6 +428,7 @@ impl AcquisitionService {
         broadcast_pre_air_guard_enabled: bool,
     ) -> Result<PushEvalState, CoreError> {
         let ruleset = self.quality.compiled_ruleset().await?;
+        let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
         let profiles_cache = load_effective_quality_profiles(&self.quality).await?;
         let bad_groups = self.quality.active_bad_groups().await;
 
@@ -541,6 +544,7 @@ impl AcquisitionService {
 
         Ok(PushEvalState {
             ruleset,
+            delay_profiles,
             profiles_cache,
             bad_groups,
             tags_by_target,
@@ -612,10 +616,24 @@ impl AcquisitionService {
             rejections.push("Movie has not reached minimum availability yet".to_string());
         }
 
-        let rp_rejections = evaluate_release_profiles(
+        if let Some(dp) = select_delay_profile_for_media_type(
+            &eval_state.delay_profiles,
+            tag_ids,
+            media_type,
+        ) && ((ctx.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
+            || (ctx.protocol == DownloadProtocol::Torrent && !dp.enable_torrent))
+        {
+            rejections.push(format!(
+                "Delay profile '{}' disables {} downloads",
+                dp.name, ctx.protocol
+            ));
+        }
+
+        let rp_rejections = evaluate_release_profiles_for_media_type(
             &ctx.title,
             ctx.effective_indexer_id,
             tag_ids,
+            media_type,
             &eval_state.ruleset,
         );
         rejections.extend(rp_rejections);
@@ -759,6 +777,7 @@ impl AcquisitionService {
                         community_bad_groups: &eval_state.bad_groups,
                         profile: eff_profile.as_ref(),
                         ruleset: &eval_state.ruleset,
+                        propers_repacks_policy: ctx.auto_cfg.propers_repacks_policy,
                     },
                 );
                 if !upgrade_ok {

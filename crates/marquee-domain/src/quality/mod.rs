@@ -19,8 +19,11 @@ pub mod upgrade;
 
 pub use categories::{categorize_custom_format, quality_display_label};
 pub use compiled::CompiledRuleset;
-pub use release_profiles::ReleaseProfileRule;
+pub use release_profiles::{
+    ReleaseProfileRule, evaluate_release_profiles, evaluate_release_profiles_for_media_type,
+};
 pub use resolution::{normalize_external_quality, resolve_quality_name};
+pub use upgrade::is_upgrade_with_policy;
 pub use scorer::{
     MatchedFormat, ProfileMatchFile, ReleaseEvaluation, ScoreContext, UpgradeDecision, is_upgrade,
     matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,

@@ -110,6 +110,7 @@ impl OutboxHandler for NotificationOutboxHandler {
             if let Some(row) = row
                 && row.enabled
                 && NotificationService::is_subscribed(&row, event)
+                && self.service.channel_matches_event_tags(row.id, &notif).await?
             {
                 let detailed = self
                     .service

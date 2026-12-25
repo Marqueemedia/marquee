@@ -20,8 +20,9 @@ use marquee_db::{
     DbPools,
     entities::{
         delay_profile_tags, download_client_tags, import_list_tags, indexer_tags,
-        library_default_tags, library_routing_rule_tags, release_profile_tags, release_profiles,
-        tags, version_target_tags,
+        library_default_tags, library_routing_rule_tags, media_server_tags,
+        notification_channel_tags, release_profile_tags, release_profiles, tags,
+        version_target_tags,
     },
 };
 use marquee_domain::TagId;
@@ -41,6 +42,8 @@ pub struct TagSummary {
     pub release_profiles: u64,
     pub routing_rules: u64,
     pub import_lists: u64,
+    pub notification_channels: u64,
+    pub media_servers: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -55,6 +58,8 @@ impl TagSummary {
             || self.release_profiles > 0
             || self.routing_rules > 0
             || self.import_lists > 0
+            || self.notification_channels > 0
+            || self.media_servers > 0
     }
 }
 
@@ -191,6 +196,29 @@ impl TagService {
                 .all(conn)
                 .await?,
         );
+        let notif_counts = group_counts(
+            notification_channel_tags::Entity::find()
+                .select_only()
+                .column(notification_channel_tags::Column::TagId)
+                .expr_as(
+                    Func::count(Expr::col(notification_channel_tags::Column::ChannelId)),
+                    "cnt",
+                )
+                .group_by(notification_channel_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let ms_counts = group_counts(
+            media_server_tags::Entity::find()
+                .select_only()
+                .column(media_server_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(media_server_tags::Column::MediaServerId)), "cnt")
+                .group_by(media_server_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
 
         Ok(rows
             .into_iter()
@@ -203,6 +231,8 @@ impl TagService {
                 let release_profiles = rp_counts.get(&r.id).copied().unwrap_or(0);
                 let routing_rules = rr_counts.get(&r.id).copied().unwrap_or(0);
                 let import_lists = il_counts.get(&r.id).copied().unwrap_or(0);
+                let notification_channels = notif_counts.get(&r.id).copied().unwrap_or(0);
+                let media_servers = ms_counts.get(&r.id).copied().unwrap_or(0);
                 let total_usages = libraries
                     + version_targets
                     + indexers
@@ -210,7 +240,9 @@ impl TagService {
                     + delay_profiles
                     + release_profiles
                     + routing_rules
-                    + import_lists;
+                    + import_lists
+                    + notification_channels
+                    + media_servers;
                 TagSummary {
                     id: TagId::new(r.id),
                     name: r.name,
@@ -222,6 +254,8 @@ impl TagService {
                     release_profiles,
                     routing_rules,
                     import_lists,
+                    notification_channels,
+                    media_servers,
                     total_usages,
                     created_at: r.created_at.with_timezone(&Utc),
                 }
@@ -267,6 +301,8 @@ impl TagService {
             release_profiles: 0,
             routing_rules: 0,
             import_lists: 0,
+            notification_channels: 0,
+            media_servers: 0,
             total_usages: 0,
             created_at: inserted.created_at.with_timezone(&Utc),
         })
@@ -434,6 +470,16 @@ async fn tag_has_admin_usages_conn<C: sea_orm::ConnectionTrait>(
             .filter(import_list_tags::Column::TagId.eq(raw_id))
             .one(conn)
             .await?
+            .is_some()
+        || notification_channel_tags::Entity::find()
+            .filter(notification_channel_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
+            .is_some()
+        || media_server_tags::Entity::find()
+            .filter(media_server_tags::Column::TagId.eq(raw_id))
+            .one(conn)
+            .await?
             .is_some())
 }
 
@@ -476,6 +522,14 @@ async fn single_tag_usage(
         .filter(import_list_tags::Column::TagId.eq(raw_id))
         .count(conn)
         .await?;
+    let notification_channels = notification_channel_tags::Entity::find()
+        .filter(notification_channel_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let media_servers = media_server_tags::Entity::find()
+        .filter(media_server_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
     let total_usages = libraries
         + version_targets
         + indexers
@@ -483,7 +537,9 @@ async fn single_tag_usage(
         + delay_profiles
         + release_profiles
         + routing_rules
-        + import_lists;
+        + import_lists
+        + notification_channels
+        + media_servers;
     Ok(TagSummary {
         id,
         name: tag_row.name,
@@ -495,6 +551,8 @@ async fn single_tag_usage(
         release_profiles,
         routing_rules,
         import_lists,
+        notification_channels,
+        media_servers,
         total_usages,
         created_at: tag_row.created_at.with_timezone(&Utc),
     })

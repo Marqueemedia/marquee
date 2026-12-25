@@ -6,6 +6,7 @@ import {
   createDelayProfile,
   updateDelayProfile,
   type DelayProfileResponse,
+  type RuleMediaScope,
   type SaveDelayProfileBody,
 } from '@/api/quality';
 import type { TagResponse } from '@/api/tags';
@@ -33,6 +34,9 @@ const form = reactive({
   priority: 10,
   enabled: true,
   is_default: false,
+  media_type: 'any' as RuleMediaScope,
+  enable_usenet: true,
+  enable_torrent: true,
   preferred_protocol: 'usenet' as 'usenet' | 'torrent' | 'none',
   usenet_delay_mins: 180,
   torrent_delay_mins: 180,
@@ -75,6 +79,9 @@ watch(
       form.priority = dp.priority;
       form.enabled = dp.enabled;
       form.is_default = dp.is_default;
+      form.media_type = (dp.media_type ?? 'any') as RuleMediaScope;
+      form.enable_usenet = dp.enable_usenet ?? true;
+      form.enable_torrent = dp.enable_torrent ?? true;
       form.preferred_protocol = dp.preferred_protocol;
       form.usenet_delay_mins = dp.usenet_delay_mins;
       form.torrent_delay_mins = dp.torrent_delay_mins;
@@ -90,6 +97,9 @@ watch(
       form.priority = 10;
       form.enabled = true;
       form.is_default = false;
+      form.media_type = 'any';
+      form.enable_usenet = true;
+      form.enable_torrent = true;
       form.preferred_protocol = 'usenet';
       form.usenet_delay_mins = 180;
       form.torrent_delay_mins = 180;
@@ -150,6 +160,10 @@ async function handleSave(): Promise<void> {
     error.value = 'Delay profile name is required.';
     return;
   }
+  if (!form.enable_usenet && !form.enable_torrent) {
+    error.value = 'At least one protocol (Usenet or Torrent) must remain enabled.';
+    return;
+  }
   saving.value = true;
   error.value = '';
   const cfRaw = String(form.bypass_if_above_cf_score ?? '').trim();
@@ -159,6 +173,9 @@ async function handleSave(): Promise<void> {
     priority: Number(form.priority) || 1,
     enabled: form.enabled,
     is_default: form.is_default,
+    media_type: form.media_type,
+    enable_usenet: form.enable_usenet,
+    enable_torrent: form.enable_torrent,
     preferred_protocol: form.preferred_protocol,
     usenet_delay_mins: Math.max(0, Number(form.usenet_delay_mins) || 0),
     torrent_delay_mins: Math.max(0, Number(form.torrent_delay_mins) || 0),
@@ -230,6 +247,31 @@ async function handleSave(): Promise<void> {
           />
         </label>
       </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block space-y-1">
+          <span class="micro-label">Media Type Scope</span>
+          <select v-model="form.media_type" class="field text-base sm:text-sm" :disabled="form.is_default && form.media_type === 'any'">
+            <option value="any">All Media Types</option>
+            <option value="movie">Movies Only</option>
+            <option value="series">Series Only</option>
+            <option value="anime">Anime Only</option>
+          </select>
+        </label>
+        <div class="flex flex-wrap items-end gap-4 pb-1">
+          <label class="inline-flex min-h-10 sm:min-h-0 items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="form.enable_usenet" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Enable Usenet</span>
+          </label>
+          <label class="inline-flex min-h-10 sm:min-h-0 items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="form.enable_torrent" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Enable Torrent</span>
+          </label>
+        </div>
+      </div>
+      <p v-if="!form.enable_usenet && !form.enable_torrent" class="text-xs text-warn">
+        At least one protocol (Usenet or Torrent) must remain enabled.
+      </p>
 
       <label class="inline-flex min-h-10 sm:min-h-0 items-center gap-2 text-xs text-fg cursor-pointer">
         <input v-model="form.enabled" type="checkbox" class="accent-[var(--accent)]" />
@@ -419,7 +461,7 @@ async function handleSave(): Promise<void> {
 
     <template #footer>
       <button type="button" class="btn" @click="emit('close')">Cancel</button>
-      <button type="button" class="btn btn-primary" :disabled="saving" @click="handleSave">
+      <button type="button" class="btn btn-primary" :disabled="saving || (!form.enable_usenet && !form.enable_torrent)" @click="handleSave">
         <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
         <Save v-else class="h-3.5 w-3.5" />
         <span>Save Delay Profile</span>

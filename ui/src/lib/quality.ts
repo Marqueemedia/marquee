@@ -56,6 +56,8 @@ export function qualityDisplayLabel(canonical: string): string {
       return '4K WEB-DL';
     case 'WEBRip-2160p':
       return '4K WEBRip';
+    case 'HDTV-2160p':
+      return '4K HDTV';
     case 'Remux-1080p':
       return '1080p Remux';
     case 'Bluray-1080p':
@@ -110,6 +112,8 @@ export const CONDITION_TYPE_OPTIONS: readonly ConditionTypeOption[] = [
   { value: 'video_codec', label: 'Video Codec', placeholder: 'e.g. HEVC|x265' },
   { value: 'edition', label: 'Edition', placeholder: 'e.g. Director.?s Cut|Extended' },
   { value: 'language', label: 'Language', placeholder: 'e.g. English|Original' },
+  { value: 'language_except', label: 'Language (Except)', placeholder: 'e.g. English (matches non-English)' },
+  { value: 'release_type', label: 'Release Type', placeholder: 'single_episode | multi_episode | season_pack' },
   { value: 'size', label: 'Size (GB range)', placeholder: 'e.g. 10..50 or >=20' },
   { value: 'indexer_flag', label: 'Indexer Flag', placeholder: 'e.g. G_Freeleech|G_Internal' },
 ] as const;

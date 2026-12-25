@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::QualityProfileId;
+use crate::{PropersRepacksPolicy, QualityProfileId};
 use crate::parser::{ParsedRelease, parse_release_name};
 
 use super::compiled::CompiledRuleset;
@@ -48,11 +48,27 @@ pub fn normalize_release_stem(raw: &str) -> String {
     lower
 }
 
-/// Decide whether `candidate` should upgrade `current` under `profile`.
+/// Decide whether `candidate` should upgrade `current` under `profile` using the default
+/// [`PropersRepacksPolicy::PreferAndUpgrade`] behavior.
 pub fn is_upgrade(
     current: &ReleaseEvaluation,
     candidate: &ReleaseEvaluation,
     profile: &QualityProfile,
+) -> UpgradeDecision {
+    is_upgrade_with_policy(
+        current,
+        candidate,
+        profile,
+        PropersRepacksPolicy::PreferAndUpgrade,
+    )
+}
+
+/// Decide whether `candidate` should upgrade `current` under `profile` honoring `propers_policy`.
+pub fn is_upgrade_with_policy(
+    current: &ReleaseEvaluation,
+    candidate: &ReleaseEvaluation,
+    profile: &QualityProfile,
+    propers_policy: PropersRepacksPolicy,
 ) -> UpgradeDecision {
     if !candidate.accepted {
         return UpgradeDecision {
@@ -97,10 +113,12 @@ pub fn is_upgrade(
     // upgrade (prevents churn from non-persisted signals or scoring drift).
     let cur_stem = normalize_release_stem(&current.raw_title);
     let cand_stem = normalize_release_stem(&candidate.raw_title);
+    let revision_outranks = propers_policy == PropersRepacksPolicy::PreferAndUpgrade
+        && candidate.parsed.revision.outranks(&current.parsed.revision);
     if !cur_stem.is_empty()
         && cur_stem == cand_stem
         && cur_rank <= cand_rank
-        && !candidate.parsed.revision.outranks(&current.parsed.revision)
+        && !revision_outranks
     {
         return UpgradeDecision {
             should_upgrade: false,
@@ -134,7 +152,8 @@ pub fn is_upgrade(
     // 2. Same quality tier (or same Quality Group) -> compare Revisions and Custom Format scores
     if cand_rank == cur_rank {
         // Revision upgrade (PROPER / REPACK / REAL / v2) when CF score is equal or better
-        if candidate.parsed.revision.outranks(&current.parsed.revision)
+        if propers_policy == PropersRepacksPolicy::PreferAndUpgrade
+            && candidate.parsed.revision.outranks(&current.parsed.revision)
             && candidate.custom_format_score >= current.custom_format_score
         {
             let label = candidate.parsed.revision.label().unwrap_or("PROPER");
@@ -430,6 +449,24 @@ mod tests {
         );
         profile.cutoff_format_score = 0;
         assert!(is_upgrade(&cur, &repack, &profile).should_upgrade);
+        assert!(
+            !is_upgrade_with_policy(
+                &cur,
+                &repack,
+                &profile,
+                PropersRepacksPolicy::DoNotUpgrade,
+            )
+            .should_upgrade
+        );
+        assert!(
+            !is_upgrade_with_policy(
+                &cur,
+                &repack,
+                &profile,
+                PropersRepacksPolicy::DoNotPrefer,
+            )
+            .should_upgrade
+        );
     }
 
     #[test]

@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn trash_language_except_language_xors_negate_and_maps_radarr_sonarr_tables() {
+    fn trash_language_except_language_emits_language_except_and_maps_radarr_sonarr_tables() {
         let not_english_json = r#"{
             "trash_id": "lang-not-en",
             "name": "Language: Not English",
@@ -592,15 +592,16 @@ mod tests {
         else {
             panic!("expected CustomFormat");
         };
-        assert_eq!(cf.conditions[0].condition_type, "language");
+        assert_eq!(cf.conditions[0].condition_type, "language_except");
         assert_eq!(cf.conditions[0].pattern, "English");
         assert!(
-            cf.conditions[0].negate,
-            "exceptLanguage=true with negate=false must negate"
+            !cf.conditions[0].negate,
+            "exceptLanguage=true with negate=false must emit language_except without flipping negate"
         );
+        assert_eq!(cf.conditions[1].condition_type, "language_except");
         assert!(
-            !cf.conditions[1].negate,
-            "exceptLanguage=true with negate=true must XOR to false"
+            cf.conditions[1].negate,
+            "exceptLanguage=true with negate=true must preserve negate=true"
         );
         assert_eq!(cf.trash_scores.get("default"), Some(&-10000));
 

@@ -21,8 +21,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use marquee_db::DbPools;
 use marquee_db::entities::{
-    activity_history, episodes, media_external_ids, media_file_episodes, media_files, media_items,
-    root_folders, series_details, version_targets,
+    activity_history, collections, episodes, media_external_ids, media_file_episodes, media_files,
+    media_items, root_folders, series_details, version_targets,
 };
 use marquee_domain::hygiene::HygienePolicy;
 use marquee_domain::naming::MediaManagementConfig;
@@ -184,6 +184,7 @@ pub(super) struct TargetImportContext {
     pub(super) root_folder: root_folders::Model,
     pub(super) media_item: media_items::Model,
     pub(super) series_detail: Option<series_details::Model>,
+    pub(super) collection_name: Option<String>,
     pub(super) external_ids: Vec<media_external_ids::Model>,
     pub(super) item_episodes: Vec<episodes::Model>,
     pub(super) existing_files: Vec<media_files::Model>,
@@ -356,6 +357,14 @@ impl ImportService {
         } else {
             None
         };
+        let collection_name = if let Some(cid) = media_item.collection_id {
+            collections::Entity::find_by_id(cid)
+                .one(conn)
+                .await?
+                .map(|c| c.title)
+        } else {
+            None
+        };
         let external_ids = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::MediaItemId.eq(media_item.id))
             .all(conn)
@@ -401,6 +410,7 @@ impl ImportService {
             root_folder,
             media_item,
             series_detail,
+            collection_name,
             external_ids,
             item_episodes,
             existing_files,
@@ -456,6 +466,24 @@ impl ImportService {
             .into_iter()
             .map(|m| (m.id, m))
             .collect();
+
+        let mut collection_ids: Vec<i64> = media_map
+            .values()
+            .filter_map(|m| m.collection_id)
+            .collect();
+        collection_ids.sort_unstable();
+        collection_ids.dedup();
+        let collection_name_map: HashMap<i64, String> = if collection_ids.is_empty() {
+            HashMap::new()
+        } else {
+            collections::Entity::find()
+                .filter(collections::Column::Id.is_in(collection_ids))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|c| (c.id, c.title))
+                .collect()
+        };
 
         let non_movie_ids: Vec<i64> = media_map
             .values()
@@ -554,6 +582,9 @@ impl ImportService {
             }
             let media_id = media_item.id;
             let series_detail = series_map.get(&media_id).cloned();
+            let collection_name = media_item
+                .collection_id
+                .and_then(|cid| collection_name_map.get(&cid).cloned());
             let external_ids = ext_map.get(&media_id).cloned().unwrap_or_default();
             let item_episodes = eps_map.get(&media_id).cloned().unwrap_or_default();
             let sibling_target_count = sibling_counts.get(&media_id).copied().unwrap_or(1);
@@ -563,6 +594,7 @@ impl ImportService {
                 root_folder,
                 media_item,
                 series_detail,
+                collection_name,
                 external_ids,
                 item_episodes,
                 existing_files,

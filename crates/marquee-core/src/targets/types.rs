@@ -8,8 +8,8 @@
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     EpisodeId, ImportExclusionId, LibraryId, MediaFileId, MediaItemId, MediaType,
-    MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, RoutingMode,
-    RoutingRuleId, SourceKind, TagId, VersionTargetId,
+    MinimumAvailability, MonitorNewItems, MonitorPreset, QualityProfileId, RootFolderId,
+    RoutingMode, RoutingRuleId, SourceKind, TagId, VersionTargetId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,7 @@ pub struct VersionTargetSummary {
     pub quality_profile_id: Option<QualityProfileId>,
     pub monitored: bool,
     pub monitor_preset: MonitorPreset,
+    pub monitor_new_items: MonitorNewItems,
     pub edition: Option<String>,
     pub preferred_language: Option<String>,
     pub minimum_availability: MinimumAvailability,
@@ -76,6 +77,8 @@ pub struct MediaFileView {
     pub custom_format_score: Option<i32>,
     pub edition: Option<String>,
     pub original_filename: Option<String>,
+    pub indexer_flags: Vec<String>,
+    pub revision: Option<String>,
     pub media_info_json: Option<String>,
     pub episode_ids: Vec<EpisodeId>,
     pub discovered_at: DateTime<Utc>,
@@ -100,6 +103,7 @@ pub struct CreateVersionTargetInput {
     pub quality_profile_id: Option<QualityProfileId>,
     pub monitored: bool,
     pub monitor_preset: MonitorPreset,
+    pub monitor_new_items: MonitorNewItems,
     pub edition: Option<String>,
     pub preferred_language: Option<String>,
     pub minimum_availability: MinimumAvailability,
@@ -117,6 +121,7 @@ pub struct UpdateVersionTargetInput {
     pub quality_profile_id: Option<Option<QualityProfileId>>,
     pub monitored: Option<bool>,
     pub monitor_preset: Option<MonitorPreset>,
+    pub monitor_new_items: Option<MonitorNewItems>,
     pub edition: Option<Option<String>>,
     pub preferred_language: Option<Option<String>>,
     pub minimum_availability: Option<MinimumAvailability>,
@@ -236,6 +241,8 @@ pub struct UpsertMediaFileInput {
     pub custom_format_score: Option<i32>,
     pub edition: Option<String>,
     pub original_filename: Option<String>,
+    pub indexer_flags: Vec<String>,
+    pub revision: Option<String>,
     pub media_info_json: Option<String>,
     pub episode_ids: Vec<EpisodeId>,
 }
@@ -244,7 +251,8 @@ pub struct UpsertMediaFileInput {
 pub struct ImportExclusionView {
     pub id: ImportExclusionId,
     pub media_type: MediaType,
-    pub tmdb_id: i32,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
     pub created_at: DateTime<Utc>,
@@ -253,7 +261,8 @@ pub struct ImportExclusionView {
 #[derive(Debug, Clone)]
 pub struct AddImportExclusionInput {
     pub media_type: MediaType,
-    pub tmdb_id: i32,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
 }

@@ -52,6 +52,8 @@ pub struct NotificationChannelResponse {
     pub on_request_approved: bool,
     pub on_request_declined: bool,
     pub on_request_available: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<marquee_domain::TagId>,
     pub config: ChannelPublicConfig,
     pub has_webhook_url: bool,
     pub has_token: bool,
@@ -85,6 +87,7 @@ impl From<NotificationChannelView> for NotificationChannelResponse {
             on_request_approved: v.on_request_approved,
             on_request_declined: v.on_request_declined,
             on_request_available: v.on_request_available,
+            tag_ids: v.tag_ids,
             config: v.config,
             has_webhook_url: v.has_webhook_url,
             has_token: v.has_token,
@@ -189,6 +192,8 @@ pub struct SaveNotificationChannelBody {
     #[serde(default)]
     pub on_request_available: bool,
     #[serde(default)]
+    pub tag_ids: Vec<marquee_domain::TagId>,
+    #[serde(default)]
     pub config: ChannelPublicConfig,
     pub secrets: Option<ChannelSecretBody>,
 }
@@ -211,6 +216,7 @@ impl From<SaveNotificationChannelBody> for SaveNotificationChannelInput {
             on_request_approved: b.on_request_approved,
             on_request_declined: b.on_request_declined,
             on_request_available: b.on_request_available,
+            tag_ids: b.tag_ids,
             config: b.config,
             secrets: b.secrets.map(Into::into),
         }
@@ -248,6 +254,12 @@ async fn create_notification(
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<(StatusCode, Json<NotificationChannelResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    if body.tag_ids.len() > 100 {
+        return Err(ApiError::validation(
+            "tag_ids",
+            "tag_ids cannot exceed 100 items",
+        ));
+    }
     state
         .runtime
         .notifications
@@ -310,6 +322,12 @@ async fn update_notification(
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    if body.tag_ids.len() > 100 {
+        return Err(ApiError::validation(
+            "tag_ids",
+            "tag_ids cannot exceed 100 items",
+        ));
+    }
     let channel_id = NotificationChannelId::new(id);
     state
         .runtime

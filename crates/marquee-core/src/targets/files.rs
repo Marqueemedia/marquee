@@ -110,6 +110,25 @@ impl TargetService {
                         }
                     }
 
+                    let existing_file = media_files::Entity::find()
+                        .filter(media_files::Column::VersionTargetId.eq(target.id))
+                        .filter(media_files::Column::RelativePath.eq(&rel_path))
+                        .one(tx)
+                        .await?;
+                    let normalized_flags: Vec<String> = input
+                        .indexer_flags
+                        .iter()
+                        .map(|f| f.trim())
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let next_indexer_flags_json = if !normalized_flags.is_empty() {
+                        serde_json::to_string(&normalized_flags).ok()
+                    } else {
+                        existing_file.as_ref().and_then(|f| f.indexer_flags_json.clone())
+                    };
+                    let next_revision = clean_opt_len(input.revision, 32)
+                        .or_else(|| existing_file.as_ref().and_then(|f| f.revision.clone()));
                     let active_model = media_files::ActiveModel {
                         version_target_id: Set(target.id),
                         relative_path: Set(rel_path.clone()),
@@ -128,6 +147,8 @@ impl TargetService {
                         custom_format_score: Set(input.custom_format_score),
                         edition: Set(clean_opt_len(input.edition, 128)),
                         original_filename: Set(clean_opt_len(input.original_filename, 512)),
+                        indexer_flags_json: Set(next_indexer_flags_json),
+                        revision: Set(next_revision),
                         media_info_json: Set(input.media_info_json),
                         discovered_at: Set(now),
                         ..Default::default()
@@ -154,6 +175,8 @@ impl TargetService {
                                 media_files::Column::CustomFormatScore,
                                 media_files::Column::Edition,
                                 media_files::Column::OriginalFilename,
+                                media_files::Column::IndexerFlagsJson,
+                                media_files::Column::Revision,
                                 media_files::Column::MediaInfoJson,
                             ])
                             .to_owned(),

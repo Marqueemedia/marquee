@@ -208,10 +208,16 @@ fn compute_file_cf_score(
     community_bad_groups: &[String],
 ) -> i32 {
     let source_name = file_source_name(file);
+    let stored_flags: Vec<String> = file
+        .indexer_flags_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
     let ctx = ScoreContext {
         size_bytes: u64::try_from(file.size_bytes).ok().filter(|&s| s > 0),
         runtime_mins,
         original_language,
+        indexer_flags: &stored_flags,
         community_bad_groups,
         ..Default::default()
     };
@@ -858,6 +864,8 @@ mod tests {
             custom_format_score: score,
             edition: None,
             original_filename: Some(name.to_string()),
+            indexer_flags_json: None,
+            revision: None,
             media_info_json: None,
             discovered_at: now,
         };
@@ -995,6 +1003,8 @@ mod tests {
             custom_format_score: Some(-500),
             edition: None,
             original_filename: Some("Movie.2024.1080p.WEB-DL.HEVC.AAC5.1-GRP.mkv".to_string()),
+            indexer_flags_json: None,
+            revision: None,
             media_info_json: None,
             discovered_at: Utc::now().fixed_offset(),
         };

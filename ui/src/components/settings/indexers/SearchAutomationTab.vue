@@ -8,6 +8,7 @@ export interface SearchAutoForm {
   sweep_cooldown_hours: number;
   max_auto_grabs_per_hour: number;
   protocol_preference: string;
+  propers_repacks_policy: 'prefer_and_upgrade' | 'do_not_upgrade' | 'do_not_prefer';
   auto_search_on_add: boolean;
   broadcast_pre_air_guard_enabled: boolean;
 }
@@ -56,6 +57,15 @@ const emit = defineEmits<{
           <input v-model.number="form.max_auto_grabs_per_hour" type="number" min="0" max="1000" class="field font-mono text-base sm:text-sm" />
         </label>
       </div>
+
+      <label class="block max-w-sm space-y-1">
+        <span class="micro-label">Propers &amp; Repacks</span>
+        <select v-model="form.propers_repacks_policy" class="field text-base sm:text-sm">
+          <option value="prefer_and_upgrade">Prefer and Upgrade</option>
+          <option value="do_not_upgrade">Do Not Upgrade Automatically</option>
+          <option value="do_not_prefer">Do Not Prefer (Use Custom Formats)</option>
+        </select>
+      </label>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-border">
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">

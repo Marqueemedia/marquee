@@ -285,6 +285,64 @@ impl Default for HdrMatchMode {
     }
 }
 
+define_str_enum!(RuleMediaScope, "rule_media_scope" {
+    Any => "any",
+    Movie => "movie",
+    Series => "series",
+    Anime => "anime",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for RuleMediaScope {
+    fn default() -> Self {
+        Self::Any
+    }
+}
+
+impl RuleMediaScope {
+    pub fn matches_media_type(self, media_type: MediaType) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Movie => media_type == MediaType::Movie,
+            Self::Series => media_type == MediaType::Series,
+            Self::Anime => media_type == MediaType::Anime,
+        }
+    }
+
+    pub fn from_media_type(media_type: MediaType) -> Self {
+        match media_type {
+            MediaType::Movie => Self::Movie,
+            MediaType::Series => Self::Series,
+            MediaType::Anime => Self::Anime,
+        }
+    }
+}
+
+define_str_enum!(MonitorNewItems, "monitor_new_items" {
+    All => "all",
+    None => "none",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for MonitorNewItems {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+define_str_enum!(PropersRepacksPolicy, "propers_repacks_policy" {
+    PreferAndUpgrade => "prefer_and_upgrade",
+    DoNotUpgrade => "do_not_upgrade",
+    DoNotPrefer => "do_not_prefer",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for PropersRepacksPolicy {
+    fn default() -> Self {
+        Self::PreferAndUpgrade
+    }
+}
+
 define_str_enum!(VersionFolderLayout, "version_folder_layout" {
     SharedFolder => "shared_folder",
     SeparateFolders => "separate_folders",
@@ -584,6 +642,18 @@ mod tests {
             RoutingStage::Reconcile,
         ]);
         assert_roundtrip(&[HdrMatchMode::Any, HdrMatchMode::HdrOnly, HdrMatchMode::SdrOnly]);
+        assert_roundtrip(&[
+            RuleMediaScope::Any,
+            RuleMediaScope::Movie,
+            RuleMediaScope::Series,
+            RuleMediaScope::Anime,
+        ]);
+        assert_roundtrip(&[MonitorNewItems::All, MonitorNewItems::None]);
+        assert_roundtrip(&[
+            PropersRepacksPolicy::PreferAndUpgrade,
+            PropersRepacksPolicy::DoNotUpgrade,
+            PropersRepacksPolicy::DoNotPrefer,
+        ]);
         assert_roundtrip(&[
             VersionFolderLayout::SharedFolder,
             VersionFolderLayout::SeparateFolders,

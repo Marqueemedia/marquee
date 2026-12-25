@@ -85,7 +85,8 @@ impl From<ImportFileResult> for ImportFileResultResponse {
 pub struct ImportExclusionResponse {
     pub id: ImportExclusionId,
     pub media_type: MediaType,
-    pub tmdb_id: i32,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
     pub created_at: DateTime<Utc>,
@@ -97,6 +98,7 @@ impl From<ImportExclusionView> for ImportExclusionResponse {
             id: v.id,
             media_type: v.media_type,
             tmdb_id: v.tmdb_id,
+            tvdb_id: v.tvdb_id,
             title: v.title,
             year: v.year,
             created_at: v.created_at,
@@ -107,7 +109,10 @@ impl From<ImportExclusionView> for ImportExclusionResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AddImportExclusionBody {
     pub media_type: MediaType,
-    pub tmdb_id: i32,
+    #[serde(default)]
+    pub tmdb_id: Option<i32>,
+    #[serde(default)]
+    pub tvdb_id: Option<i32>,
     pub title: String,
     pub year: Option<i32>,
 }
@@ -294,6 +299,7 @@ pub(super) async fn add_exclusion(
         .add_import_exclusion(AddImportExclusionInput {
             media_type: body.media_type,
             tmdb_id: body.tmdb_id,
+            tvdb_id: body.tvdb_id,
             title: body.title,
             year: body.year,
         })

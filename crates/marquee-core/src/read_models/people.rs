@@ -863,6 +863,7 @@ mod tests {
                     minimum_availability: MinimumAvailability::Released,
                     use_season_folders: false,
                     monitor_preset: MonitorPreset::All,
+                    monitor_new_items: marquee_domain::MonitorNewItems::All,
                     edition: None,
                     preferred_language: None,
                     source_kind: SourceKind::Manual,

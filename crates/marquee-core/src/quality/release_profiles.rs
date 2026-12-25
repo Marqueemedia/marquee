@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use marquee_db::entities::{release_profile_tags, release_profiles};
 use marquee_domain::quality::{CompiledRuleset, ReleaseProfileRule};
-use marquee_domain::{IndexerId, ReleaseProfileId, TagId};
+use marquee_domain::{IndexerId, ReleaseProfileId, RuleMediaScope, TagId};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -71,6 +71,7 @@ impl QualityService {
                     let saved = release_profiles::ActiveModel {
                         name: Set(clean.name),
                         enabled: Set(clean.enabled),
+                        media_type: Set(clean.media_type.as_str().to_string()),
                         required_json: Set(req_json),
                         ignored_json: Set(ign_json),
                         indexer_id: Set(clean.indexer_id.map(IndexerId::as_i64)),
@@ -140,6 +141,7 @@ impl QualityService {
                     let mut active: release_profiles::ActiveModel = existing.into();
                     active.name = Set(clean.name);
                     active.enabled = Set(clean.enabled);
+                    active.media_type = Set(clean.media_type.as_str().to_string());
                     active.required_json = Set(req_json);
                     active.ignored_json = Set(ign_json);
                     active.indexer_id = Set(clean.indexer_id.map(IndexerId::as_i64));
@@ -214,6 +216,10 @@ pub(super) fn model_to_domain_release_profile(
         required: parse_string_vec_json(&m.required_json),
         ignored: parse_string_vec_json(&m.ignored_json),
         indexer_id: m.indexer_id.map(IndexerId::new),
+        media_type: m
+            .media_type
+            .parse::<RuleMediaScope>()
+            .unwrap_or(RuleMediaScope::Any),
         tag_ids,
     }
 }
@@ -254,6 +260,7 @@ pub(super) async fn hydrate_release_profiles(
             required: domain_rule.required,
             ignored: domain_rule.ignored,
             indexer_id: domain_rule.indexer_id,
+            media_type: domain_rule.media_type,
             tag_ids: domain_rule.tag_ids,
             compile_warnings: compiled.warnings,
             created_at,

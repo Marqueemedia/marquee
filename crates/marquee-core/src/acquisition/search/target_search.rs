@@ -20,13 +20,14 @@ use marquee_domain::parser::{
     build_target_search_terms, parse_release_name, release_matches_target_edition,
     release_matches_target_language,
 };
-use marquee_domain::quality::release_profiles::evaluate_release_profiles;
+use marquee_domain::quality::release_profiles::evaluate_release_profiles_for_media_type;
 use marquee_domain::quality::{
     CompiledRuleset, QualityProfile, ReleaseEvaluation, ScoreContext,
     effective_profile_for_target_language, score_release_with_context,
 };
 use marquee_domain::{
-    DownloadProtocol, FreeleechMode, IndexerId, QualityProfileId, TagId, VersionTargetId,
+    DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, QualityProfileId,
+    TagId, VersionTargetId,
 };
 use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
 use marquee_integrations::indexers::{
@@ -34,10 +35,10 @@ use marquee_integrations::indexers::{
 };
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::acquisition::grab::{select_delay_profile, select_download_client_by_tags};
+use crate::acquisition::grab::{select_delay_profile_for_media_type, select_download_client_by_tags};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
-use crate::quality::PreferredProtocol;
+use crate::quality::{DelayProfileView, PreferredProtocol};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::matching::{
@@ -83,6 +84,9 @@ struct TargetEvalEnv<'a> {
     seadex_entry: Option<marquee_integrations::quality_sync::SeaDexEntry>,
     seadex_best_bonus: Option<i32>,
     seadex_preferred_bonus: Option<i32>,
+    propers_repacks_policy: PropersRepacksPolicy,
+    active_delay_profile: Option<DelayProfileView>,
+    target_media_type: Option<MediaType>,
     season: Option<i32>,
     episode: Option<i32>,
     interactive: bool,
@@ -219,22 +223,28 @@ impl AcquisitionService {
             .map(|(_, v)| v)
             .unwrap_or_default();
         let global_protocol_override = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
+        let target_media_type = ctx.item.media_type.parse::<MediaType>().ok();
+        let active_delay_profile = select_delay_profile_for_media_type(
+            &delay_profiles,
+            &ctx.tag_ids,
+            target_media_type,
+        )
+        .cloned();
         let protocol_ranking = match global_protocol_override {
             Some(pref) => ProtocolRanking::Override(pref),
-            None => {
-                let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
-                match select_delay_profile(&delay_profiles, &ctx.tag_ids)
-                    .map(|dp| dp.preferred_protocol)
-                {
-                    Some(PreferredProtocol::Usenet) => {
-                        ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet)
-                    }
-                    Some(PreferredProtocol::Torrent) => {
-                        ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent)
-                    }
-                    _ => ProtocolRanking::None,
+            None => match active_delay_profile
+                .as_ref()
+                .map(|dp| dp.preferred_protocol)
+            {
+                Some(PreferredProtocol::Usenet) => {
+                    ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet)
                 }
-            }
+                Some(PreferredProtocol::Torrent) => {
+                    ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent)
+                }
+                _ => ProtocolRanking::None,
+            },
         };
         let seadex_entry = if auto_cfg.seadex_enabled {
             self.resolve_seadex_entry_for_item(&ctx.item, Some(&ctx.ext_ids))
@@ -265,6 +275,9 @@ impl AcquisitionService {
             seadex_entry,
             seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
             seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
+            propers_repacks_policy: auto_cfg.propers_repacks_policy,
+            active_delay_profile,
+            target_media_type,
             season,
             episode,
             interactive,
@@ -842,10 +855,21 @@ impl AcquisitionService {
             reasons.push("Indexer requires freeleech releases only".to_string());
         }
 
-        let rp_rejections = evaluate_release_profiles(
+        if let Some(ref dp) = env.active_delay_profile
+            && ((rel.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
+                || (rel.protocol == DownloadProtocol::Torrent && !dp.enable_torrent))
+        {
+            reasons.push(format!(
+                "Delay profile '{}' disables {} downloads",
+                dp.name, rel.protocol
+            ));
+        }
+
+        let rp_rejections = evaluate_release_profiles_for_media_type(
             &rel.title,
             Some(IndexerId::new(idx_row.id)),
             &env.ctx.tag_ids,
+            env.target_media_type,
             env.ruleset,
         );
         reasons.extend(rp_rejections);
@@ -922,6 +946,7 @@ impl AcquisitionService {
                         community_bad_groups: &env.bad_groups,
                         profile: prof,
                         ruleset: env.ruleset,
+                        propers_repacks_policy: env.propers_repacks_policy,
                     },
                 )
             }

@@ -18,7 +18,7 @@ use marquee_core::{
     TargetListFilter, UpdateVersionTargetInput, UpsertSeriesInput,
 };
 use marquee_domain::{
-    ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability,
+    ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability, MonitorNewItems,
     MonitorPreset, QualityProfileId, QueueClass, SeriesType, SourceKind, TagId, VersionTargetId,
 };
 
@@ -417,6 +417,17 @@ pub async fn add_series(
         )
         .await?;
 
+    let monitor_new_items = match body
+        .get("monitorNewItems")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "none" => MonitorNewItems::None,
+        _ => MonitorNewItems::All,
+    };
+
     let mut detail = runtime
         .targets
         .create_target_with_routing(
@@ -429,6 +440,7 @@ pub async fn add_series(
                 quality_profile_id,
                 monitored,
                 monitor_preset,
+                monitor_new_items,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -529,6 +541,13 @@ async fn update_series_inner(
         .filter(|v| *v > 0)
         .map(|v| Some(QualityProfileId::new(v)));
     let monitored = body.get("monitored").and_then(Value::as_bool);
+    let monitor_new_items = body
+        .get("monitorNewItems")
+        .and_then(Value::as_str)
+        .map(|raw| match raw.to_ascii_lowercase().as_str() {
+            "none" => MonitorNewItems::None,
+            _ => MonitorNewItems::All,
+        });
     let use_season_folders = body.get("seasonFolder").and_then(Value::as_bool);
     let tag_ids = body.get("tags").and_then(Value::as_array).map(|arr| {
         arr.iter()
@@ -544,6 +563,7 @@ async fn update_series_inner(
             UpdateVersionTargetInput {
                 quality_profile_id: qp,
                 monitored,
+                monitor_new_items,
                 use_season_folders,
                 tag_ids,
                 ..Default::default()

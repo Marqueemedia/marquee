@@ -5,6 +5,7 @@
 //! bounded concurrency, and persists delivery statuses in a single batched `write_tx`.
 //! Does *not* own outbox topic routing (`outbox.rs`) or pure input validation (`validation.rs`).
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,8 +17,11 @@ use secrecy::ExposeSecret;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use marquee_db::{DbPools, entities::notification_channels};
-use marquee_domain::{NotificationChannelId, NotificationChannelType};
+use marquee_db::{
+    DbPools,
+    entities::{notification_channel_tags, notification_channels, tags, version_target_tags, version_targets},
+};
+use marquee_domain::{NotificationChannelId, NotificationChannelType, TagId};
 use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text};
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, EmailChannel, NotificationChannel,
@@ -212,6 +216,7 @@ impl NotificationService {
     fn model_to_view(
         &self,
         row: notification_channels::Model,
+        tag_ids: Vec<TagId>,
     ) -> Result<NotificationChannelView, CoreError> {
         let channel_type = NotificationChannelType::from_str(&row.channel_type)
             .unwrap_or(NotificationChannelType::Webhook);
@@ -258,6 +263,7 @@ impl NotificationService {
             on_request_approved: row.on_request_approved,
             on_request_declined: row.on_request_declined,
             on_request_available: row.on_request_available,
+            tag_ids,
             config,
             has_webhook_url: secrets
                 .webhook_url
@@ -430,12 +436,96 @@ impl NotificationService {
         Ok((effective_config, effective_secrets))
     }
 
+    async fn load_channel_tags_map(
+        &self,
+        channel_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<TagId>>, CoreError> {
+        if channel_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = notification_channel_tags::Entity::find()
+            .filter(notification_channel_tags::Column::ChannelId.is_in(channel_ids.to_vec()))
+            .all(self.db.read().conn())
+            .await?;
+        let mut map: HashMap<i64, Vec<TagId>> = HashMap::new();
+        for r in rows {
+            map.entry(r.channel_id)
+                .or_default()
+                .push(TagId::new(r.tag_id));
+        }
+        for ids in map.values_mut() {
+            ids.sort_by_key(|t| t.as_i64());
+        }
+        Ok(map)
+    }
+
+    async fn load_event_target_tags(
+        &self,
+        payload: &NotificationPayload,
+    ) -> Result<Option<HashSet<i64>>, CoreError> {
+        let Some(data) = payload.details.as_ref() else {
+            return Ok(None);
+        };
+        let conn = self.db.read().conn();
+        if let Some(vt_id) = data.get("version_target_id").and_then(serde_json::Value::as_i64) {
+            let rows = version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::VersionTargetId.eq(vt_id))
+                .all(conn)
+                .await?;
+            return Ok(Some(rows.into_iter().map(|r| r.tag_id).collect()));
+        }
+        if let Some(mid) = data.get("media_item_id").and_then(serde_json::Value::as_i64) {
+            let vt_ids: Vec<i64> = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(mid))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            if vt_ids.is_empty() {
+                return Ok(Some(HashSet::new()));
+            }
+            let rows = version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::VersionTargetId.is_in(vt_ids))
+                .all(conn)
+                .await?;
+            return Ok(Some(rows.into_iter().map(|r| r.tag_id).collect()));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn channel_matches_event_tags(
+        &self,
+        channel_id: i64,
+        payload: &NotificationPayload,
+    ) -> Result<bool, CoreError> {
+        let event_tags = self.load_event_target_tags(payload).await?;
+        let Some(target_tags) = event_tags else {
+            return Ok(true);
+        };
+        let ch_tags = notification_channel_tags::Entity::find()
+            .filter(notification_channel_tags::Column::ChannelId.eq(channel_id))
+            .all(self.db.read().conn())
+            .await?;
+        if ch_tags.is_empty() {
+            return Ok(true);
+        }
+        Ok(ch_tags.iter().any(|ct| target_tags.contains(&ct.tag_id)))
+    }
+
     pub async fn list(&self) -> Result<Vec<NotificationChannelView>, CoreError> {
         let rows = notification_channels::Entity::find()
             .order_by_asc(notification_channels::Column::Name)
             .all(self.db.read().conn())
             .await?;
-        rows.into_iter().map(|r| self.model_to_view(r)).collect()
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut tags_map = self.load_channel_tags_map(&ids).await?;
+        rows.into_iter()
+            .map(|r| {
+                let tag_ids = tags_map.remove(&r.id).unwrap_or_default();
+                self.model_to_view(r, tag_ids)
+            })
+            .collect()
     }
 
     pub async fn get(&self, id: NotificationChannelId) -> Result<NotificationChannelView, CoreError> {
@@ -443,7 +533,9 @@ impl NotificationService {
             .one(self.db.read().conn())
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Notification channel {id} not found")))?;
-        self.model_to_view(row)
+        let mut tags_map = self.load_channel_tags_map(&[row.id]).await?;
+        let tag_ids = tags_map.remove(&row.id).unwrap_or_default();
+        self.model_to_view(row, tag_ids)
     }
 
     pub async fn create(
@@ -484,6 +576,13 @@ impl NotificationService {
                 "Failed serializing notification config: {e}"
             ))
         })?;
+        let clean_tags: Vec<i64> = input
+            .tag_ids
+            .iter()
+            .map(|t| t.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let full_config = input.config.clone();
         let incoming_secrets = input.secrets.clone();
         let now = Utc::now().fixed_offset();
@@ -496,8 +595,22 @@ impl NotificationService {
                 let initial_config_json = initial_config_json.clone();
                 let full_config = full_config.clone();
                 let incoming_secrets = incoming_secrets.clone();
+                let clean_tags = clean_tags.clone();
                 let svc = svc.clone();
                 Box::pin(async move {
+                    if !clean_tags.is_empty() {
+                        let found = tags::Entity::find()
+                            .filter(tags::Column::Id.is_in(clean_tags.clone()))
+                            .all(tx)
+                            .await?
+                            .len();
+                        if found != clean_tags.len() {
+                            return Err(CoreError::validation(
+                                "One or more referenced tag IDs do not exist",
+                                Some("tag_ids"),
+                            ));
+                        }
+                    }
                     let row = notification_channels::ActiveModel {
                         name: Set(name),
                         channel_type: Set(input.channel_type.as_str().to_string()),
@@ -547,12 +660,24 @@ impl NotificationService {
                     } else {
                         row
                     };
+                    if !clean_tags.is_empty() {
+                        let links: Vec<notification_channel_tags::ActiveModel> = clean_tags
+                            .iter()
+                            .map(|tid| notification_channel_tags::ActiveModel {
+                                channel_id: Set(row.id),
+                                tag_id: Set(*tid),
+                            })
+                            .collect();
+                        notification_channel_tags::Entity::insert_many(links)
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(row)
                 })
             })
             .await?;
 
-        self.model_to_view(saved)
+        self.model_to_view(saved, clean_tags.into_iter().map(TagId::new).collect())
     }
 
     pub async fn update(
@@ -569,6 +694,13 @@ impl NotificationService {
         )
         .await?;
         normalize_email_recipients_in_config(input.channel_type, &mut input.config)?;
+        let clean_tags: Vec<i64> = input
+            .tag_ids
+            .iter()
+            .map(|t| t.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let now = Utc::now().fixed_offset();
         let incoming_config = input.config.clone();
         let incoming_secrets = input.secrets.clone();
@@ -580,6 +712,7 @@ impl NotificationService {
                 let name = name.clone();
                 let incoming_config = incoming_config.clone();
                 let incoming_secrets = incoming_secrets.clone();
+                let clean_tags = clean_tags.clone();
                 let svc = svc.clone();
                 Box::pin(async move {
                     let existing = notification_channels::Entity::find_by_id(id.as_i64())
@@ -588,6 +721,19 @@ impl NotificationService {
                         .ok_or_else(|| {
                             CoreError::NotFound(format!("Notification channel {id} not found"))
                         })?;
+                    if !clean_tags.is_empty() {
+                        let found = tags::Entity::find()
+                            .filter(tags::Column::Id.is_in(clean_tags.clone()))
+                            .all(tx)
+                            .await?
+                            .len();
+                        if found != clean_tags.len() {
+                            return Err(CoreError::validation(
+                                "One or more referenced tag IDs do not exist",
+                                Some("tag_ids"),
+                            ));
+                        }
+                    }
 
                     let (effective_config, effective_secrets) = svc
                         .resolve_existing_channel_update(
@@ -642,12 +788,28 @@ impl NotificationService {
                             CoreError::from(e)
                         }
                     })?;
+                    notification_channel_tags::Entity::delete_many()
+                        .filter(notification_channel_tags::Column::ChannelId.eq(row.id))
+                        .exec(tx)
+                        .await?;
+                    if !clean_tags.is_empty() {
+                        let links: Vec<notification_channel_tags::ActiveModel> = clean_tags
+                            .iter()
+                            .map(|tid| notification_channel_tags::ActiveModel {
+                                channel_id: Set(row.id),
+                                tag_id: Set(*tid),
+                            })
+                            .collect();
+                        notification_channel_tags::Entity::insert_many(links)
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(row)
                 })
             })
             .await?;
 
-        self.model_to_view(saved)
+        self.model_to_view(saved, clean_tags.into_iter().map(TagId::new).collect())
     }
 
     pub async fn delete(&self, id: NotificationChannelId) -> Result<(), CoreError> {
@@ -782,9 +944,21 @@ impl NotificationService {
             .all(self.db.read().conn())
             .await?;
 
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let tags_map = self.load_channel_tags_map(&ids).await?;
+        let event_tags = self.load_event_target_tags(payload).await?;
         let target_rows: Vec<(usize, notification_channels::Model)> = rows
             .into_iter()
             .filter(|row| Self::is_subscribed(row, payload.event))
+            .filter(|row| {
+                let Some(ref target_tags) = event_tags else {
+                    return true;
+                };
+                let Some(ch_tags) = tags_map.get(&row.id).filter(|t| !t.is_empty()) else {
+                    return true;
+                };
+                ch_tags.iter().any(|t| target_tags.contains(&t.as_i64()))
+            })
             .enumerate()
             .collect();
 
@@ -1018,6 +1192,7 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("https://hooks.example.test/1".to_string()),
                     ..Default::default()
@@ -1043,6 +1218,7 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("https://hooks.example.test/2".to_string()),
                     ..Default::default()
@@ -1124,6 +1300,7 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: true,
+                tag_ids: vec![],
                 config: ChannelPublicConfig::default(),
                 secrets: None,
             })
@@ -1148,6 +1325,7 @@ mod tests {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: true,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     recipients: Some(vec![
                         "  Admin@Example.com ".to_string(),

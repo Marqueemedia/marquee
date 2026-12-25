@@ -137,6 +137,7 @@ impl ScannerService {
                 quality_profile_id: ctx.resolved_scan_profile_id,
                 monitored: ctx.library.monitor_on_scan,
                 monitor_preset: ctx.default_monitor_preset,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: hints.effective_edition.clone(),
                 preferred_language: None,
                 minimum_availability: ctx.default_min_avail,

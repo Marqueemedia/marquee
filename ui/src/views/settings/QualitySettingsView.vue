@@ -715,7 +715,17 @@ onMounted(() => void loadAll());
               </label>
               <label class="block space-y-1">
                 <span class="micro-label">Pattern</span>
+                <select
+                  v-if="cond.condition_type === 'release_type'"
+                  v-model="cond.pattern"
+                  class="field font-mono text-base sm:text-xs"
+                >
+                  <option value="single_episode">single_episode</option>
+                  <option value="multi_episode">multi_episode</option>
+                  <option value="season_pack">season_pack</option>
+                </select>
                 <input
+                  v-else
                   v-model="cond.pattern"
                   type="text"
                   :placeholder="conditionPatternPlaceholder(cond.condition_type)"

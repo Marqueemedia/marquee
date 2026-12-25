@@ -275,13 +275,19 @@ impl ImportListService {
         }
 
         // 5. Load exclusions and existing catalog external IDs for fast deduplication.
-        let (exclusions, existing_tmdb_keys) = {
+        let ((tmdb_exclusions, tvdb_exclusions), existing_tmdb_keys) = {
             let conn = self.db.read().conn();
             let excl_rows = import_exclusions::Entity::find().all(conn).await?;
-            let mut excl_set = HashSet::with_capacity(excl_rows.len());
+            let mut tmdb_excl = HashSet::with_capacity(excl_rows.len());
+            let mut tvdb_excl = HashSet::new();
             for e in excl_rows {
                 if let Ok(mt) = MediaType::from_str(&e.media_type) {
-                    excl_set.insert((mt, e.tmdb_id));
+                    if let Some(tid) = e.tmdb_id {
+                        tmdb_excl.insert((mt, tid));
+                    }
+                    if let Some(tvdb) = e.tvdb_id {
+                        tvdb_excl.insert((mt, tvdb));
+                    }
                 }
             }
             let ext_rows = media_external_ids::Entity::find()
@@ -299,7 +305,7 @@ impl ImportListService {
                     }
                 }
             }
-            (excl_set, existing)
+            ((tmdb_excl, tvdb_excl), existing)
         };
 
         // 6. For CreateRequest lists, resolve and validate the target requester ONCE before the loop
@@ -423,7 +429,11 @@ impl ImportListService {
                 outcome.skipped_filtered += 1;
                 continue;
             }
-            if exclusions.contains(&(item.media_type, item.tmdb_id)) {
+            if tmdb_exclusions.contains(&(item.media_type, item.tmdb_id))
+                || item
+                    .tvdb_id
+                    .is_some_and(|tvdb| tvdb_exclusions.contains(&(item.media_type, tvdb)))
+            {
                 outcome.skipped_excluded += 1;
                 continue;
             }
@@ -623,6 +633,7 @@ impl ImportListService {
                 quality_profile_id,
                 monitored: list.monitored,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: min_avail,

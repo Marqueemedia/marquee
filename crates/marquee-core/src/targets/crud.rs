@@ -204,6 +204,7 @@ impl TargetService {
                             .map(QualityProfileId::as_i64)),
                         monitored: Set(input.monitored),
                         monitor_preset: Set(input.monitor_preset.as_str().to_string()),
+                        monitor_new_items: Set(input.monitor_new_items.as_str().to_string()),
                         edition: Set(edition),
                         preferred_language: Set(preferred_language),
                         minimum_availability: Set(input
@@ -550,6 +551,9 @@ impl TargetService {
                     }
                     if let Some(preset) = input.monitor_preset {
                         active.monitor_preset = Set(preset.as_str().to_string());
+                    }
+                    if let Some(mni) = input.monitor_new_items {
+                        active.monitor_new_items = Set(mni.as_str().to_string());
                     }
                     if let Some(ed) = edition {
                         active.edition = Set(clean_opt_len(ed, 128));
@@ -937,6 +941,7 @@ mod tests {
                 quality_profile_id: None,
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -960,6 +965,7 @@ mod tests {
                 quality_profile_id: None,
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -992,6 +998,8 @@ mod tests {
                 custom_format_score: Some(0),
                 edition: None,
                 original_filename: None,
+                indexer_flags: vec![],
+                revision: None,
                 media_info_json: None,
                 episode_ids: vec![],
             })
@@ -1094,6 +1102,7 @@ mod tests {
                     quality_profile_id: None,
                     monitored: true,
                     monitor_preset: MonitorPreset::All,
+                    monitor_new_items: marquee_domain::MonitorNewItems::All,
                     edition: None,
                     preferred_language: None,
                     minimum_availability: MinimumAvailability::Released,
@@ -1186,6 +1195,7 @@ mod tests {
                 quality_profile_id: None,
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,
@@ -1207,6 +1217,7 @@ mod tests {
                 quality_profile_id: None,
                 monitored: true,
                 monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: MinimumAvailability::Released,

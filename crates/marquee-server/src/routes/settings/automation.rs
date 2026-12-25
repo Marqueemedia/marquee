@@ -86,6 +86,8 @@ pub struct AutomationSettingsDto {
     pub default_seed_time_limit_mins: Option<i32>,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
+    #[serde(default)]
+    pub propers_repacks_policy: marquee_domain::PropersRepacksPolicy,
     #[serde(default = "default_true_dto")]
     pub broadcast_pre_air_guard_enabled: bool,
     #[serde(default = "default_true_dto")]
@@ -132,6 +134,8 @@ pub struct UpdateAutomationSettingsBody {
     pub default_seed_time_limit_mins: Option<i32>,
     #[serde(default = "default_protocol_preference_dto")]
     pub protocol_preference: String,
+    #[serde(default)]
+    pub propers_repacks_policy: marquee_domain::PropersRepacksPolicy,
     #[serde(default = "default_true_dto")]
     pub broadcast_pre_air_guard_enabled: bool,
     #[serde(default = "default_true_dto")]
@@ -187,6 +191,7 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             default_seed_ratio_limit: s.default_seed_ratio_limit,
             default_seed_time_limit_mins: s.default_seed_time_limit_mins,
             protocol_preference: s.protocol_preference,
+            propers_repacks_policy: s.propers_repacks_policy,
             broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
             warn_on_copy_fallback: s.warn_on_copy_fallback,
             cross_seed_webhook_url: s.cross_seed_webhook_url,
@@ -221,6 +226,7 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
                 default_seed_ratio_limit: s.default_seed_ratio_limit,
                 default_seed_time_limit_mins: s.default_seed_time_limit_mins,
                 protocol_preference: s.protocol_preference,
+                propers_repacks_policy: s.propers_repacks_policy,
                 broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
                 warn_on_copy_fallback: s.warn_on_copy_fallback,
                 cross_seed_webhook_url: s.cross_seed_webhook_url,

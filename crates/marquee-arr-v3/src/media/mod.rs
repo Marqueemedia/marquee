@@ -678,6 +678,7 @@ pub(crate) fn series_to_arr_json(
         "languageProfileId": 1,
         "seasonFolder": s.use_season_folders,
         "monitored": s.monitored,
+        "monitorNewItems": s.monitor_new_items.as_str(),
         "useSceneNumbering": false,
         "runtime": item.runtime_mins.unwrap_or(0),
         "tvdbId": ext_id_int(item, ExternalIdProvider::Tvdb).unwrap_or(0),

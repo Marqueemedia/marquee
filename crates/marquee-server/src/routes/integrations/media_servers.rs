@@ -51,6 +51,8 @@ pub struct MediaServerResponse {
     pub notify_on_upgrade: bool,
     pub notify_on_rename: bool,
     pub notify_on_delete: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<marquee_domain::TagId>,
     pub path_mappings: Vec<PathMapping>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
@@ -76,6 +78,7 @@ impl From<MediaServerView> for MediaServerResponse {
             notify_on_upgrade: v.notify_on_upgrade,
             notify_on_rename: v.notify_on_rename,
             notify_on_delete: v.notify_on_delete,
+            tag_ids: v.tag_ids,
             path_mappings: v.path_mappings,
             server_name: v.server_name,
             server_version: v.server_version,
@@ -115,6 +118,8 @@ pub struct SaveMediaServerBody {
     #[serde(default = "default_true")]
     pub notify_on_delete: bool,
     #[serde(default)]
+    pub tag_ids: Vec<marquee_domain::TagId>,
+    #[serde(default)]
     pub path_mappings: Vec<PathMapping>,
 }
 
@@ -151,6 +156,7 @@ impl From<SaveMediaServerBody> for SaveMediaServerInput {
             notify_on_upgrade: b.notify_on_upgrade,
             notify_on_rename: b.notify_on_rename,
             notify_on_delete: b.notify_on_delete,
+            tag_ids: b.tag_ids,
             path_mappings: b.path_mappings,
         }
     }
@@ -212,6 +218,12 @@ async fn create_media_server(
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<(StatusCode, Json<MediaServerResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    if body.tag_ids.len() > 100 {
+        return Err(ApiError::validation(
+            "tag_ids",
+            "tag_ids cannot exceed 100 items",
+        ));
+    }
     let uid = principal.user_id.to_string();
     let saved = state
         .runtime
@@ -277,6 +289,12 @@ async fn update_media_server(
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<Json<MediaServerResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    if body.tag_ids.len() > 100 {
+        return Err(ApiError::validation(
+            "tag_ids",
+            "tag_ids cannot exceed 100 items",
+        ));
+    }
     let uid = principal.user_id.to_string();
     let updated = state
         .runtime

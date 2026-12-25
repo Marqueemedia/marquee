@@ -18,6 +18,7 @@ export type ReleaseProfileResponse = Schema<'ReleaseProfileResponse'>;
 export type SaveReleaseProfileBody = Schema<'SaveReleaseProfileBody'>;
 export type DelayProfileResponse = Schema<'DelayProfileResponse'>;
 export type SaveDelayProfileBody = Schema<'SaveDelayProfileBody'>;
+export type RuleMediaScope = 'any' | 'movie' | 'series' | 'anime';
 export type ProfileSyncSourceResponse = Schema<'ProfileSyncSourceResponse'>;
 export type SaveProfileSyncSourceBody = Schema<'SaveProfileSyncSourceBody'>;
 export type EvaluateReleaseBody = Schema<'EvaluateReleaseBody'>;

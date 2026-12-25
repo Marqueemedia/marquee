@@ -114,6 +114,8 @@ async fn native_v1_full_feature_api_endpoints_work_end_to_end() {
             custom_format_score: Some(1500),
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: Vec::new(),
         })

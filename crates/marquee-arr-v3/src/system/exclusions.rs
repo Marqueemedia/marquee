@@ -51,10 +51,12 @@ async fn load_scoped_exclusions(
 
 fn exclusion_to_arr_json(ex: &ImportExclusionView, is_sonarr: bool) -> Value {
     if is_sonarr {
+        let tvdb_id = ex.tvdb_id.unwrap_or(0);
+        let tmdb_id = ex.tmdb_id.unwrap_or(0);
         json!({
             "id": ex.id.as_i64(),
-            "tvdbId": ex.tmdb_id,
-            "tmdbId": ex.tmdb_id,
+            "tvdbId": tvdb_id,
+            "tmdbId": tmdb_id,
             "title": ex.title,
             "movieTitle": ex.title,
             "movieYear": ex.year.unwrap_or(0),
@@ -62,7 +64,8 @@ fn exclusion_to_arr_json(ex: &ImportExclusionView, is_sonarr: bool) -> Value {
     } else {
         json!({
             "id": ex.id.as_i64(),
-            "tmdbId": ex.tmdb_id,
+            "tmdbId": ex.tmdb_id.unwrap_or(0),
+            "tvdbId": ex.tvdb_id.unwrap_or(0),
             "movieTitle": ex.title,
             "movieYear": ex.year.unwrap_or(0),
             "title": ex.title,
@@ -150,40 +153,39 @@ pub async fn create_import_exclusion(
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .filter(|v| *v > 0);
+    let tvdb_id = body
+        .get("tvdbId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|v| *v > 0);
 
-    // Sonarr clients send `tvdbId`; try resolving to TMDB via local catalog first.
+    // Sonarr clients often send only `tvdbId`; enrich `tmdb_id` if locally known,
+    // without ever copying `tvdb_id` into `tmdb_id`.
     if tmdb_id.is_none()
-        && let Some(tvdb_id) = body
-            .get("tvdbId")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .filter(|v| *v > 0)
-    {
-        if let Ok(Some(local)) = runtime
+        && let Some(tvdb) = tvdb_id
+        && let Ok(Some(local)) = runtime
             .catalog
-            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb_id.to_string())
+            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
             .await
-        {
-            tmdb_id = local
-                .external_ids
-                .iter()
-                .find(|ext| {
-                    matches!(
-                        ext.provider,
-                        ExternalIdProvider::TmdbTv | ExternalIdProvider::TmdbMovie
-                    )
-                })
-                .and_then(|ext| ext.external_id.parse::<i32>().ok())
-                .filter(|v| *v > 0);
-        }
-        if tmdb_id.is_none() {
-            tmdb_id = Some(tvdb_id);
-        }
+    {
+        tmdb_id = local
+            .external_ids
+            .iter()
+            .find(|ext| {
+                matches!(
+                    ext.provider,
+                    ExternalIdProvider::TmdbTv | ExternalIdProvider::TmdbMovie
+                )
+            })
+            .and_then(|ext| ext.external_id.parse::<i32>().ok())
+            .filter(|v| *v > 0);
     }
 
-    let tmdb_id = tmdb_id.ok_or_else(|| {
-        ArrError::bad_request("Import exclusion requires a positive 'tmdbId' or 'tvdbId'")
-    })?;
+    if tmdb_id.is_none() && tvdb_id.is_none() {
+        return Err(ArrError::bad_request(
+            "Import exclusion requires a positive 'tmdbId' or 'tvdbId'",
+        ));
+    }
 
     let title = body
         .get("movieTitle")
@@ -206,6 +208,7 @@ pub async fn create_import_exclusion(
         .add_import_exclusion(AddImportExclusionInput {
             media_type,
             tmdb_id,
+            tvdb_id,
             title,
             year,
         })

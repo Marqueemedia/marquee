@@ -219,6 +219,8 @@ pub struct NamingContext {
     pub tvdb_id: Option<i32>,
     pub imdb_id: Option<String>,
     pub edition: Option<String>,
+    #[serde(default)]
+    pub collection: Option<String>,
 
     // TV / Anime
     pub season: Option<i32>,

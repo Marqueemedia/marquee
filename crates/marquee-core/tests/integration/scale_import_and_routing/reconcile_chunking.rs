@@ -114,6 +114,7 @@ async fn preview_reconcile_hydrates_items_genres_tags_and_siblings_across_sql_ch
                         quality_profile_id: Set(Some(movie_all_prof.as_i64())),
                         monitored: Set(true),
                         monitor_preset: Set(MonitorPreset::All.as_str().to_string()),
+                        monitor_new_items: Set("all".to_string()),
                         edition: Set(None),
                         preferred_language: Set(None),
                         minimum_availability: Set(
@@ -164,6 +165,7 @@ async fn preview_reconcile_hydrates_items_genres_tags_and_siblings_across_sql_ch
                         quality_profile_id: Set(Some(movie_all_prof.as_i64())),
                         monitored: Set(true),
                         monitor_preset: Set(MonitorPreset::All.as_str().to_string()),
+                        monitor_new_items: Set("all".to_string()),
                         edition: Set(None),
                         preferred_language: Set(None),
                         minimum_availability: Set(

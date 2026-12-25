@@ -69,7 +69,7 @@ pub fn normalize_target_language(raw: &str) -> Option<&'static str> {
         "th" | "tha" | "thai" => Some("Thai"),
         "vi" | "vie" | "vietnamese" => Some("Vietnamese"),
         "uk" | "ukr" | "ukrainian" => Some("Ukrainian"),
-        _ => None,
+        _ => crate::quality::conditions::normalize_language_code_or_name(raw),
     }
 }
 

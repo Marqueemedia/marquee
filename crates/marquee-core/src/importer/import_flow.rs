@@ -930,6 +930,7 @@ fn apply_metadata_to_media_file(
     active.custom_format_score = Set(meta.custom_format_score);
     active.edition = Set(clean_opt_len(edition_clean, 128));
     active.original_filename = Set(orig_name_clean);
+    active.revision = Set(clean_opt_len(meta.revision.clone(), 32));
     active.media_info_json = Set(meta.media_info_json.clone());
 }
 

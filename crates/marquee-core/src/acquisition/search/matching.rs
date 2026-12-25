@@ -13,8 +13,10 @@ use marquee_db::entities::{
 use marquee_domain::EpisodeId;
 use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::{
-    QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade, score_release_with_context,
+    QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade_with_policy,
+    score_release_with_context,
 };
+use marquee_domain::PropersRepacksPolicy;
 use marquee_integrations::indexers::{RawRelease, sanitize_indexer_search_query};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 
@@ -238,6 +240,7 @@ pub(crate) struct UpgradeTargetContext<'a> {
     pub community_bad_groups: &'a [String],
     pub profile: &'a QualityProfile,
     pub ruleset: &'a marquee_domain::quality::CompiledRuleset,
+    pub propers_repacks_policy: PropersRepacksPolicy,
 }
 
 pub(crate) fn evaluate_upgrade_over_target(
@@ -253,6 +256,7 @@ pub(crate) fn evaluate_upgrade_over_target(
     let community_bad_groups = target_ctx.community_bad_groups;
     let profile = target_ctx.profile;
     let ruleset = target_ctx.ruleset;
+    let propers_repacks_policy = target_ctx.propers_repacks_policy;
     if matched_ep_ids.is_empty() {
         if existing_files.is_empty() {
             return (true, false, None);
@@ -271,7 +275,8 @@ pub(crate) fn evaluate_upgrade_over_target(
             })
             .collect();
         if let Some(best_cur) = pick_best_eval(evals.iter()) {
-            let decision = is_upgrade(best_cur, cand_eval, profile);
+            let decision =
+                is_upgrade_with_policy(best_cur, cand_eval, profile, propers_repacks_policy);
             if decision.should_upgrade {
                 return (true, true, None);
             }
@@ -332,7 +337,8 @@ pub(crate) fn evaluate_upgrade_over_target(
             any_missing = true;
             continue;
         };
-        let decision = is_upgrade(best_cur, cand_eval, profile);
+        let decision =
+            is_upgrade_with_policy(best_cur, cand_eval, profile, propers_repacks_policy);
         if decision.should_upgrade {
             any_upgraded = true;
             continue;
@@ -829,6 +835,8 @@ mod tests {
             custom_format_score: Some(0),
             edition: None,
             original_filename: Some(original_filename.to_string()),
+            indexer_flags_json: None,
+            revision: None,
             media_info_json: None,
             discovered_at: now,
         }
@@ -922,6 +930,7 @@ mod tests {
                 community_bad_groups: &[],
                 profile: &profile,
                 ruleset: &ruleset,
+                propers_repacks_policy: marquee_domain::PropersRepacksPolicy::PreferAndUpgrade,
             },
         );
         assert!(!ok && !is_upg, "Freeleech flag alone must not trigger upgrade loop");
@@ -971,6 +980,7 @@ mod tests {
                 community_bad_groups: &bad_groups,
                 profile: &profile,
                 ruleset: &ruleset,
+                propers_repacks_policy: marquee_domain::PropersRepacksPolicy::PreferAndUpgrade,
             },
         );
         assert!(

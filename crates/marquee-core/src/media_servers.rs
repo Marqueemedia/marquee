@@ -8,6 +8,7 @@
 //! are constructed via `build_media_server_client(...)` using the instance's persistent
 //! `auth.plex_client_id` from `ConfigStore`; `machine_id` is persisted on create/update/test.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -21,8 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use marquee_db::{DbPools, entities::media_servers};
-use marquee_domain::{MediaServerId, MediaServerType};
+use marquee_db::{
+    DbPools,
+    entities::{media_server_tags, media_servers, tags, version_target_tags, version_targets},
+};
+use marquee_domain::{MediaServerId, MediaServerType, TagId};
 use marquee_integrations::http::{
     HttpClientFactory, is_ssrf_blocked_error, redact_urls_in_text, same_url_origin,
     validate_base_url,
@@ -112,6 +116,8 @@ pub struct MediaServerView {
     pub notify_on_upgrade: bool,
     pub notify_on_rename: bool,
     pub notify_on_delete: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
     pub path_mappings: Vec<PathMapping>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
@@ -145,6 +151,8 @@ pub struct SaveMediaServerInput {
     pub notify_on_rename: bool,
     #[serde(default = "default_true")]
     pub notify_on_delete: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
     #[serde(default)]
     pub path_mappings: Vec<PathMapping>,
 }
@@ -279,7 +287,7 @@ impl MediaServerService {
         })
     }
 
-    fn model_to_view(row: media_servers::Model) -> MediaServerView {
+    fn model_to_view(row: media_servers::Model, tag_ids: Vec<TagId>) -> MediaServerView {
         let server_type =
             MediaServerType::from_str(&row.server_type).unwrap_or(MediaServerType::Plex);
         let path_mappings: Vec<PathMapping> =
@@ -299,6 +307,7 @@ impl MediaServerService {
             notify_on_upgrade: row.notify_on_upgrade,
             notify_on_rename: row.notify_on_rename,
             notify_on_delete: row.notify_on_delete,
+            tag_ids,
             path_mappings,
             server_name: row.server_name,
             server_version: row.server_version,
@@ -453,12 +462,76 @@ impl MediaServerService {
         Ok(build_media_server_client(config, ctx))
     }
 
+    async fn load_server_tags_map(
+        &self,
+        server_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<TagId>>, CoreError> {
+        if server_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = media_server_tags::Entity::find()
+            .filter(media_server_tags::Column::MediaServerId.is_in(server_ids.to_vec()))
+            .all(self.db.read().conn())
+            .await?;
+        let mut map: HashMap<i64, Vec<TagId>> = HashMap::new();
+        for r in rows {
+            map.entry(r.media_server_id)
+                .or_default()
+                .push(TagId::new(r.tag_id));
+        }
+        for ids in map.values_mut() {
+            ids.sort_by_key(|t| t.as_i64());
+        }
+        Ok(map)
+    }
+
+    async fn load_refresh_target_tags(
+        &self,
+        version_target_id: Option<i64>,
+        media_item_id: Option<i64>,
+    ) -> Result<Option<HashSet<i64>>, CoreError> {
+        let conn = self.db.read().conn();
+        if let Some(vt_id) = version_target_id {
+            let rows = version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::VersionTargetId.eq(vt_id))
+                .all(conn)
+                .await?;
+            return Ok(Some(rows.into_iter().map(|r| r.tag_id).collect()));
+        }
+        if let Some(mid) = media_item_id {
+            let vt_ids: Vec<i64> = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(mid))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            if vt_ids.is_empty() {
+                return Ok(Some(HashSet::new()));
+            }
+            let rows = version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::VersionTargetId.is_in(vt_ids))
+                .all(conn)
+                .await?;
+            return Ok(Some(rows.into_iter().map(|r| r.tag_id).collect()));
+        }
+        Ok(None)
+    }
+
     pub async fn list(&self) -> Result<Vec<MediaServerView>, CoreError> {
         let rows = media_servers::Entity::find()
             .order_by_asc(media_servers::Column::Name)
             .all(self.db.read().conn())
             .await?;
-        Ok(rows.into_iter().map(Self::model_to_view).collect())
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut tags_map = self.load_server_tags_map(&ids).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let tag_ids = tags_map.remove(&r.id).unwrap_or_default();
+                Self::model_to_view(r, tag_ids)
+            })
+            .collect())
     }
 
     pub async fn get(&self, id: MediaServerId) -> Result<MediaServerView, CoreError> {
@@ -466,7 +539,9 @@ impl MediaServerService {
             .one(self.db.read().conn())
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
-        Ok(Self::model_to_view(row))
+        let mut tags_map = self.load_server_tags_map(&[row.id]).await?;
+        let tag_ids = tags_map.remove(&row.id).unwrap_or_default();
+        Ok(Self::model_to_view(row, tag_ids))
     }
 
     pub async fn create(
@@ -477,6 +552,13 @@ impl MediaServerService {
         let (name, base_url) = Self::validate_input(&input)?;
         let token_opt = self.resolve_incoming_token(actor_user_id, &input).await?;
         let machine_id = normalize_machine_id(input.plex_machine_id.as_deref())?;
+        let clean_tags: Vec<i64> = input
+            .tag_ids
+            .iter()
+            .map(|t| t.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mappings_json = serde_json::to_string(&input.path_mappings)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing path_mappings: {e}")))?;
         let now = Utc::now().fixed_offset();
@@ -490,8 +572,22 @@ impl MediaServerService {
                 let token_opt = token_opt.clone();
                 let machine_id = machine_id.clone();
                 let mappings_json = mappings_json.clone();
+                let clean_tags = clean_tags.clone();
                 let svc = svc.clone();
                 Box::pin(async move {
+                    if !clean_tags.is_empty() {
+                        let found = tags::Entity::find()
+                            .filter(tags::Column::Id.is_in(clean_tags.clone()))
+                            .all(tx)
+                            .await?
+                            .len();
+                        if found != clean_tags.len() {
+                            return Err(CoreError::validation(
+                                "One or more referenced tag IDs do not exist",
+                                Some("tag_ids"),
+                            ));
+                        }
+                    }
                     let row = media_servers::ActiveModel {
                         name: Set(name),
                         server_type: Set(input.server_type.as_str().to_string()),
@@ -526,12 +622,27 @@ impl MediaServerService {
                     } else {
                         row
                     };
+                    if !clean_tags.is_empty() {
+                        let links: Vec<media_server_tags::ActiveModel> = clean_tags
+                            .iter()
+                            .map(|tid| media_server_tags::ActiveModel {
+                                media_server_id: Set(row.id),
+                                tag_id: Set(*tid),
+                            })
+                            .collect();
+                        media_server_tags::Entity::insert_many(links)
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(row)
                 })
             })
             .await?;
 
-        Ok(Self::model_to_view(saved))
+        Ok(Self::model_to_view(
+            saved,
+            clean_tags.into_iter().map(TagId::new).collect(),
+        ))
     }
 
     pub async fn update(
@@ -547,6 +658,13 @@ impl MediaServerService {
             None => None,
         };
         let incoming_machine_id = normalize_machine_id(input.plex_machine_id.as_deref())?;
+        let clean_tags: Vec<i64> = input
+            .tag_ids
+            .iter()
+            .map(|t| t.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mappings_json = serde_json::to_string(&input.path_mappings)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing path_mappings: {e}")))?;
         let now = Utc::now().fixed_offset();
@@ -559,11 +677,25 @@ impl MediaServerService {
                 let new_token_enc = new_token_enc.clone();
                 let incoming_machine_id = incoming_machine_id.clone();
                 let mappings_json = mappings_json.clone();
+                let clean_tags = clean_tags.clone();
                 Box::pin(async move {
                     let existing = media_servers::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
+                    if !clean_tags.is_empty() {
+                        let found = tags::Entity::find()
+                            .filter(tags::Column::Id.is_in(clean_tags.clone()))
+                            .all(tx)
+                            .await?
+                            .len();
+                        if found != clean_tags.len() {
+                            return Err(CoreError::validation(
+                                "One or more referenced tag IDs do not exist",
+                                Some("tag_ids"),
+                            ));
+                        }
+                    }
                     let origin_or_type_changed = !same_url_origin(&existing.base_url, &base_url)
                         || existing.server_type != input.server_type.as_str();
                     let reusing_stored_token = new_token_enc.is_none()
@@ -619,13 +751,32 @@ impl MediaServerService {
                             CoreError::from(e)
                         }
                     })?;
+                    media_server_tags::Entity::delete_many()
+                        .filter(media_server_tags::Column::MediaServerId.eq(row.id))
+                        .exec(tx)
+                        .await?;
+                    if !clean_tags.is_empty() {
+                        let links: Vec<media_server_tags::ActiveModel> = clean_tags
+                            .iter()
+                            .map(|tid| media_server_tags::ActiveModel {
+                                media_server_id: Set(row.id),
+                                tag_id: Set(*tid),
+                            })
+                            .collect();
+                        media_server_tags::Entity::insert_many(links)
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(row)
                 })
             })
             .await?;
 
         self.section_cache.invalidate(&saved.base_url).await;
-        Ok(Self::model_to_view(saved))
+        Ok(Self::model_to_view(
+            saved,
+            clean_tags.into_iter().map(TagId::new).collect(),
+        ))
     }
 
     pub async fn delete(&self, id: MediaServerId) -> Result<(), CoreError> {
@@ -832,7 +983,7 @@ impl MediaServerService {
         path: Option<&str>,
         event: MediaServerEvent,
     ) -> Result<Vec<MediaServerRefreshOutcome>, CoreError> {
-        let detailed = self.refresh_all_detailed(path, event, None).await?;
+        let detailed = self.refresh_all_detailed(path, event, None, None).await?;
         Ok(detailed.into_iter().map(|d| d.outcome).collect())
     }
 
@@ -840,6 +991,7 @@ impl MediaServerService {
         &self,
         path: Option<&str>,
         event: MediaServerEvent,
+        target_tags: Option<HashSet<i64>>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<DetailedRefreshOutcome>, CoreError> {
         let rows = media_servers::Entity::find()
@@ -847,10 +999,21 @@ impl MediaServerService {
             .order_by_asc(media_servers::Column::Id)
             .all(self.db.read().conn())
             .await?;
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let tags_map = self.load_server_tags_map(&ids).await?;
 
         let target_rows: Vec<(usize, media_servers::Model)> = rows
             .into_iter()
             .filter(|row| path.is_none() || Self::is_subscribed(row, event))
+            .filter(|row| {
+                let Some(ref t_tags) = target_tags else {
+                    return true;
+                };
+                let Some(srv_tags) = tags_map.get(&row.id).filter(|t| !t.is_empty()) else {
+                    return true;
+                };
+                srv_tags.iter().any(|t| t_tags.contains(&t.as_i64()))
+            })
             .enumerate()
             .collect();
 
@@ -1164,9 +1327,16 @@ impl OutboxHandler for MediaServerOutboxHandler {
             return Ok(());
         }
 
+        let target_tags = self
+            .service
+            .load_refresh_target_tags(
+                payload.get("version_target_id").and_then(Value::as_i64),
+                payload.get("media_item_id").and_then(Value::as_i64),
+            )
+            .await?;
         let detailed = self
             .service
-            .refresh_all_detailed(path, event, Some(cancel))
+            .refresh_all_detailed(path, event, target_tags, Some(cancel))
             .await?;
         let succeeded = detailed.iter().filter(|d| d.outcome.ok).count();
         let failed: Vec<&DetailedRefreshOutcome> =
@@ -1358,6 +1528,7 @@ mod tests {
                     notify_on_upgrade: true,
                     notify_on_rename: true,
                     notify_on_delete: true,
+                    tag_ids: vec![],
                     path_mappings: vec![],
                 },
                 None,
@@ -1379,6 +1550,7 @@ mod tests {
                     notify_on_upgrade: true,
                     notify_on_rename: true,
                     notify_on_delete: true,
+                    tag_ids: vec![],
                     path_mappings: vec![],
                 },
                 None,

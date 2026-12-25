@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{DelayProfileView, PreferredProtocol, SaveDelayProfileInput};
-use marquee_domain::{DelayProfileId, TagId};
+use marquee_domain::{DelayProfileId, RuleMediaScope, TagId};
 
 use super::{MAX_TAG_IDS, default_true, validate_vec_bound};
 use crate::error::ApiError;
@@ -61,6 +61,9 @@ pub struct DelayProfileResponse {
     pub priority: i32,
     pub enabled: bool,
     pub is_default: bool,
+    pub media_type: RuleMediaScope,
+    pub enable_usenet: bool,
+    pub enable_torrent: bool,
     pub preferred_protocol: PreferredProtocolDto,
     pub usenet_delay_mins: i32,
     pub torrent_delay_mins: i32,
@@ -81,6 +84,9 @@ impl From<DelayProfileView> for DelayProfileResponse {
             priority: v.priority,
             enabled: v.enabled,
             is_default: v.is_default,
+            media_type: v.media_type,
+            enable_usenet: v.enable_usenet,
+            enable_torrent: v.enable_torrent,
             preferred_protocol: v.preferred_protocol.into(),
             usenet_delay_mins: v.usenet_delay_mins,
             torrent_delay_mins: v.torrent_delay_mins,
@@ -108,6 +114,12 @@ pub struct SaveDelayProfileBody {
     pub enabled: bool,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub media_type: RuleMediaScope,
+    #[serde(default = "default_true")]
+    pub enable_usenet: bool,
+    #[serde(default = "default_true")]
+    pub enable_torrent: bool,
     #[serde(default = "default_pref_proto")]
     pub preferred_protocol: PreferredProtocolDto,
     #[serde(default)]
@@ -164,6 +176,9 @@ async fn create_delay_profile(
             priority: body.priority,
             enabled: body.enabled,
             is_default: body.is_default,
+            media_type: body.media_type,
+            enable_usenet: body.enable_usenet,
+            enable_torrent: body.enable_torrent,
             preferred_protocol: body.preferred_protocol.into(),
             usenet_delay_mins: body.usenet_delay_mins,
             torrent_delay_mins: body.torrent_delay_mins,
@@ -226,6 +241,9 @@ async fn update_delay_profile(
                 priority: body.priority,
                 enabled: body.enabled,
                 is_default: body.is_default,
+                media_type: body.media_type,
+                enable_usenet: body.enable_usenet,
+                enable_torrent: body.enable_torrent,
                 preferred_protocol: body.preferred_protocol.into(),
                 usenet_delay_mins: body.usenet_delay_mins,
                 torrent_delay_mins: body.torrent_delay_mins,

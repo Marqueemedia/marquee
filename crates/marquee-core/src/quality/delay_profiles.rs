@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use marquee_db::entities::{delay_profile_tags, delay_profiles};
-use marquee_domain::{DelayProfileId, TagId};
+use marquee_domain::{DelayProfileId, RuleMediaScope, TagId};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
@@ -65,13 +65,16 @@ impl QualityService {
                 Box::pin(async move {
                     verify_tags_exist(tx, &clean.tag_ids).await?;
                     if clean.is_default {
-                        clear_default_delay_profile(tx, None).await?;
+                        clear_default_delay_profile(tx, clean.media_type, None).await?;
                     }
                     let saved = delay_profiles::ActiveModel {
                         name: Set(clean.name.clone()),
                         priority: Set(clean.priority),
                         enabled: Set(clean.enabled),
                         is_default: Set(clean.is_default),
+                        enable_usenet: Set(clean.enable_usenet),
+                        enable_torrent: Set(clean.enable_torrent),
+                        media_type: Set(clean.media_type.as_str().to_string()),
                         preferred_protocol: Set(clean.preferred_protocol.as_str().to_string()),
                         usenet_delay_mins: Set(clean.usenet_delay_mins),
                         torrent_delay_mins: Set(clean.torrent_delay_mins),
@@ -133,15 +136,16 @@ impl QualityService {
                             id.as_i64()
                         )));
                     };
-                    if existing.is_default && !clean.is_default {
+                    if existing.is_default && existing.media_type == "any" && (!clean.is_default || clean.media_type != RuleMediaScope::Any) {
                         return Err(CoreError::validation(
-                            "Cannot unset is_default on the active default delay profile; promote another profile instead",
+                            "Cannot unset is_default or change media_type on the global 'any' default delay profile; promote another 'any' profile instead",
                             Some("is_default"),
                         ));
                     }
                     verify_tags_exist(tx, &clean.tag_ids).await?;
-                    if clean.is_default && !existing.is_default {
-                        clear_default_delay_profile(tx, Some(id.as_i64())).await?;
+                    let media_type_changed = existing.media_type != clean.media_type.as_str();
+                    if clean.is_default && (!existing.is_default || media_type_changed) {
+                        clear_default_delay_profile(tx, clean.media_type, Some(id.as_i64())).await?;
                     }
 
                     let mut active: delay_profiles::ActiveModel = existing.into();
@@ -149,6 +153,9 @@ impl QualityService {
                     active.priority = Set(clean.priority);
                     active.enabled = Set(clean.enabled);
                     active.is_default = Set(clean.is_default);
+                    active.enable_usenet = Set(clean.enable_usenet);
+                    active.enable_torrent = Set(clean.enable_torrent);
+                    active.media_type = Set(clean.media_type.as_str().to_string());
                     active.preferred_protocol = Set(clean.preferred_protocol.as_str().to_string());
                     active.usenet_delay_mins = Set(clean.usenet_delay_mins);
                     active.torrent_delay_mins = Set(clean.torrent_delay_mins);
@@ -201,9 +208,9 @@ impl QualityService {
                             id.as_i64()
                         )));
                     };
-                    if existing.is_default {
+                    if existing.is_default && existing.media_type == "any" {
                         return Err(CoreError::validation(
-                            "Cannot delete the default delay profile",
+                            "Cannot delete the global 'any' default delay profile",
                             Some("is_default"),
                         ));
                     }
@@ -245,12 +252,19 @@ pub(super) async fn hydrate_delay_profiles(
             .preferred_protocol
             .parse::<PreferredProtocol>()
             .unwrap_or(PreferredProtocol::Usenet);
+        let media_type = row
+            .media_type
+            .parse::<RuleMediaScope>()
+            .unwrap_or(RuleMediaScope::Any);
         out.push(DelayProfileView {
             id: DelayProfileId::new(row.id),
             name: row.name,
             priority: row.priority,
             enabled: row.enabled,
             is_default: row.is_default,
+            enable_usenet: row.enable_usenet,
+            enable_torrent: row.enable_torrent,
+            media_type,
             preferred_protocol,
             usenet_delay_mins: row.usenet_delay_mins,
             torrent_delay_mins: row.torrent_delay_mins,
@@ -269,11 +283,13 @@ pub(super) async fn hydrate_delay_profiles(
 
 pub(super) async fn clear_default_delay_profile(
     tx: &DatabaseTransaction,
+    media_type: RuleMediaScope,
     except_id: Option<i64>,
 ) -> Result<(), CoreError> {
     let mut query = delay_profiles::Entity::update_many()
         .col_expr(delay_profiles::Column::IsDefault, Expr::value(false))
-        .filter(delay_profiles::Column::IsDefault.eq(true));
+        .filter(delay_profiles::Column::IsDefault.eq(true))
+        .filter(delay_profiles::Column::MediaType.eq(media_type.as_str()));
     if let Some(eid) = except_id {
         query = query.filter(delay_profiles::Column::Id.ne(eid));
     }

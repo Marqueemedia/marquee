@@ -418,6 +418,12 @@ pub(super) fn validate_delay_profile_input(
             ));
         }
     }
+    if !input.enable_usenet && !input.enable_torrent {
+        return Err(CoreError::validation(
+            "At least one protocol (enable_usenet or enable_torrent) must be enabled",
+            Some("enable_usenet"),
+        ));
+    }
     input.tag_ids = dedup_tag_ids(input.tag_ids);
     Ok(input)
 }

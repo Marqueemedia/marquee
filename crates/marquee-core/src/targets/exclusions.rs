@@ -1,17 +1,16 @@
 //! Import exclusion list CRUD and transactional exclusion recording on media deletion.
 //!
 //! Owns `TargetService` methods (`list_import_exclusions`, `add_import_exclusion`,
-//! `remove_import_exclusion`, `is_excluded`) and `record_import_exclusion_in_tx` over
+//! `remove_import_exclusion`, `is_excluded`, `is_excluded_any`) and `record_import_exclusion_in_tx` over
 //! `import_exclusions`. Does *not* own import-list sync scheduling (`import_lists`).
 //! Invariants: reads use `ReadDb`; `record_import_exclusion_in_tx` runs inside the caller's
-//! `DatabaseTransaction` using dual SQLite/PostgreSQL `ON CONFLICT DO NOTHING`.
+//! `DatabaseTransaction` using dual SQLite/PostgreSQL lookup-before-insert for partial unique indexes.
 
 use chrono::Utc;
 use marquee_domain::{ExternalIdProvider, ImportExclusionId, MediaType};
-use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseTransaction, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
 use marquee_db::entities::{import_exclusions, media_external_ids, media_items};
@@ -53,9 +52,27 @@ impl TargetService {
                 Some("title"),
             ));
         }
-        if input.tmdb_id <= 0 {
+        let tmdb_id = input.tmdb_id.filter(|&id| id > 0);
+        let tvdb_id = input.tvdb_id.filter(|&id| id > 0);
+        if let Some(raw) = input.tmdb_id
+            && raw <= 0
+        {
             return Err(CoreError::validation(
                 "tmdb_id must be positive",
+                Some("tmdb_id"),
+            ));
+        }
+        if let Some(raw) = input.tvdb_id
+            && raw <= 0
+        {
+            return Err(CoreError::validation(
+                "tvdb_id must be positive",
+                Some("tvdb_id"),
+            ));
+        }
+        if tmdb_id.is_none() && tvdb_id.is_none() {
+            return Err(CoreError::validation(
+                "At least one of tmdb_id or tvdb_id is required",
                 Some("tmdb_id"),
             ));
         }
@@ -66,9 +83,27 @@ impl TargetService {
             .write_tx(|tx| {
                 let title = title.clone();
                 Box::pin(async move {
+                    let mut id_cond = Condition::any();
+                    if let Some(tid) = tmdb_id {
+                        id_cond = id_cond.add(import_exclusions::Column::TmdbId.eq(tid));
+                    }
+                    if let Some(tvdb) = tvdb_id {
+                        id_cond = id_cond.add(import_exclusions::Column::TvdbId.eq(tvdb));
+                    }
+                    let existing = import_exclusions::Entity::find()
+                        .filter(import_exclusions::Column::MediaType.eq(input.media_type.as_str()))
+                        .filter(id_cond)
+                        .one(tx)
+                        .await?;
+                    if existing.is_some() {
+                        return Err(CoreError::Conflict(
+                            "Media item is already import-excluded".to_string(),
+                        ));
+                    }
                     import_exclusions::ActiveModel {
                         media_type: Set(input.media_type.as_str().to_string()),
-                        tmdb_id: Set(input.tmdb_id),
+                        tmdb_id: Set(tmdb_id),
+                        tvdb_id: Set(tvdb_id),
                         title: Set(title),
                         year: Set(input.year),
                         created_at: Set(now),
@@ -117,9 +152,31 @@ impl TargetService {
         media_type: MediaType,
         tmdb_id: i32,
     ) -> Result<bool, CoreError> {
+        self.is_excluded_any(media_type, Some(tmdb_id), None).await
+    }
+
+    pub async fn is_excluded_any(
+        &self,
+        media_type: MediaType,
+        tmdb_id: Option<i32>,
+        tvdb_id: Option<i32>,
+    ) -> Result<bool, CoreError> {
+        let mut id_cond = Condition::any();
+        let mut has_id = false;
+        if let Some(tid) = tmdb_id.filter(|&v| v > 0) {
+            id_cond = id_cond.add(import_exclusions::Column::TmdbId.eq(tid));
+            has_id = true;
+        }
+        if let Some(tvdb) = tvdb_id.filter(|&v| v > 0) {
+            id_cond = id_cond.add(import_exclusions::Column::TvdbId.eq(tvdb));
+            has_id = true;
+        }
+        if !has_id {
+            return Ok(false);
+        }
         let count = import_exclusions::Entity::find()
             .filter(import_exclusions::Column::MediaType.eq(media_type.as_str()))
-            .filter(import_exclusions::Column::TmdbId.eq(tmdb_id))
+            .filter(id_cond)
             .count(self.db.read().conn())
             .await?;
         Ok(count > 0)
@@ -131,40 +188,69 @@ pub(super) async fn record_import_exclusion_in_tx(
     item: &media_items::Model,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
-    let provider = ExternalIdProvider::tmdb_for(
-        item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series),
-    );
-    if let Some(ext) = media_external_ids::Entity::find()
+    let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
+    let tmdb_provider = ExternalIdProvider::tmdb_for(media_type);
+    let ext_rows = media_external_ids::Entity::find()
         .filter(media_external_ids::Column::MediaItemId.eq(item.id))
-        .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
-        .one(tx)
-        .await?
-        && let Ok(tmdb_id) = ext.external_id.trim().parse::<i32>()
-        && tmdb_id > 0
-    {
-        match import_exclusions::Entity::insert(import_exclusions::ActiveModel {
-            media_type: Set(item.media_type.clone()),
-            tmdb_id: Set(tmdb_id),
-            title: Set(item.title.clone()),
-            year: Set(item.year),
-            created_at: Set(now),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::columns([
-                import_exclusions::Column::MediaType,
-                import_exclusions::Column::TmdbId,
-            ])
-            .do_nothing()
-            .to_owned(),
+        .filter(
+            media_external_ids::Column::Provider.is_in([
+                tmdb_provider.as_str().to_string(),
+                ExternalIdProvider::Tvdb.as_str().to_string(),
+            ]),
         )
-        .exec(tx)
-        .await
+        .all(tx)
+        .await?;
+
+    let mut tmdb_id = None;
+    let mut tvdb_id = None;
+    for ext in ext_rows {
+        if let Ok(parsed) = ext.external_id.trim().parse::<i32>()
+            && parsed > 0
         {
-            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-            Err(e) => return Err(e.into()),
+            if ext.provider == tmdb_provider.as_str() {
+                tmdb_id = Some(parsed);
+            } else if ext.provider == ExternalIdProvider::Tvdb.as_str() {
+                tvdb_id = Some(parsed);
+            }
         }
     }
-    Ok(())
+
+    if tmdb_id.is_none() && tvdb_id.is_none() {
+        return Ok(());
+    }
+
+    // Dual SQLite/PostgreSQL safe lookup before insert (avoids partial unique index ON CONFLICT pitfalls).
+    let mut id_cond = Condition::any();
+    if let Some(tid) = tmdb_id {
+        id_cond = id_cond.add(import_exclusions::Column::TmdbId.eq(tid));
+    }
+    if let Some(tvdb) = tvdb_id {
+        id_cond = id_cond.add(import_exclusions::Column::TvdbId.eq(tvdb));
+    }
+    let existing = import_exclusions::Entity::find()
+        .filter(import_exclusions::Column::MediaType.eq(&item.media_type))
+        .filter(id_cond)
+        .one(tx)
+        .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    match (import_exclusions::ActiveModel {
+        media_type: Set(item.media_type.clone()),
+        tmdb_id: Set(tmdb_id),
+        tvdb_id: Set(tvdb_id),
+        title: Set(item.title.clone()),
+        year: Set(item.year),
+        created_at: Set(now),
+        ..Default::default()
+    })
+    .insert(tx)
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 

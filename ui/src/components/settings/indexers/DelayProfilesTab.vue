@@ -157,6 +157,24 @@ function formatDelayProfileSummary(dp: DelayProfileResponse): string {
               Default
             </span>
             <span
+              v-if="dp.media_type && dp.media_type !== 'any'"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 bg-accent-soft text-accent rounded-chip"
+            >
+              {{ dp.media_type }}
+            </span>
+            <span
+              v-if="dp.enable_usenet === false"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-warn/40 bg-warn-soft text-warn rounded-chip"
+            >
+              No Usenet
+            </span>
+            <span
+              v-if="dp.enable_torrent === false"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-warn/40 bg-warn-soft text-warn rounded-chip"
+            >
+              No Torrent
+            </span>
+            <span
               v-if="!dp.enabled"
               class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-warn-soft text-warn rounded-chip"
             >

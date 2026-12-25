@@ -432,11 +432,18 @@ describe('QualityProfileEditor presets helpers', () => {
     expect(detectActiveSizeStrategy(modifiedCam, sampleStrategies)).toBe('custom');
   });
 
-  it('exposes all 12 ConditionKind options and includes Telesync and CAM in TIER_META', () => {
-    expect(CONDITION_TYPE_OPTIONS).toHaveLength(12);
+  it('exposes all 14 ConditionKind options and includes Telesync and CAM in TIER_META', () => {
+    expect(CONDITION_TYPE_OPTIONS).toHaveLength(14);
     const values = CONDITION_TYPE_OPTIONS.map((o) => o.value);
     expect(values).toEqual(
-      expect.arrayContaining(['quality_modifier', 'language', 'size', 'indexer_flag']),
+      expect.arrayContaining([
+        'quality_modifier',
+        'language',
+        'language_except',
+        'release_type',
+        'size',
+        'indexer_flag',
+      ]),
     );
     const metaIds = TIER_META.map((m) => m.id);
     expect(metaIds).toEqual(expect.arrayContaining(['Telesync', 'CAM']));

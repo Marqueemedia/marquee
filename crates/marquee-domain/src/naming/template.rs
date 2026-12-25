@@ -374,6 +374,27 @@ fn resolve_token(
         "movie title" | "series title" => ctx.title.clone(),
         "movie cleantitle" | "series cleantitle" => make_clean_title(&ctx.title),
         "movie titlethe" | "series titlethe" => make_title_the(&ctx.title),
+        "movie cleantitlethe" | "series cleantitlethe" => {
+            make_clean_title(&make_title_the(&ctx.title))
+        }
+        "movie titlefirstcharacter" | "series titlefirstcharacter" => {
+            let titled = make_title_the(&ctx.title);
+            titled
+                .chars()
+                .find(|c| !c.is_whitespace())
+                .map(|c| {
+                    if c.is_ascii_alphabetic() {
+                        c.to_ascii_uppercase().to_string()
+                    } else {
+                        "#".to_string()
+                    }
+                })
+                .unwrap_or_default()
+        }
+        "movie collection" => ctx.collection.clone().unwrap_or_default(),
+        "movie collectionthe" => {
+            make_title_the(ctx.collection.as_deref().unwrap_or_default())
+        }
         "movie titleyear" | "series titleyear" => {
             if ctx.title.is_empty() {
                 String::new()
@@ -389,7 +410,7 @@ fn resolve_token(
         "episode cleantitle" => {
             make_clean_title(ctx.episode_title.as_deref().unwrap_or_default())
         }
-        "air-date" => ctx.air_date.clone().unwrap_or_default(),
+        "air-date" | "air date" => ctx.air_date.clone().unwrap_or_default(),
         "season" => ctx.season.map(|s| s.max(0).to_string()).unwrap_or_default(),
         "episode" => ctx
             .episode
@@ -481,16 +502,53 @@ fn resolve_token(
         .join(" "),
         "release group" => ctx.release_group.clone().unwrap_or_default(),
         "custom formats" => ctx.custom_formats.join(" "),
+        s if s.starts_with("custom formats ") => {
+            let exclusions: Vec<String> = s["custom formats ".len()..]
+                .split_whitespace()
+                .filter_map(|tok| tok.strip_prefix('-'))
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_ascii_lowercase())
+                .collect();
+            if exclusions.is_empty() {
+                return None;
+            }
+            ctx.custom_formats
+                .iter()
+                .filter(|cf| {
+                    let cf_low = cf.to_ascii_lowercase();
+                    let cf_compact = cf_low.replace([' ', '-', '_'], "");
+                    !exclusions.iter().any(|ex| {
+                        let ex_compact = ex.replace([' ', '-', '_'], "");
+                        cf_low == *ex || cf_compact == ex_compact
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
         "original title" | "original filename" => {
             let orig_name = ctx.original_filename.as_deref().unwrap_or("");
             crate::parser::strip_known_extension(orig_name).to_string()
         }
         _ => {
             if let Some((name, pad)) = key.split_once(':') {
+                let name = name.trim();
                 let pad_clean = pad.trim();
+                if matches!(name, "episode title" | "episode cleantitle")
+                    && let Ok(limit) = pad_clean.parse::<usize>()
+                    && (1..=255).contains(&limit)
+                {
+                    let base = if name == "episode cleantitle" {
+                        make_clean_title(ctx.episode_title.as_deref().unwrap_or_default())
+                    } else {
+                        ctx.episode_title.clone().unwrap_or_default()
+                    };
+                    let truncated: String = base.chars().take(limit).collect();
+                    return Some(truncated.trim().to_string());
+                }
                 if !pad_clean.is_empty() && pad_clean.bytes().all(|b| b == b'0') {
                     let width = pad_clean.len().min(8);
-                    let num = match name.trim() {
+                    let num = match name {
                         "season" => ctx.season.map(|v| v.max(0)),
                         "episode" => ctx
                             .episode
@@ -599,4 +657,46 @@ pub(super) fn make_title_the(title: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod phase0_token_tests {
+    use super::*;
+    use crate::naming::config::MediaManagementConfig;
+
+    #[test]
+    fn phase0_naming_tokens_render_correctly() {
+        let ctx = NamingContext {
+            title: "The Dark Knight".to_string(),
+            year: Some(2008),
+            collection: Some("The Dark Knight Collection".to_string()),
+            episode_title: Some("A Very Long Episode Title Here".to_string()),
+            air_date: Some("2026-12-25".to_string()),
+            custom_formats: vec![
+                "DV".to_string(),
+                "HDR10".to_string(),
+                "Remux Tier 01".to_string(),
+            ],
+            ..Default::default()
+        };
+        let cfg = MediaManagementConfig::default();
+
+        assert_eq!(
+            render_template("{Movie TitleFirstCharacter}/{Movie CleanTitleThe}", &cfg, &ctx),
+            "D/Dark Knight The"
+        );
+        assert_eq!(
+            render_template("{Movie Collection} ({Movie CollectionThe})", &cfg, &ctx),
+            "The Dark Knight Collection (Dark Knight Collection, The)"
+        );
+        assert_eq!(render_template("{Air Date}", &cfg, &ctx), "2026-12-25");
+        assert_eq!(
+            render_template("{Episode Title:11}", &cfg, &ctx),
+            "A Very Long"
+        );
+        assert_eq!(
+            render_template("{Custom Formats -DV -RemuxTier01}", &cfg, &ctx),
+            "HDR10"
+        );
+    }
 }

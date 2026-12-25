@@ -18,8 +18,8 @@ use marquee_db::{PageRequest, Paginated};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{effective_quality_rank, resolve_quality_name};
 use marquee_domain::{
-    DelayedGrabState, DownloadProtocol, EpisodeId, IndexerId, MediaItemId, PendingDelayedGrabId,
-    QualityProfileId, TagId, VersionTargetId,
+    DelayedGrabState, DownloadProtocol, EpisodeId, IndexerId, MediaItemId, MediaType,
+    PendingDelayedGrabId, QualityProfileId, TagId, VersionTargetId,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{
@@ -40,7 +40,8 @@ use super::types::{
 use super::validation::{
     DelayedHoldCandidate, build_claim_keys, compute_delay_minutes, dedup_episode_ids,
     effective_preferred_protocol, episodes_overlap, load_and_validate_target_and_episodes,
-    select_delay_profile, should_keep_existing_delayed_hold, validate_grab_download_url,
+    select_delay_profile_for_media_type, should_keep_existing_delayed_hold,
+    validate_grab_download_url,
 };
 
 const DELAYED_GRAB_MAX_RETRIES: i32 = 5;
@@ -102,10 +103,24 @@ impl AcquisitionService {
         };
 
         let delay_profiles = self.quality.list_delay_profiles().await?;
-        let Some(dp) = select_delay_profile(&delay_profiles, &tag_ids) else {
+        let target_media_type = item.media_type.parse::<MediaType>().ok();
+        let Some(dp) =
+            select_delay_profile_for_media_type(&delay_profiles, &tag_ids, target_media_type)
+        else {
             let td = self.grab_release(req).await?;
             return Ok(GrabOutcome::Grabbed(td));
         };
+        if (req.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
+            || (req.protocol == DownloadProtocol::Torrent && !dp.enable_torrent)
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Delay profile '{}' disables {} downloads",
+                    dp.name, req.protocol
+                ),
+                Some("protocol"),
+            ));
+        }
 
         let effective_quality = clean_opt(req.quality.clone(), 64)
             .unwrap_or_else(|| resolve_quality_name(&parse_release_name(&release_title)));
@@ -904,6 +919,7 @@ impl AcquisitionService {
                 community_bad_groups: &bad_groups,
                 profile: eff_profile.as_ref(),
                 ruleset: &ruleset,
+                propers_repacks_policy: auto_cfg.propers_repacks_policy,
             },
         ))
     }

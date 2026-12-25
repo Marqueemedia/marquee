@@ -50,6 +50,9 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 0,
                 torrent_delay_mins: 60,
@@ -170,6 +173,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             quality_profile_id: Some(prof_id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -267,6 +271,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             quality_profile_id: Some(prof_id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -357,6 +362,9 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::None,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -450,6 +458,9 @@ async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -530,6 +541,8 @@ async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
             custom_format_score: Some(0),
             edition: None,
             original_filename: Some("Inception.2010.2160p.UHD.BluRay.REMUX.mkv".to_string()),
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })
@@ -802,6 +815,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             quality_profile_id: Some(prof.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -823,6 +837,9 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 0,
                 torrent_delay_mins: 60,
@@ -1020,6 +1037,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
             quality_profile_id: Some(prof.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1089,6 +1107,9 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -1344,6 +1365,9 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
                 priority: default_dp.priority,
                 enabled: true,
                 is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
                 preferred_protocol: PreferredProtocol::Usenet,
                 usenet_delay_mins: 60,
                 torrent_delay_mins: 60,
@@ -1541,4 +1565,148 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
         matches!(dup_hold, Err(CoreError::Conflict(_))),
         "hold_or_grab_release must reject delayed hold when active download claim already exists"
     );
+}
+
+#[tokio::test]
+async fn phase0_delay_profile_per_media_type_and_disabled_protocol_rejected() {
+    let (_dir, rt) = test_runtime().await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Phase0".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/tmp/movies-p0".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Phase Zero".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Phase Zero (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Disabling both protocols must fail validation.
+    assert!(matches!(
+        rt.quality
+            .create_delay_profile(SaveDelayProfileInput {
+                name: "Neither".to_string(),
+                priority: 1,
+                enabled: true,
+                is_default: false,
+                media_type: marquee_domain::RuleMediaScope::Movie,
+                enable_usenet: false,
+                enable_torrent: false,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 0,
+                fallback_protocol_delay_mins: 0,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            })
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // Movie-scoped default disabling torrent wins over global 'any' default.
+    let movie_dp = rt
+        .quality
+        .create_delay_profile(SaveDelayProfileInput {
+            name: "Movie Usenet Only".to_string(),
+            priority: 1,
+            enabled: true,
+            is_default: true,
+            media_type: marquee_domain::RuleMediaScope::Movie,
+            enable_usenet: true,
+            enable_torrent: false,
+            preferred_protocol: PreferredProtocol::Usenet,
+            usenet_delay_mins: 0,
+            torrent_delay_mins: 0,
+            fallback_protocol_delay_mins: 0,
+            min_usenet_age_mins: 0,
+            bypass_if_highest_quality: true,
+            bypass_if_above_cf_score: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(movie_dp.is_default);
+    assert_eq!(movie_dp.media_type, marquee_domain::RuleMediaScope::Movie);
+
+    let err = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Phase.Zero.2025.1080p.WEB-DL-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:2222333344445555666677778888999900001111".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("disables torrent"), "unexpected err: {err}");
 }

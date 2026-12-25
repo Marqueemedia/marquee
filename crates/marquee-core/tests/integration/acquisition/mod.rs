@@ -168,6 +168,7 @@ pub(super) async fn setup_movie_target(
             quality_profile_id: Some(prof.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,

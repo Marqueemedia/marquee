@@ -89,9 +89,13 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
 
         conditions.push(FormatCondition {
             name: spec.name.clone(),
-            condition_type,
+            condition_type: if except_lang {
+                "language_except".to_string()
+            } else {
+                condition_type
+            },
             pattern,
-            negate: spec.negate ^ except_lang,
+            negate: spec.negate,
             required: spec.required,
         });
     }
@@ -249,6 +253,7 @@ pub fn map_trash_implementation(impl_name: &str) -> &'static str {
         "EditionSpecification" => "edition",
         "LanguageSpecification" => "language",
         "IndexerFlagSpecification" => "indexer_flag",
+        "ReleaseTypeSpecification" => "release_type",
         "SizeSpecification" => "size",
         _ => "release_title",
     }
@@ -266,6 +271,12 @@ pub fn map_arr_numeric_field(
     let v = n.as_i64()?;
     match impl_name {
         "ResolutionSpecification" => Some(format!("{v}p")),
+        "ReleaseTypeSpecification" => match v {
+            1 => Some("single_episode".to_string()),
+            2 => Some("multi_episode".to_string()),
+            3 => Some("season_pack".to_string()),
+            _ => None,
+        },
         "SourceSpecification" => {
             if is_sonarr {
                 match v {
@@ -437,4 +448,57 @@ fn resolve_trash_numeric_spec(
     }
     map_arr_numeric_field(impl_name, n, is_sonarr)
         .map(|pat| (map_trash_implementation(impl_name).to_string(), pat))
+}
+
+#[cfg(test)]
+mod phase0_trash_tests {
+    use super::*;
+    use crate::quality_sync::sync::dto::TrashSpecification;
+
+    #[test]
+    fn except_language_emits_language_except_without_flipping_negate() {
+        let cf = TrashCustomFormat {
+            trash_id: "test-not-eng".to_string(),
+            name: "Not English".to_string(),
+            include_when_renaming: false,
+            trash_scores: BTreeMap::new(),
+            specifications: vec![TrashSpecification {
+                name: "Not English".to_string(),
+                implementation: "LanguageSpecification".to_string(),
+                negate: false,
+                required: true,
+                fields: serde_json::json!({
+                    "value": 1,
+                    "exceptLanguage": true
+                }),
+            }],
+        };
+        let converted = convert_trash_cf(&cf, false).expect("convert cf");
+        assert_eq!(converted.conditions.len(), 1);
+        assert_eq!(converted.conditions[0].condition_type, "language_except");
+        assert!(!converted.conditions[0].negate);
+        assert_eq!(converted.conditions[0].pattern, "English");
+    }
+
+    #[test]
+    fn release_type_specification_maps_season_pack() {
+        let cf = TrashCustomFormat {
+            trash_id: "test-season-pack".to_string(),
+            name: "Season Pack".to_string(),
+            include_when_renaming: false,
+            trash_scores: BTreeMap::new(),
+            specifications: vec![TrashSpecification {
+                name: "Season Pack".to_string(),
+                implementation: "ReleaseTypeSpecification".to_string(),
+                negate: false,
+                required: true,
+                fields: serde_json::json!({
+                    "value": 3
+                }),
+            }],
+        };
+        let converted = convert_trash_cf(&cf, true).expect("convert cf");
+        assert_eq!(converted.conditions[0].condition_type, "release_type");
+        assert_eq!(converted.conditions[0].pattern, "season_pack");
+    }
 }

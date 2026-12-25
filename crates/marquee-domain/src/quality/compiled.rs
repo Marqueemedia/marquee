@@ -148,6 +148,7 @@ pub enum ConditionKind {
     LanguageExcept,
     Size,
     IndexerFlag,
+    ReleaseType,
     Other(String),
 }
 
@@ -167,6 +168,7 @@ impl ConditionKind {
             "language_except" => Self::LanguageExcept,
             "size" | "sizespecification" => Self::Size,
             "indexer_flag" | "indexerflagspecification" => Self::IndexerFlag,
+            "release_type" | "releasetypespecification" => Self::ReleaseType,
             other => Self::Other(other.to_string()),
         }
     }
@@ -187,6 +189,7 @@ impl ConditionKind {
             Self::Language | Self::LanguageExcept => "language",
             Self::Size => "size",
             Self::IndexerFlag => "indexer_flag",
+            Self::ReleaseType => "release_type",
             Self::Other(other) => other.as_str(),
         }
     }
@@ -205,6 +208,7 @@ impl ConditionKind {
             Self::Language | Self::LanguageExcept => Some(9),
             Self::Size => Some(10),
             Self::IndexerFlag => Some(11),
+            Self::ReleaseType => Some(12),
             Self::Other(_) => None,
         }
     }
@@ -214,7 +218,10 @@ impl ConditionKind {
     }
 
     pub fn uses_regex(&self) -> bool {
-        !matches!(self, Self::Size | Self::IndexerFlag | Self::Other(_))
+        !matches!(
+            self,
+            Self::Size | Self::IndexerFlag | Self::ReleaseType | Self::Other(_)
+        )
     }
 }
 

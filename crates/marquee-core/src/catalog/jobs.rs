@@ -611,7 +611,7 @@ impl JobHandler for CollectionSyncJobHandler {
                     .all(conn)
                     .await?
                     .into_iter()
-                    .map(|e| e.tmdb_id)
+                    .filter_map(|e| e.tmdb_id)
                     .collect();
                 let libs = libraries::Entity::find()
                     .filter(libraries::Column::MediaType.eq(MediaType::Movie.as_str()))
@@ -901,6 +901,7 @@ impl JobHandler for CollectionSyncJobHandler {
                             quality_profile_id: resolved_profile_id,
                             monitored: true,
                             monitor_preset: MonitorPreset::All,
+                            monitor_new_items: marquee_domain::MonitorNewItems::All,
                             edition: None,
                             preferred_language: None,
                             minimum_availability: min_avail,
@@ -1229,7 +1230,8 @@ mod tests {
             Box::pin(async move {
                 import_exclusions::ActiveModel {
                     media_type: Set("movie".to_string()),
-                    tmdb_id: Set(202),
+                    tmdb_id: Set(Some(202)),
+                    tvdb_id: Set(None),
                     title: Set("Part Two Excluded".to_string()),
                     year: Set(Some(2021)),
                     created_at: Set(now),

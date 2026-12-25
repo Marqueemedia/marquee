@@ -14,9 +14,28 @@ use marquee_core::{
     AppRuntime, DelayProfileView, PreferredProtocol, ReleaseProfileView, SaveDelayProfileInput,
     SaveReleaseProfileInput,
 };
-use marquee_domain::{DelayProfileId, IndexerId, ReleaseProfileId, TagId};
+use marquee_domain::{DelayProfileId, IndexerId, ReleaseProfileId, RuleMediaScope, TagId};
 
-use crate::{ArrError, ArrId, ArrPrincipal};
+use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+
+fn scope_media_type(scope: ArrScope) -> RuleMediaScope {
+    match scope {
+        ArrScope::Radarr => RuleMediaScope::Movie,
+        ArrScope::Sonarr => RuleMediaScope::Series,
+        ArrScope::Unified | ArrScope::Library(_) => RuleMediaScope::Any,
+    }
+}
+
+fn rule_visible_in_scope(rule_scope: RuleMediaScope, scope: ArrScope) -> bool {
+    match scope {
+        ArrScope::Radarr => matches!(rule_scope, RuleMediaScope::Any | RuleMediaScope::Movie),
+        ArrScope::Sonarr => matches!(
+            rule_scope,
+            RuleMediaScope::Any | RuleMediaScope::Series | RuleMediaScope::Anime
+        ),
+        ArrScope::Unified | ArrScope::Library(_) => true,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Delay Profiles (`/delayprofile`)
@@ -30,8 +49,8 @@ fn delay_to_arr_json(dp: &DelayProfileView) -> Value {
     };
     json!({
         "id": dp.id.as_i64(),
-        "enableUsenet": dp.enabled,
-        "enableTorrent": dp.enabled,
+        "enableUsenet": dp.enable_usenet,
+        "enableTorrent": dp.enable_torrent,
         "preferredProtocol": pref,
         "usenetDelay": dp.usenet_delay_mins,
         "torrentDelay": dp.torrent_delay_mins,
@@ -51,7 +70,7 @@ fn clamp_non_neg_i32(v: i64) -> i32 {
     v.clamp(0, i64::from(i32::MAX)) as i32
 }
 
-fn parse_delay_input(body: &Value) -> SaveDelayProfileInput {
+fn parse_delay_input(body: &Value, scope: ArrScope) -> SaveDelayProfileInput {
     let pref = match body
         .get("preferredProtocol")
         .and_then(Value::as_str)
@@ -89,19 +108,23 @@ fn parse_delay_input(body: &Value) -> SaveDelayProfileInput {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("Delay Profile ({})", pref.as_str()));
+    let enable_usenet = body
+        .get("enableUsenet")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enable_torrent = body
+        .get("enableTorrent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     SaveDelayProfileInput {
         name,
         priority: clamp_i32(body.get("order").and_then(Value::as_i64).unwrap_or(1)),
-        enabled: body
-            .get("enableUsenet")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-            || body
-                .get("enableTorrent")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+        enabled: enable_usenet || enable_torrent,
         is_default: tag_ids.is_empty(),
+        media_type: scope_media_type(scope),
+        enable_usenet,
+        enable_torrent,
         preferred_protocol: pref,
         usenet_delay_mins: clamp_non_neg_i32(
             body.get("usenetDelay").and_then(Value::as_i64).unwrap_or(0),
@@ -128,17 +151,22 @@ fn parse_delay_input(body: &Value) -> SaveDelayProfileInput {
 
 pub async fn list_delay_profiles(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
     let rows = runtime.quality.list_delay_profiles().await?;
     Ok(Json(Value::Array(
-        rows.iter().map(delay_to_arr_json).collect(),
+        rows.iter()
+            .filter(|dp| rule_visible_in_scope(dp.media_type, scope))
+            .map(delay_to_arr_json)
+            .collect(),
     )))
 }
 
 pub async fn get_delay_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
@@ -147,24 +175,29 @@ pub async fn get_delay_profile(
         .quality
         .get_delay_profile(DelayProfileId::new(id))
         .await?;
+    if !rule_visible_in_scope(row.media_type, scope) {
+        return Err(ArrError::not_found(format!("Delay profile {id} not found")));
+    }
     Ok(Json(delay_to_arr_json(&row)))
 }
 
 pub async fn create_delay_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("system.settings")?;
     let created = runtime
         .quality
-        .create_delay_profile(parse_delay_input(&body))
+        .create_delay_profile(parse_delay_input(&body, scope))
         .await?;
     Ok((StatusCode::CREATED, Json(delay_to_arr_json(&created))))
 }
 
 pub async fn update_delay_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
@@ -172,7 +205,7 @@ pub async fn update_delay_profile(
     principal.require_permission("system.settings")?;
     let updated = runtime
         .quality
-        .update_delay_profile(DelayProfileId::new(id), parse_delay_input(&body))
+        .update_delay_profile(DelayProfileId::new(id), parse_delay_input(&body, scope))
         .await?;
     Ok(Json(delay_to_arr_json(&updated)))
 }
@@ -206,7 +239,7 @@ fn release_profile_to_arr_json(rp: &ReleaseProfileView) -> Value {
     })
 }
 
-fn parse_release_profile_input(body: &Value) -> SaveReleaseProfileInput {
+fn parse_release_profile_input(body: &Value, scope: ArrScope) -> SaveReleaseProfileInput {
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -240,6 +273,7 @@ fn parse_release_profile_input(body: &Value) -> SaveReleaseProfileInput {
     SaveReleaseProfileInput {
         name,
         enabled,
+        media_type: scope_media_type(scope),
         required,
         ignored,
         indexer_id,
@@ -268,17 +302,22 @@ fn parse_string_or_array(v: Option<&Value>) -> Vec<String> {
 
 pub async fn list_release_profiles(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
     let rows = runtime.quality.list_release_profiles().await?;
     Ok(Json(Value::Array(
-        rows.iter().map(release_profile_to_arr_json).collect(),
+        rows.iter()
+            .filter(|rp| rule_visible_in_scope(rp.media_type, scope))
+            .map(release_profile_to_arr_json)
+            .collect(),
     )))
 }
 
 pub async fn get_release_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
@@ -287,18 +326,24 @@ pub async fn get_release_profile(
         .quality
         .get_release_profile(ReleaseProfileId::new(id))
         .await?;
+    if !rule_visible_in_scope(row.media_type, scope) {
+        return Err(ArrError::not_found(format!(
+            "Release profile {id} not found"
+        )));
+    }
     Ok(Json(release_profile_to_arr_json(&row)))
 }
 
 pub async fn create_release_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("system.settings")?;
     let created = runtime
         .quality
-        .create_release_profile(parse_release_profile_input(&body))
+        .create_release_profile(parse_release_profile_input(&body, scope))
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -308,6 +353,7 @@ pub async fn create_release_profile(
 
 pub async fn update_release_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
@@ -315,7 +361,10 @@ pub async fn update_release_profile(
     principal.require_permission("system.settings")?;
     let updated = runtime
         .quality
-        .update_release_profile(ReleaseProfileId::new(id), parse_release_profile_input(&body))
+        .update_release_profile(
+            ReleaseProfileId::new(id),
+            parse_release_profile_input(&body, scope),
+        )
         .await?;
     Ok(Json(release_profile_to_arr_json(&updated)))
 }
@@ -339,14 +388,18 @@ mod tests {
 
     #[test]
     fn delay_profile_clamps_bounds_and_defaults_bypass_cf_score() {
-        let parsed = parse_delay_input(&json!({
-            "preferredProtocol": "torrent",
-            "usenetDelay": -50,
-            "torrentDelay": 9_999_999_999_i64,
-            "bypassIfAboveCustomFormatScore": true
-        }));
+        let parsed = parse_delay_input(
+            &json!({
+                "preferredProtocol": "torrent",
+                "usenetDelay": -50,
+                "torrentDelay": 9_999_999_999_i64,
+                "bypassIfAboveCustomFormatScore": true
+            }),
+            ArrScope::Radarr,
+        );
         assert_eq!(parsed.usenet_delay_mins, 0);
         assert_eq!(parsed.torrent_delay_mins, i32::MAX);
         assert_eq!(parsed.bypass_if_above_cf_score, Some(0));
+        assert_eq!(parsed.media_type, RuleMediaScope::Movie);
     }
 }

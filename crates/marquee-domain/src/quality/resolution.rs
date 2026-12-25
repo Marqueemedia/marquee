@@ -56,6 +56,7 @@ pub fn resolve_quality_name(parsed: &ParsedRelease) -> String {
         ("2160p", "bluray") => "Bluray-2160p".to_string(),
         ("2160p", "web-dl" | "webdl") => "WEBDL-2160p".to_string(),
         ("2160p", "webrip") => "WEBRip-2160p".to_string(),
+        ("2160p", "hdtv") => "HDTV-2160p".to_string(),
         ("2160p", _) => "WEBDL-2160p".to_string(),
 
         ("1080p", "bluray") => "Bluray-1080p".to_string(),
@@ -90,6 +91,7 @@ pub fn normalize_external_quality(raw: &str) -> Option<String> {
         "bluray-2160p" | "uhd-bluray-2160p" => "Bluray-2160p",
         "webdl-2160p" | "web-dl-2160p" | "web-2160p" => "WEBDL-2160p",
         "webrip-2160p" => "WEBRip-2160p",
+        "hdtv-2160p" => "HDTV-2160p",
         "remux-1080p" | "bluray-1080p-remux" => "Remux-1080p",
         "bluray-1080p" => "Bluray-1080p",
         "webdl-1080p" | "web-dl-1080p" | "web-1080p" => "WEBDL-1080p",

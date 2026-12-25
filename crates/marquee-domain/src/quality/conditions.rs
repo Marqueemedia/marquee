@@ -39,7 +39,7 @@ pub fn matches_custom_format_with_context(
         }
     }
 
-    let mut builtin_groups: [Option<bool>; 12] = [None; 12];
+    let mut builtin_groups: [Option<bool>; 13] = [None; 13];
     let mut other_groups: Vec<(&str, bool)> = Vec::new();
 
     for cond in &cf.conditions {
@@ -118,6 +118,13 @@ fn map_language_token(low: &str) -> Option<&'static str> {
         "mr" | "mar" | "marathi" => Some("Marathi"),
         "ur" | "urd" | "urdu" => Some("Urdu"),
         "pa" | "pan" | "punjabi" => Some("Punjabi"),
+        "nl-be" | "vls" | "flemish" => Some("Flemish"),
+        "bs" | "bos" | "bosnian" => Some("Bosnian"),
+        "sq" | "sqi" | "alb" | "albanian" => Some("Albanian"),
+        "af" | "afr" | "afrikaans" => Some("Afrikaans"),
+        "mk" | "mkd" | "mac" | "macedonian" => Some("Macedonian"),
+        "si" | "sin" | "sinhala" | "sinhalese" => Some("Sinhala"),
+        "gu" | "guj" | "gujarati" => Some("Gujarati"),
         _ => None,
     }
 }
@@ -314,6 +321,24 @@ fn evaluate_condition(
             };
             if cond.condition.negate { !matched } else { matched }
         }
+        ConditionKind::ReleaseType => {
+            let pat_low = cond.condition.pattern.trim().to_ascii_lowercase();
+            let is_season_pack = parsed.is_batch
+                || (parsed.season.is_some()
+                    && parsed.episode.is_none()
+                    && parsed.episodes.is_empty());
+            let is_multi_ep = parsed.episodes.len() > 1;
+            let is_single_ep = !is_season_pack
+                && !is_multi_ep
+                && (parsed.episode.is_some() || parsed.episodes.len() == 1);
+            let matched = match pat_low.replace([' ', '-', '_'], "").as_str() {
+                "seasonpack" | "3" => is_season_pack,
+                "multiepisode" | "2" => is_multi_ep,
+                "singleepisode" | "1" => is_single_ep,
+                _ => return false,
+            };
+            if cond.condition.negate { !matched } else { matched }
+        }
         ConditionKind::Other(_) => false,
         kind => {
             if !cond.compiled_pattern.is_valid() {
@@ -334,6 +359,7 @@ fn evaluate_condition(
                 | ConditionKind::LanguageExcept
                 | ConditionKind::Size
                 | ConditionKind::IndexerFlag
+                | ConditionKind::ReleaseType
                 | ConditionKind::Other(_) => {
                     unreachable!()
                 }

@@ -129,6 +129,8 @@ async fn watchlist_local_crud_dedup_with_plex_and_library_request_hydration() {
             custom_format_score: Some(0),
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: Vec::new(),
         })
@@ -1148,6 +1150,7 @@ async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
             quality_profile_id: Some(p_movie),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,

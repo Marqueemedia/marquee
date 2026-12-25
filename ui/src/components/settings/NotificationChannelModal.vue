@@ -18,6 +18,7 @@ import {
   type NotificationChannelType,
   type SaveNotificationChannelBody,
 } from '@/api/integrations';
+import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 import {
   NOTIFICATION_CHANNEL_PROVIDER_LIST,
@@ -29,8 +30,9 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     editing?: NotificationChannelResponse | null;
+    tags?: TagResponse[];
   }>(),
-  { editing: null },
+  { editing: null, tags: () => [] },
 );
 
 const emit = defineEmits<{
@@ -94,6 +96,7 @@ function defaultFormState() {
     on_request_approved: false,
     on_request_declined: false,
     on_request_available: false,
+    tag_ids: [] as string[],
     url: '',
     username: '',
     chat_id: '',
@@ -166,6 +169,7 @@ watch(
         on_request_approved: c.on_request_approved,
         on_request_declined: c.on_request_declined,
         on_request_available: c.on_request_available,
+        tag_ids: (c.tag_ids ?? []).map((id) => String(id)),
         url: c.config.url ?? '',
         username: c.config.username ?? '',
         chat_id: c.config.chat_id ?? '',
@@ -238,6 +242,7 @@ function buildPayload(): SaveNotificationChannelBody {
     on_request_approved: form.on_request_approved,
     on_request_declined: form.on_request_declined,
     on_request_available: form.on_request_available,
+    tag_ids: form.tag_ids,
     config: {
       url: desc.urlMode !== 'none' ? form.url.trim() || null : null,
       username: desc.showUsername ? form.username.trim() || null : null,
@@ -618,6 +623,33 @@ async function save(): Promise<void> {
           </p>
         </label>
       </template>
+
+      <div v-if="tags.length > 0" class="pt-1 border-t border-border space-y-1.5">
+        <span class="micro-label">APPLY TO TAGS (OPTIONAL)</span>
+        <p class="text-[11px] text-muted">
+          Leave empty to receive alerts for all media items, or select tags to filter media-scoped notifications.
+        </p>
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="tag in tags"
+            :key="String(tag.id)"
+            type="button"
+            class="px-2 py-1 text-xs font-mono border rounded-chip transition-colors cursor-pointer"
+            :class="
+              form.tag_ids.includes(String(tag.id))
+                ? 'border-accent bg-accent text-accent-fg'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="
+              form.tag_ids.includes(String(tag.id))
+                ? (form.tag_ids = form.tag_ids.filter((id) => id !== String(tag.id)))
+                : form.tag_ids.push(String(tag.id))
+            "
+          >
+            #{{ tag.name }}
+          </button>
+        </div>
+      </div>
 
       <div class="pt-1 border-t border-border space-y-2">
         <span class="micro-label">EVENT TRIGGERS &amp; OPTIONS</span>

@@ -66,6 +66,7 @@ pub(super) fn build_naming_context(
     NamingContext {
         title: ctx.media_item.title.clone(),
         year: ctx.media_item.year,
+        collection: ctx.collection_name.clone(),
         tmdb_id,
         tvdb_id,
         imdb_id,
@@ -155,6 +156,12 @@ pub(super) fn model_to_media_file_view(
         custom_format_score: f.custom_format_score,
         edition: f.edition,
         original_filename: f.original_filename,
+        indexer_flags: f
+            .indexer_flags_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default(),
+        revision: f.revision,
         media_info_json: f.media_info_json,
         episode_ids,
         discovered_at: f.discovered_at.with_timezone(&Utc),

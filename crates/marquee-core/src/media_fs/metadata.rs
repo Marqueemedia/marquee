@@ -31,6 +31,7 @@ pub struct ExtractedFileMetadata {
     pub custom_format_score: Option<i32>,
     pub rename_custom_formats: Vec<String>,
     pub edition: Option<String>,
+    pub revision: Option<String>,
     pub media_info_json: Option<String>,
 }
 
@@ -114,6 +115,7 @@ pub fn extract_file_metadata(
 
     let audio_languages_csv = join_csv(&audio_languages);
     let subtitle_languages_csv = join_csv(&subtitle_languages);
+    let revision = parsed.revision.label().map(str::to_string);
 
     ExtractedFileMetadata {
         resolution: parsed.resolution.clone(),
@@ -132,6 +134,7 @@ pub fn extract_file_metadata(
         custom_format_score,
         rename_custom_formats,
         edition: parsed.edition.clone(),
+        revision,
         parsed,
         media_info_json,
     }

@@ -8,6 +8,7 @@ pub struct Model {
     pub id: i64,
     pub name: String,
     pub enabled: bool,
+    pub media_type: String,
     pub required_json: String,
     pub ignored_json: String,
     pub indexer_id: Option<i64>,

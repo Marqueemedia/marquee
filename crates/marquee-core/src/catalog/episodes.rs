@@ -977,6 +977,8 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
     for target in targets {
         let existing_vte_ids = existing_vtes_by_target.get(&target.id);
         let linked_eps = linked_eps_by_target.get(&target.id);
+        let is_subsequent_sync = existing_vte_ids.is_some_and(|set| !set.is_empty());
+        let monitor_new_items_none = is_subsequent_sync && target.monitor_new_items == "none";
 
         let preset = target
             .monitor_preset
@@ -989,16 +991,20 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
                 continue;
             }
             let has_file = linked_eps.is_some_and(|set| set.contains(&ep.id));
-            let monitored = evaluate_monitor_preset(
-                preset,
-                ep.season_number,
-                ep.episode_number,
-                ep.air_date.as_deref(),
-                ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
-                has_file,
-                latest_season,
-                now_utc,
-            );
+            let monitored = if monitor_new_items_none {
+                false
+            } else {
+                evaluate_monitor_preset(
+                    preset,
+                    ep.season_number,
+                    ep.episode_number,
+                    ep.air_date.as_deref(),
+                    ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+                    has_file,
+                    latest_season,
+                    now_utc,
+                )
+            };
             new_vtes.push(version_target_episodes::ActiveModel {
                 version_target_id: Set(target.id),
                 episode_id: Set(ep.id),

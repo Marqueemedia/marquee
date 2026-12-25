@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::Utc;
 use marquee_domain::{
     EpisodeId, ImportExclusionId, LibraryId, MediaFileId, MediaItemId, MediaType,
-    MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, RoutingMode,
-    RoutingRuleId, SourceKind, TagId, VersionTargetId,
+    MinimumAvailability, MonitorNewItems, MonitorPreset, QualityProfileId, RootFolderId,
+    RoutingMode, RoutingRuleId, SourceKind, TagId, VersionTargetId,
 };
 use sea_orm::{
     ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
@@ -396,6 +396,10 @@ pub(super) fn model_to_target_summary(row: version_targets::Model, tag_ids: Vec<
             .monitor_preset
             .parse::<MonitorPreset>()
             .unwrap_or(MonitorPreset::All),
+        monitor_new_items: row
+            .monitor_new_items
+            .parse::<MonitorNewItems>()
+            .unwrap_or(MonitorNewItems::All),
         edition: row.edition,
         preferred_language: row.preferred_language,
         minimum_availability: row
@@ -443,6 +447,12 @@ pub(super) fn model_to_media_file_view(f: media_files::Model, episode_ids: Vec<E
         custom_format_score: f.custom_format_score,
         edition: f.edition,
         original_filename: f.original_filename,
+        indexer_flags: f
+            .indexer_flags_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default(),
+        revision: f.revision,
         media_info_json: f.media_info_json,
         episode_ids,
         discovered_at: f.discovered_at.with_timezone(&Utc),
@@ -454,6 +464,7 @@ pub(super) fn model_to_exclusion_view(m: import_exclusions::Model) -> ImportExcl
         id: ImportExclusionId::new(m.id),
         media_type: m.media_type.parse::<MediaType>().unwrap_or(MediaType::Movie),
         tmdb_id: m.tmdb_id,
+        tvdb_id: m.tvdb_id,
         title: m.title,
         year: m.year,
         created_at: m.created_at.with_timezone(&Utc),

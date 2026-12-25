@@ -4518,7 +4518,9 @@ export interface components {
             media_type: components["schemas"]["MediaType"];
             title: string;
             /** Format: int32 */
-            tmdb_id: number;
+            tmdb_id?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
             /** Format: int32 */
             year?: number | null;
         };
@@ -4677,6 +4679,7 @@ export interface components {
             min_download_speed_kbps?: number;
             /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
+            propers_repacks_policy?: components["schemas"]["PropersRepacksPolicy"];
             protocol_preference?: string;
             /** Format: int32 */
             rss_sync_interval_minutes: number;
@@ -5181,6 +5184,7 @@ export interface components {
             label?: string;
             library_id: components["schemas"]["LibraryId"];
             minimum_availability?: components["schemas"]["MinimumAvailability"];
+            monitor_new_items?: components["schemas"]["MonitorNewItems"];
             monitor_preset?: components["schemas"]["MonitorPreset"];
             monitored?: boolean;
             preferred_language?: string | null;
@@ -5288,11 +5292,14 @@ export interface components {
             bypass_if_highest_quality: boolean;
             /** Format: date-time */
             created_at: string;
+            enable_torrent: boolean;
+            enable_usenet: boolean;
             enabled: boolean;
             /** Format: int32 */
             fallback_protocol_delay_mins: number;
             id: components["schemas"]["DelayProfileId"];
             is_default: boolean;
+            media_type: components["schemas"]["RuleMediaScope"];
             /** Format: int32 */
             min_usenet_age_mins: number;
             name: string;
@@ -5874,7 +5881,9 @@ export interface components {
             media_type: components["schemas"]["MediaType"];
             title: string;
             /** Format: int32 */
-            tmdb_id: number;
+            tmdb_id?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
             /** Format: int32 */
             year?: number | null;
         };
@@ -6331,6 +6340,7 @@ export interface components {
             episode_ids: components["schemas"]["EpisodeId"][];
             hdr_format?: string | null;
             id: components["schemas"]["MediaFileId"];
+            indexer_flags: string[];
             media_info_json?: string | null;
             original_filename?: string | null;
             /** Format: int32 */
@@ -6340,6 +6350,7 @@ export interface components {
             relative_path: string;
             release_group?: string | null;
             resolution?: string | null;
+            revision?: string | null;
             /** Format: int64 */
             size_bytes: number;
             subtitle_languages?: string | null;
@@ -6590,6 +6601,7 @@ export interface components {
             server_name?: string | null;
             server_type: components["schemas"]["MediaServerType"];
             server_version?: string | null;
+            tag_ids?: components["schemas"]["TagId"][];
             /** Format: date-time */
             updated_at: string;
         };
@@ -6634,6 +6646,8 @@ export interface components {
         };
         /** @enum {string} */
         MinimumAvailability: "announced" | "in_cinemas" | "released";
+        /** @enum {string} */
+        MonitorNewItems: "all" | "none";
         /** @enum {string} */
         MonitorPreset: "all" | "future" | "missing" | "existing" | "first_season" | "latest_season" | "pilot" | "none";
         MoveCollisionActionBody: {
@@ -6734,6 +6748,7 @@ export interface components {
             on_request_declined: boolean;
             on_request_pending: boolean;
             on_upgrade: boolean;
+            tag_ids?: components["schemas"]["TagId"][];
             /** Format: date-time */
             updated_at: string;
         };
@@ -6912,7 +6927,9 @@ export interface components {
                 media_type: components["schemas"]["MediaType"];
                 title: string;
                 /** Format: int32 */
-                tmdb_id: number;
+                tmdb_id?: number | null;
+                /** Format: int32 */
+                tvdb_id?: number | null;
                 /** Format: int32 */
                 year?: number | null;
             }[];
@@ -6975,6 +6992,7 @@ export interface components {
                 episode_ids: components["schemas"]["EpisodeId"][];
                 hdr_format?: string | null;
                 id: components["schemas"]["MediaFileId"];
+                indexer_flags: string[];
                 media_info_json?: string | null;
                 original_filename?: string | null;
                 /** Format: int32 */
@@ -6984,6 +7002,7 @@ export interface components {
                 relative_path: string;
                 release_group?: string | null;
                 resolution?: string | null;
+                revision?: string | null;
                 /** Format: int64 */
                 size_bytes: number;
                 subtitle_languages?: string | null;
@@ -7135,6 +7154,7 @@ export interface components {
                 minimum_availability: components["schemas"]["MinimumAvailability"];
                 /** Format: int32 */
                 missing_monitored_count: number;
+                monitor_new_items: components["schemas"]["MonitorNewItems"];
                 monitor_preset: components["schemas"]["MonitorPreset"];
                 monitored: boolean;
                 /** Format: int32 */
@@ -7471,6 +7491,8 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /** @enum {string} */
+        PropersRepacksPolicy: "prefer_and_upgrade" | "do_not_upgrade" | "do_not_prefer";
         ProwlarrActionBody: {
             api_key?: string | null;
             base_url?: string | null;
@@ -7741,6 +7763,7 @@ export interface components {
             id: components["schemas"]["ReleaseProfileId"];
             ignored: string[];
             indexer_id?: components["schemas"]["IndexerId"] | null;
+            media_type: components["schemas"]["RuleMediaScope"];
             name: string;
             required: string[];
             tag_ids: components["schemas"]["TagId"][];
@@ -8013,6 +8036,8 @@ export interface components {
             rule_name: string;
             skipped_reason?: string | null;
         };
+        /** @enum {string} */
+        RuleMediaScope: "any" | "movie" | "series" | "anime";
         SaveCustomFormatBody: {
             conditions?: components["schemas"]["FormatCondition"][];
             description?: string | null;
@@ -8023,10 +8048,13 @@ export interface components {
             /** Format: int32 */
             bypass_if_above_cf_score?: number | null;
             bypass_if_highest_quality?: boolean;
+            enable_torrent?: boolean;
+            enable_usenet?: boolean;
             enabled?: boolean;
             /** Format: int32 */
             fallback_protocol_delay_mins?: number;
             is_default?: boolean;
+            media_type?: components["schemas"]["RuleMediaScope"];
             /** Format: int32 */
             min_usenet_age_mins?: number;
             name: string;
@@ -8106,6 +8134,7 @@ export interface components {
             plex_discovery_token?: string | null;
             plex_machine_id?: string | null;
             server_type: components["schemas"]["MediaServerType"];
+            tag_ids?: components["schemas"]["TagId"][];
         };
         SaveNotificationChannelBody: {
             allow_insecure_tls?: boolean;
@@ -8126,6 +8155,7 @@ export interface components {
             on_request_pending?: boolean;
             on_upgrade?: boolean;
             secrets?: components["schemas"]["ChannelSecretBody"] | null;
+            tag_ids?: components["schemas"]["TagId"][];
         };
         SaveProfileSyncSourceBody: {
             branch?: string;
@@ -8166,6 +8196,7 @@ export interface components {
             enabled?: boolean;
             ignored?: string[];
             indexer_id?: components["schemas"]["IndexerId"] | null;
+            media_type?: components["schemas"]["RuleMediaScope"];
             name: string;
             required?: string[];
             tag_ids?: components["schemas"]["TagId"][];
@@ -8477,7 +8508,11 @@ export interface components {
             indexers: number;
             /** Format: int64 */
             libraries: number;
+            /** Format: int64 */
+            media_servers: number;
             name: string;
+            /** Format: int64 */
+            notification_channels: number;
             /** Format: int64 */
             total_usages: number;
         };
@@ -8823,6 +8858,7 @@ export interface components {
             min_download_speed_kbps?: number;
             /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
+            propers_repacks_policy?: components["schemas"]["PropersRepacksPolicy"];
             protocol_preference?: string;
             /** Format: int32 */
             rss_sync_interval_minutes: number;
@@ -9059,6 +9095,7 @@ export interface components {
             folder_path?: string | null;
             label?: string | null;
             minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
+            monitor_new_items?: components["schemas"]["MonitorNewItems"] | null;
             monitor_preset?: components["schemas"]["MonitorPreset"] | null;
             monitored?: boolean | null;
             preferred_language?: string | null;
@@ -9308,6 +9345,7 @@ export interface components {
             minimum_availability: components["schemas"]["MinimumAvailability"];
             /** Format: int32 */
             missing_monitored_count: number;
+            monitor_new_items: components["schemas"]["MonitorNewItems"];
             monitor_preset: components["schemas"]["MonitorPreset"];
             monitored: boolean;
             /** Format: int32 */

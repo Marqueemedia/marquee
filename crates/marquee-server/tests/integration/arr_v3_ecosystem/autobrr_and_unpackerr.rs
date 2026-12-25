@@ -554,6 +554,9 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
             priority: 1,
             enabled: true,
             is_default: false,
+            media_type: marquee_domain::RuleMediaScope::Any,
+            enable_usenet: true,
+            enable_torrent: true,
             preferred_protocol: PreferredProtocol::Torrent,
             usenet_delay_mins: 0,
             torrent_delay_mins: 60,
@@ -1157,4 +1160,112 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         Some(marquee_core::jobs::DEDUP_CDH)
     );
     assert!(unscoped_job.payload.get("scan_path").is_none());
+}
+
+#[tokio::test]
+async fn arr_v3_phase0_delay_exclusions_notifications_and_monitor_new_items_roundtrip() {
+    let (dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("arr_v3_phase0.sqlite", ProxyConfig::default()).await;
+    let tag = runtime.tags.create("arr-p0").await.unwrap();
+
+    // 1. Delay profile enableUsenet/enableTorrent roundtrip with Radarr media_type scope.
+    let (st, dp_created) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/delayprofile",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Radarr Usenet Only",
+            "enableUsenet": true,
+            "enableTorrent": false,
+            "preferredProtocol": "usenet",
+            "usenetDelay": 10,
+            "torrentDelay": 0,
+            "order": 5,
+            "tags": [tag.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "delay profile create failed: {dp_created}");
+    assert_eq!(dp_created["enableUsenet"], true);
+    assert_eq!(dp_created["enableTorrent"], false);
+
+    // 2. Sonarr TVDB-only exclusion persists real tvdb_id without fabricating tmdb_id.
+    let (st, ex_created) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/importlistexclusion",
+        Some(&admin_key),
+        Some(json!({
+            "tvdbId": 991122,
+            "title": "Only On TVDB"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "exclusion create failed: {ex_created}");
+    assert_eq!(ex_created["tvdbId"], 991122);
+    assert_eq!(ex_created["tmdbId"], 0);
+
+    // 3. Notification channel tags roundtrip.
+    let (st, notif_created) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/notification",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Tagged Arr Hook",
+            "implementation": "Webhook",
+            "fields": [{ "name": "url", "value": "https://hooks.example.test/arr" }],
+            "tags": [tag.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "notification create failed: {notif_created}");
+    assert_eq!(notif_created["tags"], json!([tag.id.as_i64()]));
+
+    // 4. Sonarr monitorNewItems roundtrip on /series.
+    let tv_root = dir.path().join("tv_p0");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Phase0".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let _ = tv_lib;
+    let (st, series_created) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&admin_key),
+        Some(json!({
+            "title": "Monitor New Test",
+            "year": 2025,
+            "tvdbId": 445566,
+            "rootFolderPath": tv_root.to_string_lossy(),
+            "path": tv_root.join("Monitor New Test").to_string_lossy(),
+            "monitored": true,
+            "monitorNewItems": "none",
+            "seasonFolder": true,
+            "seasons": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "series create failed: {series_created}");
+    assert_eq!(series_created["monitorNewItems"], "none");
 }

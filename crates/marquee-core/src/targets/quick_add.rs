@@ -253,6 +253,7 @@ impl AppRuntime {
                     quality_profile_id: input.quality_profile_id.or(lib.default_quality_profile_id),
                     monitored: input.monitored,
                     monitor_preset: input.monitor_preset.unwrap_or(MonitorPreset::All),
+                    monitor_new_items: marquee_domain::MonitorNewItems::All,
                     edition: None,
                     preferred_language: None,
                     minimum_availability: input

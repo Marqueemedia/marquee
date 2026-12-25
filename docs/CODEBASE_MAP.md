@@ -89,7 +89,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | Invariant Guarded | Test Location |
 | :--- | :--- |
 | Core-vs-Sidecar 1-way boundaries & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
-| Dual SQLite ↔ PostgreSQL 83-table schema & rollup parity | `crates/marquee-db/tests/schema_and_pools/{migrations,parity,rollups}.rs` |
+| Dual SQLite ↔ PostgreSQL 85-table schema & rollup parity | `crates/marquee-db/tests/schema_and_pools/{migrations,parity,rollups}.rs` |
 | Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
 | Arr v3 compatibility & RBAC parity (`/api/v3/*`) | `crates/marquee-server/tests/integration/arr_v3_ecosystem/` |
 | OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |

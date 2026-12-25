@@ -70,6 +70,7 @@ pub struct VersionTargetSummaryResponse {
     pub quality_profile_id: Option<QualityProfileId>,
     pub monitored: bool,
     pub monitor_preset: MonitorPreset,
+    pub monitor_new_items: marquee_domain::MonitorNewItems,
     pub edition: Option<String>,
     pub preferred_language: Option<String>,
     pub minimum_availability: MinimumAvailability,
@@ -102,6 +103,7 @@ impl From<VersionTargetSummary> for VersionTargetSummaryResponse {
             quality_profile_id: v.quality_profile_id,
             monitored: v.monitored,
             monitor_preset: v.monitor_preset,
+            monitor_new_items: v.monitor_new_items,
             edition: v.edition,
             preferred_language: v.preferred_language,
             minimum_availability: v.minimum_availability,
@@ -167,6 +169,8 @@ pub struct MediaFileResponse {
     pub custom_format_score: Option<i32>,
     pub edition: Option<String>,
     pub original_filename: Option<String>,
+    pub indexer_flags: Vec<String>,
+    pub revision: Option<String>,
     pub media_info_json: Option<String>,
     pub episode_ids: Vec<EpisodeId>,
     pub discovered_at: DateTime<Utc>,
@@ -193,6 +197,8 @@ impl From<MediaFileView> for MediaFileResponse {
             custom_format_score: v.custom_format_score,
             edition: v.edition,
             original_filename: v.original_filename,
+            indexer_flags: v.indexer_flags,
+            revision: v.revision,
             media_info_json: v.media_info_json,
             episode_ids: v.episode_ids,
             discovered_at: v.discovered_at,
@@ -232,6 +238,8 @@ pub struct CreateTargetBody {
     pub monitored: bool,
     #[serde(default = "default_monitor_preset")]
     pub monitor_preset: MonitorPreset,
+    #[serde(default)]
+    pub monitor_new_items: marquee_domain::MonitorNewItems,
     pub edition: Option<String>,
     pub preferred_language: Option<String>,
     #[serde(default = "default_min_avail")]
@@ -263,6 +271,7 @@ pub struct UpdateTargetBody {
     pub quality_profile_id: Option<Option<QualityProfileId>>,
     pub monitored: Option<bool>,
     pub monitor_preset: Option<MonitorPreset>,
+    pub monitor_new_items: Option<marquee_domain::MonitorNewItems>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
     pub edition: Option<Option<String>>,
@@ -386,6 +395,7 @@ async fn create_target(
                 quality_profile_id: body.quality_profile_id,
                 monitored: body.monitored,
                 monitor_preset: body.monitor_preset,
+                monitor_new_items: body.monitor_new_items,
                 edition: body.edition,
                 preferred_language: body.preferred_language,
                 minimum_availability: body.minimum_availability,
@@ -531,6 +541,7 @@ async fn update_target(
                 quality_profile_id: body.quality_profile_id,
                 monitored: body.monitored,
                 monitor_preset: body.monitor_preset,
+                monitor_new_items: body.monitor_new_items,
                 edition: body.edition,
                 preferred_language: body.preferred_language,
                 minimum_availability: body.minimum_availability,

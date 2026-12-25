@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use marquee_domain::PropersRepacksPolicy;
 use marquee_integrations::SmtpEncryption;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -388,6 +389,8 @@ pub struct AutomationSettings {
     pub default_seed_ratio_limit: Option<f64>,
     #[serde(default)]
     pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default)]
+    pub propers_repacks_policy: PropersRepacksPolicy,
     #[serde(default = "default_protocol_preference")]
     pub protocol_preference: String,
     #[serde(default = "default_true")]
@@ -463,6 +466,7 @@ impl Default for AutomationSettings {
             default_seed_ratio_limit: None,
             default_seed_time_limit_mins: None,
             protocol_preference: default_protocol_preference(),
+            propers_repacks_policy: PropersRepacksPolicy::default(),
             broadcast_pre_air_guard_enabled: true,
             warn_on_copy_fallback: true,
             cross_seed_webhook_url: None,

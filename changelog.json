@@ -11,9 +11,13 @@
     ],
     "improved": [
       "Added reusable OAuthConnectCard and useImportListOAuth frontend primitives supporting both browser-redirect and device/PIN activation flows with actor-bound server-side grant IDs so plaintext OAuth tokens never reach the browser",
-      "Added MDBList OAuth Bearer authentication support alongside existing API-key overrides"
+      "Added MDBList OAuth Bearer authentication support alongside existing API-key overrides",
+      "Expanded Sonarr/Radarr parity across the stack: per-media-type delay & release profiles, independent enable_usenet/enable_torrent toggles, propers & repacks upgrade policy, monitor_new_items (all/none) on series/anime targets, ReleaseType & Language (Except) custom-format conditions, HDTV-2160p quality tier, TVDB-only import exclusions, optional tag scoping on notification channels and media servers, persisted indexer flags and release revisions, additional naming tokens ({Air Date}, {Movie Collection}, {TitleFirstCharacter}, {CleanTitleThe}, truncation, and CF exclusion filters), and expanded target language options"
     ],
-    "fixed": []
+    "fixed": [
+      "Fixed Release Profiles editing silently clearing indexer and tag assignments by exposing and preserving media_type, indexer_id, and tag_ids on save and enable/disable toggles",
+      "Fixed TRaSH Guides exceptLanguage custom-format mapping to emit language_except without inverting negate"
+    ]
   },
   {
     "version": "2.0.0-rc.7",

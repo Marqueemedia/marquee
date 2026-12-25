@@ -18849,7 +18849,6 @@
         "type": "object",
         "required": [
           "media_type",
-          "tmdb_id",
           "title"
         ],
         "properties": {
@@ -18860,7 +18859,17 @@
             "type": "string"
           },
           "tmdb_id": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           },
           "year": {
@@ -19446,6 +19455,9 @@
           "missing_upgrade_sweep_interval_minutes": {
             "type": "integer",
             "format": "int32"
+          },
+          "propers_repacks_policy": {
+            "$ref": "#/components/schemas/PropersRepacksPolicy"
           },
           "protocol_preference": {
             "type": "string"
@@ -21545,6 +21557,9 @@
           "minimum_availability": {
             "$ref": "#/components/schemas/MinimumAvailability"
           },
+          "monitor_new_items": {
+            "$ref": "#/components/schemas/MonitorNewItems"
+          },
           "monitor_preset": {
             "$ref": "#/components/schemas/MonitorPreset"
           },
@@ -21948,6 +21963,9 @@
           "priority",
           "enabled",
           "is_default",
+          "media_type",
+          "enable_usenet",
+          "enable_torrent",
           "preferred_protocol",
           "usenet_delay_mins",
           "torrent_delay_mins",
@@ -21973,6 +21991,12 @@
             "type": "string",
             "format": "date-time"
           },
+          "enable_torrent": {
+            "type": "boolean"
+          },
+          "enable_usenet": {
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -21985,6 +22009,9 @@
           },
           "is_default": {
             "type": "boolean"
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/RuleMediaScope"
           },
           "min_usenet_age_mins": {
             "type": "integer",
@@ -24203,7 +24230,6 @@
         "required": [
           "id",
           "media_type",
-          "tmdb_id",
           "title",
           "created_at"
         ],
@@ -24222,7 +24248,17 @@
             "type": "string"
           },
           "tmdb_id": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32"
           },
           "year": {
@@ -26051,6 +26087,7 @@
           "version_target_id",
           "relative_path",
           "size_bytes",
+          "indexer_flags",
           "episode_ids",
           "discovered_at"
         ],
@@ -26105,6 +26142,12 @@
           "id": {
             "$ref": "#/components/schemas/MediaFileId"
           },
+          "indexer_flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "media_info_json": {
             "type": [
               "string",
@@ -26146,6 +26189,12 @@
             ]
           },
           "resolution": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
             "type": [
               "string",
               "null"
@@ -27034,6 +27083,12 @@
               "null"
             ]
           },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
           "updated_at": {
             "type": "string",
             "format": "date-time"
@@ -27200,6 +27255,13 @@
           "announced",
           "in_cinemas",
           "released"
+        ]
+      },
+      "MonitorNewItems": {
+        "type": "string",
+        "enum": [
+          "all",
+          "none"
         ]
       },
       "MonitorPreset": {
@@ -27628,6 +27690,12 @@
           },
           "on_upgrade": {
             "type": "boolean"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
           },
           "updated_at": {
             "type": "string",
@@ -28371,7 +28439,6 @@
               "required": [
                 "id",
                 "media_type",
-                "tmdb_id",
                 "title",
                 "created_at"
               ],
@@ -28390,7 +28457,17 @@
                   "type": "string"
                 },
                 "tmdb_id": {
-                  "type": "integer",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32"
+                },
+                "tvdb_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
                   "format": "int32"
                 },
                 "year": {
@@ -28575,6 +28652,7 @@
                 "version_target_id",
                 "relative_path",
                 "size_bytes",
+                "indexer_flags",
                 "episode_ids",
                 "discovered_at"
               ],
@@ -28629,6 +28707,12 @@
                 "id": {
                   "$ref": "#/components/schemas/MediaFileId"
                 },
+                "indexer_flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "media_info_json": {
                   "type": [
                     "string",
@@ -28670,6 +28754,12 @@
                   ]
                 },
                 "resolution": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revision": {
                   "type": [
                     "string",
                     "null"
@@ -29228,6 +29318,7 @@
                 "folder_path",
                 "monitored",
                 "monitor_preset",
+                "monitor_new_items",
                 "minimum_availability",
                 "use_season_folders",
                 "source_kind",
@@ -29297,6 +29388,9 @@
                 "missing_monitored_count": {
                   "type": "integer",
                   "format": "int32"
+                },
+                "monitor_new_items": {
+                  "$ref": "#/components/schemas/MonitorNewItems"
                 },
                 "monitor_preset": {
                   "$ref": "#/components/schemas/MonitorPreset"
@@ -30681,6 +30775,14 @@
           }
         }
       },
+      "PropersRepacksPolicy": {
+        "type": "string",
+        "enum": [
+          "prefer_and_upgrade",
+          "do_not_upgrade",
+          "do_not_prefer"
+        ]
+      },
       "ProwlarrActionBody": {
         "type": "object",
         "properties": {
@@ -31705,6 +31807,7 @@
           "id",
           "name",
           "enabled",
+          "media_type",
           "required",
           "ignored",
           "tag_ids",
@@ -31744,6 +31847,9 @@
                 "type": "null"
               }
             ]
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/RuleMediaScope"
           },
           "name": {
             "type": "string"
@@ -32789,6 +32895,15 @@
           }
         }
       },
+      "RuleMediaScope": {
+        "type": "string",
+        "enum": [
+          "any",
+          "movie",
+          "series",
+          "anime"
+        ]
+      },
       "SaveCustomFormatBody": {
         "type": "object",
         "required": [
@@ -32831,6 +32946,12 @@
           "bypass_if_highest_quality": {
             "type": "boolean"
           },
+          "enable_torrent": {
+            "type": "boolean"
+          },
+          "enable_usenet": {
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -32840,6 +32961,9 @@
           },
           "is_default": {
             "type": "boolean"
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/RuleMediaScope"
           },
           "min_usenet_age_mins": {
             "type": "integer",
@@ -33144,6 +33268,12 @@
           },
           "server_type": {
             "$ref": "#/components/schemas/MediaServerType"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
           }
         }
       },
@@ -33222,6 +33352,12 @@
                 "type": "null"
               }
             ]
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
           }
         }
       },
@@ -33374,6 +33510,9 @@
                 "type": "null"
               }
             ]
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/RuleMediaScope"
           },
           "name": {
             "type": "string"
@@ -34500,6 +34639,8 @@
           "indexers",
           "download_clients",
           "import_lists",
+          "notification_channels",
+          "media_servers",
           "total_usages",
           "created_at"
         ],
@@ -34531,8 +34672,18 @@
             "format": "int64",
             "minimum": 0
           },
+          "media_servers": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "name": {
             "type": "string"
+          },
+          "notification_channels": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "total_usages": {
             "type": "integer",
@@ -35893,6 +36044,9 @@
             "type": "integer",
             "format": "int32"
           },
+          "propers_repacks_policy": {
+            "$ref": "#/components/schemas/PropersRepacksPolicy"
+          },
           "protocol_preference": {
             "type": "string"
           },
@@ -36995,6 +37149,16 @@
               }
             ]
           },
+          "monitor_new_items": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorNewItems"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "monitor_preset": {
             "oneOf": [
               {
@@ -38042,6 +38206,7 @@
           "folder_path",
           "monitored",
           "monitor_preset",
+          "monitor_new_items",
           "minimum_availability",
           "use_season_folders",
           "source_kind",
@@ -38111,6 +38276,9 @@
           "missing_monitored_count": {
             "type": "integer",
             "format": "int32"
+          },
+          "monitor_new_items": {
+            "$ref": "#/components/schemas/MonitorNewItems"
           },
           "monitor_preset": {
             "$ref": "#/components/schemas/MonitorPreset"

@@ -89,6 +89,7 @@ const searchAuto = reactive<SearchAutoForm>({
   sweep_cooldown_hours: 24,
   max_auto_grabs_per_hour: 10,
   protocol_preference: 'none',
+  propers_repacks_policy: 'prefer_and_upgrade',
   auto_search_on_add: true,
   broadcast_pre_air_guard_enabled: true,
 });
@@ -128,6 +129,7 @@ async function loadAll(): Promise<void> {
       searchAuto.sweep_cooldown_hours = auto.sweep_cooldown_hours ?? 24;
       searchAuto.max_auto_grabs_per_hour = auto.max_auto_grabs_per_hour ?? 20;
       searchAuto.protocol_preference = auto.protocol_preference ?? 'none';
+      searchAuto.propers_repacks_policy = (auto.propers_repacks_policy ?? 'prefer_and_upgrade') as SearchAutoForm['propers_repacks_policy'];
       searchAuto.auto_search_on_add = auto.auto_search_on_add;
       searchAuto.broadcast_pre_air_guard_enabled = auto.broadcast_pre_air_guard_enabled ?? true;
     }
@@ -156,6 +158,7 @@ async function handleSaveSearchAuto(): Promise<void> {
       sweep_cooldown_hours: toFiniteInt(searchAuto.sweep_cooldown_hours, 24, { min: 0, max: 720 }),
       max_auto_grabs_per_hour: toFiniteInt(searchAuto.max_auto_grabs_per_hour, 20, { min: 0, max: 1000 }),
       protocol_preference: searchAuto.protocol_preference,
+      propers_repacks_policy: searchAuto.propers_repacks_policy,
       auto_search_on_add: searchAuto.auto_search_on_add,
       broadcast_pre_air_guard_enabled: searchAuto.broadcast_pre_air_guard_enabled,
       cross_seed_api_key: null,
@@ -258,6 +261,9 @@ onMounted(() => void loadAll());
     <ReleaseProfilesTab
       v-else-if="activeTab === 'release'"
       :release-profiles="releaseProfiles"
+      :indexers="indexers"
+      :tags="tags"
+      :tag-name-map="tagNameMap"
       @delete="requestDelete({ kind: 'rp', id: String($event.id), label: $event.name })"
       @saved="onSavedWithMessage"
     />

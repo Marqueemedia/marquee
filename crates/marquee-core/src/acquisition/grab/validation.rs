@@ -121,26 +121,61 @@ pub(crate) async fn load_and_validate_target_and_episodes(
 
 /// Selects the highest-priority enabled Delay Profile for a target (input is pre-sorted
 /// by `priority ASC, id ASC`):
-/// 1. First enabled tagged profile whose tags overlap `target_tags`.
-/// 2. Otherwise, first enabled untagged profile (respecting `priority ASC, id ASC` across
-///    both user-added untagged profiles and `Default`).
+/// 1. Filters to enabled profiles matching `media_type` (preferring exact `media_type` match over
+///    `RuleMediaScope::Any` within the same tag/default tier).
+/// 2. First matching tagged profile whose tags overlap `target_tags`.
+/// 3. Otherwise, first matching untagged / default profile.
+#[cfg(test)]
 pub(crate) fn select_delay_profile<'a>(
     profiles: &'a [DelayProfileView],
     target_tags: &[TagId],
 ) -> Option<&'a DelayProfileView> {
-    if !target_tags.is_empty()
-        && let Some(tagged) = profiles.iter().find(|p| {
+    select_delay_profile_for_media_type(profiles, target_tags, None)
+}
+
+pub(crate) fn select_delay_profile_for_media_type<'a>(
+    profiles: &'a [DelayProfileView],
+    target_tags: &[TagId],
+    media_type: Option<marquee_domain::MediaType>,
+) -> Option<&'a DelayProfileView> {
+    let matches_mt = |p: &DelayProfileView| match media_type {
+        Some(mt) => p.media_type.matches_media_type(mt),
+        None => true,
+    };
+    let is_exact_mt = |p: &DelayProfileView| match media_type {
+        Some(mt) => p.media_type == marquee_domain::RuleMediaScope::from_media_type(mt),
+        None => false,
+    };
+    if !target_tags.is_empty() {
+        if let Some(tagged_exact) = profiles.iter().find(|p| {
             p.enabled
+                && matches_mt(p)
+                && is_exact_mt(p)
                 && !p.is_default
                 && !p.tag_ids.is_empty()
                 && p.tag_ids.iter().any(|t| target_tags.contains(t))
-        })
+        }) {
+            return Some(tagged_exact);
+        }
+        if let Some(tagged_any) = profiles.iter().find(|p| {
+            p.enabled
+                && matches_mt(p)
+                && !p.is_default
+                && !p.tag_ids.is_empty()
+                && p.tag_ids.iter().any(|t| target_tags.contains(t))
+        }) {
+            return Some(tagged_any);
+        }
+    }
+    if let Some(untagged_exact) = profiles
+        .iter()
+        .find(|p| p.enabled && matches_mt(p) && is_exact_mt(p) && (p.is_default || p.tag_ids.is_empty()))
     {
-        return Some(tagged);
+        return Some(untagged_exact);
     }
     profiles
         .iter()
-        .find(|p| p.enabled && (p.is_default || p.tag_ids.is_empty()))
+        .find(|p| p.enabled && matches_mt(p) && (p.is_default || p.tag_ids.is_empty()))
 }
 
 pub(crate) fn effective_preferred_protocol(
@@ -411,6 +446,9 @@ mod tests {
             priority,
             enabled,
             is_default,
+            media_type: marquee_domain::RuleMediaScope::Any,
+            enable_usenet: true,
+            enable_torrent: true,
             preferred_protocol,
             usenet_delay_mins: 30,
             torrent_delay_mins: 60,

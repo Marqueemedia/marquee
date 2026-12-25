@@ -17,8 +17,8 @@ pub use types::{
 
 pub(crate) use types::model_to_tracked_view;
 pub(crate) use validation::{
-    build_claim_keys, dedup_episode_ids, select_delay_profile, select_download_client_by_tags,
-    validate_grab_download_url,
+    build_claim_keys, dedup_episode_ids, select_delay_profile_for_media_type,
+    select_download_client_by_tags, validate_grab_download_url,
 };
 
 use std::collections::HashMap;

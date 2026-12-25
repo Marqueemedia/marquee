@@ -1305,6 +1305,7 @@ mod tests {
                 quality_profile_id: Some(marquee_domain::QualityProfileId::new(qp_id)),
                 monitored: true,
                 monitor_preset: marquee_domain::MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
                 edition: None,
                 preferred_language: None,
                 minimum_availability: marquee_domain::MinimumAvailability::Released,

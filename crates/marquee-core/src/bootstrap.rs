@@ -933,6 +933,9 @@ async fn seed_delay_profile_tx(tx: &DatabaseTransaction) -> Result<()> {
         priority: Set(100),
         enabled: Set(true),
         is_default: Set(true),
+        media_type: Set("any".to_string()),
+        enable_usenet: Set(true),
+        enable_torrent: Set(true),
         preferred_protocol: Set("usenet".to_string()),
         usenet_delay_mins: Set(0),
         torrent_delay_mins: Set(0),
@@ -971,6 +974,24 @@ async fn seed_quality_definitions_tx(tx: &DatabaseTransaction) -> Result<()> {
             title: Set(tier.name),
             min_mb_per_min: Set(tier.min_mb_per_min),
             max_mb_per_min: Set(tier.max_mb_per_min),
+            preferred_mb_per_min: Set(None),
+            ..Default::default()
+        };
+        quality_definitions::Entity::insert(model)
+            .on_conflict(
+                OnConflict::column(quality_definitions::Column::QualityName)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_without_returning(tx)
+            .await?;
+    }
+    if !existing.contains("HDTV-2160p") {
+        let model = quality_definitions::ActiveModel {
+            quality_name: Set("HDTV-2160p".to_string()),
+            title: Set("HDTV-2160p".to_string()),
+            min_mb_per_min: Set(40.0),
+            max_mb_per_min: Set(Some(350.0)),
             preferred_mb_per_min: Set(None),
             ..Default::default()
         };

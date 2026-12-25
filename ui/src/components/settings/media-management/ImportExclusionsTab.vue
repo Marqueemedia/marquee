@@ -31,14 +31,27 @@ const removeError = ref<string | null>(null);
 const form = reactive({
   media_type: 'movie' as 'movie' | 'series' | 'anime',
   tmdb_id: '' as string | number,
+  tvdb_id: '' as string | number,
   title: '',
   year: '' as string | number,
 });
 
+function formatExclusionIds(ex: ImportExclusionResponse): string {
+  const parts: string[] = [];
+  if (ex.tmdb_id != null) parts.push(`TMDB #${ex.tmdb_id}`);
+  if (ex.tvdb_id != null) parts.push(`TVDB #${ex.tvdb_id}`);
+  return parts.join(' · ') || 'No ID';
+}
+
 async function handleAdd(): Promise<void> {
-  const tmdbNum = Number(form.tmdb_id);
-  if (!Number.isFinite(tmdbNum) || tmdbNum <= 0 || !form.title.trim()) {
-    modalError.value = 'Enter a valid TMDB ID and title.';
+  const tmdbStr = String(form.tmdb_id ?? '').trim();
+  const tvdbStr = String(form.tvdb_id ?? '').trim();
+  const tmdbNum = tmdbStr ? Number(tmdbStr) : null;
+  const tvdbNum = tvdbStr ? Number(tvdbStr) : null;
+  const validTmdb = tmdbNum != null && Number.isFinite(tmdbNum) && tmdbNum > 0;
+  const validTvdb = tvdbNum != null && Number.isFinite(tvdbNum) && tvdbNum > 0;
+  if ((!validTmdb && !validTvdb) || !form.title.trim()) {
+    modalError.value = 'Enter a title and at least one positive TMDB or TVDB ID.';
     return;
   }
   adding.value = true;
@@ -50,12 +63,14 @@ async function handleAdd(): Promise<void> {
     const yearNum = yearStr ? Number(yearStr) : null;
     const saved = await addImportExclusion({
       media_type: form.media_type,
-      tmdb_id: Math.trunc(tmdbNum),
+      tmdb_id: validTmdb ? Math.trunc(tmdbNum!) : null,
+      tvdb_id: validTvdb ? Math.trunc(tvdbNum!) : null,
       title: form.title.trim(),
       year: yearNum && Number.isFinite(yearNum) ? Math.trunc(yearNum) : null,
     });
     emit('update:exclusions', [saved, ...props.exclusions]);
     form.tmdb_id = '';
+    form.tvdb_id = '';
     form.title = '';
     form.year = '';
     addOpen.value = false;
@@ -122,7 +137,7 @@ async function confirmRemove(): Promise<void> {
         <div class="min-w-0">
           <span class="font-medium text-fg">{{ ex.title }}</span>
           <span v-if="ex.year" class="font-mono text-muted ml-1">({{ ex.year }})</span>
-          <span class="font-mono text-[10px] uppercase text-muted ml-2">{{ ex.media_type }} · TMDB #{{ ex.tmdb_id }}</span>
+          <span class="font-mono text-[10px] uppercase text-muted ml-2">{{ ex.media_type }} · {{ formatExclusionIds(ex) }}</span>
         </div>
         <button
           type="button"
@@ -152,10 +167,16 @@ async function confirmRemove(): Promise<void> {
             <option value="anime">Anime</option>
           </select>
         </label>
-        <label class="block space-y-1">
-          <span class="micro-label">TMDB ID</span>
-          <input v-model="form.tmdb_id" type="number" min="1" class="field font-mono text-base sm:text-sm" required />
-        </label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">TMDB ID (optional if TVDB set)</span>
+            <input v-model="form.tmdb_id" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">TVDB ID (optional if TMDB set)</span>
+            <input v-model="form.tvdb_id" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+        </div>
         <label class="block space-y-1">
           <span class="micro-label">Title</span>
           <input v-model="form.title" type="text" class="field text-base sm:text-sm" required />
@@ -178,7 +199,7 @@ async function confirmRemove(): Promise<void> {
       title="Remove Import Exclusion"
       :message="
         removeTarget
-          ? `Remove '${removeTarget.title}'${removeTarget.year ? ` (${removeTarget.year})` : ''} (TMDB #${removeTarget.tmdb_id}) from import exclusions? This title may be re-imported automatically by future scans or sync lists.`
+          ? `Remove '${removeTarget.title}'${removeTarget.year ? ` (${removeTarget.year})` : ''} (${formatExclusionIds(removeTarget)}) from import exclusions? This title may be re-imported automatically by future scans or sync lists.`
           : null
       "
       confirm-label="Remove"

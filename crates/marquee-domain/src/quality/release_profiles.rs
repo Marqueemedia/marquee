@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{IndexerId, ReleaseProfileId, TagId};
+use crate::{IndexerId, MediaType, ReleaseProfileId, RuleMediaScope, TagId};
 
 use super::compiled::{CompiledPattern, CompiledRuleset, CompiledTerm};
 
@@ -39,6 +39,8 @@ pub struct ReleaseProfileRule {
     pub required: Vec<String>,
     pub ignored: Vec<String>,
     pub indexer_id: Option<IndexerId>,
+    #[serde(default)]
+    pub media_type: RuleMediaScope,
     pub tag_ids: Vec<TagId>,
 }
 
@@ -127,12 +129,29 @@ pub fn evaluate_release_profiles(
     item_tags: &[TagId],
     ruleset: &CompiledRuleset,
 ) -> Vec<String> {
+    evaluate_release_profiles_for_media_type(title, indexer_id, item_tags, None, ruleset)
+}
+
+/// Evaluate all applicable enabled Release Profiles in `ruleset` scoped to `media_type`.
+/// Profiles whose `media_type` does not match `Some(mt)` are skipped.
+pub fn evaluate_release_profiles_for_media_type(
+    title: &str,
+    indexer_id: Option<IndexerId>,
+    item_tags: &[TagId],
+    media_type: Option<MediaType>,
+    ruleset: &CompiledRuleset,
+) -> Vec<String> {
     let mut rejections = Vec::new();
     let mut title_lower: Option<String> = None;
 
     for compiled in &ruleset.release_profiles {
         let profile = &compiled.rule;
         if !profile.enabled {
+            continue;
+        }
+        if let Some(mt) = media_type
+            && !profile.media_type.matches_media_type(mt)
+        {
             continue;
         }
         if let Some(scoped_idx) = profile.indexer_id
@@ -216,6 +235,7 @@ mod tests {
             required: required.iter().map(|s| (*s).to_string()).collect(),
             ignored: ignored.iter().map(|s| (*s).to_string()).collect(),
             indexer_id,
+            media_type: RuleMediaScope::Any,
             tag_ids: tag_ids.iter().copied().map(TagId::new).collect(),
         }
     }
@@ -339,6 +359,35 @@ mod tests {
         let bad_ruleset = CompiledRuleset::from_release_profiles(&[bad_rp]);
         assert_eq!(
             evaluate_release_profiles("Movie.2026.1080p.WEB-DL", None, &[], &bad_ruleset).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn release_profiles_filter_by_media_type() {
+        let mut tv_only = rule(1, "TV Only", &[], &["CAM"], None, &[]);
+        tv_only.media_type = RuleMediaScope::Series;
+        let ruleset = CompiledRuleset::from_release_profiles(&[tv_only]);
+
+        assert!(
+            evaluate_release_profiles_for_media_type(
+                "Movie.2026.CAM",
+                None,
+                &[],
+                Some(MediaType::Movie),
+                &ruleset,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            evaluate_release_profiles_for_media_type(
+                "Show.S01E01.CAM",
+                None,
+                &[],
+                Some(MediaType::Series),
+                &ruleset,
+            )
+            .len(),
             1
         );
     }

@@ -32,6 +32,7 @@ import {
   type MediaServerType,
   type PathMapping,
 } from '@/api/integrations';
+import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 import {
   MEDIA_SERVER_PROVIDER_LIST,
@@ -44,8 +45,9 @@ const props = withDefaults(
     open: boolean;
     editing?: MediaServerResponse | null;
     initialType?: MediaServerType | null;
+    tags?: TagResponse[];
   }>(),
-  { editing: null, initialType: null },
+  { editing: null, initialType: null, tags: () => [] },
 );
 
 const emit = defineEmits<{
@@ -83,6 +85,7 @@ const form = reactive({
   notify_on_upgrade: true,
   notify_on_rename: true,
   notify_on_delete: true,
+  tag_ids: [] as string[],
   path_mappings: [] as PathMapping[],
 });
 
@@ -156,6 +159,7 @@ watch(
       form.notify_on_upgrade = s.notify_on_upgrade;
       form.notify_on_rename = s.notify_on_rename;
       form.notify_on_delete = s.notify_on_delete;
+      form.tag_ids = (s.tag_ids ?? []).map((id) => String(id));
       form.path_mappings = (s.path_mappings ?? []).map((m) => ({ ...m }));
       advancedOpen.value = form.path_mappings.length > 0 || s.allow_insecure_tls;
     } else {
@@ -171,6 +175,7 @@ watch(
       form.notify_on_upgrade = true;
       form.notify_on_rename = true;
       form.notify_on_delete = true;
+      form.tag_ids = [];
       form.path_mappings = [];
       advancedOpen.value = false;
     }
@@ -312,6 +317,7 @@ function buildPayload() {
     notify_on_upgrade: form.notify_on_upgrade,
     notify_on_rename: form.notify_on_rename,
     notify_on_delete: form.notify_on_delete,
+    tag_ids: form.tag_ids,
     path_mappings: form.path_mappings
       .map((m) => ({
         local_prefix: m.local_prefix.trim(),
@@ -626,6 +632,33 @@ async function submit(): Promise<void> {
                   + {{ rp.libraryName }}: {{ rp.path }}
                 </button>
               </div>
+            </div>
+          </div>
+
+          <div v-if="tags.length > 0" class="space-y-1.5 pb-2 border-b border-border">
+            <span class="micro-label">Apply to Tags (optional)</span>
+            <p class="text-[11px] text-muted">
+              Leave empty to refresh for all media items, or select tags to limit refreshes to matching titles.
+            </p>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="tag in tags"
+                :key="String(tag.id)"
+                type="button"
+                class="px-2 py-1 text-xs font-mono border rounded-chip transition-colors cursor-pointer"
+                :class="
+                  form.tag_ids.includes(String(tag.id))
+                    ? 'border-accent bg-accent text-accent-fg'
+                    : 'border-border bg-bg text-muted hover:text-fg'
+                "
+                @click="
+                  form.tag_ids.includes(String(tag.id))
+                    ? (form.tag_ids = form.tag_ids.filter((id) => id !== String(tag.id)))
+                    : form.tag_ids.push(String(tag.id))
+                "
+              >
+                #{{ tag.name }}
+              </button>
             </div>
           </div>
 

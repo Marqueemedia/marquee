@@ -1499,9 +1499,10 @@ async fn m0024_import_lists_expansion_check_and_rollback_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(3))
+    let steps_to_0024 = (Migrator::migrations().len() - 23) as u32;
+    Migrator::down(&conn, Some(steps_to_0024))
         .await
-        .expect("m0026+m0025+m0024::down must succeed cleanly");
+        .expect("latest..=m0024::down must succeed cleanly");
 
     let surviving_count: i64 = conn
         .query_one_raw(Statement::from_string(
@@ -1625,9 +1626,10 @@ async fn m0025_import_lists_oauth_providers_check_and_rollback_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(2))
+    let steps_to_0025 = (Migrator::migrations().len() - 24) as u32;
+    Migrator::down(&conn, Some(steps_to_0025))
         .await
-        .expect("m0026 + m0025::down must succeed cleanly");
+        .expect("latest..=m0025::down must succeed cleanly");
 
     let surviving: i64 = conn
         .query_one_raw(Statement::from_string(
@@ -1819,9 +1821,10 @@ async fn migration_000026_multi_user_import_lists_roundtrip_and_cascade() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    let steps_to_0026 = (Migrator::migrations().len() - 25) as u32;
+    Migrator::down(&conn, Some(steps_to_0026))
         .await
-        .expect("m0026::down must succeed cleanly");
+        .expect("latest..=m0026::down must succeed cleanly");
     Migrator::up(&conn, None)
         .await
         .expect("m0026::up re-apply must succeed cleanly");
@@ -1834,6 +1837,219 @@ async fn migration_000026_multi_user_import_lists_roundtrip_and_cascade() {
         .await
         .unwrap();
     assert!(fk_rows.is_empty(), "zero FK violations after m0026 roundtrip");
+}
+
+#[tokio::test]
+async fn migration_000027_sonarr_radarr_parity_phase0_roundtrip_and_constraints() {
+    use marquee_db::entities::{
+        delay_profiles, import_exclusions, media_server_tags, media_servers,
+        notification_channel_tags, notification_channels, release_profiles, tags,
+    };
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        DatabaseBackend, SqlxSqliteConnector, Statement,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0027_phase0.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // 1. TVDB-only import exclusion succeeds, while (NULL, NULL) is rejected by CHECK.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                import_exclusions::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    tmdb_id: Set(None),
+                    tvdb_id: Set(Some(81189)),
+                    title: Set("Breaking Bad".to_string()),
+                    year: Set(Some(2008)),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("tvdb-only exclusion inserts cleanly");
+
+    crate::common::assert_rejected_sql(
+        &pools,
+        "INSERT INTO import_exclusions (media_type, tmdb_id, tvdb_id, title, created_at) VALUES ('series', NULL, NULL, 'Invalid', '2026-01-01T00:00:00Z')",
+        "import_exclusions with both tmdb_id and tvdb_id NULL",
+    )
+    .await;
+    crate::common::assert_rejected_sql(
+        &pools,
+        "INSERT INTO import_exclusions (media_type, tmdb_id, tvdb_id, title, created_at) VALUES ('series', NULL, 81189, 'Duplicate TVDB', '2026-01-01T00:00:00Z')",
+        "duplicate (media_type, tvdb_id) partial unique index",
+    )
+    .await;
+
+    // 2. Per-media_type default delay profiles allowed, duplicate same media_type default rejected.
+    let (tag_id, chan_id, srv_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                delay_profiles::ActiveModel {
+                    name: Set("Default Any".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    enable_usenet: Set(true),
+                    enable_torrent: Set(true),
+                    media_type: Set("any".to_string()),
+                    preferred_protocol: Set("usenet".to_string()),
+                    usenet_delay_mins: Set(0),
+                    torrent_delay_mins: Set(0),
+                    fallback_protocol_delay_mins: Set(0),
+                    min_usenet_age_mins: Set(0),
+                    bypass_if_highest_quality: Set(true),
+                    bypass_if_above_cf_score: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                delay_profiles::ActiveModel {
+                    name: Set("Default TV Usenet Only".to_string()),
+                    priority: Set(5),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    enable_usenet: Set(true),
+                    enable_torrent: Set(false),
+                    media_type: Set("series".to_string()),
+                    preferred_protocol: Set("usenet".to_string()),
+                    usenet_delay_mins: Set(180),
+                    torrent_delay_mins: Set(0),
+                    fallback_protocol_delay_mins: Set(0),
+                    min_usenet_age_mins: Set(0),
+                    bypass_if_highest_quality: Set(true),
+                    bypass_if_above_cf_score: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                release_profiles::ActiveModel {
+                    name: Set("TV Only RP".to_string()),
+                    enabled: Set(true),
+                    media_type: Set("series".to_string()),
+                    required_json: Set("[]".to_string()),
+                    ignored_json: Set("[]".to_string()),
+                    indexer_id: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let tag = tags::ActiveModel {
+                    name: Set("4k".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let chan = notification_channels::ActiveModel {
+                    name: Set("Discord 4K".to_string()),
+                    channel_type: Set("discord".to_string()),
+                    config_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let srv = media_servers::ActiveModel {
+                    name: Set("Plex Main".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://localhost:32400".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                notification_channel_tags::ActiveModel {
+                    channel_id: Set(chan.id),
+                    tag_id: Set(tag.id),
+                }
+                .insert(tx)
+                .await?;
+                media_server_tags::ActiveModel {
+                    media_server_id: Set(srv.id),
+                    tag_id: Set(tag.id),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((tag.id, chan.id, srv.id))
+            })
+        })
+        .await
+        .expect("insert phase 0 entities");
+    assert!(chan_id > 0 && srv_id > 0);
+
+    // Deleting tag cascades cleanly to both new tag join tables.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tags::Entity::delete_by_id(tag_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete tag cascades");
+    assert!(
+        notification_channel_tags::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        media_server_tags::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0027::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0027::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0027 roundtrip");
 }
 
 

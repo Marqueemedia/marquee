@@ -63,6 +63,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![PathMapping {
                     local_prefix: "/data/movies".to_string(),
                     remote_prefix: "/media/movies".to_string(),
@@ -104,6 +105,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some(format!("{}/hook", mock.uri())),
                 ..Default::default()
@@ -135,6 +137,7 @@ async fn media_server_and_notification_crud_and_outbox_delivery() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some(format!("{}/hook", mock.uri())),
                     ..Default::default()
@@ -546,6 +549,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -572,6 +576,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             Some("user-1"),
@@ -598,6 +603,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -623,6 +629,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -652,6 +659,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://user:pass@hooks.example.com/hook".to_string()),
                 ..Default::default()
@@ -682,6 +690,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("http://127.0.0.1:19001/hook".to_string()),
                 ..Default::default()
@@ -712,6 +721,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
                     ..Default::default()
@@ -746,6 +756,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
                 on_request_approved: false,
                 on_request_declined: false,
                 on_request_available: false,
+                tag_ids: vec![],
                 config: ChannelPublicConfig {
                     url: Some("http://127.0.0.1:29001/hook".to_string()),
                     ..Default::default()
@@ -1048,6 +1059,7 @@ async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![PathMapping {
                     local_prefix: "/data/movies".to_string(),
                     remote_prefix: "/silo/movies".to_string(),
@@ -1349,6 +1361,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 notify_on_upgrade: true,
                 notify_on_rename: true,
                 notify_on_delete: true,
+                tag_ids: vec![],
                 path_mappings: vec![],
             },
             None,
@@ -1373,6 +1386,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             on_request_approved: false,
             on_request_declined: false,
             on_request_available: false,
+            tag_ids: vec![],
             config: ChannelPublicConfig {
                 url: Some("https://hooks.example.test/rotate".to_string()),
                 ..Default::default()
@@ -1553,4 +1567,71 @@ async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
         .await
         .expect("restored backup secrets must have been re-encrypted under primary new_key");
     assert!(meta.has_tmdb_api_key);
+}
+
+#[tokio::test]
+async fn phase0_notification_and_media_server_tag_scoping_and_tag_usages() {
+    let (runtime, _dir) = boot_runtime().await;
+    let tag = runtime.tags.create("4k-alerts").await.unwrap();
+
+    let srv = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Tagged Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://jf-tag.local:8096".to_string(),
+                api_token: Some("tok".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                tag_ids: vec![tag.id],
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(srv.tag_ids, vec![tag.id]);
+
+    let ch = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Tagged Hook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: false,
+            on_health_issue: false,
+            on_request_pending: false,
+            on_request_approved: false,
+            on_request_declined: false,
+            on_request_available: false,
+            tag_ids: vec![tag.id],
+            config: ChannelPublicConfig {
+                url: Some("https://hooks.example.test/tagged".to_string()),
+                ..Default::default()
+            },
+            secrets: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ch.tag_ids, vec![tag.id]);
+
+    let tags = runtime.tags.list().await.unwrap();
+    let t = tags.iter().find(|x| x.id == tag.id).unwrap();
+    assert_eq!(t.media_servers, 1);
+    assert_eq!(t.notification_channels, 1);
+    assert_eq!(t.total_usages, 2);
+    assert!(t.has_admin_usages());
 }

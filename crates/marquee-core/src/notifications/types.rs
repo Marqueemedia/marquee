@@ -9,7 +9,7 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use marquee_domain::{NotificationChannelId, NotificationChannelType};
+use marquee_domain::{NotificationChannelId, NotificationChannelType, TagId};
 use marquee_integrations::SmtpError;
 use marquee_integrations::http::is_ssrf_blocked_error;
 use marquee_integrations::notifications::{ChannelPublicConfig, ChannelSecretConfig};
@@ -33,6 +33,8 @@ pub struct NotificationChannelView {
     pub on_request_approved: bool,
     pub on_request_declined: bool,
     pub on_request_available: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
     pub config: ChannelPublicConfig,
     pub has_webhook_url: bool,
     pub has_token: bool,
@@ -77,6 +79,8 @@ pub struct SaveNotificationChannelInput {
     pub on_request_declined: bool,
     #[serde(default)]
     pub on_request_available: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
     #[serde(default)]
     pub config: ChannelPublicConfig,
     /// Sensitive fields; `None` preserves existing values on update, `Some("")` on a subfield clears it.

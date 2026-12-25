@@ -767,6 +767,8 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
             custom_format_score: Some(0),
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![s1e1],
         })
@@ -806,6 +808,8 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
             custom_format_score: Some(0),
             edition: None,
             original_filename: None,
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![s1e2],
         })
@@ -1214,6 +1218,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
             quality_profile_id: Some(tv_profile),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1237,6 +1242,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
             quality_profile_id: Some(tv_profile),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,

@@ -18,12 +18,15 @@ use marquee_db::entities::{
 use marquee_domain::parser::{
     parse_release_name, release_matches_target_edition, release_matches_target_language,
 };
-use marquee_domain::quality::release_profiles::evaluate_release_profiles;
+use marquee_domain::quality::release_profiles::evaluate_release_profiles_for_media_type;
 use marquee_domain::quality::{
     CompiledRuleset, QualityProfile, ScoreContext, effective_profile_for_target_language,
     score_release_with_context,
 };
-use marquee_domain::{DownloadProtocol, FreeleechMode, IndexerId, TagId, VersionTargetId};
+use marquee_domain::{
+    DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, TagId,
+    VersionTargetId,
+};
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::indexers::{IndexerClient, RawRelease};
 use sea_orm::{
@@ -32,9 +35,10 @@ use sea_orm::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest};
+use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest, select_delay_profile_for_media_type};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
+use crate::quality::DelayProfileView;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air};
@@ -59,6 +63,8 @@ struct RssSyncState {
     tags_by_target: HashMap<i64, Vec<TagId>>,
     blocklist: BlocklistLookup,
     ruleset: Arc<CompiledRuleset>,
+    delay_profiles: Vec<DelayProfileView>,
+    propers_repacks_policy: PropersRepacksPolicy,
     profiles_cache: HashMap<i64, QualityProfile>,
     bad_groups: Vec<String>,
     preferred_protocol: Option<DownloadProtocol>,
@@ -330,6 +336,7 @@ impl AcquisitionService {
         }
 
         let ruleset = self.quality.compiled_ruleset().await?;
+        let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
         let profiles_cache = load_effective_quality_profiles(&self.quality).await?;
         let bad_groups = self.quality.active_bad_groups().await;
         let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
@@ -348,6 +355,8 @@ impl AcquisitionService {
             tags_by_target,
             blocklist,
             ruleset,
+            delay_profiles,
+            propers_repacks_policy: auto_cfg.propers_repacks_policy,
             profiles_cache,
             bad_groups,
             preferred_protocol,
@@ -532,10 +541,21 @@ impl AcquisitionService {
                 if !indexer_matches_target_tags(idx_tags, tag_ids) {
                     continue;
                 }
-                if !evaluate_release_profiles(
+                let target_media_type = item.media_type.parse::<MediaType>().ok();
+                if let Some(dp) = select_delay_profile_for_media_type(
+                    &state.delay_profiles,
+                    tag_ids,
+                    target_media_type,
+                ) && ((rel.protocol == DownloadProtocol::Usenet && !dp.enable_usenet)
+                    || (rel.protocol == DownloadProtocol::Torrent && !dp.enable_torrent))
+                {
+                    continue;
+                }
+                if !evaluate_release_profiles_for_media_type(
                     &rel.title,
                     Some(IndexerId::new(idx_row.id)),
                     tag_ids,
+                    target_media_type,
                     &state.ruleset,
                 )
                 .is_empty()
@@ -676,6 +696,7 @@ impl AcquisitionService {
                         community_bad_groups: &state.bad_groups,
                         profile: eff_profile.as_ref(),
                         ruleset: &state.ruleset,
+                        propers_repacks_policy: state.propers_repacks_policy,
                     },
                 );
                 if !upgrade_ok {

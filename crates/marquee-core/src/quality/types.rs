@@ -13,7 +13,8 @@ use marquee_domain::quality::{
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, JobId, ProfileMode, ProfileSyncSourceId,
-    QualityDefinitionId, QualityProfileId, ReleaseProfileId, TagId, VirtualMediaType,
+    QualityDefinitionId, QualityProfileId, ReleaseProfileId, RuleMediaScope, TagId,
+    VirtualMediaType,
 };
 use serde::Serialize;
 
@@ -102,6 +103,7 @@ pub struct ReleaseProfileView {
     pub required: Vec<String>,
     pub ignored: Vec<String>,
     pub indexer_id: Option<IndexerId>,
+    pub media_type: RuleMediaScope,
     pub tag_ids: Vec<TagId>,
     pub compile_warnings: Vec<CompileWarning>,
     pub created_at: DateTime<Utc>,
@@ -115,6 +117,7 @@ pub struct SaveReleaseProfileInput {
     pub required: Vec<String>,
     pub ignored: Vec<String>,
     pub indexer_id: Option<IndexerId>,
+    pub media_type: RuleMediaScope,
     pub tag_ids: Vec<TagId>,
 }
 
@@ -127,6 +130,9 @@ pub struct DelayProfileView {
     pub priority: i32,
     pub enabled: bool,
     pub is_default: bool,
+    pub enable_usenet: bool,
+    pub enable_torrent: bool,
+    pub media_type: RuleMediaScope,
     pub preferred_protocol: PreferredProtocol,
     pub usenet_delay_mins: i32,
     pub torrent_delay_mins: i32,
@@ -145,6 +151,9 @@ pub struct SaveDelayProfileInput {
     pub priority: i32,
     pub enabled: bool,
     pub is_default: bool,
+    pub enable_usenet: bool,
+    pub enable_torrent: bool,
+    pub media_type: RuleMediaScope,
     pub preferred_protocol: PreferredProtocol,
     pub usenet_delay_mins: i32,
     pub torrent_delay_mins: i32,

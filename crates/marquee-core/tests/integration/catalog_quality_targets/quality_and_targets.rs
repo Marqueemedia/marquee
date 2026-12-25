@@ -8,7 +8,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
 
     // 1. Seeded quality definitions & size limit presets
     let defs = rt.quality.list_quality_definitions().await.unwrap();
-    assert_eq!(defs.len(), 16);
+    assert_eq!(defs.len(), 17);
     let compact_defs = rt.quality.apply_size_limit_preset("compact").await.unwrap();
     let remux_def = compact_defs
         .iter()
@@ -139,6 +139,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
         .create_release_profile(SaveReleaseProfileInput {
             name: "InvalidRegex".to_string(),
             enabled: true,
+            media_type: marquee_domain::RuleMediaScope::Any,
             required: vec!["/[unclosed/".to_string()],
             ignored: vec![],
             indexer_id: None,
@@ -152,6 +153,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
         .create_release_profile(SaveReleaseProfileInput {
             name: "Prefer x265".to_string(),
             enabled: true,
+            media_type: marquee_domain::RuleMediaScope::Any,
             required: vec!["x265".to_string(), "  x265  ".to_string()],
             ignored: vec!["CAM".to_string()],
             indexer_id: None,
@@ -178,6 +180,9 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             priority: 10,
             enabled: true,
             is_default: true,
+            media_type: marquee_domain::RuleMediaScope::Any,
+            enable_usenet: true,
+            enable_torrent: true,
             preferred_protocol: PreferredProtocol::Usenet,
             usenet_delay_mins: 60,
             torrent_delay_mins: 180,
@@ -425,6 +430,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             quality_profile_id: Some(qp.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -447,6 +453,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             quality_profile_id: Some(qp.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -470,6 +477,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             quality_profile_id: Some(qp.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -494,6 +502,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             quality_profile_id: Some(qp.id),
             monitored: true,
             monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: Some("IMAX".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -526,6 +535,8 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             custom_format_score: Some(0),
             edition: None,
             original_filename: Some("Arrival.2016.1080p.WEB-DL.mkv".to_string()),
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![],
         })
@@ -625,7 +636,8 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
         rt.targets
             .add_import_exclusion(AddImportExclusionInput {
                 media_type: MediaType::Movie,
-                tmdb_id: 329865,
+                tmdb_id: Some(329865),
+                tvdb_id: None,
                 title: "Arrival".to_string(),
                 year: Some(2016),
             })
@@ -822,6 +834,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
             quality_profile_id: Some(qp.id),
             monitored: true,
             monitor_preset: MonitorPreset::Pilot,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -874,6 +887,8 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
             custom_format_score: Some(500),
             edition: None,
             original_filename: Some("Severance.S01E01-E02.1080p.BluRay.DV.mkv".to_string()),
+            indexer_flags: vec![],
+            revision: None,
             media_info_json: None,
             episode_ids: vec![ep_s1e1, ep_s1e2],
         })
@@ -1067,6 +1082,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
         .create_release_profile(SaveReleaseProfileInput {
             name: "Anime Only".to_string(),
             enabled: true,
+            media_type: marquee_domain::RuleMediaScope::Any,
             required: vec!["subs".to_string()],
             ignored: vec![],
             indexer_id: None,
@@ -1224,6 +1240,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
             quality_profile_id: Some(prof_for_show.id),
             monitored: true,
             monitor_preset: MonitorPreset::Future,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             edition: None,
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
@@ -1420,6 +1437,7 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
             quality_profile_id: None,
             monitored: false,
             monitor_preset: MonitorPreset::None,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
             minimum_availability: MinimumAvailability::Released,
             use_season_folders: true,
             source_kind: SourceKind::Manual,
@@ -1451,4 +1469,223 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
     let cal = rt.read_models.calendar(start, end, false).await.unwrap();
     assert_eq!(cal.len(), 1);
     assert_eq!(cal[0].season_number, Some(2));
+}
+
+#[tokio::test]
+async fn phase0_tvdb_only_exclusion_and_monitor_new_items_none() {
+    let (_dir, rt) = test_runtime().await;
+
+    // 1. TVDB-only exclusion persists with tmdb_id = None and matches is_excluded_any.
+    let saved_ex = rt
+        .targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Series,
+            tmdb_id: None,
+            tvdb_id: Some(778899),
+            title: "TVDB Only Show".to_string(),
+            year: Some(2024),
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved_ex.tmdb_id, None);
+    assert_eq!(saved_ex.tvdb_id, Some(778899));
+    assert!(
+        rt.targets
+            .is_excluded_any(MediaType::Series, None, Some(778899))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !rt.targets
+            .is_excluded_any(MediaType::Series, Some(778899), None)
+            .await
+            .unwrap()
+    );
+
+    // 2. Release profile media_type scoping filters Movie vs Series cleanly.
+    let rp = rt
+        .quality
+        .create_release_profile(SaveReleaseProfileInput {
+            name: "Series Only RP".to_string(),
+            enabled: true,
+            media_type: marquee_domain::RuleMediaScope::Series,
+            required: vec!["PROPER".to_string()],
+            ignored: vec![],
+            indexer_id: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(rp.media_type, marquee_domain::RuleMediaScope::Series);
+    let ruleset = rt.quality.compiled_ruleset().await.unwrap();
+    assert!(
+        marquee_domain::quality::evaluate_release_profiles_for_media_type(
+            "Movie.2025.1080p.WEB-DL-GRP",
+            None,
+            &[],
+            Some(MediaType::Movie),
+            &ruleset,
+        )
+        .is_empty()
+    );
+    assert!(
+        !marquee_domain::quality::evaluate_release_profiles_for_media_type(
+            "Show.S01E01.1080p.WEB-DL-GRP",
+            None,
+            &[],
+            Some(MediaType::Series),
+            &ruleset,
+        )
+        .is_empty()
+    );
+
+    // 3. monitor_new_items = None honors monitor_preset on initial sync, leaves subsequent episodes unmonitored.
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Phase0".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/tmp/tv-p0".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Ongoing Show".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Ongoing Show".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::None,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Ep 1".to_string()),
+                    overview: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let after_s1 = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert!(after_s1.episodes[0].monitored, "initial sync must honor monitor_preset=All");
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some("2025-01-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S2 Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some("2026-01-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let after_s2 = rt.targets.get_target(vt.summary.id).await.unwrap();
+    let ep_s2 = after_s2.episodes.iter().find(|e| e.season_number == 2).unwrap();
+    assert!(!ep_s2.monitored, "subsequent sync must leave new episodes unmonitored when monitor_new_items=None");
 }

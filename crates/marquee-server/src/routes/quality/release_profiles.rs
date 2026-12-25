@@ -19,7 +19,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{ReleaseProfileView, SaveReleaseProfileInput};
 use marquee_domain::quality::compiled::CompileWarning;
-use marquee_domain::{IndexerId, ReleaseProfileId, TagId};
+use marquee_domain::{IndexerId, ReleaseProfileId, RuleMediaScope, TagId};
 
 use super::{MAX_RELEASE_TERMS, MAX_TAG_IDS, default_true, validate_vec_bound};
 use crate::error::ApiError;
@@ -32,6 +32,7 @@ pub struct ReleaseProfileResponse {
     pub id: ReleaseProfileId,
     pub name: String,
     pub enabled: bool,
+    pub media_type: RuleMediaScope,
     pub required: Vec<String>,
     pub ignored: Vec<String>,
     pub indexer_id: Option<IndexerId>,
@@ -47,6 +48,7 @@ impl From<ReleaseProfileView> for ReleaseProfileResponse {
             id: v.id,
             name: v.name,
             enabled: v.enabled,
+            media_type: v.media_type,
             required: v.required,
             ignored: v.ignored,
             indexer_id: v.indexer_id,
@@ -63,6 +65,8 @@ pub struct SaveReleaseProfileBody {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub media_type: RuleMediaScope,
     #[serde(default)]
     pub required: Vec<String>,
     #[serde(default)]
@@ -111,6 +115,7 @@ async fn create_release_profile(
         .create_release_profile(SaveReleaseProfileInput {
             name: body.name,
             enabled: body.enabled,
+            media_type: body.media_type,
             required: body.required,
             ignored: body.ignored,
             indexer_id: body.indexer_id,
@@ -169,6 +174,7 @@ async fn update_release_profile(
             SaveReleaseProfileInput {
                 name: body.name,
                 enabled: body.enabled,
+                media_type: body.media_type,
                 required: body.required,
                 ignored: body.ignored,
                 indexer_id: body.indexer_id,
