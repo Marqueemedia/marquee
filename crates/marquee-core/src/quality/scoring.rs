@@ -205,7 +205,9 @@ impl QualityService {
             })
             .collect();
         let ruleset = self.compiled_ruleset().await?;
-        let global_limits = self.global_size_limits().await?;
+        let global_limits = self
+            .global_size_limits_for_media_type(&draft.media_type)
+            .await?;
         let bad_groups = self.active_bad_groups().await;
         let default_runtime = match draft.media_type.to_ascii_lowercase().as_str() {
             "anime" => 24,
@@ -260,6 +262,7 @@ mod tests {
             .create_profile(SaveQualityProfileInput {
                 name: "Simple Eval Parity".to_string(),
                 media_type: VirtualMediaType::Movie,
+                language: "any".to_string(),
                 mode: ProfileMode::Simple,
                 upgrade_allowed: true,
                 cutoff_quality: "WEBDL-1080p".to_string(),
@@ -321,6 +324,7 @@ mod tests {
             .create_profile(SaveQualityProfileInput {
                 name: "Bulk Scoring".to_string(),
                 media_type: VirtualMediaType::Movie,
+                language: "any".to_string(),
                 mode: ProfileMode::Simple,
                 upgrade_allowed: true,
                 cutoff_quality: "WEBDL-1080p".to_string(),
@@ -371,5 +375,101 @@ mod tests {
                 assert!(!eval.accepted, "odd YTS candidate {idx} should be rejected");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn simulate_draft_profile_uses_media_type_specific_global_size_limits() {
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let quality = QualityService::new(db).with_config_store(store);
+
+        let defs = quality.list_quality_definitions().await.unwrap();
+        let movie_web = defs
+            .iter()
+            .find(|d| d.media_type == "movie" && d.quality_name == "WEBDL-1080p")
+            .unwrap()
+            .clone();
+        let series_web = defs
+            .iter()
+            .find(|d| d.media_type == "series" && d.quality_name == "WEBDL-1080p")
+            .unwrap()
+            .clone();
+
+        quality
+            .update_quality_definition(
+                movie_web.id,
+                crate::quality::UpdateQualityDefinitionInput {
+                    title: None,
+                    min_mb_per_min: 100.0,
+                    max_mb_per_min: Some(200.0),
+                    preferred_mb_per_min: None,
+                },
+            )
+            .await
+            .unwrap();
+        quality
+            .update_quality_definition(
+                series_web.id,
+                crate::quality::UpdateQualityDefinitionInput {
+                    title: None,
+                    min_mb_per_min: 1.0,
+                    max_mb_per_min: Some(80.0),
+                    preferred_mb_per_min: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let series_draft = QualityProfile {
+            id: QualityProfileId::new(99),
+            name: "Series Test".to_string(),
+            media_type: "series".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let mut movie_draft = series_draft.clone();
+        movie_draft.media_type = "movie".to_string();
+
+        // 2.0 GB / 60 min ~= 34.1 MB/min: accepted by series (1..=80), rejected by movie (100..=200).
+        let sim_series = quality
+            .simulate_draft_profile(
+                &series_draft,
+                Some("Show.S01E01.1080p.WEB-DL.x264-NTb"),
+                Some(2.0),
+                Some(60),
+            )
+            .await
+            .unwrap();
+        let series_verdict = sim_series
+            .releases
+            .iter()
+            .find(|r| r.raw_title == "Show.S01E01.1080p.WEB-DL.x264-NTb")
+            .expect("custom series release present");
+        assert!(series_verdict.accepted);
+
+        let sim_movie = quality
+            .simulate_draft_profile(
+                &movie_draft,
+                Some("Movie.2025.1080p.WEB-DL.x264-NTb"),
+                Some(2.0),
+                Some(60),
+            )
+            .await
+            .unwrap();
+        let movie_verdict = sim_movie
+            .releases
+            .iter()
+            .find(|r| r.raw_title == "Movie.2025.1080p.WEB-DL.x264-NTb")
+            .expect("custom movie release present");
+        assert!(!movie_verdict.accepted);
     }
 }

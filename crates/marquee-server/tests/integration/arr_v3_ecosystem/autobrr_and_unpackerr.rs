@@ -128,6 +128,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
             remove_failed: false,
             add_paused: false,
             ignore_tls_errors: false,
+            options: Default::default(),
             seed_relocate_path: None,
             tag_ids: vec![],
         })
@@ -1038,6 +1039,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
             remove_failed: false,
             add_paused: false,
             ignore_tls_errors: false,
+            options: Default::default(),
             seed_relocate_path: None,
             tag_ids: vec![],
         })

@@ -383,6 +383,7 @@ impl AcquisitionService {
                 indexer_proxy_url.as_deref(),
                 seed_ratio_limit,
                 seed_time_limit_mins,
+                req.published_at,
             )
             .await;
 
@@ -657,6 +658,7 @@ impl AcquisitionService {
         indexer_proxy_url: Option<&str>,
         seed_ratio_limit: Option<f64>,
         seed_time_limit_mins: Option<i32>,
+        published_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Option<String>, CoreError> {
         let client = self.build_client_adapter(client_row)?;
         let (final_url, torrent_bytes, nzb_bytes, extracted_hash) =
@@ -719,6 +721,12 @@ impl AcquisitionService {
                 }
             };
 
+        let mut options: marquee_domain::DownloadClientOptions =
+            serde_json::from_str(&client_row.options_json).unwrap_or_default();
+        options.normalize();
+        let is_recent = published_at.map(|pub_dt| {
+            (chrono::Utc::now() - pub_dt).num_days() < i64::from(options.effective_recent_age_days())
+        });
         let add_res = client
             .add(&AddDownloadRequest {
                 download_url: final_url.clone(),
@@ -730,6 +738,8 @@ impl AcquisitionService {
                 paused: client_row.add_paused,
                 seed_ratio_limit,
                 seed_time_limit_mins,
+                options,
+                is_recent,
             })
             .await
             .map_err(|e| {

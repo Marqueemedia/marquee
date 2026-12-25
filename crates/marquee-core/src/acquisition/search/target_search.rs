@@ -807,6 +807,7 @@ impl AcquisitionService {
                 runtime_mins: env.ctx.item.runtime_mins,
                 indexer_flags: &rel.flags,
                 original_language: env.ctx.item.original_language.as_deref(),
+                release_year: env.ctx.item.year,
                 community_bad_groups: &env.bad_groups,
                 seadex_match: seadex_match.as_ref(),
                 seadex_best_bonus: env.seadex_best_bonus,
@@ -828,6 +829,7 @@ impl AcquisitionService {
                     custom_format_score: 0,
                     accepted: true,
                     rejection_reasons: Vec::new(),
+                    preferred_size_delta_tenths: None,
                 },
                 Vec::new(),
             )
@@ -986,6 +988,7 @@ impl AcquisitionService {
             quality_rank: eval.quality_rank,
             matched_formats: eval.matched_formats,
             custom_format_score: eval.custom_format_score,
+            preferred_size_delta_tenths: eval.preferred_size_delta_tenths,
             accepted,
             rejection_reasons: reasons,
             is_blocklisted,

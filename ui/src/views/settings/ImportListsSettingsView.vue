@@ -526,6 +526,19 @@ function requestSave(): void {
           </label>
         </div>
 
+        <label v-if="form.action === 'add_to_library'" class="block space-y-1">
+          <span class="micro-label">Sync Level (Cleanup When Items Drop From List)</span>
+          <select v-model="form.sync_level" data-field="sync_level" class="field text-base sm:text-sm">
+            <option value="disabled">Disabled (Do Nothing)</option>
+            <option value="log_only">Log Only</option>
+            <option value="unmonitor">Unmonitor Removed Items</option>
+            <option value="remove_and_keep_files">Remove from Library (Keep Files)</option>
+          </select>
+          <span class="block text-[11px] text-muted">
+            Only applies to titles added by this list; empty upstream responses never trigger cleanup and files on disk are always preserved.
+          </span>
+        </label>
+
         <div v-if="testPreview && testPreview.length > 0" class="rounded-ui border border-ok/40 bg-ok-soft p-2.5 text-xs text-ok break-words [overflow-wrap:anywhere]">
           <span class="font-semibold">Sample titles:</span> {{ testPreview.join(' · ') }}
         </div>

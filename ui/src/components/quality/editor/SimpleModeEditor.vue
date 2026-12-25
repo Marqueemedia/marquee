@@ -48,12 +48,16 @@ const preferGroupInput = ref('');
 
 const sizeStrategies = computed(() => catalogSizeStrategies(catalog.value));
 const animePresets = computed(() => catalogAnimePresets(catalog.value));
-const activeSizeStrategy = computed(() =>
-  detectActiveSizeStrategy(props.definitions, sizeStrategies.value),
-);
-
 const isTvProfile = computed(
   () => props.draft.media_type === 'series' || props.draft.media_type === 'anime',
+);
+const scopedDefinitions = computed(() => {
+  const target = isTvProfile.value ? 'series' : 'movie';
+  const matches = props.definitions.filter((d) => (d.media_type ?? 'movie') === target);
+  return matches.length > 0 ? matches : props.definitions;
+});
+const activeSizeStrategy = computed(() =>
+  detectActiveSizeStrategy(scopedDefinitions.value, sizeStrategies.value),
 );
 
 const activeStages = computed<LifecycleStage[]>(() =>
@@ -68,7 +72,7 @@ const lifecycleRuntimeBasis = computed(() => {
 });
 
 function stageSizeRange(stage: LifecycleStage): string | null {
-  const def = props.definitions.find(
+  const def = scopedDefinitions.value.find(
     (d) => d.quality_name.toLowerCase() === stage.canonical.toLowerCase(),
   );
   if (!def) return null;

@@ -1,0 +1,204 @@
+//! Import list provenance tracking and `sync_level` reconciliation for dropped items.
+//!
+//! Owns `record_managed_target_provenance` and `reconcile_sync_level` over
+//! `import_list_managed_targets` and `import_list_items`. Does *not* own provider fetching
+//! or item addition (`import_lists::sync`).
+//! Invariants: empty upstream fetches never trigger reconciliation (guarded by caller);
+//! targets managed by or currently present in any other enabled global `AddToLibrary` list
+//! are skipped; `remove_and_keep_files` always preserves files on disk.
+
+use std::collections::HashSet;
+
+use chrono::Utc;
+use marquee_db::entities::{import_list_items, import_list_managed_targets, import_lists};
+use marquee_domain::{ImportListAction, ImportListSyncLevel, VersionTargetId};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+
+use super::ImportListService;
+use super::resolve::ResolvedListItem;
+use super::types::{ImportListSyncOutcome, ImportListView};
+use crate::error::CoreError;
+
+impl ImportListService {
+    pub(super) async fn record_managed_target_provenance(
+        &self,
+        import_list_id: i64,
+        version_target_id: i64,
+        media_type: String,
+        tmdb_id: i32,
+    ) {
+        let now = Utc::now().fixed_offset();
+        let _ = self
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    import_list_managed_targets::Entity::insert(
+                        import_list_managed_targets::ActiveModel {
+                            import_list_id: Set(import_list_id),
+                            version_target_id: Set(version_target_id),
+                            media_type: Set(media_type),
+                            tmdb_id: Set(tmdb_id),
+                            added_at: Set(now),
+                        },
+                    )
+                    .on_conflict(
+                        sea_orm::sea_query::OnConflict::columns([
+                            import_list_managed_targets::Column::ImportListId,
+                            import_list_managed_targets::Column::VersionTargetId,
+                        ])
+                        .do_nothing()
+                        .to_owned(),
+                    )
+                    .exec_without_returning(tx)
+                    .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await;
+    }
+
+    pub(super) async fn reconcile_sync_level(
+        &self,
+        list: &ImportListView,
+        resolved: &[ResolvedListItem],
+        outcome: &mut ImportListSyncOutcome,
+    ) {
+        let active_keys: HashSet<(String, i32)> = resolved
+            .iter()
+            .map(|item| (item.media_type.as_str().to_string(), item.tmdb_id))
+            .collect();
+
+        let (managed, other_managed_target_ids, other_active_keys) = {
+            let conn = self.db.read().conn();
+            let Ok(rows) = import_list_managed_targets::Entity::find()
+                .filter(import_list_managed_targets::Column::ImportListId.eq(list.id.as_i64()))
+                .all(conn)
+                .await
+            else {
+                return;
+            };
+            let dropped: Vec<import_list_managed_targets::Model> = rows
+                .into_iter()
+                .filter(|r| !active_keys.contains(&(r.media_type.clone(), r.tmdb_id)))
+                .collect();
+            if dropped.is_empty() {
+                return;
+            }
+            let target_ids: Vec<i64> = dropped.iter().map(|r| r.version_target_id).collect();
+            let other_list_ids: HashSet<i64> = import_lists::Entity::find()
+                .filter(import_lists::Column::Enabled.eq(true))
+                .filter(import_lists::Column::Action.eq(ImportListAction::AddToLibrary.as_str()))
+                .filter(import_lists::Column::OwnerUserId.is_null())
+                .filter(import_lists::Column::Id.ne(list.id.as_i64()))
+                .all(conn)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|l| l.id)
+                .collect();
+            let mut shared: HashSet<i64> = HashSet::new();
+            let mut other_keys: HashSet<(String, i32)> = HashSet::new();
+            if !other_list_ids.is_empty() {
+                for row in import_list_managed_targets::Entity::find()
+                    .filter(import_list_managed_targets::Column::VersionTargetId.is_in(target_ids))
+                    .all(conn)
+                    .await
+                    .unwrap_or_default()
+                {
+                    if other_list_ids.contains(&row.import_list_id) {
+                        shared.insert(row.version_target_id);
+                    }
+                }
+                let other_ids_vec: Vec<i64> = other_list_ids.iter().copied().collect();
+                for item_row in import_list_items::Entity::find()
+                    .filter(import_list_items::Column::ImportListId.is_in(other_ids_vec))
+                    .all(conn)
+                    .await
+                    .unwrap_or_default()
+                {
+                    other_keys.insert((item_row.media_type, item_row.tmdb_id));
+                }
+            }
+            (dropped, shared, other_keys)
+        };
+
+        for row in managed {
+            if other_managed_target_ids.contains(&row.version_target_id)
+                || other_active_keys.contains(&(row.media_type.clone(), row.tmdb_id))
+            {
+                continue;
+            }
+            let tid = VersionTargetId::new(row.version_target_id);
+            match list.sync_level {
+                ImportListSyncLevel::Disabled => {}
+                ImportListSyncLevel::LogOnly => {
+                    tracing::info!(
+                        import_list_id = list.id.as_i64(),
+                        list_name = %list.name,
+                        version_target_id = row.version_target_id,
+                        media_type = %row.media_type,
+                        tmdb_id = row.tmdb_id,
+                        "Import list sync_level=log_only: item dropped from list"
+                    );
+                    outcome.sync_level_logged += 1;
+                }
+                ImportListSyncLevel::Unmonitor => {
+                    match self.targets.set_target_monitored(tid, false).await {
+                        Ok(()) => {
+                            outcome.unmonitored += 1;
+                            let lid = list.id.as_i64();
+                            let tid_raw = row.version_target_id;
+                            let _ = self
+                                .db
+                                .write_tx(|tx| {
+                                    Box::pin(async move {
+                                        import_list_managed_targets::Entity::delete_many()
+                                            .filter(
+                                                import_list_managed_targets::Column::ImportListId
+                                                    .eq(lid),
+                                            )
+                                            .filter(
+                                                import_list_managed_targets::Column::VersionTargetId
+                                                    .eq(tid_raw),
+                                            )
+                                            .exec(tx)
+                                            .await?;
+                                        Ok::<_, CoreError>(())
+                                    })
+                                })
+                                .await;
+                        }
+                        Err(CoreError::NotFound(_)) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                import_list_id = list.id.as_i64(),
+                                version_target_id = row.version_target_id,
+                                error = %err,
+                                "Failed unmonitoring dropped import list item"
+                            );
+                            outcome.errors += 1;
+                        }
+                    }
+                }
+                ImportListSyncLevel::RemoveAndKeepFiles => {
+                    match self.targets.delete_target(tid, false, false).await {
+                        Ok(()) => {
+                            outcome.removed += 1;
+                        }
+                        Err(CoreError::NotFound(_)) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                import_list_id = list.id.as_i64(),
+                                version_target_id = row.version_target_id,
+                                error = %err,
+                                "Failed removing dropped import list item"
+                            );
+                            outcome.errors += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+}

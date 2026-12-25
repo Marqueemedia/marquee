@@ -35,6 +35,7 @@ async fn unified_grab_claim_locking_prevents_double_grab_and_releases_on_failure
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -218,6 +219,7 @@ async fn search_scoring_release_profile_filtering_and_rss_sync() {
 
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -367,6 +369,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
         .await;
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit RSS".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -391,6 +394,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
     let tv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV 1080p".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -401,6 +405,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -408,6 +413,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-720p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -415,6 +421,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-480p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -817,6 +824,7 @@ async fn indexer_and_download_client_tags_route_search_and_grab() {
     let untagged_client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "BH Untagged".into(),
             client_type: DownloadClientType::TorrentBlackhole,
             base_url: bh_untagged_dir.to_string_lossy().to_string(),
@@ -840,6 +848,7 @@ async fn indexer_and_download_client_tags_route_search_and_grab() {
     let anime_client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "BH Anime".into(),
             client_type: DownloadClientType::TorrentBlackhole,
             base_url: bh_anime_dir.to_string_lossy().to_string(),
@@ -864,6 +873,7 @@ async fn indexer_and_download_client_tags_route_search_and_grab() {
     let _other_client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "BH Other".into(),
             client_type: DownloadClientType::TorrentBlackhole,
             base_url: bh_other_dir.to_string_lossy().to_string(),
@@ -1259,6 +1269,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
     let _dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Broken qBit Fanout".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -1366,6 +1377,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
     let tv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV 1080p Overlap".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -1375,6 +1387,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "WEBDL-1080p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,
@@ -1507,6 +1520,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
     }
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Healthy qBit Overlap".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: ok_dl.uri(),
@@ -1779,6 +1793,7 @@ async fn protocol_aware_indexer_filtering_skips_indexers_without_enabled_downloa
 
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Usenet BH".to_string(),
             client_type: DownloadClientType::UsenetBlackhole,
             base_url: nzb_dir.to_string_lossy().to_string(),
@@ -1802,6 +1817,7 @@ async fn protocol_aware_indexer_filtering_skips_indexers_without_enabled_downloa
     let tor_client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Torrent BH".to_string(),
             client_type: DownloadClientType::TorrentBlackhole,
             base_url: tor_dir.to_string_lossy().to_string(),
@@ -1865,6 +1881,7 @@ async fn protocol_aware_indexer_filtering_skips_indexers_without_enabled_downloa
         .update_download_client(
             tor_client.id,
             SaveDownloadClientInput {
+                options: Default::default(),
                 name: "Torrent BH".to_string(),
                 client_type: DownloadClientType::TorrentBlackhole,
                 base_url: tor_dir.to_string_lossy().to_string(),
@@ -1907,6 +1924,7 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
     let profile = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "1080p English Only".to_string(),
             media_type: VirtualMediaType::Movie,
             cutoff_quality: "Bluray-1080p".to_string(),
@@ -2133,6 +2151,7 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
     std::fs::create_dir_all(&tor_dir).unwrap();
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Torrent BH".to_string(),
             client_type: DownloadClientType::TorrentBlackhole,
             base_url: tor_dir.to_string_lossy().to_string(),

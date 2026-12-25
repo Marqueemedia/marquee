@@ -142,6 +142,11 @@ pub(super) fn sort_evaluated_releases(
                     .cmp(&b.quality_rank.unwrap_or(usize::MAX))
             })
             .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
+            .then_with(|| {
+                a.preferred_size_delta_tenths
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.preferred_size_delta_tenths.unwrap_or(u32::MAX))
+            })
             .then_with(|| match protocol_ranking {
                 ProtocolRanking::Tiebreaker(pref) => {
                     let a_pref = a.protocol == pref;
@@ -204,6 +209,7 @@ mod tests {
             quality_rank: Some(1),
             matched_formats: Vec::new(),
             custom_format_score: 100,
+            preferred_size_delta_tenths: None,
             accepted: true,
             rejection_reasons: Vec::new(),
             is_blocklisted: false,
@@ -414,5 +420,18 @@ mod tests {
             ProtocolRanking::None,
         );
         assert!(!episode_search[0].is_season_pack);
+    }
+
+    #[test]
+    fn sort_evaluated_releases_breaks_ties_using_preferred_size_delta() {
+        let fl_map = HashMap::new();
+        let mut far = sample_release("Movie.Far.1080p", DownloadProtocol::Torrent, Some(100));
+        far.preferred_size_delta_tenths = Some(80);
+        let mut close = sample_release("Movie.Close.1080p", DownloadProtocol::Torrent, Some(1));
+        close.preferred_size_delta_tenths = Some(5);
+
+        let mut list = vec![far, close];
+        sort_evaluated_releases(&mut list, &fl_map, None, None, ProtocolRanking::None);
+        assert_eq!(list[0].title, "Movie.Close.1080p");
     }
 }

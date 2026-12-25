@@ -1109,6 +1109,7 @@ mod tests {
             .create_profile(crate::quality::SaveQualityProfileInput {
                 name: "1080p Fallback".to_string(),
                 media_type: marquee_domain::VirtualMediaType::Series,
+                language: "any".to_string(),
                 mode: marquee_domain::ProfileMode::Advanced,
                 upgrade_allowed: true,
                 cutoff_quality: "WEBDL-1080p".to_string(),
@@ -1121,6 +1122,7 @@ mod tests {
                         allowed: true,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        preferred_mb_per_min: None,
                         group: None,
                     },
                     marquee_domain::quality::QualityTierConfig {
@@ -1128,6 +1130,7 @@ mod tests {
                         allowed: true,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        preferred_mb_per_min: None,
                         group: None,
                     },
                 ],

@@ -567,7 +567,7 @@ pub(super) fn extract_languages_with_tokens(
         ),
         (&["GERMAN", "DEUTSCH"], &["GER", "DEU"], "German"),
         (
-            &["SPANISH", "ESPANOL", "CASTELLANO", "LATINO"],
+            &["SPANISH", "ESPANOL", "CASTELLANO"],
             &["SPA", "ESP"],
             "Spanish",
         ),
@@ -576,7 +576,7 @@ pub(super) fn extract_languages_with_tokens(
         (&["KOREAN"], &["KOR"], "Korean"),
         (&["CHINESE", "MANDARIN", "CANTONESE"], &["CHI", "ZHO"], "Chinese"),
         (&["RUSSIAN"], &["RUS"], "Russian"),
-        (&["PORTUGUESE", "BRAZILIAN", "PTBR"], &["POR"], "Portuguese"),
+        (&["PORTUGUESE"], &["POR"], "Portuguese"),
         (&["POLISH", "PLDUB", "LEKTOR"], &["POL"], "Polish"),
         (&["DUTCH", "FLEMISH"], &["NLD", "DUT"], "Dutch"),
         (&["SWEDISH"], &["SWE"], "Swedish"),
@@ -605,6 +605,22 @@ pub(super) fn extract_languages_with_tokens(
         {
             push_unique(label);
         }
+    }
+
+    // Distinguish regional Portuguese (Brazil) and Spanish (Latino) variants.
+    if tokens_has_since(tokens, metadata_start, "BRAZILIAN")
+        || tokens_has_since(tokens, metadata_start, "PTBR")
+        || tokens_has_since(tokens, metadata_start, "DUBLADO")
+        || tokens_has_seq_since(tokens, metadata_start, &["PT", "BR"])
+    {
+        push_unique("Portuguese (Brazil)");
+    }
+    if tokens_has_since(tokens, metadata_start, "LATINO")
+        || tokens_has_since(tokens, metadata_start, "LAT")
+        || tokens_has_seq_since(tokens, metadata_start, &["ES", "LA"])
+        || tokens_has_seq_since(tokens, metadata_start, &["ES", "419"])
+    {
+        push_unique("Spanish (Latino)");
     }
 
     if langs.is_empty() {

@@ -12,8 +12,8 @@ use marquee_core::{
     ImportListView, MultiUserImportListStatus, MultiUserSharingMode,
 };
 use marquee_domain::{
-    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
-    QualityProfileId, RootFolderId, TagId, UserId,
+    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType,
+    ImportListSyncLevel, LibraryId, QualityProfileId, RootFolderId, TagId, UserId,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ pub struct ImportListResponse {
     pub discover_sort_order: i32,
     pub owner_user_id: Option<UserId>,
     pub shared_with_users: bool,
+    pub sync_level: ImportListSyncLevel,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -68,6 +69,7 @@ impl From<ImportListView> for ImportListResponse {
             discover_sort_order: v.discover_sort_order,
             owner_user_id: v.owner_user_id,
             shared_with_users: v.shared_with_users,
+            sync_level: v.sync_level,
             target_library_id: v.target_library_id,
             quality_profile_id: v.quality_profile_id,
             root_folder_id: v.root_folder_id,
@@ -125,6 +127,8 @@ pub struct CreateImportListBody {
     pub discover_sort_order: i32,
     #[serde(default)]
     pub shared_with_users: bool,
+    #[serde(default)]
+    pub sync_level: ImportListSyncLevel,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -180,6 +184,8 @@ pub struct UpdateImportListBody {
     pub discover_sort_order: i32,
     #[serde(default)]
     pub shared_with_users: bool,
+    #[serde(default)]
+    pub sync_level: ImportListSyncLevel,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,

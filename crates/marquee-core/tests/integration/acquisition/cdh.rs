@@ -102,6 +102,7 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -439,6 +440,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
     let live_dc2 = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+                options: Default::default(),
                 name: "qBit Pipeline".to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 base_url: dl_server2.uri(),
@@ -924,6 +926,7 @@ async fn torrent_lifecycle_vanish_grace_relocation_unpack_retry_seed_limits_and_
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Lifecycle".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -1128,6 +1131,7 @@ async fn cdh_paused_100pct_torrent_never_bypasses_seed_limits() {
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit HnR Guard".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -1327,6 +1331,7 @@ async fn cdh_never_deletes_already_in_place_library_file_or_shared_hash_while_si
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Safe Remove".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),

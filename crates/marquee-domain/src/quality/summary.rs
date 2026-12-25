@@ -250,6 +250,7 @@ mod tests {
             id: QualityProfileId::new(1),
             name: "1080p WEB Only".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,

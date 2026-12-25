@@ -40,11 +40,16 @@ fn default_one() -> i32 {
     1
 }
 
+fn default_profile_language() -> String {
+    "any".to_string()
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct QualityProfileResponse {
     pub id: QualityProfileId,
     pub name: String,
     pub media_type: VirtualMediaType,
+    pub language: String,
     pub mode: ProfileMode,
     pub upgrade_allowed: bool,
     pub cutoff_quality: String,
@@ -67,6 +72,7 @@ impl From<QualityProfileView> for QualityProfileResponse {
             id: v.id,
             name: v.name,
             media_type: v.media_type,
+            language: v.language,
             mode: v.mode,
             upgrade_allowed: v.upgrade_allowed,
             cutoff_quality: v.cutoff_quality,
@@ -94,6 +100,8 @@ pub struct SaveQualityProfileBody {
     pub name: String,
     #[serde(default = "default_vmt")]
     pub media_type: VirtualMediaType,
+    #[serde(default = "default_profile_language")]
+    pub language: String,
     #[serde(default = "default_profile_mode")]
     pub mode: ProfileMode,
     #[serde(default = "default_true")]
@@ -170,6 +178,7 @@ async fn create_profile(
         .create_profile(SaveQualityProfileInput {
             name: body.name,
             media_type: body.media_type,
+            language: body.language,
             mode: body.mode,
             upgrade_allowed: body.upgrade_allowed,
             cutoff_quality: body.cutoff_quality,
@@ -235,6 +244,7 @@ async fn update_profile(
             SaveQualityProfileInput {
                 name: body.name,
                 media_type: body.media_type,
+                language: body.language,
                 mode: body.mode,
                 upgrade_allowed: body.upgrade_allowed,
                 cutoff_quality: body.cutoff_quality,

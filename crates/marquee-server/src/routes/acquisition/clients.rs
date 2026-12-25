@@ -23,7 +23,8 @@ use marquee_core::{
     DownloadClientView, RemotePathMappingView, SaveDownloadClientInput, SaveRemotePathMappingInput,
 };
 use marquee_domain::{
-    DownloadClientId, DownloadClientType, DownloadProtocol, RemotePathMappingId, TagId,
+    DownloadClientId, DownloadClientOptions, DownloadClientType, DownloadProtocol,
+    RemotePathMappingId, TagId,
 };
 use marquee_integrations::ClientTestResult;
 
@@ -52,6 +53,7 @@ pub struct DownloadClientResponse {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub options: DownloadClientOptions,
     pub tag_ids: Vec<TagId>,
     pub source: String,
     pub last_error: Option<String>,
@@ -80,6 +82,7 @@ impl From<DownloadClientView> for DownloadClientResponse {
             add_paused: v.add_paused,
             ignore_tls_errors: v.ignore_tls_errors,
             seed_relocate_path: v.seed_relocate_path,
+            options: v.options,
             tag_ids: v.tag_ids,
             source: v.source,
             last_error: v.last_error,
@@ -115,6 +118,8 @@ pub struct SaveDownloadClientBody {
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
     #[serde(default)]
+    pub options: DownloadClientOptions,
+    #[serde(default)]
     pub tag_ids: Vec<TagId>,
 }
 
@@ -148,6 +153,7 @@ impl From<SaveDownloadClientBody> for SaveDownloadClientInput {
             add_paused: b.add_paused,
             ignore_tls_errors: b.ignore_tls_errors,
             seed_relocate_path: b.seed_relocate_path,
+            options: b.options,
             tag_ids: b.tag_ids,
         }
     }

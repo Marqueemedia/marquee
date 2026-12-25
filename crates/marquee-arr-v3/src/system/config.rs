@@ -14,6 +14,7 @@ fn format_colon_replacement(val: ColonReplacement, is_sonarr: bool) -> Value {
             ColonReplacement::SpaceDash => 2,
             ColonReplacement::SpaceDashSpace => 3,
             ColonReplacement::Smart => 4,
+            ColonReplacement::Custom => 5,
         })
     } else {
         json!(match val {
@@ -22,6 +23,7 @@ fn format_colon_replacement(val: ColonReplacement, is_sonarr: bool) -> Value {
             ColonReplacement::SpaceDash => "spaceDash",
             ColonReplacement::SpaceDashSpace => "spaceDashSpace",
             ColonReplacement::Smart => "smart",
+            ColonReplacement::Custom => "custom",
         })
     }
 }
@@ -163,7 +165,8 @@ fn parse_colon_replacement(v: &Value) -> Option<ColonReplacement> {
             1 => Some(ColonReplacement::Dash),
             2 => Some(ColonReplacement::SpaceDash),
             3 => Some(ColonReplacement::SpaceDashSpace),
-            4 | 5 => Some(ColonReplacement::Smart),
+            4 => Some(ColonReplacement::Smart),
+            5 => Some(ColonReplacement::Custom),
             _ => None,
         };
     }
@@ -178,7 +181,8 @@ fn parse_colon_replacement(v: &Value) -> Option<ColonReplacement> {
         "dash" => Some(ColonReplacement::Dash),
         "spacedash" => Some(ColonReplacement::SpaceDash),
         "spacedashspace" => Some(ColonReplacement::SpaceDashSpace),
-        "smart" | "custom" => Some(ColonReplacement::Smart),
+        "smart" => Some(ColonReplacement::Smart),
+        "custom" => Some(ColonReplacement::Custom),
         _ => None,
     }
 }

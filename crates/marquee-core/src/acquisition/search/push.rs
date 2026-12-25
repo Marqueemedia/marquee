@@ -44,7 +44,7 @@ use crate::error::CoreError;
 use crate::quality::DelayProfileView;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air};
+use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air, should_skip_tba_episodes};
 use super::indexer_matches_target_tags;
 use super::matching::{
     BlocklistLookup, CatalogMatchIndex, UpgradeTargetContext, candidate_eval_for_upgrade,
@@ -256,6 +256,8 @@ struct PushReleaseContext {
     effective_indexer_name: String,
     validated_client_id: Option<DownloadClientId>,
     auto_cfg: AutomationSettings,
+    availability_delay_days: i32,
+    episode_title_required: marquee_domain::EpisodeTitleRequired,
 }
 
 impl PushReleaseContext {
@@ -611,6 +613,7 @@ impl AcquisitionService {
                 &target.minimum_availability,
                 eval_state.movie_details_by_item.get(&item.id),
                 ctx.now.date_naive(),
+                ctx.availability_delay_days,
             )
         {
             rejections.push("Movie has not reached minimum availability yet".to_string());
@@ -671,6 +674,20 @@ impl AcquisitionService {
                 {
                     rejections.push("Matched episode(s) have not aired yet".to_string());
                 }
+                if ctx.episode_title_required != marquee_domain::EpisodeTitleRequired::Never {
+                    let matched_models: Vec<&episodes::Model> = eps
+                        .iter()
+                        .filter_map(|eid| item_eps.iter().find(|e| e.id == eid.as_i64()))
+                        .collect();
+                    if should_skip_tba_episodes(
+                        ctx.episode_title_required,
+                        sp || eps.len() > 1,
+                        &matched_models,
+                        ctx.now,
+                    ) {
+                        rejections.push("Matched episode title is still TBA".to_string());
+                    }
+                }
             }
             (eps, sp)
         };
@@ -728,6 +745,7 @@ impl AcquisitionService {
                 runtime_mins: item.runtime_mins,
                 indexer_flags: &ctx.flags,
                 original_language: item.original_language.as_deref(),
+                release_year: item.year,
                 community_bad_groups: &eval_state.bad_groups,
                 seadex_match: seadex_match.as_ref(),
                 seadex_best_bonus: Some(ctx.auto_cfg.seadex_best_bonus),
@@ -979,6 +997,11 @@ impl AcquisitionService {
             .flatten()
             .map(|(_, v)| v)
             .unwrap_or_default();
+        let media_cfg = crate::media_fs::load_media_management_config(&self.config_store)
+            .await
+            .unwrap_or_default();
+        let availability_delay_days = media_cfg.availability_delay_days;
+        let episode_title_required = media_cfg.episode_title_required;
 
         // Phase 1: Read-only catalog & indexer/client lookup.
         let scope = self.load_push_scope(&req).await?;
@@ -1016,6 +1039,8 @@ impl AcquisitionService {
             effective_indexer_name,
             validated_client_id: scope.validated_client_id,
             auto_cfg,
+            availability_delay_days,
+            episode_title_required,
         };
 
         if scope.scoped_targets.is_empty() {

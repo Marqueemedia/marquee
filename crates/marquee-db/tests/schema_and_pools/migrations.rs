@@ -2052,5 +2052,261 @@ async fn migration_000027_sonarr_radarr_parity_phase0_roundtrip_and_constraints(
     assert!(fk_rows.is_empty(), "zero FK violations after m0027 roundtrip");
 }
 
+#[tokio::test]
+async fn migration_000028_sonarr_radarr_parity_track_a_roundtrip_and_constraints() {
+    use marquee_db::entities::{import_list_managed_targets, import_lists, quality_definitions};
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{DatabaseBackend, QueryFilter, ColumnTrait, sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
+    use sea_orm::SqlxSqliteConnector;
+    use std::str::FromStr;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("m0028_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // 1. quality_definitions allows same quality_name across 'movie' and 'series',
+    //    rejects duplicate (media_type, quality_name), invalid media_type, and max < min.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                quality_definitions::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    quality_name: Set("WEBDL-1080p".to_string()),
+                    title: Set("Movie 1080p".to_string()),
+                    min_mb_per_min: Set(10.0),
+                    max_mb_per_min: Set(Some(100.0)),
+                    preferred_mb_per_min: Set(Some(50.0)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                quality_definitions::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    quality_name: Set("WEBDL-1080p".to_string()),
+                    title: Set("Series 1080p".to_string()),
+                    min_mb_per_min: Set(5.0),
+                    max_mb_per_min: Set(Some(80.0)),
+                    preferred_mb_per_min: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("same quality_name for movie and series must succeed");
+
+    let dup_err = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                quality_definitions::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    quality_name: Set("WEBDL-1080p".to_string()),
+                    title: Set("Dup".to_string()),
+                    min_mb_per_min: Set(1.0),
+                    max_mb_per_min: Set(None),
+                    preferred_mb_per_min: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_err.is_err(), "duplicate (media_type, quality_name) must fail");
+
+    let bad_mt = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tx.execute_unprepared(
+                    "INSERT INTO quality_definitions (media_type, quality_name, title, min_mb_per_min) \
+                     VALUES ('podcast', 'Audio', 'Audio', 1.0);",
+                )
+                .await
+            })
+        })
+        .await;
+    assert!(bad_mt.is_err(), "invalid quality_definitions.media_type must fail CHECK");
+
+    let bad_bounds = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tx.execute_unprepared(
+                    "INSERT INTO quality_definitions (media_type, quality_name, title, min_mb_per_min, max_mb_per_min) \
+                     VALUES ('movie', 'BadBounds', 'Bad', 50.0, 10.0);",
+                )
+                .await
+            })
+        })
+        .await;
+    assert!(bad_bounds.is_err(), "max_mb_per_min < min_mb_per_min must fail CHECK");
+
+    // 2. import_lists.sync_level CHECK + import_list_managed_targets PK & ON DELETE CASCADE.
+    let bad_sync = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tx.execute_unprepared(&format!(
+                    "INSERT INTO import_lists (name, provider, enabled, action, media_filter, config_json, \
+                     show_on_discover, discover_sort_order, monitored, search_on_add, max_items_per_sync, \
+                     sync_interval_minutes, sync_level, created_at, updated_at) \
+                     VALUES ('BadSync', 'tmdb', 1, 'browse_only', 'movie', '{{}}', 0, 10, 0, 0, 20, 60, \
+                     'delete_everything', '{now}', '{now}');"
+                ))
+                .await
+            })
+        })
+        .await;
+    assert!(bad_sync.is_err(), "invalid import_lists.sync_level must fail CHECK");
+
+    let (list_id, _target_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("library_default".to_string()),
+                    scan_label_mode: Set("auto".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/movies".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Test Movie".to_string()),
+                    sort_title: Set("test movie".to_string()),
+                    status: Set("Released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Test Movie".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    file_count: Set(0),
+                    total_size_bytes: Set(0),
+                    monitored_episode_count: Set(0),
+                    available_episode_count: Set(0),
+                    missing_monitored_count: Set(0),
+                    cutoff_met: Set(false),
+                    routing_mode: Set("auto".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let list = import_lists::ActiveModel {
+                    name: Set("Track A List".to_string()),
+                    provider: Set("tmdb".to_string()),
+                    enabled: Set(true),
+                    action: Set("add_to_library".to_string()),
+                    media_filter: Set("movie".to_string()),
+                    config_json: Set("{}".to_string()),
+                    show_on_discover: Set(false),
+                    discover_sort_order: Set(10),
+                    shared_with_users: Set(false),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(20),
+                    sync_interval_minutes: Set(60),
+                    sync_level: Set("remove_and_keep_files".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                import_list_managed_targets::ActiveModel {
+                    import_list_id: Set(list.id),
+                    version_target_id: Set(vt.id),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(550),
+                    added_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((list.id, vt.id))
+            })
+        })
+        .await
+        .expect("insert import list provenance row");
+
+    // Deleting the owning import list cascades to import_list_managed_targets.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                import_lists::Entity::delete_by_id(list_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let remaining = import_list_managed_targets::Entity::find()
+        .filter(import_list_managed_targets::Column::ImportListId.eq(list_id))
+        .all(pools.read().conn())
+        .await
+        .unwrap();
+    assert!(remaining.is_empty(), "deleting import_list must cascade provenance");
+
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0028::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0028::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0028 roundtrip");
+}
+
 
 

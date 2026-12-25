@@ -477,6 +477,55 @@ impl Default for TvQuotaMode {
     }
 }
 
+define_str_enum!(EpisodeTitleRequired, "episode_title_required" {
+    Always => "always",
+    BulkSeasonReleases => "bulk_season_releases",
+    Never => "never",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for EpisodeTitleRequired {
+    fn default() -> Self {
+        Self::Never
+    }
+}
+
+define_str_enum!(ImportListSyncLevel, "import_list_sync_level" {
+    Disabled => "disabled",
+    LogOnly => "log_only",
+    Unmonitor => "unmonitor",
+    RemoveAndKeepFiles => "remove_and_keep_files",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for ImportListSyncLevel {
+    fn default() -> Self {
+        Self::Disabled
+    }
+}
+
+define_str_enum!(UsenetPriority, "usenet_priority" {
+    Default => "default",
+    Paused => "paused",
+    Low => "low",
+    Normal => "normal",
+    High => "high",
+    Force => "force",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for UsenetPriority {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+define_str_enum!(QbitContentLayout, "qbit_content_layout" {
+    Original => "original",
+    Subfolder => "subfolder",
+    NoSubfolder => "no_subfolder",
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +769,29 @@ mod tests {
             RatingSource::MdbList,
         ]);
         assert_roundtrip(&[TvQuotaMode::Series, TvQuotaMode::Season]);
+        assert_roundtrip(&[
+            EpisodeTitleRequired::Always,
+            EpisodeTitleRequired::BulkSeasonReleases,
+            EpisodeTitleRequired::Never,
+        ]);
+        assert_roundtrip(&[
+            ImportListSyncLevel::Disabled,
+            ImportListSyncLevel::LogOnly,
+            ImportListSyncLevel::Unmonitor,
+            ImportListSyncLevel::RemoveAndKeepFiles,
+        ]);
+        assert_roundtrip(&[
+            UsenetPriority::Default,
+            UsenetPriority::Paused,
+            UsenetPriority::Low,
+            UsenetPriority::Normal,
+            UsenetPriority::High,
+            UsenetPriority::Force,
+        ]);
+        assert_roundtrip(&[
+            QbitContentLayout::Original,
+            QbitContentLayout::Subfolder,
+            QbitContentLayout::NoSubfolder,
+        ]);
     }
 }

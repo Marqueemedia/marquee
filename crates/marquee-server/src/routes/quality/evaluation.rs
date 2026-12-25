@@ -36,10 +36,16 @@ pub struct EvaluateReleaseBody {
     pub original_language: Option<String>,
 }
 
+fn default_any_language() -> String {
+    "any".to_string()
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct DraftProfileBody {
     pub name: String,
     pub media_type: VirtualMediaType,
+    #[serde(default = "default_any_language")]
+    pub language: String,
     #[serde(default)]
     pub mode: Option<ProfileMode>,
     #[serde(default = "default_true")]
@@ -169,6 +175,7 @@ async fn simulate_profile(
         id: QualityProfileId::new(0),
         name: dp.name,
         media_type: dp.media_type.as_str().to_string(),
+        language: dp.language,
         upgrade_allowed: dp.upgrade_allowed,
         cutoff_quality: dp.cutoff_quality,
         min_format_score: dp.min_format_score,

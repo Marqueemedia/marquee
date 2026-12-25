@@ -782,6 +782,7 @@ mod tests {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         };
 
         // Symlinked watch_dir rejected by test & add_download
@@ -871,6 +872,7 @@ mod tests {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         };
 
         let err = add_download(&http, &conn, &req).await.unwrap_err();
@@ -897,6 +899,7 @@ mod tests {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         };
         for bad in ["relative/watch", "/tmp/../etc", "/tmp/watch\0bad"] {
             let conn = ClientConnection {

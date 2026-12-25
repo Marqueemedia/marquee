@@ -1211,6 +1211,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
         assert!(
             matches!(
                 acq.create_download_client(SaveDownloadClientInput {
+                    options: Default::default(),
                     name: "Bad BH".to_string(),
                     client_type: DownloadClientType::TorrentBlackhole,
                     base_url: bad_path.clone(),
@@ -2299,6 +2300,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
     let dbg_dc = format!(
         "{:?}",
         SaveDownloadClientInput {
+            options: Default::default(),
             name: "qbit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: "http://localhost:8080".to_string(),

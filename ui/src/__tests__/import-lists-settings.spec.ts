@@ -90,6 +90,7 @@ function sampleList(overrides: Partial<ImportListResponse> = {}): ImportListResp
     min_year: null,
     max_items_per_sync: 25,
     sync_interval_minutes: 720,
+    sync_level: 'disabled',
     request_user_id: REQUESTER_ID,
     tag_ids: ['4', '5'],
     last_synced_at: '2026-12-20T00:00:00Z',

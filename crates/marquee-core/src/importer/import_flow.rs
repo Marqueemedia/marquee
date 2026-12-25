@@ -314,8 +314,8 @@ impl ImportService {
             .filter_map(|e| e.overwritten_backup)
             .collect();
         let retired = retire_import_files(RetireFilesInput {
-            cfg,
-            root_path,
+            cfg: cfg.clone(),
+            root_path: root_path.clone(),
             old_root_path,
             dest_abs: prepared.dest_abs.clone(),
             same_path_backup: prepared.disk_transfer.same_path_backup,
@@ -324,6 +324,11 @@ impl ImportService {
             reloc_replace_files,
         })
         .await;
+
+        if cfg.metadata_nfo_enabled && !cfg.read_only_mode {
+            write_import_nfo_sidecars(&cfg, &ctx, &matched_episodes, &root_path, &prepared.dest_abs)
+                .await;
+        }
 
         self.publish_import_events(
             ctx.media_item.id,
@@ -932,6 +937,107 @@ fn apply_metadata_to_media_file(
     active.original_filename = Set(orig_name_clean);
     active.revision = Set(clean_opt_len(meta.revision.clone(), 32));
     active.media_info_json = Set(meta.media_info_json.clone());
+}
+
+async fn write_import_nfo_sidecars(
+    cfg: &marquee_domain::naming::MediaManagementConfig,
+    ctx: &TargetImportContext,
+    matched_episodes: &[episodes::Model],
+    root_path: &Path,
+    dest_abs: &Path,
+) {
+    let mut tmdb_id = None;
+    let mut tvdb_id = None;
+    let mut imdb_id = None;
+    for ext in &ctx.external_ids {
+        match ext.provider.as_str() {
+            "tmdb_movie" | "tmdb_tv" => tmdb_id = ext.external_id.parse::<i32>().ok(),
+            "tvdb" => tvdb_id = ext.external_id.parse::<i32>().ok(),
+            "imdb" => imdb_id = Some(ext.external_id.clone()),
+            _ => {}
+        }
+    }
+
+    let mut writes: Vec<(PathBuf, String)> = Vec::new();
+    if ctx.media_item.media_type == "movie" {
+        if cfg.metadata_nfo_movies {
+            let xml = super::nfo::render_movie_nfo(
+                &ctx.media_item.title,
+                ctx.media_item.year,
+                ctx.media_item.overview.as_deref(),
+                ctx.media_item.content_rating.as_deref(),
+                ctx.media_item.runtime_mins,
+                tmdb_id,
+                imdb_id.as_deref(),
+            );
+            writes.push((dest_abs.with_extension("nfo"), xml));
+        }
+    } else {
+        if cfg.metadata_nfo_series
+            && let Ok((target_dir, is_standalone)) =
+                resolve_target_base_dir(root_path, &ctx.target.folder_path)
+            && !is_standalone
+        {
+            let tvshow_nfo = target_dir.join("tvshow.nfo");
+            let xml = super::nfo::render_tvshow_nfo(
+                &ctx.media_item.title,
+                ctx.media_item.year,
+                ctx.media_item.overview.as_deref(),
+                ctx.media_item.content_rating.as_deref(),
+                tmdb_id,
+                tvdb_id,
+                imdb_id.as_deref(),
+            );
+            writes.push((tvshow_nfo, xml));
+        }
+        if cfg.metadata_nfo_episodes
+            && let Some(ep) = matched_episodes.first()
+        {
+            let xml = super::nfo::render_episode_nfo(
+                ep.title.as_deref(),
+                ep.season_number,
+                ep.episode_number,
+                ep.air_date.as_deref(),
+                ep.overview.as_deref(),
+            );
+            writes.push((dest_abs.with_extension("nfo"), xml));
+        }
+    }
+
+    if writes.is_empty() {
+        return;
+    }
+    let root_buf = root_path.to_path_buf();
+    let perms_owned = cfg
+        .set_permissions
+        .then(|| (cfg.chmod_folder.clone(), cfg.chmod_file.clone()));
+    let chown_group_owned = cfg
+        .chown_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let _ = tokio::task::spawn_blocking(move || {
+        let perms = perms_owned
+            .as_ref()
+            .map(|(d, f)| (d.as_str(), f.as_str()));
+        for (path, xml) in writes {
+            if let Err(err) = super::nfo::write_nfo_atomic(
+                &root_buf,
+                &path,
+                &xml,
+                perms,
+                chown_group_owned.as_deref(),
+            ) {
+                tracing::warn!(
+                    nfo_path = %path.display(),
+                    error = %err,
+                    "Failed writing sidecar NFO file (import succeeded)"
+                );
+            }
+        }
+    })
+    .await;
 }
 
 fn evaluate_ffprobe_verdict(

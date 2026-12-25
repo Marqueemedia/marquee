@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::EpisodeTitleRequired;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ColonReplacement {
@@ -17,6 +19,7 @@ pub enum ColonReplacement {
     SpaceDashSpace,
     #[default]
     Smart,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
@@ -45,6 +48,7 @@ pub struct MediaManagementConfig {
     pub rename_episodes: bool,
     pub replace_illegal_characters: bool,
     pub colon_replacement: ColonReplacement,
+    pub custom_colon_replacement: String,
     pub multi_episode_style: MultiEpisodeStyle,
 
     // Movie templates
@@ -69,6 +73,13 @@ pub struct MediaManagementConfig {
     pub set_permissions: bool,
     pub chmod_folder: String,
     pub chmod_file: String,
+    pub chown_group: Option<String>,
+    pub episode_title_required: EpisodeTitleRequired,
+    pub availability_delay_days: i32,
+    pub metadata_nfo_enabled: bool,
+    pub metadata_nfo_movies: bool,
+    pub metadata_nfo_series: bool,
+    pub metadata_nfo_episodes: bool,
     pub create_empty_folders: bool,
     pub delete_empty_folders: bool,
     pub minimum_free_space_mb: u64,
@@ -91,6 +102,7 @@ impl MediaManagementConfig {
             rename_episodes: true,
             replace_illegal_characters: true,
             colon_replacement: ColonReplacement::Smart,
+            custom_colon_replacement: String::new(),
             multi_episode_style: MultiEpisodeStyle::PrefixedRange,
             movie_folder_format: "{Movie Title} ({Release Year}) {tmdb-{TmdbId}}".to_string(),
             movie_file_format: "{Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group}".to_string(),
@@ -117,6 +129,13 @@ impl MediaManagementConfig {
             set_permissions: false,
             chmod_folder: "755".to_string(),
             chmod_file: "644".to_string(),
+            chown_group: None,
+            episode_title_required: EpisodeTitleRequired::Never,
+            availability_delay_days: 0,
+            metadata_nfo_enabled: false,
+            metadata_nfo_movies: true,
+            metadata_nfo_series: true,
+            metadata_nfo_episodes: true,
             create_empty_folders: false,
             delete_empty_folders: true,
             minimum_free_space_mb: 100,
@@ -193,6 +212,22 @@ impl MediaManagementConfig {
 
         self.chmod_folder = normalize_octal(&self.chmod_folder, 0o700, "755");
         self.chmod_file = normalize_octal(&self.chmod_file, 0o600, "644");
+        self.custom_colon_replacement = self
+            .custom_colon_replacement
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '/' | '\\' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
+            })
+            .take(16)
+            .collect();
+        self.chown_group = self
+            .chown_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.availability_delay_days = self.availability_delay_days.clamp(-365, 365);
     }
 }
 
@@ -221,6 +256,10 @@ pub struct NamingContext {
     pub edition: Option<String>,
     #[serde(default)]
     pub collection: Option<String>,
+    #[serde(default)]
+    pub original_title: Option<String>,
+    #[serde(default)]
+    pub certification: Option<String>,
 
     // TV / Anime
     pub season: Option<i32>,
@@ -243,6 +282,8 @@ pub struct NamingContext {
     pub audio_channels: Option<String>,
     #[serde(default)]
     pub audio_languages: Vec<String>,
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
     pub release_group: Option<String>,
     pub custom_formats: Vec<String>,
     pub original_filename: Option<String>,
@@ -272,8 +313,14 @@ pub struct NamingPreviewSet {
 pub fn token_reference() -> Vec<TokenDoc> {
     vec![
         TokenDoc { token: "{Movie Title}", category: "movie", description: "Movie title", example: "Dune - Part Two" },
+        TokenDoc { token: "{Movie OriginalTitle}", category: "movie", description: "Original movie title", example: "Dune - Part Two" },
         TokenDoc { token: "{Movie CleanTitle}", category: "movie", description: "Movie title without punctuation", example: "Dune Part Two" },
         TokenDoc { token: "{Movie TitleThe}", category: "movie", description: "Movie title with leading article moved", example: "Matrix, The" },
+        TokenDoc { token: "{Movie CleanTitleThe}", category: "movie", description: "Clean movie title with leading article moved", example: "Matrix The" },
+        TokenDoc { token: "{Movie TitleFirstCharacter}", category: "movie", description: "First alphanumeric character of movie title (for A/B/C folders)", example: "D" },
+        TokenDoc { token: "{Movie Collection}", category: "movie", description: "Movie collection/franchise name", example: "The Dark Knight Collection" },
+        TokenDoc { token: "{Movie CollectionThe}", category: "movie", description: "Movie collection with leading article moved", example: "Dark Knight Collection, The" },
+        TokenDoc { token: "{Movie Certification}", category: "movie", description: "Movie content rating / certification", example: "PG-13" },
         TokenDoc { token: "{Release Year}", category: "movie", description: "Release year", example: "2024" },
         TokenDoc { token: "{Edition}", category: "movie", description: "Movie edition tag", example: "Director's Cut" },
         TokenDoc { token: "{edition-{Edition}}", category: "movie", description: "Plex/Jellyfin edition block (omitted if empty)", example: "{edition-IMAX}" },
@@ -284,15 +331,21 @@ pub fn token_reference() -> Vec<TokenDoc> {
         TokenDoc { token: "{tvdb-{TvdbId}}", category: "tv", description: "Plex TVDB ID block (omitted if empty)", example: "{tvdb-81189}" },
         TokenDoc { token: "{TvdbId}", category: "tv", description: "Raw TVDB ID", example: "81189" },
         TokenDoc { token: "{Series Title}", category: "tv", description: "Series title", example: "Breaking Bad" },
+        TokenDoc { token: "{Series OriginalTitle}", category: "tv", description: "Original series title", example: "Breaking Bad" },
         TokenDoc { token: "{Series CleanTitle}", category: "tv", description: "Series title without punctuation", example: "Breaking Bad" },
         TokenDoc { token: "{Series TitleThe}", category: "tv", description: "Series title with leading article moved", example: "Office, The" },
+        TokenDoc { token: "{Series CleanTitleThe}", category: "tv", description: "Clean series title with leading article moved", example: "Office The" },
+        TokenDoc { token: "{Series TitleFirstCharacter}", category: "tv", description: "First alphanumeric character of series title (for A/B/C folders)", example: "B" },
+        TokenDoc { token: "{Series Certification}", category: "tv", description: "Series content rating / certification", example: "TV-MA" },
         TokenDoc { token: "{Series Year}", category: "tv", description: "Series premiere year", example: "2008" },
         TokenDoc { token: "{Season:00}", category: "tv", description: "Zero-padded season number", example: "01" },
         TokenDoc { token: "{Episode:00}", category: "tv", description: "Zero-padded episode number", example: "05" },
         TokenDoc { token: "{Absolute:000}", category: "tv", description: "Zero-padded anime absolute number", example: "012" },
         TokenDoc { token: "{Episode Title}", category: "tv", description: "Episode title", example: "Ozymandias" },
+        TokenDoc { token: "{Episode Title:30}", category: "tv", description: "Episode title truncated to N characters", example: "Ozymandias" },
         TokenDoc { token: "{Episode CleanTitle}", category: "tv", description: "Episode title without punctuation", example: "Ozymandias" },
         TokenDoc { token: "{Air-Date}", category: "tv", description: "Episode air date (YYYY-MM-DD)", example: "2013-09-15" },
+        TokenDoc { token: "{Air Date}", category: "tv", description: "Episode air date alias (YYYY-MM-DD)", example: "2013-09-15" },
         TokenDoc { token: "{Quality Full}", category: "media", description: "Quality source + resolution", example: "Remux-2160p" },
         TokenDoc { token: "{Quality Proper}", category: "media", description: "Release revision tag (PROPER / REPACK)", example: "PROPER" },
         TokenDoc { token: "{MediaInfo VideoDynamicRange}", category: "media", description: "Generic HDR indicator (HDR if present)", example: "HDR" },
@@ -301,11 +354,13 @@ pub fn token_reference() -> Vec<TokenDoc> {
         TokenDoc { token: "{MediaInfo AudioCodec}", category: "media", description: "Audio codec", example: "TrueHD Atmos" },
         TokenDoc { token: "{MediaInfo AudioChannels}", category: "media", description: "Audio channel layout", example: "7.1" },
         TokenDoc { token: "{MediaInfo AudioLanguages}", category: "media", description: "Audio language codes joined with +", example: "EN+JA" },
+        TokenDoc { token: "{MediaInfo SubtitleLanguages}", category: "media", description: "Subtitle language codes joined with +", example: "EN+ES" },
         TokenDoc { token: "{MediaInfo VideoCodec}", category: "media", description: "Video codec", example: "HEVC" },
         TokenDoc { token: "{MediaInfo Simple}", category: "media", description: "Video codec + audio codec summary", example: "HEVC TrueHD Atmos" },
         TokenDoc { token: "{MediaInfo Full}", category: "media", description: "Full video, HDR, and audio MediaInfo summary", example: "HEVC 10bit DV HDR10 TrueHD Atmos 7.1" },
         TokenDoc { token: "{Release Group}", category: "media", description: "Release group name", example: "FraMeSToR" },
         TokenDoc { token: "{Custom Formats}", category: "media", description: "Matched Custom Formats marked for renaming", example: "IMAX Enhanced" },
+        TokenDoc { token: "{Custom Formats -Name}", category: "media", description: "Matched Custom Formats excluding specified names", example: "HDR10" },
         TokenDoc { token: "{Original Title}", category: "media", description: "Original release/file stem (without extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX" },
         TokenDoc { token: "{Original Filename}", category: "media", description: "Original release/file name (with extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.mkv" },
     ]

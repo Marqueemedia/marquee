@@ -231,6 +231,7 @@ watch(
     if (!c) return null;
     return [
       c.colon_replacement,
+      c.custom_colon_replacement,
       c.multi_episode_style,
       c.movie_folder_format,
       c.movie_file_format,

@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{QualityDefinitionView, UpdateQualityDefinitionInput};
@@ -26,6 +26,7 @@ const MAX_MB_PER_MIN: f64 = 10_000.0;
 #[derive(Debug, Serialize, ToSchema)]
 pub struct QualityDefinitionResponse {
     pub id: QualityDefinitionId,
+    pub media_type: String,
     pub quality_name: String,
     pub title: String,
     pub min_mb_per_min: f64,
@@ -37,6 +38,7 @@ impl From<QualityDefinitionView> for QualityDefinitionResponse {
     fn from(v: QualityDefinitionView) -> Self {
         Self {
             id: v.id,
+            media_type: v.media_type,
             quality_name: v.quality_name,
             title: v.title,
             min_mb_per_min: v.min_mb_per_min,
@@ -44,6 +46,12 @@ impl From<QualityDefinitionView> for QualityDefinitionResponse {
             preferred_mb_per_min: v.preferred_mb_per_min,
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams, ToSchema)]
+pub struct ListQualityDefinitionsQuery {
+    /// Optional filter: `movie` or `series`.
+    pub media_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -58,6 +66,9 @@ pub struct UpdateQualityDefinitionBody {
 pub struct ApplySizePresetBody {
     /// Preset name: `balanced`, `compact`, `relaxed`, or `trash`.
     pub preset: String,
+    /// Optional media type scope (`movie` or `series`). Omit to apply to both.
+    #[serde(default)]
+    pub media_type: Option<String>,
 }
 
 fn validate_mb_per_min(field: &str, value: f64) -> Result<(), ApiError> {
@@ -102,15 +113,21 @@ async fn list_anime_presets(
     get,
     path = "/quality/definitions",
     tag = "Quality",
+    params(ListQualityDefinitionsQuery),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses((status = 200, description = "List quality size definitions", body = [QualityDefinitionResponse]))
 )]
 async fn list_definitions(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
+    Query(query): Query<ListQualityDefinitionsQuery>,
 ) -> Result<Json<Vec<QualityDefinitionResponse>>, ApiError> {
     principal.require_permission("library.view")?;
-    let defs = state.runtime.quality.list_quality_definitions().await?;
+    let defs = state
+        .runtime
+        .quality
+        .list_quality_definitions_filtered(query.media_type.as_deref())
+        .await?;
     Ok(Json(defs.into_iter().map(Into::into).collect()))
 }
 
@@ -170,7 +187,7 @@ async fn apply_definition_preset(
     let defs = state
         .runtime
         .quality
-        .apply_size_limit_preset(&body.preset)
+        .apply_size_limit_preset_for_media_type(&body.preset, body.media_type.as_deref())
         .await?;
     Ok(Json(defs.into_iter().map(Into::into).collect()))
 }

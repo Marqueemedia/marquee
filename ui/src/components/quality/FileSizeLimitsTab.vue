@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Global per-media-type (Movies vs. TV Series) MB/min file size limits tab with preset application and inline/inspector overrides.
+ */
 import { computed, ref, watch } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
@@ -46,9 +49,7 @@ const presetOptions = computed<SizeStrategyCardOption[]>(() => [
 ]);
 
 const draft = ref<QualityDefinitionResponse[]>(cloneDefs(props.definitions));
-const activePreset = ref<string>(
-  detectActiveSizeStrategy(props.definitions, sizeStrategies.value),
-);
+const mediaType = ref<'movie' | 'series'>('movie');
 const dirtyIds = ref<Set<string>>(new Set());
 const saving = ref(false);
 const runtimeId = ref<RuntimeId>('movie');
@@ -56,21 +57,42 @@ const selectedTierId = ref<string>('Bluray-1080p');
 const showMbMin = ref(false);
 const showCustomTable = ref(false);
 
+const scopedDraft = computed(() => {
+  const matches = draft.value.filter(
+    (d) => (d.media_type ?? 'movie') === mediaType.value,
+  );
+  // Fall back to all rows if legacy mocked definitions omit `media_type`.
+  return matches.length > 0 ? matches : draft.value;
+});
+
+const activePreset = ref<string>(
+  detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value),
+);
+
 const dirty = computed(() => dirtyIds.value.size > 0);
 
 watch(
   () => props.definitions,
   (val) => {
     draft.value = cloneDefs(val);
-    activePreset.value = detectActiveSizeStrategy(val, sizeStrategies.value);
+    activePreset.value = detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value);
     dirtyIds.value = new Set();
   },
   { deep: true },
 );
 
+watch(mediaType, (mt) => {
+  if (mt === 'series' && runtimeId.value === 'movie') {
+    runtimeId.value = 'drama';
+  } else if (mt === 'movie' && runtimeId.value !== 'movie') {
+    runtimeId.value = 'movie';
+  }
+  activePreset.value = detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value);
+});
+
 watch(sizeStrategies, (strategies) => {
   if (!dirty.value) {
-    activePreset.value = detectActiveSizeStrategy(draft.value, strategies);
+    activePreset.value = detectActiveSizeStrategy(scopedDraft.value, strategies);
   }
 });
 
@@ -97,11 +119,23 @@ const mainGroups = computed(() => {
 
 const legacyTiers = computed(() => TIER_META.filter((m) => m.group === 'Legacy / SD'));
 
+function findScopedDef(tierName: string): QualityDefinitionResponse | undefined {
+  const lower = tierName.toLowerCase();
+  return (
+    draft.value.find(
+      (d) =>
+        (d.media_type ?? 'movie') === mediaType.value &&
+        d.quality_name.toLowerCase() === lower,
+    ) ?? draft.value.find((d) => d.quality_name.toLowerCase() === lower)
+  );
+}
+
 function getTierDef(tierName: string): QualityDefinitionResponse {
-  const found = draft.value.find((d) => d.quality_name.toLowerCase() === tierName.toLowerCase());
+  const found = findScopedDef(tierName);
   if (found) return found;
   return {
     id: '0',
+    media_type: mediaType.value,
     quality_name: tierName,
     title: qualityDisplayLabel(tierName),
     min_mb_per_min: 10,
@@ -154,8 +188,17 @@ function markTierDirty(def: QualityDefinitionResponse): void {
   activePreset.value = 'custom';
 }
 
+function clampPreferred(def: QualityDefinitionResponse): void {
+  if (def.preferred_mb_per_min === null || def.preferred_mb_per_min === undefined) return;
+  let pref = Math.max(def.preferred_mb_per_min, def.min_mb_per_min);
+  if (def.max_mb_per_min !== null && def.max_mb_per_min !== undefined) {
+    pref = Math.min(pref, def.max_mb_per_min);
+  }
+  def.preferred_mb_per_min = Math.round(pref * 10) / 10;
+}
+
 function updateSelectedMin(val: number): void {
-  const def = draft.value.find((d) => d.quality_name === selectedTierId.value);
+  const def = findScopedDef(selectedTierId.value);
   if (!def) return;
   def.min_mb_per_min = Math.max(0, val);
   if (
@@ -165,20 +208,22 @@ function updateSelectedMin(val: number): void {
   ) {
     def.max_mb_per_min = def.min_mb_per_min + 5;
   }
+  clampPreferred(def);
   markTierDirty(def);
 }
 
 function updateSelectedMax(val: number): void {
-  const def = draft.value.find((d) => d.quality_name === selectedTierId.value);
+  const def = findScopedDef(selectedTierId.value);
   if (!def) return;
   def.max_mb_per_min = Math.max(val, def.min_mb_per_min + 5);
+  clampPreferred(def);
   markTierDirty(def);
 }
 
 function updateTierExactMin(tierName: string, raw: string): void {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return;
-  const def = draft.value.find((d) => d.quality_name === tierName);
+  const def = findScopedDef(tierName);
   if (!def) return;
   def.min_mb_per_min = Math.round(parsed * 10) / 10;
   if (
@@ -188,12 +233,13 @@ function updateTierExactMin(tierName: string, raw: string): void {
   ) {
     def.max_mb_per_min = def.min_mb_per_min;
   }
+  clampPreferred(def);
   markTierDirty(def);
 }
 
 function updateTierExactMax(tierName: string, raw: string): void {
   const trimmed = raw.trim();
-  const def = draft.value.find((d) => d.quality_name === tierName);
+  const def = findScopedDef(tierName);
   if (!def) return;
   if (!trimmed) {
     def.max_mb_per_min = null;
@@ -203,22 +249,40 @@ function updateTierExactMax(tierName: string, raw: string): void {
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed < 0) return;
   def.max_mb_per_min = Math.max(Math.round(parsed * 10) / 10, def.min_mb_per_min);
+  clampPreferred(def);
+  markTierDirty(def);
+}
+
+function updateTierExactPreferred(tierName: string, raw: string): void {
+  const trimmed = raw.trim();
+  const def = findScopedDef(tierName);
+  if (!def) return;
+  if (!trimmed) {
+    def.preferred_mb_per_min = null;
+    markTierDirty(def);
+    return;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return;
+  def.preferred_mb_per_min = Math.round(parsed * 10) / 10;
+  clampPreferred(def);
   markTierDirty(def);
 }
 
 function toggleUnlimited(checked: boolean): void {
-  const def = draft.value.find((d) => d.quality_name === selectedTierId.value);
+  const def = findScopedDef(selectedTierId.value);
   if (!def) return;
   def.max_mb_per_min = checked
     ? null
     : Math.max(Math.round(selectedMeta.value.scaleMaxMbMin * 0.75), def.min_mb_per_min + 5);
+  clampPreferred(def);
   markTierDirty(def);
 }
 
 function discardCustomChanges(): void {
   draft.value = cloneDefs(props.definitions);
   dirtyIds.value = new Set();
-  activePreset.value = detectActiveSizeStrategy(props.definitions);
+  activePreset.value = detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value);
 }
 
 const pendingPresetKey = ref<string | null>(null);
@@ -261,14 +325,20 @@ async function confirmApplyPreset(): Promise<void> {
   saving.value = true;
   presetError.value = null;
   try {
-    const res = await applyQualitySizePreset({ preset: presetKey });
-    draft.value = cloneDefs(res);
+    const res = await applyQualitySizePreset({ preset: presetKey, media_type: mediaType.value });
+    // Merge returned rows for the active media type so the other media type's rows are preserved.
+    const byId = new Map<string, QualityDefinitionResponse>();
+    for (const d of draft.value) byId.set(String(d.id), d);
+    for (const d of res) byId.set(String(d.id), { ...d });
+    const merged = Array.from(byId.values());
+    draft.value = cloneDefs(merged);
     dirtyIds.value = new Set();
-    activePreset.value = presetKey;
+    activePreset.value = detectActiveSizeStrategy(scopedDraft.value, sizeStrategies.value);
     pendingPresetKey.value = null;
-    emit('updated', res);
+    emit('updated', merged);
     const displayName = presetOptions.value.find((p) => p.key === presetKey)?.name ?? presetKey;
-    emit('notify', `Applied "${displayName}" size preset.`);
+    const scopeLabel = mediaType.value === 'series' ? 'TV Series' : 'Movies';
+    emit('notify', `Applied "${displayName}" size preset to ${scopeLabel}.`);
   } catch (err) {
     presetError.value =
       err instanceof ApiClientError ? err.message : 'Failed to apply size preset.';
@@ -311,7 +381,8 @@ async function saveLimits(): Promise<void> {
       v-model:show-mb-min="showMbMin"
       v-model:show-custom-table="showCustomTable"
       v-model:runtime-id="runtimeId"
-      :draft="draft"
+      v-model:media-type="mediaType"
+      :draft="scopedDraft"
       :preset-options="presetOptions"
       :active-preset="activePreset"
       :active-preset-name="activePresetName"
@@ -321,6 +392,7 @@ async function saveLimits(): Promise<void> {
       @select-strategy="selectStrategy"
       @update-min="updateTierExactMin"
       @update-max="updateTierExactMax"
+      @update-preferred="updateTierExactPreferred"
       @discard="discardCustomChanges"
       @save="saveLimits"
     />
@@ -400,6 +472,7 @@ async function saveLimits(): Promise<void> {
         @update-slider-max="updateSelectedMax"
         @update-exact-min="(raw) => updateTierExactMin(selectedTierId, raw)"
         @update-exact-max="(raw) => updateTierExactMax(selectedTierId, raw)"
+        @update-exact-preferred="(raw) => updateTierExactPreferred(selectedTierId, raw)"
         @toggle-unlimited="toggleUnlimited"
         @discard="discardCustomChanges"
         @save="saveLimits"

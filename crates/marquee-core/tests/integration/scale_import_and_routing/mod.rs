@@ -44,6 +44,7 @@ pub(super) async fn test_runtime(db_name: &str, use_hardlinks: bool) -> (TempDir
 
 pub(super) fn tier(name: &str) -> QualityTierConfig {
     QualityTierConfig {
+        preferred_mb_per_min: None,
         name: name.to_string(),
         allowed: true,
         min_mb_per_min: None,
@@ -103,6 +104,7 @@ pub(super) async fn create_profiles(
     let movie_all = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Movie 4K+1080p".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -126,6 +128,7 @@ pub(super) async fn create_profiles(
     let movie_1080 = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Movie 1080p Only".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -144,6 +147,7 @@ pub(super) async fn create_profiles(
     let tv_1080 = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV 1080p".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -162,6 +166,7 @@ pub(super) async fn create_profiles(
     let tv_4k = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV 4K".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,

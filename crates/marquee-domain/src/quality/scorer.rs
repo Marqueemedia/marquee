@@ -15,6 +15,7 @@ use super::{QualityProfile, SeaDexMatch, effective_tier_rank, resolve_quality_na
 
 pub use super::conditions::{
     matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,
+    release_matches_profile_language,
 };
 pub use super::upgrade::{
     ProfileMatchFile, UpgradeDecision, is_upgrade, select_best_matching_simple_profile,
@@ -28,6 +29,7 @@ pub struct ScoreContext<'a> {
     pub runtime_mins: Option<i32>,
     pub indexer_flags: &'a [String],
     pub original_language: Option<&'a str>,
+    pub release_year: Option<i32>,
     pub community_bad_groups: &'a [String],
     pub seadex_match: Option<&'a SeaDexMatch>,
     pub seadex_best_bonus: Option<i32>,
@@ -53,6 +55,9 @@ pub struct ReleaseEvaluation {
     pub custom_format_score: i32,
     pub accepted: bool,
     pub rejection_reasons: Vec<String>,
+    /// Absolute distance (in tenths of MB/min) from the tier's `preferred_mb_per_min` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_size_delta_tenths: Option<u32>,
 }
 
 /// Evaluate a release name (plus optional size & runtime) against a QualityProfile and CompiledRuleset.
@@ -80,6 +85,7 @@ pub fn score_release_with_bad_groups(
         runtime_mins,
         indexer_flags: &[],
         original_language: None,
+        release_year: None,
         community_bad_groups,
         seadex_match: None,
         seadex_best_bonus: None,
@@ -106,7 +112,7 @@ pub fn score_release_with_context(
         .iter()
         .position(|t| t.name.eq_ignore_ascii_case(&quality));
 
-    let (quality_allowed, quality_rank) = match tier_pos {
+    let (quality_allowed, quality_rank, preferred_size_delta_tenths) = match tier_pos {
         Some(idx) => {
             let tier = &profile.qualities[idx];
             if !tier.allowed {
@@ -115,7 +121,8 @@ pub fn score_release_with_context(
                     profile.name
                 ));
             }
-            // Optional MB/min size limit check
+            // Optional MB/min size limit check & preferred MB/min distance calculation
+            let mut pref_delta = None;
             if let (Some(bytes), Some(mins)) = (ctx.size_bytes, ctx.runtime_mins)
                 && mins > 0
             {
@@ -137,15 +144,29 @@ pub fn score_release_with_context(
                         "Size {mb_per_min:.1} MB/min exceeds maximum {max_mb:.1} MB/min for {quality}"
                     ));
                 }
+                if let Some(pref_mb) = tier.preferred_mb_per_min
+                    && pref_mb.is_finite()
+                    && pref_mb >= 0.0
+                {
+                    pref_delta = Some(
+                        ((mb_per_min - pref_mb).abs() * 10.0)
+                            .round()
+                            .clamp(0.0, u32::MAX as f64) as u32,
+                    );
+                }
             }
-            (tier.allowed, Some(effective_tier_rank(&profile.qualities, idx)))
+            (
+                tier.allowed,
+                Some(effective_tier_rank(&profile.qualities, idx)),
+                pref_delta,
+            )
         }
         None => {
             rejection_reasons.push(format!(
                 "Quality '{quality}' is not defined in profile '{}'",
                 profile.name
             ));
-            (false, None)
+            (false, None, None)
         }
     };
 
@@ -213,6 +234,16 @@ pub fn score_release_with_context(
                 profile.min_format_score
             ));
         }
+
+        let prof_lang = profile.language.trim();
+        if !prof_lang.is_empty()
+            && !prof_lang.eq_ignore_ascii_case("any")
+            && !release_matches_profile_language(&parsed, prof_lang, ctx.original_language)
+        {
+            rejection_reasons.push(format!(
+                "Release language does not match profile language '{prof_lang}'"
+            ));
+        }
     }
 
     let accepted = rejection_reasons.is_empty();
@@ -227,6 +258,7 @@ pub fn score_release_with_context(
         custom_format_score,
         accepted,
         rejection_reasons,
+        preferred_size_delta_tenths,
     }
 }
 
@@ -311,6 +343,7 @@ mod tests {
             id: QualityProfileId::new(1),
             name: "Watch ASAP".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
             min_format_score: 0,
@@ -432,6 +465,7 @@ mod tests {
             id: QualityProfileId::new(2),
             name: "Grouped WEB 1080p".to_string(),
             media_type: "tv".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEB 1080p".to_string(),
             min_format_score: 0,
@@ -549,6 +583,7 @@ mod tests {
             id: QualityProfileId::new(3),
             name: "CF Test".to_string(),
             media_type: "movies".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
             min_format_score: 0,
@@ -661,7 +696,10 @@ mod tests {
     #[test]
     fn language_normalization_handles_bcp47_and_unmapped_original_does_not_alias_english() {
         assert_eq!(normalize_language_code_or_name("zh-CN"), Some("Chinese"));
-        assert_eq!(normalize_language_code_or_name("pt_BR"), Some("Portuguese"));
+        assert_eq!(
+            normalize_language_code_or_name("pt_BR"),
+            Some("Portuguese (Brazil)")
+        );
         assert_eq!(normalize_language_code_or_name("ro"), Some("Romanian"));
         assert_eq!(normalize_language_code_or_name("ta"), Some("Tamil"));
         assert_eq!(normalize_language_code_or_name("fa"), Some("Persian"));
@@ -707,6 +745,7 @@ mod tests {
             id: QualityProfileId::new(305),
             name: "1080p Only".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,
@@ -765,6 +804,7 @@ mod tests {
             id: QualityProfileId::new(4),
             name: "1080p".to_string(),
             media_type: "tv".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,
@@ -820,6 +860,7 @@ mod tests {
                     id: QualityProfileId::new(id),
                     name: name.to_string(),
                     media_type: "movie".to_string(),
+                    language: "any".to_string(),
                     upgrade_allowed: true,
                     cutoff_quality: cutoff.to_string(),
                     min_format_score: 0,
@@ -1040,6 +1081,7 @@ mod tests {
             id: QualityProfileId::new(93),
             name: "Anime Dual".to_string(),
             media_type: "anime".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
             min_format_score: 0,
@@ -1147,6 +1189,7 @@ mod tests {
             id: QualityProfileId::new(95),
             name: "All Canonical".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "Bluray-2160p".to_string(),
             min_format_score: 0,
@@ -1185,5 +1228,135 @@ mod tests {
                 eval.rejection_reasons
             );
         }
+    }
+
+    #[test]
+    fn year_audio_channels_regional_lang_preferred_size_and_profile_language() {
+        let year_cf = CustomFormat {
+            id: CustomFormatId::new(401),
+            name: "Modern".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "2020..2025".to_string(),
+                condition_type: "year".to_string(),
+                pattern: "2020..2025".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+        let bad_year_cf = CustomFormat {
+            id: CustomFormatId::new(402),
+            name: "Inverted Year".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Bad".to_string(),
+                condition_type: "year".to_string(),
+                pattern: "2025..2020".to_string(),
+                negate: true,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+        let ch_cf = CustomFormat {
+            id: CustomFormatId::new(403),
+            name: "7.1 Audio".to_string(),
+            description: None,
+            category: "audio".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "7.1".to_string(),
+                condition_type: "audio_channels".to_string(),
+                pattern: r"^7\.1$".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+        let ptbr_cf = CustomFormat {
+            id: CustomFormatId::new(404),
+            name: "PT-BR".to_string(),
+            description: None,
+            category: "language".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Portuguese (Brazil)".to_string(),
+                condition_type: "language".to_string(),
+                pattern: "Portuguese (Brazil)".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+
+        let mut tiers = default_all_tiers(true);
+        for t in &mut tiers {
+            if t.name == "WEBDL-1080p" {
+                t.preferred_mb_per_min = Some(50.0);
+            }
+        }
+        let scores = BTreeMap::from([
+            (CustomFormatId::new(401), 100),
+            (CustomFormatId::new(402), 500),
+            (CustomFormatId::new(403), 75),
+            (CustomFormatId::new(404), 200),
+        ]);
+        let profile = QualityProfile {
+            id: QualityProfileId::new(400),
+            name: "Track A".to_string(),
+            media_type: "movie".to_string(),
+            language: "Portuguese".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: tiers,
+            format_scores: scores,
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let rs = CompiledRuleset::from_custom_formats(&[year_cf, bad_year_cf, ch_cf, ptbr_cf]);
+
+        let ctx = ScoreContext {
+            size_bytes: Some(5_200 * 1024 * 1024),
+            runtime_mins: Some(100),
+            release_year: Some(2023),
+            ..Default::default()
+        };
+        let eval = score_release_with_context(
+            "Cidade.1080p.WEB-DL.PTBR.DDP7.1.x264-GRP",
+            &profile,
+            &rs,
+            &ctx,
+        );
+        // 100 (year) + 75 (7.1) + 200 (PT-BR); inverted negated year fails closed (0)
+        assert_eq!(eval.custom_format_score, 375);
+        assert!(eval.accepted, "Portuguese base filter matches PT-BR: {:?}", eval.rejection_reasons);
+        // 52 MB/min vs preferred 50 MB/min => delta 2.0 => 20 tenths
+        assert_eq!(eval.preferred_size_delta_tenths, Some(20));
+
+        let en_eval = score_release_with_context(
+            "Movie.2023.1080p.WEB-DL.ENGLISH.DDP5.1.x264-GRP",
+            &profile,
+            &rs,
+            &ctx,
+        );
+        assert!(!en_eval.accepted);
+        assert!(
+            en_eval
+                .rejection_reasons
+                .iter()
+                .any(|r| r.contains("profile language"))
+        );
     }
 }

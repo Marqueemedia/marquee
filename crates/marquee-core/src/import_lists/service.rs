@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use marquee_db::entities::{import_list_tags, import_lists, tags};
-use marquee_domain::{ImportListId, ImportListProviderType, TagId};
+use marquee_domain::{ImportListAction, ImportListId, ImportListProviderType, ImportListSyncLevel, TagId};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
     sea_query::OnConflict,
@@ -228,6 +228,11 @@ impl ImportListService {
                         input.request_user_id,
                     )
                     .await?;
+                    let effective_sync_level = if input.action == ImportListAction::AddToLibrary {
+                        input.sync_level
+                    } else {
+                        ImportListSyncLevel::Disabled
+                    };
                     let am = import_lists::ActiveModel {
                         name: Set(name),
                         provider: Set(input.provider.as_str().to_string()),
@@ -240,6 +245,7 @@ impl ImportListService {
                         discover_sort_order: Set(input.discover_sort_order),
                         owner_user_id: Set(None),
                         shared_with_users: Set(input.shared_with_users),
+                        sync_level: Set(effective_sync_level.as_str().to_string()),
                         target_library_id: Set(input.target_library_id.map(|v| v.as_i64())),
                         quality_profile_id: Set(input.quality_profile_id.map(|v| v.as_i64())),
                         root_folder_id: Set(input.root_folder_id.map(|v| v.as_i64())),
@@ -477,9 +483,15 @@ impl ImportListService {
                             am.secret_enc = Set(Some(enc));
                         }
                     }
+                    let effective_sync_level = if input.action == ImportListAction::AddToLibrary {
+                        input.sync_level
+                    } else {
+                        ImportListSyncLevel::Disabled
+                    };
                     am.show_on_discover = Set(input.show_on_discover);
                     am.discover_sort_order = Set(input.discover_sort_order);
                     am.shared_with_users = Set(input.shared_with_users);
+                    am.sync_level = Set(effective_sync_level.as_str().to_string());
                     am.target_library_id = Set(input.target_library_id.map(|v| v.as_i64()));
                     am.quality_profile_id = Set(input.quality_profile_id.map(|v| v.as_i64()));
                     am.root_folder_id = Set(input.root_folder_id.map(|v| v.as_i64()));

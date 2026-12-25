@@ -14,7 +14,7 @@ use marquee_core::{AppRuntime, QualityDefinitionView, UpdateQualityDefinitionInp
 use marquee_domain::QualityDefinitionId;
 
 use super::{canonical_quality_id, quality_object_json};
-use crate::{ArrError, ArrId, ArrPrincipal};
+use crate::{ArrError, ArrId, ArrPrincipal, ArrScopeExt, scope_is_sonarr};
 
 const MAX_BULK_QUALITY_DEFINITIONS: usize = 200;
 
@@ -37,9 +37,15 @@ fn qdef_to_arr_json(d: &QualityDefinitionView) -> Value {
 pub async fn list_quality_definitions(
     State(runtime): State<Arc<AppRuntime>>,
     ArrPrincipal(principal): ArrPrincipal,
+    ArrScopeExt(scope): ArrScopeExt,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let defs = runtime.quality.list_quality_definitions().await?;
+    let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
+    let media_type = if is_sonarr { "series" } else { "movie" };
+    let defs = runtime
+        .quality
+        .list_quality_definitions_filtered(Some(media_type))
+        .await?;
     Ok(Json(Value::Array(
         defs.iter().map(qdef_to_arr_json).collect(),
     )))

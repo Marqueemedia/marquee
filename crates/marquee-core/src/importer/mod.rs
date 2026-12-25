@@ -9,6 +9,7 @@ mod cross_seed;
 mod import_flow;
 mod jobs;
 mod naming;
+mod nfo;
 mod organize;
 mod relocation;
 mod scan;
@@ -21,8 +22,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use marquee_db::DbPools;
 use marquee_db::entities::{
-    activity_history, collections, episodes, media_external_ids, media_file_episodes, media_files,
-    media_items, root_folders, series_details, version_targets,
+    activity_history, collections, episodes, media_aliases, media_external_ids,
+    media_file_episodes, media_files, media_items, root_folders, series_details, version_targets,
 };
 use marquee_domain::hygiene::HygienePolicy;
 use marquee_domain::naming::MediaManagementConfig;
@@ -185,11 +186,34 @@ pub(super) struct TargetImportContext {
     pub(super) media_item: media_items::Model,
     pub(super) series_detail: Option<series_details::Model>,
     pub(super) collection_name: Option<String>,
+    pub(super) original_title: Option<String>,
     pub(super) external_ids: Vec<media_external_ids::Model>,
     pub(super) item_episodes: Vec<episodes::Model>,
     pub(super) existing_files: Vec<media_files::Model>,
     pub(super) file_ep_map: HashMap<i64, Vec<i64>>,
     pub(super) sibling_target_count: u64,
+}
+
+fn pick_original_title(
+    item: &media_items::Model,
+    aliases: &[media_aliases::Model],
+) -> Option<String> {
+    let orig_lang = item
+        .original_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    aliases
+        .iter()
+        .find(|a| {
+            a.source == "tmdb"
+                && a.language
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(orig_lang))
+                && !a.alias.trim().is_empty()
+                && !a.alias.trim().eq_ignore_ascii_case(&item.title)
+        })
+        .map(|a| a.alias.trim().to_string())
 }
 
 use crate::hooks::TargetLifecycleHook;
@@ -365,6 +389,22 @@ impl ImportService {
         } else {
             None
         };
+        let original_title = if media_item
+            .original_language
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            let tmdb_aliases = media_aliases::Entity::find()
+                .filter(media_aliases::Column::MediaItemId.eq(media_item.id))
+                .filter(media_aliases::Column::Source.eq("tmdb"))
+                .filter(media_aliases::Column::Language.is_not_null())
+                .order_by_asc(media_aliases::Column::Id)
+                .all(conn)
+                .await?;
+            pick_original_title(&media_item, &tmdb_aliases)
+        } else {
+            None
+        };
         let external_ids = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::MediaItemId.eq(media_item.id))
             .all(conn)
@@ -411,6 +451,7 @@ impl ImportService {
             media_item,
             series_detail,
             collection_name,
+            original_title,
             external_ids,
             item_episodes,
             existing_files,
@@ -503,6 +544,18 @@ impl ImportService {
                 .collect()
         };
 
+        let mut alias_map: HashMap<i64, Vec<media_aliases::Model>> = HashMap::new();
+        for alias in media_aliases::Entity::find()
+            .filter(media_aliases::Column::MediaItemId.is_in(media_ids.clone()))
+            .filter(media_aliases::Column::Source.eq("tmdb"))
+            .filter(media_aliases::Column::Language.is_not_null())
+            .order_by_asc(media_aliases::Column::Id)
+            .all(conn)
+            .await?
+        {
+            alias_map.entry(alias.media_item_id).or_default().push(alias);
+        }
+
         let mut ext_map: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
         for ext in media_external_ids::Entity::find()
             .filter(media_external_ids::Column::MediaItemId.is_in(media_ids.clone()))
@@ -585,6 +638,10 @@ impl ImportService {
             let collection_name = media_item
                 .collection_id
                 .and_then(|cid| collection_name_map.get(&cid).cloned());
+            let original_title = pick_original_title(
+                &media_item,
+                alias_map.get(&media_id).map_or(&[], Vec::as_slice),
+            );
             let external_ids = ext_map.get(&media_id).cloned().unwrap_or_default();
             let item_episodes = eps_map.get(&media_id).cloned().unwrap_or_default();
             let sibling_target_count = sibling_counts.get(&media_id).copied().unwrap_or(1);
@@ -595,6 +652,7 @@ impl ImportService {
                 media_item,
                 series_detail,
                 collection_name,
+                original_title,
                 external_ids,
                 item_episodes,
                 existing_files,

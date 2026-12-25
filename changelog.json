@@ -1,5 +1,22 @@
 [
   {
+    "version": "2.0.0-rc.9",
+    "date": "2026-12-25",
+    "title": "Sonarr & Radarr Feature Parity: Per-Media Size Limits, Regional Languages, NFO Sidecars & Client Options",
+    "new": [
+      "Split global Quality Definitions by media type (Movies vs. TV Series) with TV-calibrated size presets and optional preferred MB/min target tie-breaking across global definitions and per-profile tier overrides",
+      "Added Advanced quality profile language gating, Year and Audio Channels custom format conditions (including TRaSH Guides mapping), and regional language parsing/matching for Portuguese (Brazil) and Spanish (Latino)",
+      "Added Media Management custom colon replacement, multi-level movie/series folder templates, {OriginalTitle}/{OriginalTitleThe}/{Certification}/{SubtitleLanguages} naming tokens, Unix chown_group ownership on copies/moves/created dirs (never hardlinks), and Kodi-compatible local .nfo sidecar generation",
+      "Added movie availability delay days, Episode Title Required (TBA guard with 48h post-air bypass), and Import List sync_level reconciliation (disabled, log_only, unmonitor, remove_and_keep_files) backed by import_list_managed_targets provenance and empty-fetch protection",
+      "Added typed per-client Download Client options: qBittorrent sequential download, first/last piece priority, force start, content layout, static tags, and post-import category; SABnzbd and NZBGet recent/older Usenet priorities and recent age threshold"
+    ],
+    "improved": [
+      "Extended normalize_external_quality with lossless legacy alias mappings (raw-hd/hdtv-1080i, br-disk, dvd-r/dvd-screener/regional, remux-720p) while preserving the 17 canonical quality tiers",
+      "Scoped Arr v3 /qualitydefinition list responses to movie definitions for Radarr and series definitions for Sonarr, and added ColonReplacement::Custom mapping in Arr v3 naming config"
+    ],
+    "fixed": []
+  },
+  {
     "version": "2.0.0-rc.8",
     "date": "2026-12-23",
     "title": "Unified 1-Click OAuth Import Lists & Simkl / AniList / MyAnimeList Providers",

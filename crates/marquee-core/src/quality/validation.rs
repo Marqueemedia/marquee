@@ -35,6 +35,19 @@ pub(super) fn validate_profile_input(
             Some("name"),
         ));
     }
+    input.language = {
+        let trimmed = input.language.trim();
+        if trimmed.is_empty() {
+            "any".to_string()
+        } else if trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "Profile language must not exceed 64 characters",
+                Some("language"),
+            ));
+        } else {
+            trimmed.to_string()
+        }
+    };
     input.cutoff_quality = input.cutoff_quality.trim().to_string();
     if input.cutoff_quality.is_empty() || input.cutoff_quality.len() > 64 {
         return Err(CoreError::validation(
@@ -85,6 +98,30 @@ pub(super) fn validate_profile_input(
             {
                 return Err(CoreError::validation(
                     "Quality tier max_mb_per_min must be >= min_mb_per_min",
+                    Some("qualities"),
+                ));
+            }
+        }
+        if let Some(pref) = tier.preferred_mb_per_min {
+            if !pref.is_finite() || pref < 0.0 {
+                return Err(CoreError::validation(
+                    "Quality tier preferred_mb_per_min must be finite and >= 0",
+                    Some("qualities"),
+                ));
+            }
+            if let Some(min) = tier.min_mb_per_min
+                && pref < min
+            {
+                return Err(CoreError::validation(
+                    "Quality tier preferred_mb_per_min must be >= min_mb_per_min",
+                    Some("qualities"),
+                ));
+            }
+            if let Some(max) = tier.max_mb_per_min
+                && pref > max
+            {
+                return Err(CoreError::validation(
+                    "Quality tier preferred_mb_per_min must be <= max_mb_per_min",
                     Some("qualities"),
                 ));
             }
@@ -295,10 +332,21 @@ pub(super) fn sanitize_tiers(raw: Vec<QualityTierConfig>) -> Vec<QualityTierConf
         }
         tier.min_mb_per_min = tier.min_mb_per_min.filter(|v| v.is_finite() && *v >= 0.0);
         tier.max_mb_per_min = tier.max_mb_per_min.filter(|v| v.is_finite() && *v >= 0.0);
+        tier.preferred_mb_per_min = tier.preferred_mb_per_min.filter(|v| v.is_finite() && *v >= 0.0);
         if let (Some(mn), Some(mx)) = (tier.min_mb_per_min, tier.max_mb_per_min)
             && mx < mn
         {
             tier.max_mb_per_min = None;
+        }
+        if let Some(pref) = tier.preferred_mb_per_min {
+            let mut clamped = pref;
+            if let Some(mn) = tier.min_mb_per_min {
+                clamped = clamped.max(mn);
+            }
+            if let Some(mx) = tier.max_mb_per_min {
+                clamped = clamped.min(mx);
+            }
+            tier.preferred_mb_per_min = Some(clamped);
         }
         tier.group = tier
             .group
@@ -635,6 +683,7 @@ mod tests {
             allowed,
             min_mb_per_min: None,
             max_mb_per_min: None,
+            preferred_mb_per_min: None,
             group: group.map(str::to_string),
         }
     }
@@ -644,6 +693,7 @@ mod tests {
         let input = SaveQualityProfileInput {
             name: "WEBDL Only".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Simple,
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
@@ -688,6 +738,7 @@ mod tests {
         let input = SaveQualityProfileInput {
             name: "Legacy Movie Simple".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Simple,
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
@@ -735,6 +786,7 @@ mod tests {
         let input = SaveQualityProfileInput {
             name: "Split Group".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Advanced,
             upgrade_allowed: true,
             cutoff_quality: "Bluray-2160p".to_string(),
@@ -757,6 +809,7 @@ mod tests {
         let simple_input = SaveQualityProfileInput {
             name: "1080p WEB Only".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Simple,
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
@@ -777,6 +830,7 @@ mod tests {
         let adv_input = SaveQualityProfileInput {
             name: "Advanced Bad Cutoff".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Advanced,
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),

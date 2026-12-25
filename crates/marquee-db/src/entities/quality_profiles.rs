@@ -9,6 +9,7 @@ pub struct Model {
     #[sea_orm(unique)]
     pub name: String,
     pub media_type: String,
+    pub language: String,
     pub mode: String,
     pub upgrade_allowed: bool,
     pub cutoff_quality: String,

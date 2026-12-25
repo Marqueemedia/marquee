@@ -39,7 +39,7 @@ pub fn matches_custom_format_with_context(
         }
     }
 
-    let mut builtin_groups: [Option<bool>; 13] = [None; 13];
+    let mut builtin_groups: [Option<bool>; 15] = [None; 15];
     let mut other_groups: Vec<(&str, bool)> = Vec::new();
 
     for cond in &cf.conditions {
@@ -77,7 +77,9 @@ fn map_language_token(low: &str) -> Option<&'static str> {
         | "cantonese" => {
             Some("Chinese")
         }
+        "pt-br" | "pt_br" | "ptbr" | "portuguese (brazil)" => Some("Portuguese (Brazil)"),
         "pt" | "por" | "portuguese" => Some("Portuguese"),
+        "es-419" | "es-mx" | "es-la" | "es_la" | "spanish (latino)" => Some("Spanish (Latino)"),
         "ru" | "rus" | "russian" => Some("Russian"),
         "hi" | "hin" | "hindi" => Some("Hindi"),
         "nl" | "nld" | "dut" | "dutch" => Some("Dutch"),
@@ -237,6 +239,114 @@ fn evaluate_indexer_flag_condition(pattern: &str, indexer_flags: &[String]) -> O
     )
 }
 
+/// Returns `true` when `parsed` satisfies a required profile-level language filter
+/// (`"any"`, `"original"`, canonical language name, or regional variant).
+pub fn release_matches_profile_language(
+    parsed: &ParsedRelease,
+    required_lang: &str,
+    original_language: Option<&str>,
+) -> bool {
+    let trimmed = required_lang.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("any") || trimmed == "-1" {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("original") || trimmed == "-2" {
+        let expected_lang = match original_language.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
+            None => "English",
+        };
+        return parsed.dual_audio
+            || parsed.languages.iter().any(|l| {
+                language_token_matches(l, expected_lang)
+                    || l.eq_ignore_ascii_case("multi")
+                    || l.eq_ignore_ascii_case("dual")
+                    || l.eq_ignore_ascii_case("dual-audio")
+                    || l.eq_ignore_ascii_case("dual audio")
+            });
+    }
+    let expected = normalize_language_code_or_name(trimmed).unwrap_or(trimmed);
+    parsed
+        .languages
+        .iter()
+        .any(|l| language_token_matches(l, expected))
+}
+
+pub(crate) fn language_token_matches(actual: &str, expected: &str) -> bool {
+    if actual.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    if let Some(norm_actual) = normalize_language_code_or_name(actual)
+        && norm_actual.eq_ignore_ascii_case(expected)
+    {
+        return true;
+    }
+    // Base language matches regional variants (e.g. "Portuguese" matches "Portuguese (Brazil)").
+    if expected.eq_ignore_ascii_case("Portuguese")
+        && actual.eq_ignore_ascii_case("Portuguese (Brazil)")
+    {
+        return true;
+    }
+    if expected.eq_ignore_ascii_case("Spanish")
+        && actual.eq_ignore_ascii_case("Spanish (Latino)")
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_year_i32(raw: &str) -> Option<i32> {
+    let val = raw.trim().parse::<i32>().ok()?;
+    (1800..=2200).contains(&val).then_some(val)
+}
+
+/// Evaluate a `YearSpecification` condition against a release/item year.
+/// Returns `None` on malformed or inverted patterns so callers fail closed even when negated.
+fn evaluate_year_condition(pattern: &str, year: Option<i32>) -> Option<bool> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((min_s, max_s)) = trimmed.split_once("..") {
+        let min_clean = min_s.trim();
+        let max_clean = max_s.trim();
+        if min_clean.is_empty() && max_clean.is_empty() {
+            return None;
+        }
+        let min_y = if min_clean.is_empty() {
+            i32::MIN
+        } else {
+            parse_year_i32(min_clean)?
+        };
+        let max_y = if max_clean.is_empty() {
+            i32::MAX
+        } else {
+            parse_year_i32(max_clean)?
+        };
+        if min_y > max_y {
+            return None;
+        }
+        return Some(year.is_some_and(|y| y >= min_y && y <= max_y));
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        let min_y = parse_year_i32(rest)?;
+        return Some(year.is_some_and(|y| y >= min_y));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        let max_y = parse_year_i32(rest)?;
+        return Some(year.is_some_and(|y| y <= max_y));
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        let min_y = parse_year_i32(rest)?;
+        return Some(year.is_some_and(|y| y > min_y));
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        let max_y = parse_year_i32(rest)?;
+        return Some(year.is_some_and(|y| y < max_y));
+    }
+    let exact = parse_year_i32(trimmed)?;
+    Some(year == Some(exact))
+}
+
 fn evaluate_condition(
     raw_title: &str,
     parsed: &ParsedRelease,
@@ -259,30 +369,31 @@ fn evaluate_condition(
             };
             if cond.condition.negate { !matched } else { matched }
         }
+        ConditionKind::Year => {
+            let effective_year = parsed.year.or(ctx.release_year);
+            let Some(matched) = evaluate_year_condition(&cond.condition.pattern, effective_year)
+            else {
+                return false;
+            };
+            if cond.condition.negate { !matched } else { matched }
+        }
         ConditionKind::Language => {
-            let pat_low = cond.condition.pattern.trim().to_ascii_lowercase();
+            let pat_trimmed = cond.condition.pattern.trim();
+            let pat_low = pat_trimmed.to_ascii_lowercase();
             let matched = if pat_low == "any" || pat_low == "-1" {
                 true
             } else if pat_low == "original" || pat_low == "-2" {
-                let expected_lang = match ctx.original_language.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
-                    None => "English",
-                };
-                parsed.dual_audio
-                    || parsed.languages.iter().any(|l| {
-                        l.eq_ignore_ascii_case(expected_lang)
-                            || normalize_language_code_or_name(l)
-                                .is_some_and(|n| n.eq_ignore_ascii_case(expected_lang))
-                            || l.eq_ignore_ascii_case("multi")
-                            || l.eq_ignore_ascii_case("dual")
-                            || l.eq_ignore_ascii_case("dual-audio")
-                            || l.eq_ignore_ascii_case("dual audio")
-                    })
-            } else if !cond.compiled_pattern.is_valid() {
-                return false;
+                release_matches_profile_language(parsed, "original", ctx.original_language)
             } else if parsed.languages.is_empty() {
                 false
+            } else if parsed
+                .languages
+                .iter()
+                .any(|l| language_token_matches(l, pat_trimmed))
+            {
+                true
+            } else if !cond.compiled_pattern.is_valid() {
+                return false;
             } else {
                 let joined = parsed.languages.join(" ");
                 let Some(hit) = cond.compiled_pattern.is_match_checked(&joined) else {
@@ -293,7 +404,8 @@ fn evaluate_condition(
             if cond.condition.negate { !matched } else { matched }
         }
         ConditionKind::LanguageExcept => {
-            let pat_low = cond.condition.pattern.trim().to_ascii_lowercase();
+            let pat_trimmed = cond.condition.pattern.trim();
+            let pat_low = pat_trimmed.to_ascii_lowercase();
             let matched = if pat_low == "any" || pat_low == "-1" {
                 false
             } else if pat_low == "original" || pat_low == "-2" {
@@ -302,16 +414,19 @@ fn evaluate_condition(
                     Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
                     None => "English",
                 };
-                parsed.languages.iter().any(|l| {
-                    let is_orig = l.eq_ignore_ascii_case(expected_lang)
-                        || normalize_language_code_or_name(l)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(expected_lang));
-                    !is_orig
-                })
-            } else if !cond.compiled_pattern.is_valid() {
-                return false;
+                parsed
+                    .languages
+                    .iter()
+                    .any(|l| !language_token_matches(l, expected_lang))
             } else if parsed.languages.is_empty() {
                 false
+            } else if let Some(expected_norm) = normalize_language_code_or_name(pat_trimmed) {
+                parsed
+                    .languages
+                    .iter()
+                    .any(|l| !language_token_matches(l, expected_norm))
+            } else if !cond.compiled_pattern.is_valid() {
+                return false;
             } else {
                 parsed.languages.iter().any(|l| {
                     cond.compiled_pattern
@@ -353,6 +468,7 @@ fn evaluate_condition(
                 ConditionKind::QualityModifier => parsed.quality_modifier.as_deref(),
                 ConditionKind::Hdr => parsed.hdr_format.as_deref(),
                 ConditionKind::AudioCodec => parsed.audio_codec.as_deref(),
+                ConditionKind::AudioChannels => parsed.audio_channels.as_deref(),
                 ConditionKind::VideoCodec => parsed.video_codec.as_deref(),
                 ConditionKind::Edition => parsed.edition.as_deref(),
                 ConditionKind::Language
@@ -360,6 +476,7 @@ fn evaluate_condition(
                 | ConditionKind::Size
                 | ConditionKind::IndexerFlag
                 | ConditionKind::ReleaseType
+                | ConditionKind::Year
                 | ConditionKind::Other(_) => {
                     unreachable!()
                 }

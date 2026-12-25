@@ -27,7 +27,8 @@ use crate::events::DomainEvent;
 use crate::jobs::JobContext;
 use crate::media_fs::{
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, TransferMode,
-    atomic_transfer_file, ensure_within_root, extract_file_metadata, hash_dedup_key,
+    atomic_transfer_file, atomic_transfer_file_with_group_fallback, ensure_within_root,
+    extract_file_metadata, hash_dedup_key,
     load_media_management_config, normalize_rel_path, prune_empty_dirs_up_to,
     resolve_target_base_dir,
 };
@@ -450,6 +451,11 @@ impl ImportService {
                 let perms = post_cfg
                     .set_permissions
                     .then_some((post_cfg.chmod_folder.as_str(), post_cfg.chmod_file.as_str()));
+                let chown_group = post_cfg
+                    .chown_group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 for mv in &post_moves {
                     relocate_matching_sidecars(
                         &root_buf,
@@ -457,6 +463,7 @@ impl ImportService {
                         &mv.dest_abs,
                         &post_cfg,
                         perms,
+                        chown_group,
                     );
                 }
                 if post_cfg.delete_empty_folders {
@@ -977,7 +984,12 @@ fn plan_and_execute_organize_moves(
     let perms = cfg
         .set_permissions
         .then_some((cfg.chmod_folder.as_str(), cfg.chmod_file.as_str()));
-    run_two_phase_moves(&active, perms)?;
+    let chown_group = cfg
+        .chown_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    run_two_phase_moves(&active, perms, chown_group)?;
 
     let updated_folder = if is_standalone_file && let Some(first_mv) = active.first() {
         let root_canon = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
@@ -996,12 +1008,17 @@ fn plan_and_execute_organize_moves(
 fn run_two_phase_moves(
     moves: &[PlannedOrganizeMove],
     perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
 ) -> Result<(), CoreError> {
     let mut staged: Vec<usize> = Vec::new();
     for (idx, mv) in moves.iter().enumerate() {
-        if let Err(err) =
-            atomic_transfer_file(&mv.src_abs, &mv.tmp_abs, TransferMode::Move, perms)
-        {
+        if let Err(err) = atomic_transfer_file_with_group_fallback(
+            &mv.src_abs,
+            &mv.tmp_abs,
+            TransferMode::Move,
+            perms,
+            chown_group,
+        ) {
             for &done_idx in staged.iter().rev() {
                 let done_mv = &moves[done_idx];
                 let _ = atomic_transfer_file(
@@ -1024,7 +1041,14 @@ fn run_two_phase_moves(
                 mv.dest_abs.display()
             )))
         } else {
-            atomic_transfer_file(&mv.tmp_abs, &mv.dest_abs, TransferMode::Move, perms).err()
+            atomic_transfer_file_with_group_fallback(
+                &mv.tmp_abs,
+                &mv.dest_abs,
+                TransferMode::Move,
+                perms,
+                chown_group,
+            )
+            .err()
         };
         if let Some(err) = err_opt {
             let finalized_slice: Vec<PlannedOrganizeMove> =
@@ -1122,6 +1146,7 @@ fn relocate_matching_sidecars(
     dest_abs: &Path,
     cfg: &marquee_domain::naming::MediaManagementConfig,
     perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
 ) {
     let (Some(src_parent), Some(dest_parent)) = (src_abs.parent(), dest_abs.parent()) else {
         return;
@@ -1206,11 +1231,30 @@ fn relocate_matching_sidecars(
 
         let move_res = if is_case_only_same {
             let tmp = dest_parent.join(format!(".marquee-sc-{}", Uuid::new_v4().simple()));
-            atomic_transfer_file(&sidecar_src, &tmp, TransferMode::Move, perms).and_then(|_| {
-                atomic_transfer_file(&tmp, &sidecar_dest, TransferMode::Move, perms)
+            atomic_transfer_file_with_group_fallback(
+                &sidecar_src,
+                &tmp,
+                TransferMode::Move,
+                perms,
+                chown_group,
+            )
+            .and_then(|_| {
+                atomic_transfer_file_with_group_fallback(
+                    &tmp,
+                    &sidecar_dest,
+                    TransferMode::Move,
+                    perms,
+                    chown_group,
+                )
             })
         } else {
-            atomic_transfer_file(&sidecar_src, &sidecar_dest, TransferMode::Move, perms)
+            atomic_transfer_file_with_group_fallback(
+                &sidecar_src,
+                &sidecar_dest,
+                TransferMode::Move,
+                perms,
+                chown_group,
+            )
         };
         if let Err(err) = move_res {
             tracing::warn!(

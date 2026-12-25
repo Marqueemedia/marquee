@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal dialog for creating a new Simple or Advanced quality profile from backend-supplied starter presets.
+ */
 import { Loader2 } from 'lucide-vue-next';
 import { computed, reactive, ref, watch } from 'vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -148,6 +151,7 @@ async function submit(): Promise<void> {
     const created = await createQualityProfile({
       name: form.name.trim(),
       media_type: form.media_type,
+      language: 'any',
       mode: props.mode,
       upgrade_allowed: upgradeAllowed,
       cutoff_quality: cutoffQuality,

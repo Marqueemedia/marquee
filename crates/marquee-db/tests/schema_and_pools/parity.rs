@@ -1,6 +1,6 @@
 //! Dual-DB (SQLite + PostgreSQL) schema introspection, constraint, and concurrency parity tests.
 //!
-//! Verifies all 85 tables, CHECK constraints, unique indexes, and foreign-key policies match
+//! Verifies all 86 tables, CHECK constraints, unique indexes, and foreign-key policies match
 //! between SQLite and PostgreSQL (enforced strictly when `REQUIRE_POSTGRES_PARITY=true`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, PaginatorTrait, Se
 use crate::common::{EXPECTED_TABLES, assert_rejected_sql, open_sqlite_temp};
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 85);
+    assert_eq!(EXPECTED_TABLES.len(), 86);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.

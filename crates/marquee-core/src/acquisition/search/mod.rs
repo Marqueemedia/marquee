@@ -76,6 +76,8 @@ pub struct EvaluatedReleaseView {
     pub quality_rank: Option<usize>,
     pub matched_formats: Vec<MatchedFormat>,
     pub custom_format_score: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_size_delta_tenths: Option<u32>,
     pub accepted: bool,
     pub rejection_reasons: Vec<String>,
     pub is_blocklisted: bool,

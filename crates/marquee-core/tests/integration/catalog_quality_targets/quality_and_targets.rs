@@ -6,9 +6,46 @@ use super::*;
 async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() {
     let (_dir, rt) = test_runtime().await;
 
-    // 1. Seeded quality definitions & size limit presets
+    // 1. Seeded quality definitions & size limit presets (17 movie + 17 series = 34 total)
     let defs = rt.quality.list_quality_definitions().await.unwrap();
-    assert_eq!(defs.len(), 17);
+    assert_eq!(defs.len(), 34);
+    let movie_defs = rt
+        .quality
+        .list_quality_definitions_filtered(Some("movie"))
+        .await
+        .unwrap();
+    let series_defs = rt
+        .quality
+        .list_quality_definitions_filtered(Some("series"))
+        .await
+        .unwrap();
+    assert_eq!(movie_defs.len(), 17);
+    assert_eq!(series_defs.len(), 17);
+    assert!(matches!(
+        rt.quality.list_quality_definitions_filtered(Some("bogus")).await,
+        Err(CoreError::Validation {
+            field: Some(ref f),
+            ..
+        }) if f == "media_type"
+    ));
+    assert!(matches!(
+        rt.quality
+            .apply_size_limit_preset_for_media_type("compact", Some("bogus"))
+            .await,
+        Err(CoreError::Validation {
+            field: Some(ref f),
+            ..
+        }) if f == "media_type"
+    ));
+    assert_eq!(
+        rt.quality
+            .global_size_limits_for_media_type("any")
+            .await
+            .unwrap()
+            .tiers
+            .len(),
+        17
+    );
     let compact_defs = rt.quality.apply_size_limit_preset("compact").await.unwrap();
     let remux_def = compact_defs
         .iter()
@@ -64,6 +101,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
     let adv_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "HD Bluray + WEB".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -74,6 +112,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -81,6 +120,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -97,6 +137,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
     let simple_prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Simple 4K HDR".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Simple,
@@ -106,6 +147,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "WEBDL-2160p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,
@@ -256,6 +298,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             cutoff_format_score: 500,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "Bluray-2160p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,
@@ -318,6 +361,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
     let qp = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "1080p Target Profile".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Advanced,
@@ -328,6 +372,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -335,6 +380,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -552,6 +598,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
         .update_profile(
             qp.id,
             SaveQualityProfileInput {
+                language: "any".to_string(),
                 name: "1080p Target Profile".to_string(),
                 media_type: VirtualMediaType::Any,
                 mode: ProfileMode::Advanced,
@@ -658,6 +705,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
     let qp = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "1080p Target Profile".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Advanced,
@@ -668,6 +716,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -675,6 +724,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -1006,6 +1056,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
     let bad_cutoff = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Bad Cutoff".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -1015,6 +1066,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "Bluray-1080p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,
@@ -1030,6 +1082,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
     let simple_p = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Switchable Profile".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Simple,
@@ -1039,6 +1092,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "Bluray-1080p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,
@@ -1057,6 +1111,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
         .update_profile(
             simple_p.id,
             SaveQualityProfileInput {
+                language: "any".to_string(),
                 name: "Switchable Profile".to_string(),
                 media_type: VirtualMediaType::Any,
                 mode: ProfileMode::Advanced,
@@ -1209,6 +1264,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
     let prof_for_show = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Show Sync Cutoff".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -1218,6 +1274,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
             cutoff_format_score: 100,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "Bluray-1080p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,

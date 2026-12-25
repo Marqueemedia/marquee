@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Advanced quality profile editor for tier ordering, quality groups, per-tier min/max/preferred size limits, language gating, and custom format scores.
+ */
 import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, Plus, Search } from 'lucide-vue-next';
 import { computed, reactive, ref, watch } from 'vue';
 import {
@@ -123,12 +126,16 @@ function setCutoff(tier: QualityTierConfig): void {
 }
 
 function tierSizeHint(tier: QualityTierConfig): { label: string; isOverride: boolean } {
-  const globalDef = props.definitions.find(
-    (d) => d.quality_name.toLowerCase() === tier.name.toLowerCase(),
-  );
+  const targetMedia = isTvProfile.value ? 'series' : 'movie';
+  const lower = tier.name.toLowerCase();
+  const globalDef =
+    props.definitions.find(
+      (d) => (d.media_type ?? 'movie') === targetMedia && d.quality_name.toLowerCase() === lower,
+    ) ?? props.definitions.find((d) => d.quality_name.toLowerCase() === lower);
   const hasOverride =
     (tier.min_mb_per_min !== null && tier.min_mb_per_min !== undefined) ||
-    (tier.max_mb_per_min !== null && tier.max_mb_per_min !== undefined);
+    (tier.max_mb_per_min !== null && tier.max_mb_per_min !== undefined) ||
+    (tier.preferred_mb_per_min !== null && tier.preferred_mb_per_min !== undefined);
   const effMin = tier.min_mb_per_min ?? globalDef?.min_mb_per_min ?? 0;
   const effMax =
     tier.max_mb_per_min !== null && tier.max_mb_per_min !== undefined
@@ -142,7 +149,34 @@ function tierSizeHint(tier: QualityTierConfig): { label: string; isOverride: boo
   };
 }
 
-function updateTierLimit(idx: number, field: 'min_mb_per_min' | 'max_mb_per_min', raw: string): void {
+const PROFILE_LANGUAGE_OPTIONS = [
+  { value: 'any', label: 'Any' },
+  { value: 'original', label: 'Original' },
+  { value: 'English', label: 'English' },
+  { value: 'French', label: 'French' },
+  { value: 'Spanish', label: 'Spanish' },
+  { value: 'Spanish (Latino)', label: 'Spanish (Latino)' },
+  { value: 'German', label: 'German' },
+  { value: 'Italian', label: 'Italian' },
+  { value: 'Japanese', label: 'Japanese' },
+  { value: 'Korean', label: 'Korean' },
+  { value: 'Portuguese', label: 'Portuguese' },
+  { value: 'Portuguese (Brazil)', label: 'Portuguese (Brazil)' },
+  { value: 'Russian', label: 'Russian' },
+  { value: 'Chinese', label: 'Chinese' },
+  { value: 'Hindi', label: 'Hindi' },
+  { value: 'Dutch', label: 'Dutch' },
+  { value: 'Swedish', label: 'Swedish' },
+  { value: 'Polish', label: 'Polish' },
+  { value: 'Arabic', label: 'Arabic' },
+  { value: 'Turkish', label: 'Turkish' },
+] as const;
+
+function updateTierLimit(
+  idx: number,
+  field: 'min_mb_per_min' | 'max_mb_per_min' | 'preferred_mb_per_min',
+  raw: string,
+): void {
   const trimmed = raw.trim();
   if (trimmed === '') {
     props.draft.qualities[idx][field] = null;
@@ -164,6 +198,7 @@ function updateTierGroup(idx: number, raw: string): void {
 function resetTierLimits(idx: number): void {
   props.draft.qualities[idx].min_mb_per_min = null;
   props.draft.qualities[idx].max_mb_per_min = null;
+  props.draft.qualities[idx].preferred_mb_per_min = null;
   emit('dirty');
 }
 
@@ -335,15 +370,33 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
         <span class="chip">STEP 1</span>
         <span class="micro-label">ALLOWED QUALITIES &amp; UPGRADE TARGET</span>
       </div>
-      <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-        <input
-          v-model="draft.upgrade_allowed"
-          type="checkbox"
-          class="accent-[var(--accent)]"
-          @change="emit('dirty')"
-        />
-        <span>Allow automatic upgrades</span>
-      </label>
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="inline-flex items-center gap-2 text-xs text-fg">
+          <span class="micro-label">Language</span>
+          <select
+            v-model="draft.language"
+            class="field text-base sm:text-xs py-1 min-w-32"
+            @change="emit('dirty')"
+          >
+            <option
+              v-for="opt in PROFILE_LANGUAGE_OPTIONS"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+        <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+          <input
+            v-model="draft.upgrade_allowed"
+            type="checkbox"
+            class="accent-[var(--accent)]"
+            @change="emit('dirty')"
+          />
+          <span>Allow automatic upgrades</span>
+        </label>
+      </div>
     </div>
     <div class="plate-body space-y-1.5">
       <div
@@ -424,7 +477,7 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
         <!-- Expandable Per-Tier Limits & Quality Group Drawer -->
         <div
           v-if="editingLimitsTier === tier.name"
-          class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 border-t border-border pt-2"
+          class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 border-t border-border pt-2"
         >
           <label class="block space-y-1">
             <span class="micro-label">Quality Group</span>
@@ -458,6 +511,18 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
               placeholder="Global default"
               class="field font-mono text-base sm:text-xs"
               @input="updateTierLimit(idx, 'max_mb_per_min', ($event.target as HTMLInputElement).value)"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Preferred MB/min</span>
+            <input
+              type="number"
+              min="0"
+              step="1"
+              :value="tier.preferred_mb_per_min ?? ''"
+              placeholder="Optional"
+              class="field font-mono text-base sm:text-xs"
+              @input="updateTierLimit(idx, 'preferred_mb_per_min', ($event.target as HTMLInputElement).value)"
             />
           </label>
           <div class="flex items-end">

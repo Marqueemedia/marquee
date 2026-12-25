@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Settings tab managing TMDB/TVDB import exclusions to prevent excluded titles from being re-added by lists or searches.
+ */
 import { reactive, ref } from 'vue';
 import { Plus, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

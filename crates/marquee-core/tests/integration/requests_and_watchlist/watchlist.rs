@@ -1575,6 +1575,7 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Alice Private Sci-Fi".to_string(),
                 provider: ImportListProviderType::Trakt,
                 enabled: true,
@@ -1794,6 +1795,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Bad Letterboxd".to_string(),
                 provider: ImportListProviderType::Letterboxd,
                 enabled: true,
@@ -1830,6 +1832,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "TMDB Public List".to_string(),
                 provider: ImportListProviderType::Tmdb,
                 enabled: true,
@@ -1870,6 +1873,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Bad Plex RSS".to_string(),
                 provider: ImportListProviderType::Plex,
                 enabled: true,
@@ -1903,6 +1907,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "System Plex Watchlist".to_string(),
                 provider: ImportListProviderType::Plex,
                 enabled: true,
@@ -1943,6 +1948,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .update_for_actor(
             plex_list.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "System Plex Watchlist".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -1980,6 +1986,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Bad LBD".to_string(),
                 provider: ImportListProviderType::Letterboxd,
                 enabled: true,
@@ -2013,6 +2020,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Alice Letterboxd".to_string(),
                 provider: ImportListProviderType::Letterboxd,
                 enabled: true,
@@ -2048,6 +2056,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Sonarr TVDB JSON".to_string(),
                 provider: ImportListProviderType::CustomJson,
                 enabled: true,
@@ -2177,6 +2186,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Bad Plaintext Secret JSON".to_string(),
                 provider: ImportListProviderType::CustomJson,
                 enabled: true,
@@ -2265,6 +2275,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .update_for_actor(
             json_list.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Sonarr TVDB JSON".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -2306,6 +2317,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .update_for_actor(
             json_list.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Sonarr TVDB JSON".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -2348,6 +2360,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "HTTPS Feed".to_string(),
                 provider: ImportListProviderType::CustomJson,
                 enabled: true,
@@ -2387,6 +2400,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .update_for_actor(
             https_list.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "HTTPS Feed".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -2449,6 +2463,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .update_for_actor(
             json_list.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Public Feed B".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -2488,6 +2503,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
         .import_lists
         .create_for_actor(
             CreateImportListInput {
+                sync_level: Default::default(),
                 name: "Custom RSS".to_string(),
                 provider: ImportListProviderType::CustomRss,
                 enabled: true,
@@ -2602,6 +2618,7 @@ async fn import_lists_w5_audit_remediation_guards() {
                        config: serde_json::Value,
                        secret_override: Option<SecretString>,
                        trakt_oauth_grant_id: Option<String>| CreateImportListInput {
+        sync_level: Default::default(),
         name: name.to_string(),
         provider,
         enabled,
@@ -2707,6 +2724,7 @@ async fn import_lists_w5_audit_remediation_guards() {
         .update_for_actor(
             json_list.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Auth JSON".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -2917,6 +2935,7 @@ async fn import_lists_w5_audit_remediation_guards() {
         .update_for_actor(
             plex_disabled.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Plex Disabled".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -2968,6 +2987,7 @@ async fn import_lists_w5_audit_remediation_guards() {
         .update_for_actor(
             plex_enabled.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Plex Enabled".to_string(),
                 enabled: true,
                 action: ImportListAction::BrowseOnly,
@@ -3002,6 +3022,7 @@ async fn import_lists_w5_audit_remediation_guards() {
         .update_for_actor(
             plex_enabled.id,
             UpdateImportListInput {
+                sync_level: Default::default(),
                 name: "Plex Enabled".to_string(),
                 enabled: false,
                 action: ImportListAction::BrowseOnly,
@@ -3081,6 +3102,7 @@ async fn import_list_oauth_providers_require_secret_on_enable_and_clear() {
             .import_lists
             .create_for_actor(
                 CreateImportListInput {
+                    sync_level: Default::default(),
                     name: format!("Disabled {}", provider.as_str()),
                     provider,
                     enabled: false,
@@ -3116,6 +3138,7 @@ async fn import_list_oauth_providers_require_secret_on_enable_and_clear() {
             .update_for_actor(
                 disabled.id,
                 UpdateImportListInput {
+                    sync_level: Default::default(),
                     name: disabled.name.clone(),
                     enabled: true,
                     action: ImportListAction::BrowseOnly,
@@ -3151,6 +3174,7 @@ async fn import_list_oauth_providers_require_secret_on_enable_and_clear() {
             .import_lists
             .create_for_actor(
                 CreateImportListInput {
+                    sync_level: Default::default(),
                     name: format!("Enabled {}", provider.as_str()),
                     provider,
                     enabled: true,
@@ -3185,6 +3209,7 @@ async fn import_list_oauth_providers_require_secret_on_enable_and_clear() {
             .update_for_actor(
                 enabled.id,
                 UpdateImportListInput {
+                    sync_level: Default::default(),
                     name: enabled.name.clone(),
                     enabled: true,
                     action: ImportListAction::BrowseOnly,

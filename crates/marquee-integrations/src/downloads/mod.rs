@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use marquee_domain::{DownloadClientType, DownloadProtocol};
+use marquee_domain::{DownloadClientOptions, DownloadClientType, DownloadProtocol};
 
 use crate::http::{HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url};
 
@@ -54,6 +54,8 @@ pub struct ClientCapabilities {
     pub test_writes_to_disk: bool,
     /// True when the client supports post-import torrent relocation (`seed_relocate_path`) via API.
     pub supports_relocate: bool,
+    /// True when the client supports changing a torrent's category post-import via API.
+    pub supports_post_import_category: bool,
     /// True when external IDs may match by stem/suffix across watch and completed directories.
     pub uses_fuzzy_external_id: bool,
     /// Grace period (in seconds) before a tracked download missing from the client's queue is
@@ -70,6 +72,7 @@ pub fn client_capabilities(client_type: DownloadClientType) -> ClientCapabilitie
         uses_local_filesystem: uses_local_fs,
         test_writes_to_disk: uses_local_fs,
         supports_relocate: supports_relocate(client_type),
+        supports_post_import_category: matches!(client_type, DownloadClientType::Qbittorrent),
         uses_fuzzy_external_id: uses_local_fs,
         vanish_grace_seconds: if uses_local_fs { 7 * 86_400 } else { 300 },
     }
@@ -210,6 +213,10 @@ pub struct AddDownloadRequest {
     pub paused: bool,
     pub seed_ratio_limit: Option<f64>,
     pub seed_time_limit_mins: Option<i32>,
+    /// Per-client advanced behavior options (sequential download, content layout, priorities, etc.).
+    pub options: DownloadClientOptions,
+    /// Whether the release is considered "recent" for Usenet age-based priority selection.
+    pub is_recent: Option<bool>,
 }
 
 impl std::fmt::Debug for AddDownloadRequest {
@@ -304,6 +311,10 @@ pub trait DownloadClient: Send + Sync {
         ratio: Option<f64>,
         mins: Option<i32>,
     ) -> Result<()>;
+    /// Update a download's category post-import when supported by the client.
+    async fn set_category(&self, _external_id: &str, _category: &str) -> Result<()> {
+        Ok(())
+    }
     /// Look up specific tracked download IDs that may have aged past the default queue/history
     /// window (e.g. busy SABnzbd/NZBGet servers with >150 history entries).
     async fn lookup_missing_ids(&self, _external_ids: &[String]) -> Result<Vec<QueueItem>> {
@@ -659,6 +670,26 @@ impl DownloadClient for HttpDownloadClient {
             | DownloadClientType::Nzbget
             | DownloadClientType::TorrentBlackhole
             | DownloadClientType::UsenetBlackhole => Ok(()),
+        }
+    }
+
+    async fn set_category(&self, external_id: &str, category: &str) -> Result<()> {
+        if category.trim().is_empty() {
+            return Ok(());
+        }
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                let http = self.client()?;
+                qbittorrent::set_category(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    category.trim(),
+                )
+                .await
+            }
+            _ => Ok(()),
         }
     }
 

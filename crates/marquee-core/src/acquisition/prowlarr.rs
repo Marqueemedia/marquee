@@ -346,6 +346,9 @@ impl AcquisitionService {
                     add_paused: remote.add_paused,
                     ignore_tls_errors: matched.is_some_and(|m| m.ignore_tls_errors),
                     seed_relocate_path: matched.and_then(|m| m.seed_relocate_path.clone()),
+                    options: matched
+                        .map(|m| m.options.clone())
+                        .unwrap_or_default(),
                     tag_ids: matched.map(|m| m.tag_ids.clone()).unwrap_or_default(),
                 };
                 if let Some(m) = matched {

@@ -372,6 +372,20 @@ fn resolve_token(
     let key = raw.to_ascii_lowercase();
     let val = match key.as_str() {
         "movie title" | "series title" => ctx.title.clone(),
+        "movie originaltitle" | "series originaltitle" => ctx
+            .original_title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ctx.title.clone()),
+        "movie originaltitlethe" | "series originaltitlethe" => make_title_the(
+            ctx.original_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&ctx.title),
+        ),
+        "movie certification" | "series certification" => {
+            ctx.certification.clone().unwrap_or_default()
+        }
         "movie cleantitle" | "series cleantitle" => make_clean_title(&ctx.title),
         "movie titlethe" | "series titlethe" => make_title_the(&ctx.title),
         "movie cleantitlethe" | "series cleantitlethe" => {
@@ -467,6 +481,13 @@ fn resolve_token(
         "mediainfo audiochannels" => ctx.audio_channels.clone().unwrap_or_default(),
         "mediainfo audiolanguages" | "mediainfo audiolanguagesall" => ctx
             .audio_languages
+            .iter()
+            .map(|l| l.trim().to_ascii_uppercase())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("+"),
+        "mediainfo subtitlelanguages" => ctx
+            .subtitle_languages
             .iter()
             .map(|l| l.trim().to_ascii_uppercase())
             .filter(|l| !l.is_empty())

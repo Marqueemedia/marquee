@@ -174,6 +174,7 @@ fn parse_arr_download_client_input(body: &Value) -> Result<SaveDownloadClientInp
         add_paused: field_bool(obj, "addPaused").unwrap_or(false),
         ignore_tls_errors: false,
         seed_relocate_path: None,
+        options: marquee_domain::DownloadClientOptions::default(),
         tag_ids: body_tags(obj),
     })
 }

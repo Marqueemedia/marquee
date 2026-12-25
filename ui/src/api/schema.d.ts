@@ -4589,6 +4589,8 @@ export interface components {
             preset: components["schemas"]["MonitorPreset"];
         };
         ApplySizePresetBody: {
+            /** @description Optional media type scope (`movie` or `series`). Omit to apply to both. */
+            media_type?: string | null;
             /** @description Preset name: `balanced`, `compact`, `relaxed`, or `trash`. */
             preset: string;
         };
@@ -5036,7 +5038,7 @@ export interface components {
         /** @enum {string} */
         CollisionLevel: "none" | "library_sibling" | "path_or_label_collision";
         /** @enum {string} */
-        ColonReplacement: "delete" | "dash" | "space_dash" | "space_dash_space" | "smart";
+        ColonReplacement: "delete" | "dash" | "space_dash" | "space_dash_space" | "smart" | "custom";
         CompileWarning: {
             error: string;
             pattern: string;
@@ -5099,6 +5101,7 @@ export interface components {
             show_on_discover?: boolean;
             /** Format: int32 */
             sync_interval_minutes?: number;
+            sync_level?: components["schemas"]["ImportListSyncLevel"];
             tag_ids?: components["schemas"]["TagId"][];
             target_library_id?: components["schemas"]["LibraryId"] | null;
             trakt_oauth_grant_id?: string | null;
@@ -5430,6 +5433,55 @@ export interface components {
         };
         /** @example 1 */
         DownloadClientId: string;
+        /**
+         * @description Per-client advanced behavior options shared between `marquee-core`, `marquee-integrations`,
+         *     and the REST/UI contracts.
+         */
+        DownloadClientOptions: {
+            /**
+             * @description Category to apply after a completed torrent import when supported (e.g. qBittorrent).
+             * @default null
+             */
+            post_import_category: string | null;
+            /** @default null */
+            qbit_content_layout: components["schemas"]["QbitContentLayout"] | null;
+            /**
+             * @description Prioritize first and last pieces (qBittorrent `firstLastPiecePrio`).
+             * @default false
+             */
+            qbit_first_last_piece_prio: boolean;
+            /**
+             * @description Bypass qBittorrent queue limits via `setForceStart` when not added paused.
+             * @default false
+             */
+            qbit_force_start: boolean;
+            /**
+             * @description Download torrent pieces sequentially (qBittorrent `sequentialDownload`).
+             * @default false
+             */
+            qbit_sequential_download: boolean;
+            /**
+             * @description Additional static tags merged onto every torrent added to qBittorrent.
+             * @default []
+             */
+            qbit_tags: string[];
+            /**
+             * @description Priority applied to Usenet releases older than `usenet_recent_age_days`.
+             * @default default
+             */
+            usenet_older_priority: components["schemas"]["UsenetPriority"];
+            /**
+             * Format: int32
+             * @description Age threshold in days separating recent vs. older Usenet releases (effective default: 14).
+             * @default null
+             */
+            usenet_recent_age_days: number | null;
+            /**
+             * @description Priority applied to Usenet releases younger than `usenet_recent_age_days`.
+             * @default default
+             */
+            usenet_recent_priority: components["schemas"]["UsenetPriority"];
+        };
         DownloadClientResponse: {
             add_paused: boolean;
             base_url: string;
@@ -5447,6 +5499,7 @@ export interface components {
             last_checked_at?: string | null;
             last_error?: string | null;
             name: string;
+            options: components["schemas"]["DownloadClientOptions"];
             /** Format: int32 */
             priority: number;
             protocol: components["schemas"]["DownloadProtocol"];
@@ -5472,6 +5525,7 @@ export interface components {
             format_scores?: {
                 [key: string]: number;
             };
+            language?: string;
             media_type: components["schemas"]["VirtualMediaType"];
             /** Format: int32 */
             min_format_score?: number;
@@ -5561,6 +5615,8 @@ export interface components {
             target_episodes_added: number;
             targets_recomputed: number;
         };
+        /** @enum {string} */
+        EpisodeTitleRequired: "always" | "bulk_season_releases" | "never";
         ErrorEnvelope: {
             code: string;
             details?: unknown;
@@ -5983,11 +6039,14 @@ export interface components {
             show_on_discover: boolean;
             /** Format: int32 */
             sync_interval_minutes: number;
+            sync_level: components["schemas"]["ImportListSyncLevel"];
             tag_ids: components["schemas"]["TagId"][];
             target_library_id?: components["schemas"]["LibraryId"] | null;
             /** Format: date-time */
             updated_at: string;
         };
+        /** @enum {string} */
+        ImportListSyncLevel: "disabled" | "log_only" | "unmonitor" | "remove_and_keep_files";
         ImportListTestResponse: {
             fetched_count: number;
             ok: boolean;
@@ -6440,18 +6499,29 @@ export interface components {
         MediaManagementConfig: {
             /** @default {Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]-{Release Group} */
             anime_episode_format: string;
+            /**
+             * Format: int32
+             * @default 0
+             */
+            availability_delay_days: number;
             /** @default 644 */
             chmod_file: string;
             /** @default 755 */
             chmod_folder: string;
+            /** @default null */
+            chown_group: string | null;
             /** @default smart */
             colon_replacement: components["schemas"]["ColonReplacement"];
             /** @default false */
             create_empty_folders: boolean;
+            /** @default  */
+            custom_colon_replacement: string;
             /** @default {Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]-{Release Group} */
             daily_episode_format: string;
             /** @default true */
             delete_empty_folders: boolean;
+            /** @default never */
+            episode_title_required: components["schemas"]["EpisodeTitleRequired"];
             /**
              * @default [
              *       "srt",
@@ -6466,6 +6536,14 @@ export interface components {
             extra_file_extensions: string[];
             /** @default true */
             import_extra_files: boolean;
+            /** @default false */
+            metadata_nfo_enabled: boolean;
+            /** @default true */
+            metadata_nfo_episodes: boolean;
+            /** @default true */
+            metadata_nfo_movies: boolean;
+            /** @default true */
+            metadata_nfo_series: boolean;
             /**
              * Format: int64
              * @default 100
@@ -7551,12 +7629,15 @@ export interface components {
         };
         /** @enum {string} */
         PublicInviteStatusDto: "active" | "used_up" | "expired" | "revoked";
+        /** @enum {string} */
+        QbitContentLayout: "original" | "subfolder" | "no_subfolder";
         /** @example 1 */
         QualityDefinitionId: string;
         QualityDefinitionResponse: {
             id: components["schemas"]["QualityDefinitionId"];
             /** Format: double */
             max_mb_per_min?: number | null;
+            media_type: string;
             /** Format: double */
             min_mb_per_min: number;
             /** Format: double */
@@ -7578,6 +7659,7 @@ export interface components {
                 [key: string]: number;
             };
             id: components["schemas"]["QualityProfileId"];
+            language: string;
             media_type: components["schemas"]["VirtualMediaType"];
             /** Format: int32 */
             min_format_score: number;
@@ -7607,6 +7689,8 @@ export interface components {
             /** Format: double */
             min_mb_per_min?: number | null;
             name: string;
+            /** Format: double */
+            preferred_mb_per_min?: number | null;
         };
         /** @enum {string} */
         QueueClass: "disk_io" | "external_api" | "fast";
@@ -7746,6 +7830,11 @@ export interface components {
             custom_format_score: number;
             matched_formats: components["schemas"]["MatchedFormat"][];
             parsed: components["schemas"]["ParsedRelease"];
+            /**
+             * Format: int32
+             * @description Absolute distance (in tenths of MB/min) from the tier's `preferred_mb_per_min` target.
+             */
+            preferred_size_delta_tenths?: number | null;
             quality: string;
             quality_allowed: boolean;
             /** @description Lower index in profile.qualities = higher rank (0 is highest). */
@@ -8077,6 +8166,7 @@ export interface components {
             enabled?: boolean;
             ignore_tls_errors?: boolean;
             name: string;
+            options?: components["schemas"]["DownloadClientOptions"];
             /** Format: int32 */
             priority?: number;
             remove_completed?: boolean;
@@ -8181,6 +8271,7 @@ export interface components {
             format_scores?: {
                 [key: string]: number;
             };
+            language?: string;
             media_type?: components["schemas"]["VirtualMediaType"];
             /** Format: int32 */
             min_format_score?: number;
@@ -8612,6 +8703,8 @@ export interface components {
             /** Format: double */
             min_mb_per_min: number;
             name: string;
+            /** Format: double */
+            preferred_mb_per_min?: number | null;
         };
         TmdbDiscoverEntry: {
             backdrop_url?: string | null;
@@ -8963,6 +9056,7 @@ export interface components {
             show_on_discover?: boolean;
             /** Format: int32 */
             sync_interval_minutes?: number;
+            sync_level?: components["schemas"]["ImportListSyncLevel"];
             tag_ids?: components["schemas"]["TagId"][];
             target_library_id?: components["schemas"]["LibraryId"] | null;
             trakt_oauth_grant_id?: string | null;
@@ -9217,6 +9311,8 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        /** @enum {string} */
+        UsenetPriority: "default" | "paused" | "low" | "normal" | "high" | "force";
         /**
          * Format: uuid
          * @description Non-enumerable UUIDv7 identifier for users.
@@ -16700,7 +16796,10 @@ export interface operations {
     };
     list_definitions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional filter: `movie` or `series`. */
+                media_type?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;

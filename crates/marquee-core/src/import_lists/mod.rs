@@ -8,6 +8,7 @@ mod jobs;
 mod oauth;
 mod personal;
 mod provider_factory;
+mod reconcile;
 mod resolve;
 mod service;
 mod settings;

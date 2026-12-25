@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
+    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_group_fallback,
     check_minimum_free_space, ensure_within_root, move_to_recycle_bin, move_to_recycle_bin_as,
     normalize_rel_path, prune_empty_dirs_up_to, resolve_target_base_dir,
 };
@@ -517,6 +517,10 @@ fn transfer_primary_and_sidecars(
     let perms = cfg
         .set_permissions
         .then_some((cfg.chmod_folder.as_str(), cfg.chmod_file.as_str()));
+    let chown_group = cfg
+        .set_permissions
+        .then_some(cfg.chown_group.as_deref())
+        .flatten();
 
     let is_same_file_in_place = is_same_file_identity(source_path, dest_abs);
 
@@ -539,7 +543,7 @@ fn transfer_primary_and_sidecars(
     }
 
     let (outcome, actual_dest_abs) =
-        match atomic_transfer_file_with_fallback(source_path, dest_abs, mode, perms) {
+        match atomic_transfer_file_with_group_fallback(source_path, dest_abs, mode, perms, chown_group) {
             Ok(pair) => pair,
             Err(err) => {
                 let mut rollback_failures = Vec::new();
@@ -644,7 +648,7 @@ fn transfer_primary_and_sidecars(
                     }
                 }
 
-                match atomic_transfer_file_with_fallback(&extra_src, &dest_extra, mode, perms) {
+                match atomic_transfer_file_with_group_fallback(&extra_src, &dest_extra, mode, perms, chown_group) {
                     Ok((extra_outcome, actual_extra_dest)) => {
                         if let Ok(rel) = actual_extra_dest.strip_prefix(&target_dir_canon)
                             && let Ok(rel_norm) = normalize_rel_path(rel)

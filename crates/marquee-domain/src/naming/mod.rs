@@ -15,15 +15,15 @@ pub use config::{
     TokenDoc, token_reference,
 };
 pub use previews::generate_previews;
-pub use sanitize::{sanitize_segment, truncate_filename_bytes};
+pub use sanitize::{sanitize_folder_path, sanitize_segment, truncate_filename_bytes};
 pub use template::render_template;
 
 use sanitize::{fallback_episode_name, fallback_title_year, sanitize_extension};
 
-/// Render a movie folder name (single path segment).
+/// Render a movie folder path (supports multi-level templates separated by `/`).
 pub fn render_movie_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
     let rendered = render_template(&config.movie_folder_format, config, ctx);
-    let sanitized = sanitize_segment(&rendered, config);
+    let sanitized = sanitize_folder_path(&rendered, config);
     if sanitized.is_empty() {
         fallback_title_year(&ctx.title, ctx.year, config)
     } else {
@@ -73,10 +73,10 @@ pub fn render_movie_filename(
     append_extension(stem, &ext)
 }
 
-/// Render a series root folder name.
+/// Render a series root folder path (supports multi-level templates separated by `/`).
 pub fn render_series_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
     let rendered = render_template(&config.series_folder_format, config, ctx);
-    let sanitized = sanitize_segment(&rendered, config);
+    let sanitized = sanitize_folder_path(&rendered, config);
     if sanitized.is_empty() {
         fallback_title_year(&ctx.title, ctx.year, config)
     } else {
@@ -618,5 +618,36 @@ mod tests {
             render_template("{Quality Title}", &cfg, &repack_ctx),
             "WEB-DL-1080p"
         );
+    }
+
+    #[test]
+    fn renders_multilevel_folders_custom_colon_and_track_a_tokens() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.movie_folder_format = "{Movie TitleFirstCharacter}/{Movie Collection}/{Movie Title} ({Release Year})".into();
+        cfg.colon_replacement = ColonReplacement::Custom;
+        cfg.custom_colon_replacement = " _ ".into();
+        cfg.movie_file_format = "{Movie OriginalTitle} [{Movie Certification}][{MediaInfo SubtitleLanguages}]".into();
+
+        let ctx = NamingContext {
+            title: "Dune: Part Two".into(),
+            original_title: Some("Dune: Part Two Orig".into()),
+            year: Some(2024),
+            collection: Some("Dune Collection".into()),
+            certification: Some("PG-13".into()),
+            subtitle_languages: vec!["en".into(), "es".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            render_movie_folder(&cfg, &ctx),
+            "D/Dune Collection/Dune _ Part Two (2024)"
+        );
+        assert_eq!(
+            render_movie_filename(&cfg, &ctx, "mkv"),
+            "Dune _ Part Two Orig [PG-13][EN+ES].mkv"
+        );
+
+        // Traversal segments are stripped from multi-level folder templates.
+        cfg.movie_folder_format = "../../{Movie TitleFirstCharacter}/../{Movie Title}".into();
+        assert_eq!(render_movie_folder(&cfg, &ctx), "D/Dune _ Part Two");
     }
 }

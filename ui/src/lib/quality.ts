@@ -115,6 +115,8 @@ export const CONDITION_TYPE_OPTIONS: readonly ConditionTypeOption[] = [
   { value: 'language_except', label: 'Language (Except)', placeholder: 'e.g. English (matches non-English)' },
   { value: 'release_type', label: 'Release Type', placeholder: 'single_episode | multi_episode | season_pack' },
   { value: 'size', label: 'Size (GB range)', placeholder: 'e.g. 10..50 or >=20' },
+  { value: 'year', label: 'Release Year', placeholder: 'e.g. 2020..2025 or >=2020' },
+  { value: 'audio_channels', label: 'Audio Channels', placeholder: 'e.g. 5\\.1|7\\.1' },
   { value: 'indexer_flag', label: 'Indexer Flag', placeholder: 'e.g. G_Freeleech|G_Internal' },
 ] as const;
 

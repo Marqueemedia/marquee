@@ -19,6 +19,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
 
     rt.acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -428,6 +429,7 @@ async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
     let live_dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Pipeline".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -675,6 +677,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
     let prof = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "TV Profile".to_string(),
             media_type: VirtualMediaType::Series,
             mode: ProfileMode::Advanced,
@@ -685,6 +688,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Remux-2160p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -692,6 +696,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -699,6 +704,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -1070,6 +1076,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Failing qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),
@@ -1282,6 +1289,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
         .update_download_client(
             dc.id,
             SaveDownloadClientInput {
+                options: Default::default(),
                 name: "Healthy qBit".to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 base_url: ok_server.uri(),
@@ -1329,6 +1337,7 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Delayed Guards".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dl_server.uri(),

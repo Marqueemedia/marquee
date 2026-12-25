@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Settings tab for automation policies including propers/repacks handling, pre-air guard, SeaDex bonuses, and search/grab limits.
+ */
 import { Loader2, Save } from 'lucide-vue-next';
 
 export interface SearchAutoForm {

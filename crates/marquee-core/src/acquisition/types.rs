@@ -7,9 +7,10 @@
 
 use chrono::{DateTime, Utc};
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientType,
-    DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, LibraryId,
-    MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
+    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientOptions,
+    DownloadClientType, DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol,
+    LibraryId, MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId,
+    VersionTargetId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +32,7 @@ pub struct SaveDownloadClientInput {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub options: DownloadClientOptions,
     pub tag_ids: Vec<TagId>,
 }
 
@@ -52,6 +54,7 @@ impl std::fmt::Debug for SaveDownloadClientInput {
             .field("add_paused", &self.add_paused)
             .field("ignore_tls_errors", &self.ignore_tls_errors)
             .field("seed_relocate_path", &self.seed_relocate_path)
+            .field("options", &self.options)
             .field("tag_ids", &self.tag_ids)
             .finish()
     }
@@ -76,6 +79,7 @@ pub struct DownloadClientView {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub options: DownloadClientOptions,
     pub tag_ids: Vec<TagId>,
     pub source: String,
     pub last_error: Option<String>,

@@ -41,7 +41,7 @@ use crate::error::CoreError;
 use crate::quality::DelayProfileView;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air};
+use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air, should_skip_tba_episodes};
 use super::matching::{
     BlocklistLookup, CatalogMatchIndex, UpgradeTargetContext, candidate_eval_for_upgrade,
     evaluate_upgrade_over_target, load_effective_quality_profiles, looks_like_tv_release,
@@ -69,6 +69,8 @@ struct RssSyncState {
     bad_groups: Vec<String>,
     preferred_protocol: Option<DownloadProtocol>,
     broadcast_pre_air_guard_enabled: bool,
+    availability_delay_days: i32,
+    episode_title_required: marquee_domain::EpisodeTitleRequired,
     seadex_enabled: bool,
     seadex_best_bonus: i32,
     seadex_preferred_bonus: i32,
@@ -187,6 +189,9 @@ impl AcquisitionService {
         let max_auto_grabs_per_hour =
             usize::try_from(auto_cfg.max_auto_grabs_per_hour.max(0)).unwrap_or(0);
         let broadcast_pre_air_guard_enabled = auto_cfg.broadcast_pre_air_guard_enabled;
+        let media_cfg = crate::media_fs::load_media_management_config(&self.config_store)
+            .await
+            .unwrap_or_default();
 
         let (
             initial_hourly_grabs,
@@ -361,6 +366,8 @@ impl AcquisitionService {
             bad_groups,
             preferred_protocol,
             broadcast_pre_air_guard_enabled,
+            availability_delay_days: media_cfg.availability_delay_days,
+            episode_title_required: media_cfg.episode_title_required,
             seadex_enabled: auto_cfg.seadex_enabled,
             seadex_best_bonus: auto_cfg.seadex_best_bonus,
             seadex_preferred_bonus: auto_cfg.seadex_preferred_bonus,
@@ -522,6 +529,7 @@ impl AcquisitionService {
                         &target.minimum_availability,
                         state.movie_details_by_item.get(&item.id),
                         state.now.date_naive(),
+                        state.availability_delay_days,
                     )
                 {
                     continue;
@@ -597,6 +605,20 @@ impl AcquisitionService {
                     {
                         continue;
                     }
+                    if state.episode_title_required != marquee_domain::EpisodeTitleRequired::Never {
+                        let matched_models: Vec<&episodes::Model> = eps
+                            .iter()
+                            .filter_map(|eid| item_eps.iter().find(|e| e.id == eid.as_i64()))
+                            .collect();
+                        if should_skip_tba_episodes(
+                            state.episode_title_required,
+                            sp || eps.len() > 1,
+                            &matched_models,
+                            state.now,
+                        ) {
+                            continue;
+                        }
+                    }
                     (eps, sp)
                 };
 
@@ -650,6 +672,7 @@ impl AcquisitionService {
                     runtime_mins: item.runtime_mins,
                     indexer_flags: &rel.flags,
                     original_language: item.original_language.as_deref(),
+                    release_year: item.year,
                     community_bad_groups: &state.bad_groups,
                     seadex_match: seadex_match.as_ref(),
                     seadex_best_bonus: Some(state.seadex_best_bonus),

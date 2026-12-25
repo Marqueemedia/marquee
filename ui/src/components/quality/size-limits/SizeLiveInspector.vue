@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Sidebar inspector for tuning the selected quality tier's min, max, and preferred MB/min limits with real-world sample checks and storage estimates.
+ */
 import { Check, HardDrive, Loader2, RotateCcw, Save, X } from 'lucide-vue-next';
 import { computed } from 'vue';
 import type { QualityDefinitionResponse } from '@/api/quality';
@@ -20,6 +23,7 @@ const emit = defineEmits<{
   updateSliderMax: [val: number];
   updateExactMin: [raw: string];
   updateExactMax: [raw: string];
+  updateExactPreferred: [raw: string];
   toggleUnlimited: [checked: boolean];
   discard: [];
   save: [];
@@ -154,6 +158,35 @@ const storageEstimate = computed(() => {
                 aria-label="Max MB per minute"
                 class="field w-24 shrink-0 font-mono text-base sm:text-xs disabled:opacity-50"
                 @input="emit('updateExactMax', ($event.target as HTMLInputElement).value)"
+              />
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="text-muted">Preferred Target (Optional)</span>
+              <span class="font-mono font-semibold text-fg shrink-0">
+                {{
+                  selectedDef.preferred_mb_per_min !== null &&
+                  selectedDef.preferred_mb_per_min !== undefined
+                    ? formatSizeFromMbMin(selectedDef.preferred_mb_per_min, activeRuntime.mins)
+                    : 'Not set'
+                }}
+              </span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] text-muted flex-1">
+                Breaks ties when two releases have the same quality and custom format score.
+              </span>
+              <input
+                :value="selectedDef.preferred_mb_per_min ?? ''"
+                type="number"
+                min="0"
+                step="0.1"
+                placeholder="Auto"
+                aria-label="Preferred MB per minute"
+                class="field w-24 shrink-0 font-mono text-base sm:text-xs"
+                @input="emit('updateExactPreferred', ($event.target as HTMLInputElement).value)"
               />
             </div>
           </div>

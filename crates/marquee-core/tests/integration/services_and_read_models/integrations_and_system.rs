@@ -1281,6 +1281,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     let trakt_list = runtime
         .import_lists
         .create(marquee_core::CreateImportListInput {
+            sync_level: Default::default(),
             name: "Rotation Trakt List".to_string(),
             provider: marquee_domain::ImportListProviderType::Trakt,
             enabled: true,

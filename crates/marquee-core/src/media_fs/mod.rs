@@ -43,16 +43,25 @@ pub use recycle_bin::{
     cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
     prune_empty_dirs_up_to,
 };
-pub(crate) use transfer::create_dir_all_with_perms;
+pub(crate) use transfer::{apply_file_permissions, apply_group_ownership, create_dir_all_with_perms};
 pub use transfer::{
     TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
-    is_case_only_same_file,
+    atomic_transfer_file_with_group_fallback, is_case_only_same_file,
 };
 
 use transfer::parse_safe_unix_mode;
 
 pub(crate) fn is_valid_safe_unix_mode(raw: &str) -> bool {
     parse_safe_unix_mode(raw).is_some()
+}
+
+pub(crate) fn is_valid_chown_group(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Build a fixed-length outbox `dedup_key` (always well below `VARCHAR(255)`).
@@ -118,6 +127,15 @@ pub async fn save_media_management_config_with_data_dir(
             ));
         }
     }
+    if let Some(ref grp) = cfg.chown_group
+        && !grp.trim().is_empty()
+        && !is_valid_chown_group(grp)
+    {
+        return Err(CoreError::validation(
+            "Group ownership (chown_group) must be a valid numeric GID or group name (1-64 characters)",
+            Some("chown_group"),
+        ));
+    }
     cfg.normalize();
     if is_read_only_env_locked() {
         cfg.read_only_mode = true;
@@ -174,5 +192,18 @@ mod tests {
         let k = hash_dedup_key("refresh", "/media/movies/Some Very Long Path");
         assert!(k.starts_with("refresh:"));
         assert_eq!(k.len(), "refresh:".len() + 64);
+    }
+
+    #[tokio::test]
+    async fn save_media_management_validates_chown_group_even_without_set_permissions() {
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db, std::sync::Arc::new(crate::crypto::SecretKey::ephemeral_for_tests()));
+        let cfg = MediaManagementConfig {
+            set_permissions: false,
+            chown_group: Some("bad group;rm -rf /".to_string()),
+            ..MediaManagementConfig::default()
+        };
+        let err = save_media_management_config(&store, cfg).await.unwrap_err();
+        assert!(matches!(err, CoreError::Validation { field: Some(f), .. } if f == "chown_group"));
     }
 }

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal form for creating or editing a media version target (library, root folder, quality profile, monitoring, language, and edition).
+ */
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { AlertTriangle, Loader2, Sparkles } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal form for creating or editing protocol preference, hold-delay, and media-type/tag-scoped delay profiles.
+ */
 import { computed, reactive, ref, watch } from 'vue';
 import { Loader2, Save } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';

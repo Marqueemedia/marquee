@@ -1166,6 +1166,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
             allowed: true,
             min_mb_per_min: None,
             max_mb_per_min: None,
+            preferred_mb_per_min: None,
             group: None,
         })
         .collect();
@@ -1174,6 +1175,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
         .create_profile(SaveQualityProfileInput {
             name: "Simple H265 Profile".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Simple,
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),

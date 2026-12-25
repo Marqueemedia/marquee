@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Settings tab for hardlinks, ffprobe verification, recycle bin safety, Unix chmod/chown_group, TBA/availability rules, and local .nfo sidecars.
+ */
 import { ref } from 'vue';
 import {
   FolderOpen,
@@ -270,10 +273,10 @@ const showRecycleBrowser = ref(false);
         />
       </div>
 
-      <!-- Unix Permissions (chmod) -->
+      <!-- Unix Permissions (chmod / chown group) -->
       <div class="space-y-3 border-t border-border pt-4">
-        <h3 class="micro-label">UNIX PERMISSIONS (CHMOD)</h3>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 items-end">
+        <h3 class="micro-label">UNIX PERMISSIONS (CHMOD / CHOWN)</h3>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
           <label class="flex min-h-10 sm:min-h-9 items-center gap-2 text-xs font-medium text-fg cursor-pointer">
             <input v-model="config.set_permissions" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
             <span>Set Unix Permissions (chmod)</span>
@@ -298,6 +301,79 @@ const showRecycleBrowser = ref(false);
               class="field font-mono text-base sm:text-sm disabled:opacity-50"
             />
           </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Chown Group (optional)</span>
+            <input
+              v-model="config.chown_group"
+              type="text"
+              placeholder="media or 1000"
+              class="field font-mono text-base sm:text-sm"
+            />
+          </label>
+        </div>
+        <p class="text-[11px] text-muted">
+          Group ownership applies to newly created directories and copied/moved files; hardlinks keep their source inode ownership.
+        </p>
+      </div>
+
+      <!-- Availability, TBA & Local Metadata (.nfo) -->
+      <div class="space-y-4 border-t border-border pt-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <label class="block space-y-1">
+            <span class="micro-label">Episode Title Required</span>
+            <select v-model="config.episode_title_required" class="field text-base sm:text-sm">
+              <option value="never">Never</option>
+              <option value="always">Always</option>
+              <option value="bulk_season_releases">Only for Bulk Season Releases</option>
+            </select>
+            <span class="block text-[11px] text-muted">
+              Skips auto-grabbing episodes whose title is still TBA until metadata updates (bypassed 48h after air date).
+            </span>
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Movie Availability Delay (Days)</span>
+            <input
+              v-model.number="config.availability_delay_days"
+              type="number"
+              min="-365"
+              max="365"
+              step="1"
+              class="field font-mono text-base sm:text-sm"
+            />
+            <span class="block text-[11px] text-muted">
+              Negative grabs earlier; positive waits extra days past minimum availability before auto-grabbing.
+            </span>
+          </label>
+        </div>
+
+        <div class="rounded-ui border border-border bg-bg p-3.5 space-y-3">
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input
+              v-model="config.metadata_nfo_enabled"
+              type="checkbox"
+              class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
+            />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Write Kodi-Compatible .nfo Sidecars</div>
+              <p class="text-xs text-muted">
+                Generates local XML metadata files alongside newly imported movies, shows, and episodes.
+              </p>
+            </div>
+          </label>
+          <div v-if="config.metadata_nfo_enabled" class="flex flex-wrap gap-4 pl-6">
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="config.metadata_nfo_movies" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Movies (.nfo)</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="config.metadata_nfo_series" type="checkbox" class="accent-[var(--accent)]" />
+              <span>TV Series (tvshow.nfo)</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="config.metadata_nfo_episodes" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Episodes (.nfo)</span>
+            </label>
+          </div>
         </div>
       </div>
     </div>

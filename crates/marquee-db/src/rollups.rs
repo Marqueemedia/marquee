@@ -340,6 +340,7 @@ pub async fn load_domain_quality_profile_in_tx(
             allowed: item.allowed,
             min_mb_per_min: item.min_mb_per_min,
             max_mb_per_min: item.max_mb_per_min,
+            preferred_mb_per_min: item.preferred_mb_per_min,
             group: item.group_name,
         })
         .collect();
@@ -375,6 +376,7 @@ pub async fn load_domain_quality_profile_in_tx(
         id: QualityProfileId::new(row.id),
         name: row.name,
         media_type: row.media_type,
+        language: row.language,
         upgrade_allowed: row.upgrade_allowed,
         cutoff_quality: row.cutoff_quality,
         min_format_score: row.min_format_score,
@@ -874,6 +876,7 @@ mod tests {
             id: QualityProfileId::new(1),
             name: "Anime Archival".to_string(),
             media_type: "anime".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
             min_format_score: 0,
@@ -970,6 +973,7 @@ mod tests {
             id: QualityProfileId::new(10),
             name: "1080p Movies".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             // Simulate legacy DB row where Bluray-1080p was unchecked but cutoff_quality stayed stale
             cutoff_quality: "Bluray-1080p".to_string(),

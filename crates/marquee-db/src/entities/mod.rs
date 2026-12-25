@@ -16,6 +16,7 @@ pub mod genres;
 pub mod http_metadata_cache;
 pub mod import_exclusions;
 pub mod import_list_items;
+pub mod import_list_managed_targets;
 pub mod import_list_tags;
 pub mod import_lists;
 pub mod indexer_tags;

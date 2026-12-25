@@ -359,6 +359,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
     let switched = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Cutoff Profile".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Advanced,
@@ -368,6 +369,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
             qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
                 name: "Bluray-1080p".to_string(),
                 allowed: true,
                 min_mb_per_min: None,

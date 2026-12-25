@@ -701,6 +701,7 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
     let prof_any = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Any Movie".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,
@@ -711,6 +712,7 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-2160p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -718,6 +720,7 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,

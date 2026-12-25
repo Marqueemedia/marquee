@@ -45,13 +45,19 @@ pub fn normalize_target_language(raw: &str) -> Option<&'static str> {
         "fr" | "fra" | "fre" | "french" | "truefrench" | "vff" | "vfq" | "vfi" | "vf2" => {
             Some("French")
         }
-        "es" | "spa" | "esp" | "spanish" | "espanol" | "castellano" | "latino" => Some("Spanish"),
+        "es" | "spa" | "esp" | "spanish" | "espanol" | "castellano" => Some("Spanish"),
+        "es-419" | "es-la" | "es_la" | "es-mx" | "spanish (latino)" | "latino" => {
+            Some("Spanish (Latino)")
+        }
         "de" | "deu" | "ger" | "german" | "deutsch" => Some("German"),
         "it" | "ita" | "italian" | "italiano" => Some("Italian"),
         "ja" | "jpn" | "jap" | "japanese" => Some("Japanese"),
         "ko" | "kor" | "korean" => Some("Korean"),
         "zh" | "zho" | "chi" | "chinese" | "mandarin" | "cantonese" => Some("Chinese"),
-        "pt" | "por" | "portuguese" | "brazilian" | "ptbr" | "pt-br" => Some("Portuguese"),
+        "pt" | "por" | "portuguese" => Some("Portuguese"),
+        "pt-br" | "pt_br" | "ptbr" | "portuguese (brazil)" | "brazilian" => {
+            Some("Portuguese (Brazil)")
+        }
         "ru" | "rus" | "russian" => Some("Russian"),
         "nl" | "nld" | "dut" | "dutch" | "flemish" => Some("Dutch"),
         "pl" | "pol" | "polish" => Some("Polish"),
@@ -102,7 +108,7 @@ pub fn release_matches_target_language(
     if !parsed
         .languages
         .iter()
-        .any(|l| l.eq_ignore_ascii_case(canonical))
+        .any(|l| crate::quality::conditions::language_token_matches(l, canonical))
     {
         return false;
     }
@@ -402,5 +408,99 @@ mod tests {
             build_target_search_terms(Some("French"), Some("Director's Cut")).as_deref(),
             Some("French Directors Cut")
         );
+    }
+
+    #[test]
+    fn regional_language_token_boundaries_and_matching() {
+        for bad in [
+            "Movie.2024.1080p.CONCEPT-BR.WEB-DL-GRP",
+            "Movie.2024.1080p.APTES-LA.WEB-DL-GRP",
+        ] {
+            let parsed = parse_release_name(bad);
+            assert!(
+                !parsed
+                    .languages
+                    .iter()
+                    .any(|l| l == "Portuguese (Brazil)" || l == "Spanish (Latino)"),
+                "unexpected regional language for {bad}: {:?}",
+                parsed.languages
+            );
+        }
+
+        let pt_br = "Movie.2024.1080p.PT-BR.WEB-DL-GRP";
+        let pt_br_parsed = parse_release_name(pt_br);
+        assert!(
+            pt_br_parsed
+                .languages
+                .iter()
+                .any(|l| l == "Portuguese (Brazil)"),
+            "expected Portuguese (Brazil) for {pt_br}: {:?}",
+            pt_br_parsed.languages
+        );
+
+        let es_419 = "Movie.2024.1080p.ES-419.WEB-DL-GRP";
+        let es_419_parsed = parse_release_name(es_419);
+        assert!(
+            es_419_parsed
+                .languages
+                .iter()
+                .any(|l| l == "Spanish (Latino)"),
+            "expected Spanish (Latino) for {es_419}: {:?}",
+            es_419_parsed.languages
+        );
+
+        let pt_plain = "Movie.2024.1080p.PORTUGUESE.WEB-DL-GRP";
+        let pt_plain_parsed = parse_release_name(pt_plain);
+        let es_plain = "Movie.2024.1080p.SPANISH.WEB-DL-GRP";
+        let es_plain_parsed = parse_release_name(es_plain);
+
+        // Base language matches regional variants.
+        assert!(release_matches_target_language(
+            pt_br,
+            &pt_br_parsed,
+            "Portuguese"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "Spanish"
+        ));
+
+        // Regional targets match regional releases and reject plain base-only releases.
+        assert!(release_matches_target_language(
+            pt_br,
+            &pt_br_parsed,
+            "Portuguese (Brazil)"
+        ));
+        assert!(release_matches_target_language(
+            pt_br,
+            &pt_br_parsed,
+            "pt-br"
+        ));
+        assert!(!release_matches_target_language(
+            pt_plain,
+            &pt_plain_parsed,
+            "Portuguese (Brazil)"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "Spanish (Latino)"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "es-419"
+        ));
+        assert!(release_matches_target_language(
+            es_419,
+            &es_419_parsed,
+            "latino"
+        ));
+        assert!(!release_matches_target_language(
+            es_plain,
+            &es_plain_parsed,
+            "Spanish (Latino)"
+        ));
     }
 }

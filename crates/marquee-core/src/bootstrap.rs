@@ -531,6 +531,7 @@ async fn insert_seeded_profile_tx(
     let inserted = quality_profiles::Entity::insert(quality_profiles::ActiveModel {
         name: Set(name.to_string()),
         media_type: Set(media_type.to_string()),
+        language: Set("any".to_string()),
         mode: Set(mode.to_string()),
         upgrade_allowed: Set(true),
         cutoff_quality: Set(cutoff_quality.to_string()),
@@ -588,6 +589,7 @@ async fn insert_seeded_profile_tx(
                 allowed: Set(allowed),
                 min_mb_per_min: Set(None),
                 max_mb_per_min: Set(None),
+                preferred_mb_per_min: Set(None),
                 ..Default::default()
             }
         })
@@ -957,52 +959,41 @@ async fn seed_delay_profile_tx(tx: &DatabaseTransaction) -> Result<()> {
 }
 
 async fn seed_quality_definitions_tx(tx: &DatabaseTransaction) -> Result<()> {
-    let existing: HashSet<String> = quality_definitions::Entity::find()
+    let existing: HashSet<(String, String)> = quality_definitions::Entity::find()
         .all(tx)
         .await?
         .into_iter()
-        .map(|d| d.quality_name)
+        .map(|d| (d.media_type, d.quality_name))
         .collect();
 
-    let default_defs = marquee_domain::quality::preset_size_limits("trash");
-    for tier in default_defs.tiers {
-        if existing.contains(&tier.name) {
-            continue;
+    for media_type in ["movie", "series"] {
+        let default_defs =
+            marquee_domain::quality::preset_size_limits_for_media_type("trash", media_type);
+        for tier in default_defs.tiers {
+            if existing.contains(&(media_type.to_string(), tier.name.clone())) {
+                continue;
+            }
+            let model = quality_definitions::ActiveModel {
+                media_type: Set(media_type.to_string()),
+                quality_name: Set(tier.name.clone()),
+                title: Set(tier.name),
+                min_mb_per_min: Set(tier.min_mb_per_min),
+                max_mb_per_min: Set(tier.max_mb_per_min),
+                preferred_mb_per_min: Set(tier.preferred_mb_per_min),
+                ..Default::default()
+            };
+            quality_definitions::Entity::insert(model)
+                .on_conflict(
+                    OnConflict::columns([
+                        quality_definitions::Column::MediaType,
+                        quality_definitions::Column::QualityName,
+                    ])
+                    .do_nothing()
+                    .to_owned(),
+                )
+                .exec_without_returning(tx)
+                .await?;
         }
-        let model = quality_definitions::ActiveModel {
-            quality_name: Set(tier.name.clone()),
-            title: Set(tier.name),
-            min_mb_per_min: Set(tier.min_mb_per_min),
-            max_mb_per_min: Set(tier.max_mb_per_min),
-            preferred_mb_per_min: Set(None),
-            ..Default::default()
-        };
-        quality_definitions::Entity::insert(model)
-            .on_conflict(
-                OnConflict::column(quality_definitions::Column::QualityName)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(tx)
-            .await?;
-    }
-    if !existing.contains("HDTV-2160p") {
-        let model = quality_definitions::ActiveModel {
-            quality_name: Set("HDTV-2160p".to_string()),
-            title: Set("HDTV-2160p".to_string()),
-            min_mb_per_min: Set(40.0),
-            max_mb_per_min: Set(Some(350.0)),
-            preferred_mb_per_min: Set(None),
-            ..Default::default()
-        };
-        quality_definitions::Entity::insert(model)
-            .on_conflict(
-                OnConflict::column(quality_definitions::Column::QualityName)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(tx)
-            .await?;
     }
     Ok(())
 }

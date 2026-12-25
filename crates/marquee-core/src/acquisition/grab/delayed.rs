@@ -864,6 +864,7 @@ impl AcquisitionService {
             runtime_mins: item.runtime_mins,
             indexer_flags: &[],
             original_language: item.original_language.as_deref(),
+            release_year: item.year,
             community_bad_groups: &bad_groups,
             seadex_match: seadex_match.as_ref(),
             seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),

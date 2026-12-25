@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use marquee_domain::{DownloadClientType, DownloadProtocol};
+use marquee_domain::{DownloadClientType, DownloadProtocol, UsenetPriority};
 
 use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets};
@@ -118,11 +118,31 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
     })
 }
 
+fn sab_priority_param(add: &AddDownloadRequest) -> Option<&'static str> {
+    if add.paused {
+        return Some("-2");
+    }
+    let prio = if add.is_recent.unwrap_or(true) {
+        add.options.usenet_recent_priority
+    } else {
+        add.options.usenet_older_priority
+    };
+    match prio {
+        UsenetPriority::Default => None,
+        UsenetPriority::Paused => Some("-2"),
+        UsenetPriority::Low => Some("-1"),
+        UsenetPriority::Normal => Some("0"),
+        UsenetPriority::High => Some("1"),
+        UsenetPriority::Force => Some("2"),
+    }
+}
+
 pub async fn add_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
+    let priority = sab_priority_param(add);
     let val = if let Some(nzb_bytes) = &add.nzb_bytes {
         let url = api_url(&conn.base_url);
         let mut query: Vec<(&str, String)> = vec![
@@ -136,8 +156,8 @@ pub async fn add_download(
         if !add.category.trim().is_empty() {
             query.push(("cat", add.category.clone()));
         }
-        if add.paused {
-            query.push(("priority", "-2".to_string()));
+        if let Some(p) = priority {
+            query.push(("priority", p.to_string()));
         }
         let safe_name: String = add
             .title
@@ -191,8 +211,8 @@ pub async fn add_download(
         if !add.category.trim().is_empty() {
             params.push(("cat", add.category.clone()));
         }
-        if add.paused {
-            params.push(("priority", "-2".to_string()));
+        if let Some(p) = priority {
+            params.push(("priority", p.to_string()));
         }
         sab_post(http, conn, &params).await?
     };
@@ -814,5 +834,80 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn add_download_sends_recent_and_older_usenet_priority() {
+        use marquee_domain::DownloadClientOptions;
+        use serde_json::json;
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(body_string_contains("priority=1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": true,
+                "nzo_ids": ["nzo_recent"]
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(body_string_contains("priority=-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": true,
+                "nzo_ids": ["nzo_older"]
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: srv.uri(),
+            username: None,
+            secret: Some("test-api-key".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let opts = DownloadClientOptions {
+            usenet_recent_priority: UsenetPriority::High,
+            usenet_older_priority: UsenetPriority::Low,
+            ..Default::default()
+        };
+
+        let r1 = add_download(
+            &http,
+            &conn,
+            &AddDownloadRequest {
+                download_url: "https://idx.example/get/1".to_string(),
+                title: "Recent".to_string(),
+                options: opts.clone(),
+                is_recent: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.as_deref(), Some("nzo_recent"));
+
+        let r2 = add_download(
+            &http,
+            &conn,
+            &AddDownloadRequest {
+                download_url: "https://idx.example/get/2".to_string(),
+                title: "Older".to_string(),
+                options: opts,
+                is_recent: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.as_deref(), Some("nzo_older"));
     }
 }

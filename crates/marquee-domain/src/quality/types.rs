@@ -50,6 +50,8 @@ pub struct TierSizeLimit {
     pub name: String,
     pub min_mb_per_min: f64,
     pub max_mb_per_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_mb_per_min: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
@@ -80,6 +82,54 @@ pub fn preset_size_limits(preset: &str) -> GlobalSizeLimits {
     }
 }
 
+/// Returns preset MB/min file size limits calibrated for `media_type` (`"movie"` vs `"series"`).
+/// Ensures `"HDTV-2160p"` is always included for both media types.
+pub fn preset_size_limits_for_media_type(preset: &str, media_type: &str) -> GlobalSizeLimits {
+    let mut limits = preset_size_limits(preset);
+    let is_series = matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "series" | "tv" | "anime"
+    );
+
+    if is_series {
+        for tier in &mut limits.tiers {
+            // TV/Anime Sonarr-calibrated ceilings are tighter than movie BluRay/Remux ceilings.
+            let scale = match tier.name.as_str() {
+                "Remux-2160p" | "Bluray-2160p" | "Remux-1080p" | "Bluray-1080p" => 0.6,
+                "WEBDL-2160p" | "WEBRip-2160p" | "WEBDL-1080p" | "WEBRip-1080p" => 0.75,
+                _ => 0.85,
+            };
+            tier.min_mb_per_min = (tier.min_mb_per_min * scale * 10.0).round() / 10.0;
+            tier.max_mb_per_min = tier
+                .max_mb_per_min
+                .map(|m| ((m * scale * 10.0).round() / 10.0).max(tier.min_mb_per_min));
+            tier.preferred_mb_per_min = tier
+                .preferred_mb_per_min
+                .map(|p| ((p * scale * 10.0).round() / 10.0).max(tier.min_mb_per_min));
+        }
+    }
+
+    if !limits
+        .tiers
+        .iter()
+        .any(|t| t.name.eq_ignore_ascii_case("HDTV-2160p"))
+    {
+        let (min, max) = if is_series {
+            (24.0, 210.0)
+        } else {
+            (40.0, 350.0)
+        };
+        limits.tiers.push(TierSizeLimit {
+            name: "HDTV-2160p".to_string(),
+            min_mb_per_min: min,
+            max_mb_per_min: Some(max),
+            preferred_mb_per_min: None,
+        });
+    }
+
+    limits
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 pub struct QualityTierConfig {
     pub name: String,
@@ -88,6 +138,8 @@ pub struct QualityTierConfig {
     pub min_mb_per_min: Option<f64>,
     #[serde(default)]
     pub max_mb_per_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_mb_per_min: Option<f64>,
     /// Optional Quality Group name (e.g. `"WEB 1080p"`). All tiers sharing the same non-empty
     /// group name share an equal quality rank so Custom Format / Simple scores break ties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,11 +301,17 @@ fn default_true() -> bool {
     true
 }
 
+fn default_profile_language() -> String {
+    "any".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct QualityProfile {
     pub id: QualityProfileId,
     pub name: String,
     pub media_type: String,
+    #[serde(default = "default_profile_language")]
+    pub language: String,
     pub upgrade_allowed: bool,
     pub cutoff_quality: String,
     pub min_format_score: i32,
@@ -332,6 +390,9 @@ impl QualityProfile {
                 if tier.max_mb_per_min.is_none() {
                     tier.max_mb_per_min = g.max_mb_per_min;
                 }
+                if tier.preferred_mb_per_min.is_none() {
+                    tier.preferred_mb_per_min = g.preferred_mb_per_min;
+                }
             }
         }
         cloned
@@ -358,6 +419,7 @@ pub fn default_all_tiers(allowed: bool) -> Vec<QualityTierConfig> {
             allowed,
             min_mb_per_min: None,
             max_mb_per_min: None,
+            preferred_mb_per_min: None,
             group: None,
         })
         .collect()

@@ -149,6 +149,8 @@ pub enum ConditionKind {
     Size,
     IndexerFlag,
     ReleaseType,
+    Year,
+    AudioChannels,
     Other(String),
 }
 
@@ -162,6 +164,7 @@ impl ConditionKind {
             "quality_modifier" | "qualitymodifierspecification" => Self::QualityModifier,
             "hdr" | "hdr_format" => Self::Hdr,
             "audio_codec" => Self::AudioCodec,
+            "audio_channels" | "audiochannelsspecification" => Self::AudioChannels,
             "video_codec" => Self::VideoCodec,
             "edition" | "editionspecification" => Self::Edition,
             "language" | "languagespecification" => Self::Language,
@@ -169,6 +172,7 @@ impl ConditionKind {
             "size" | "sizespecification" => Self::Size,
             "indexer_flag" | "indexerflagspecification" => Self::IndexerFlag,
             "release_type" | "releasetypespecification" => Self::ReleaseType,
+            "year" | "yearspecification" => Self::Year,
             other => Self::Other(other.to_string()),
         }
     }
@@ -184,12 +188,14 @@ impl ConditionKind {
             Self::QualityModifier => "quality_modifier",
             Self::Hdr => "hdr",
             Self::AudioCodec => "audio_codec",
+            Self::AudioChannels => "audio_channels",
             Self::VideoCodec => "video_codec",
             Self::Edition => "edition",
             Self::Language | Self::LanguageExcept => "language",
             Self::Size => "size",
             Self::IndexerFlag => "indexer_flag",
             Self::ReleaseType => "release_type",
+            Self::Year => "year",
             Self::Other(other) => other.as_str(),
         }
     }
@@ -209,6 +215,8 @@ impl ConditionKind {
             Self::Size => Some(10),
             Self::IndexerFlag => Some(11),
             Self::ReleaseType => Some(12),
+            Self::Year => Some(13),
+            Self::AudioChannels => Some(14),
             Self::Other(_) => None,
         }
     }
@@ -220,7 +228,7 @@ impl ConditionKind {
     pub fn uses_regex(&self) -> bool {
         !matches!(
             self,
-            Self::Size | Self::IndexerFlag | Self::ReleaseType | Self::Other(_)
+            Self::Size | Self::IndexerFlag | Self::ReleaseType | Self::Year | Self::Other(_)
         )
     }
 }

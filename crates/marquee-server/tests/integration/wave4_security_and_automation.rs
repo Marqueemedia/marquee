@@ -520,6 +520,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
         .create_profile(SaveQualityProfileInput {
             name: "Wave4 1080p".to_string(),
             media_type: VirtualMediaType::Movie,
+            language: "any".to_string(),
             mode: ProfileMode::Advanced,
             upgrade_allowed: true,
             cutoff_quality: "Bluray-1080p".to_string(),
@@ -531,6 +532,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             }],
             format_scores: std::collections::BTreeMap::new(),
@@ -578,6 +580,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            options: Default::default(),
             tag_ids: Vec::new(),
         })
         .await

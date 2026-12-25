@@ -279,7 +279,11 @@ mod wave3c_tests {
         );
         assert_eq!(
             parse_release_name("Movie.2024.1080p.BluRay.PTBR-GRP").languages,
-            vec!["Portuguese"]
+            vec!["Portuguese (Brazil)"]
+        );
+        assert_eq!(
+            parse_release_name("Movie.2024.1080p.BluRay.LATINO-GRP").languages,
+            vec!["Spanish (Latino)"]
         );
         // Metadata-only `extract_languages` (metadata_start = 0) still works
         assert_eq!(extract_languages("FRENCH.1080P"), vec!["French"]);

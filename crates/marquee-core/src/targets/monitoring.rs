@@ -24,6 +24,43 @@ use super::{MAX_BATCH_INPUT, TargetService};
 use super::types::VersionTargetDetail;
 
 impl TargetService {
+    /// Toggles `version_targets.monitored` cleanly inside a write transaction and publishes
+    /// `DomainEvent::MediaUpdated` post-commit.
+    pub async fn set_target_monitored(
+        &self,
+        target_id: VersionTargetId,
+        monitored: bool,
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().fixed_offset();
+        let media_item_id = self
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            target_id.as_i64()
+                        )));
+                    };
+                    let item_id = target.media_item_id;
+                    let mut active: version_targets::ActiveModel = target.into();
+                    active.monitored = Set(monitored);
+                    active.updated_at = Set(now);
+                    active.update(tx).await?;
+                    Ok::<_, CoreError>(item_id)
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: MediaItemId::new(media_item_id),
+            reason: "target.updated".to_string(),
+        });
+        Ok(())
+    }
 
     pub async fn apply_monitor_preset(
         &self,

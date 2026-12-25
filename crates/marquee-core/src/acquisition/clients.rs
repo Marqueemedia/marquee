@@ -125,6 +125,10 @@ impl AcquisitionService {
             self.data_dir.as_deref(),
         )?;
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
+        let mut clean_options = input.options.clone();
+        clean_options.normalize();
+        let options_json = serde_json::to_string(&clean_options)
+            .unwrap_or_else(|_| "{}".to_string());
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
 
@@ -139,6 +143,7 @@ impl AcquisitionService {
                 let cat_tv = normalize_category(input.category_tv.as_deref(), "tv");
                 let cat_anime = normalize_category(input.category_anime.as_deref(), "anime");
                 let seed_relocate = seed_relocate.clone();
+                let options_json = options_json.clone();
                 let dedup_tags = dedup_tags.clone();
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
@@ -161,6 +166,7 @@ impl AcquisitionService {
                         add_paused: Set(input.add_paused),
                         ignore_tls_errors: Set(input.ignore_tls_errors),
                         seed_relocate_path: Set(seed_relocate),
+                        options_json: Set(options_json),
                         last_error: Set(None),
                         last_checked_at: Set(None),
                         created_at: Set(now),
@@ -221,6 +227,10 @@ impl AcquisitionService {
             self.data_dir.as_deref(),
         )?;
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
+        let mut clean_options = input.options.clone();
+        clean_options.normalize();
+        let options_json = serde_json::to_string(&clean_options)
+            .unwrap_or_else(|_| "{}".to_string());
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -234,6 +244,7 @@ impl AcquisitionService {
                 let cat_tv = normalize_category(input.category_tv.as_deref(), "tv");
                 let cat_anime = normalize_category(input.category_anime.as_deref(), "anime");
                 let seed_relocate = seed_relocate.clone();
+                let options_json = options_json.clone();
                 let dedup_tags = dedup_tags.clone();
                 Box::pin(async move {
                     let Some(row) = download_clients::Entity::find_by_id(id.as_i64())
@@ -276,6 +287,7 @@ impl AcquisitionService {
                     active.add_paused = Set(input.add_paused);
                     active.ignore_tls_errors = Set(input.ignore_tls_errors);
                     active.seed_relocate_path = Set(seed_relocate);
+                    active.options_json = Set(options_json);
                     active.updated_at = Set(now);
                     let updated = active.update(tx).await.map_err(|e| {
                         if is_unique_violation(&e) {

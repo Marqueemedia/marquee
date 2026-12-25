@@ -157,6 +157,7 @@ fn parse_quality_profile_input(
                         allowed,
                         min_mb_per_min: None,
                         max_mb_per_min: None,
+                        preferred_mb_per_min: None,
                         group: None,
                     });
                 }
@@ -182,6 +183,7 @@ fn parse_quality_profile_input(
                             allowed,
                             min_mb_per_min: None,
                             max_mb_per_min: None,
+                            preferred_mb_per_min: None,
                             group: group_name.clone(),
                         });
                     }
@@ -205,6 +207,7 @@ fn parse_quality_profile_input(
                 allowed: true,
                 min_mb_per_min: None,
                 max_mb_per_min: None,
+                preferred_mb_per_min: None,
                 group: None,
             })
             .collect();
@@ -243,9 +246,22 @@ fn parse_quality_profile_input(
         }
     }
 
+    let language = body
+        .get("language")
+        .and_then(|v| {
+            v.get("name")
+                .and_then(Value::as_str)
+                .or_else(|| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("any")
+        .to_string();
+
     Ok(SaveQualityProfileInput {
         name,
         media_type,
+        language,
         mode: ProfileMode::Advanced,
         upgrade_allowed,
         cutoff_quality,

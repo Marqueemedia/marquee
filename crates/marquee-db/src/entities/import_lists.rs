@@ -27,6 +27,7 @@ pub struct Model {
     pub request_user_id: Option<String>,
     pub owner_user_id: Option<String>,
     pub shared_with_users: bool,
+    pub sync_level: String,
     pub last_synced_at: Option<DateTimeWithTimeZone>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,

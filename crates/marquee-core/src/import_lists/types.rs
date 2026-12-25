@@ -10,8 +10,8 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use marquee_db::entities::import_lists;
 use marquee_domain::{
-    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
-    QualityProfileId, RootFolderId, TagId, UserId,
+    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType,
+    ImportListSyncLevel, LibraryId, QualityProfileId, RootFolderId, TagId, UserId,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub struct ImportListView {
     pub discover_sort_order: i32,
     pub owner_user_id: Option<UserId>,
     pub shared_with_users: bool,
+    pub sync_level: ImportListSyncLevel,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -69,6 +70,8 @@ pub struct CreateImportListInput {
     pub discover_sort_order: i32,
     #[serde(default)]
     pub shared_with_users: bool,
+    #[serde(default)]
+    pub sync_level: ImportListSyncLevel,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -116,6 +119,8 @@ pub struct UpdateImportListInput {
     pub discover_sort_order: i32,
     #[serde(default)]
     pub shared_with_users: bool,
+    #[serde(default)]
+    pub sync_level: ImportListSyncLevel,
     pub target_library_id: Option<LibraryId>,
     pub quality_profile_id: Option<QualityProfileId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -160,6 +165,9 @@ pub struct ImportListSyncOutcome {
     pub skipped_existing: usize,
     pub skipped_excluded: usize,
     pub skipped_filtered: usize,
+    pub unmonitored: usize,
+    pub removed: usize,
+    pub sync_level_logged: usize,
     pub errors: usize,
 }
 
@@ -280,6 +288,7 @@ pub(super) fn model_to_view(
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid action in DB: {e}")))?;
     let media_filter = ImportListMediaFilter::from_str(&row.media_filter)
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid media_filter in DB: {e}")))?;
+    let sync_level = ImportListSyncLevel::from_str(&row.sync_level).unwrap_or_default();
     let config = serde_json::from_str(&row.config_json).unwrap_or(Value::Object(Default::default()));
     let request_user_id = row
         .request_user_id
@@ -305,6 +314,7 @@ pub(super) fn model_to_view(
         discover_sort_order: row.discover_sort_order,
         owner_user_id,
         shared_with_users: row.shared_with_users,
+        sync_level,
         target_library_id: row.target_library_id.map(LibraryId::new),
         quality_profile_id: row.quality_profile_id.map(QualityProfileId::new),
         root_folder_id: row.root_folder_id.map(RootFolderId::new),

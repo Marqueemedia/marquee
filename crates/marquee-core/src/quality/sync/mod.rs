@@ -976,6 +976,7 @@ mod tests {
                     allowed: true,
                     min_mb_per_min: None,
                     max_mb_per_min: None,
+                    preferred_mb_per_min: None,
                     group: None,
                 }],
                 format_scores: BTreeMap::from([("trash:cf-hdr".to_string(), score)]),

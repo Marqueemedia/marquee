@@ -64,6 +64,7 @@ pub(super) fn merge_tier_entry(
                 allowed,
                 min_mb_per_min,
                 max_mb_per_min,
+                preferred_mb_per_min: None,
                 group,
             },
         );
@@ -93,6 +94,7 @@ pub(super) fn build_ordered_tiers(
                     allowed: false,
                     min_mb_per_min: None,
                     max_mb_per_min: None,
+                    preferred_mb_per_min: None,
                     group: None,
                 }),
             );

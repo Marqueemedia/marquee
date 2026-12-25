@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.8"
+    "version": "2.0.0-rc.9"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -11938,6 +11938,20 @@
           "Quality"
         ],
         "operationId": "list_definitions",
+        "parameters": [
+          {
+            "name": "media_type",
+            "in": "query",
+            "description": "Optional filter: `movie` or `series`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "List quality size definitions",
@@ -19121,6 +19135,13 @@
           "preset"
         ],
         "properties": {
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional media type scope (`movie` or `series`). Omit to apply to both."
+          },
           "preset": {
             "type": "string",
             "description": "Preset name: `balanced`, `compact`, `relaxed`, or `trash`."
@@ -20926,7 +20947,8 @@
           "dash",
           "space_dash",
           "space_dash_space",
-          "smart"
+          "smart",
+          "custom"
         ]
       },
       "CompileWarning": {
@@ -21166,6 +21188,9 @@
           "sync_interval_minutes": {
             "type": "integer",
             "format": "int32"
+          },
+          "sync_level": {
+            "$ref": "#/components/schemas/ImportListSyncLevel"
           },
           "tag_ids": {
             "type": "array",
@@ -22562,6 +22587,74 @@
         "type": "string",
         "example": "1"
       },
+      "DownloadClientOptions": {
+        "type": "object",
+        "description": "Per-client advanced behavior options shared between `marquee-core`, `marquee-integrations`,\nand the REST/UI contracts.",
+        "properties": {
+          "post_import_category": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Category to apply after a completed torrent import when supported (e.g. qBittorrent).",
+            "default": null
+          },
+          "qbit_content_layout": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QbitContentLayout",
+                "description": "Content layout override sent to qBittorrent `contentLayout`."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "qbit_first_last_piece_prio": {
+            "type": "boolean",
+            "description": "Prioritize first and last pieces (qBittorrent `firstLastPiecePrio`).",
+            "default": false
+          },
+          "qbit_force_start": {
+            "type": "boolean",
+            "description": "Bypass qBittorrent queue limits via `setForceStart` when not added paused.",
+            "default": false
+          },
+          "qbit_sequential_download": {
+            "type": "boolean",
+            "description": "Download torrent pieces sequentially (qBittorrent `sequentialDownload`).",
+            "default": false
+          },
+          "qbit_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional static tags merged onto every torrent added to qBittorrent.",
+            "default": []
+          },
+          "usenet_older_priority": {
+            "$ref": "#/components/schemas/UsenetPriority",
+            "description": "Priority applied to Usenet releases older than `usenet_recent_age_days`.",
+            "default": "default"
+          },
+          "usenet_recent_age_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Age threshold in days separating recent vs. older Usenet releases (effective default: 14).",
+            "default": null
+          },
+          "usenet_recent_priority": {
+            "$ref": "#/components/schemas/UsenetPriority",
+            "description": "Priority applied to Usenet releases younger than `usenet_recent_age_days`.",
+            "default": "default"
+          }
+        }
+      },
       "DownloadClientResponse": {
         "type": "object",
         "required": [
@@ -22580,6 +22673,7 @@
           "remove_failed",
           "add_paused",
           "ignore_tls_errors",
+          "options",
           "tag_ids",
           "source",
           "created_at",
@@ -22635,6 +22729,9 @@
           },
           "name": {
             "type": "string"
+          },
+          "options": {
+            "$ref": "#/components/schemas/DownloadClientOptions"
           },
           "priority": {
             "type": "integer",
@@ -22736,6 +22833,9 @@
               "type": "string",
               "example": "1"
             }
+          },
+          "language": {
+            "type": "string"
           },
           "media_type": {
             "$ref": "#/components/schemas/VirtualMediaType"
@@ -23096,6 +23196,14 @@
             "minimum": 0
           }
         }
+      },
+      "EpisodeTitleRequired": {
+        "type": "string",
+        "enum": [
+          "always",
+          "bulk_season_releases",
+          "never"
+        ]
       },
       "ErrorEnvelope": {
         "type": "object",
@@ -24567,6 +24675,7 @@
           "show_on_discover",
           "discover_sort_order",
           "shared_with_users",
+          "sync_level",
           "monitored",
           "search_on_add",
           "max_items_per_sync",
@@ -24704,6 +24813,9 @@
             "type": "integer",
             "format": "int32"
           },
+          "sync_level": {
+            "$ref": "#/components/schemas/ImportListSyncLevel"
+          },
           "tag_ids": {
             "type": "array",
             "items": {
@@ -24725,6 +24837,15 @@
             "format": "date-time"
           }
         }
+      },
+      "ImportListSyncLevel": {
+        "type": "string",
+        "enum": [
+          "disabled",
+          "log_only",
+          "unmonitor",
+          "remove_and_keep_files"
+        ]
       },
       "ImportListTestResponse": {
         "type": "object",
@@ -26585,6 +26706,11 @@
             "type": "string",
             "default": "{Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]-{Release Group}"
           },
+          "availability_delay_days": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0
+          },
           "chmod_file": {
             "type": "string",
             "default": "644"
@@ -26592,6 +26718,13 @@
           "chmod_folder": {
             "type": "string",
             "default": "755"
+          },
+          "chown_group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           },
           "colon_replacement": {
             "$ref": "#/components/schemas/ColonReplacement",
@@ -26601,6 +26734,10 @@
             "type": "boolean",
             "default": false
           },
+          "custom_colon_replacement": {
+            "type": "string",
+            "default": ""
+          },
           "daily_episode_format": {
             "type": "string",
             "default": "{Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]-{Release Group}"
@@ -26608,6 +26745,10 @@
           "delete_empty_folders": {
             "type": "boolean",
             "default": true
+          },
+          "episode_title_required": {
+            "$ref": "#/components/schemas/EpisodeTitleRequired",
+            "default": "never"
           },
           "extra_file_extensions": {
             "type": "array",
@@ -26625,6 +26766,22 @@
             ]
           },
           "import_extra_files": {
+            "type": "boolean",
+            "default": true
+          },
+          "metadata_nfo_enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "metadata_nfo_episodes": {
+            "type": "boolean",
+            "default": true
+          },
+          "metadata_nfo_movies": {
+            "type": "boolean",
+            "default": true
+          },
+          "metadata_nfo_series": {
             "type": "boolean",
             "default": true
           },
@@ -31038,6 +31195,14 @@
           "revoked"
         ]
       },
+      "QbitContentLayout": {
+        "type": "string",
+        "enum": [
+          "original",
+          "subfolder",
+          "no_subfolder"
+        ]
+      },
       "QualityDefinitionId": {
         "type": "string",
         "example": "1"
@@ -31046,6 +31211,7 @@
         "type": "object",
         "required": [
           "id",
+          "media_type",
           "quality_name",
           "title",
           "min_mb_per_min"
@@ -31060,6 +31226,9 @@
               "null"
             ],
             "format": "double"
+          },
+          "media_type": {
+            "type": "string"
           },
           "min_mb_per_min": {
             "type": "number",
@@ -31090,6 +31259,7 @@
           "id",
           "name",
           "media_type",
+          "language",
           "mode",
           "upgrade_allowed",
           "cutoff_quality",
@@ -31138,6 +31308,9 @@
           },
           "id": {
             "$ref": "#/components/schemas/QualityProfileId"
+          },
+          "language": {
+            "type": "string"
           },
           "media_type": {
             "$ref": "#/components/schemas/VirtualMediaType"
@@ -31228,6 +31401,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "preferred_mb_per_min": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
           }
         }
       },
@@ -31771,6 +31951,15 @@
           },
           "parsed": {
             "$ref": "#/components/schemas/ParsedRelease"
+          },
+          "preferred_size_delta_tenths": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Absolute distance (in tenths of MB/min) from the tier's `preferred_mb_per_min` target.",
+            "minimum": 0
           },
           "quality": {
             "type": "string"
@@ -33039,6 +33228,9 @@
           "name": {
             "type": "string"
           },
+          "options": {
+            "$ref": "#/components/schemas/DownloadClientOptions"
+          },
           "priority": {
             "type": "integer",
             "format": "int32"
@@ -33447,6 +33639,9 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "language": {
+            "type": "string"
           },
           "media_type": {
             "$ref": "#/components/schemas/VirtualMediaType"
@@ -35111,6 +35306,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "preferred_mb_per_min": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
           }
         }
       },
@@ -36464,6 +36666,9 @@
             "type": "integer",
             "format": "int32"
           },
+          "sync_level": {
+            "$ref": "#/components/schemas/ImportListSyncLevel"
+          },
           "tag_ids": {
             "type": "array",
             "items": {
@@ -37748,6 +37953,17 @@
             "format": "int32"
           }
         }
+      },
+      "UsenetPriority": {
+        "type": "string",
+        "enum": [
+          "default",
+          "paused",
+          "low",
+          "normal",
+          "high",
+          "force"
+        ]
       },
       "UserId": {
         "type": "string",

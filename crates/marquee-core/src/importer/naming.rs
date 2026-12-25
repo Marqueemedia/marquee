@@ -67,6 +67,11 @@ pub(super) fn build_naming_context(
         title: ctx.media_item.title.clone(),
         year: ctx.media_item.year,
         collection: ctx.collection_name.clone(),
+        original_title: ctx
+            .original_title
+            .clone()
+            .or_else(|| Some(ctx.media_item.title.clone())),
+        certification: ctx.media_item.content_rating.clone(),
         tmdb_id,
         tvdb_id,
         imdb_id,
@@ -85,6 +90,7 @@ pub(super) fn build_naming_context(
         audio_codec: meta.audio_codec.clone(),
         audio_channels: meta.audio_channels.clone(),
         audio_languages: meta.audio_languages.clone(),
+        subtitle_languages: meta.subtitle_languages.clone(),
         release_group: meta.release_group.clone(),
         custom_formats: meta.rename_custom_formats.clone(),
         original_filename: original_filename.map(str::to_string),

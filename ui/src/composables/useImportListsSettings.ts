@@ -115,6 +115,7 @@ export function useImportListsSettings() {
     min_year: '' as string,
     max_items_per_sync: 50,
     sync_interval_minutes: 720,
+    sync_level: 'disabled' as ImportListResponse['sync_level'],
   });
 
   const activeProvider = computed(() => getImportListProvider(form.provider));
@@ -279,6 +280,7 @@ export function useImportListsSettings() {
     form.min_year = '';
     form.max_items_per_sync = 50;
     form.sync_interval_minutes = 720;
+    form.sync_level = 'disabled';
     testPreview.value = null;
     modalError.value = '';
     modalFeedback.value = '';
@@ -361,6 +363,7 @@ export function useImportListsSettings() {
     form.min_year = item.min_year != null ? String(item.min_year) : '';
     form.max_items_per_sync = item.max_items_per_sync;
     form.sync_interval_minutes = item.sync_interval_minutes;
+    form.sync_level = item.sync_level ?? 'disabled';
     modalOpen.value = true;
   }
 
@@ -522,6 +525,7 @@ export function useImportListsSettings() {
         min_year: form.min_year.trim() ? Number(form.min_year) : null,
         max_items_per_sync: Number(form.max_items_per_sync) || 50,
         sync_interval_minutes: Number(form.sync_interval_minutes) || 720,
+        sync_level: form.action === 'add_to_library' ? form.sync_level : 'disabled',
         request_user_id:
           form.action === 'create_request'
             ? form.request_user_id || auth.principal?.user_id || null

@@ -178,6 +178,7 @@ pub(super) fn candidate_eval_for_upgrade<'a>(
         runtime_mins,
         indexer_flags: &[],
         original_language,
+        release_year: None,
         community_bad_groups,
         seadex_match,
         seadex_best_bonus,
@@ -784,14 +785,21 @@ pub(super) fn release_matches_item_constraints(
     true
 }
 
-/// Loads all quality profiles hydrated with global size limits into an ID-keyed cache.
+/// Loads all quality profiles hydrated with media-type-appropriate global size limits into an ID-keyed cache.
 pub(super) async fn load_effective_quality_profiles(
     quality: &QualityService,
 ) -> Result<HashMap<i64, QualityProfile>, CoreError> {
-    let global_limits = quality.global_size_limits().await?;
+    let movie_limits = quality.global_size_limits_for_media_type("movie").await?;
+    let series_limits = quality.global_size_limits_for_media_type("series").await?;
     let mut profiles_cache: HashMap<i64, QualityProfile> = HashMap::new();
     for prof in quality.list_profiles().await? {
-        let effective = profile_view_to_domain(&prof).with_global_size_limits(&global_limits);
+        let limits = match prof.media_type {
+            marquee_domain::VirtualMediaType::Series | marquee_domain::VirtualMediaType::Anime => {
+                &series_limits
+            }
+            _ => &movie_limits,
+        };
+        let effective = profile_view_to_domain(&prof).with_global_size_limits(limits);
         profiles_cache.insert(prof.id.as_i64(), effective);
     }
     Ok(profiles_cache)
@@ -873,6 +881,7 @@ mod tests {
             id: QualityProfileId::new(1),
             name: "CF Freeleech".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,
@@ -942,6 +951,7 @@ mod tests {
             id: QualityProfileId::new(2),
             name: "Simple 1080p".to_string(),
             media_type: "movie".to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,

@@ -1038,6 +1038,7 @@ mod tests {
             id: QualityProfileId::new(1),
             name: "Test".to_string(),
             media_type: MediaType::Movie.as_str().to_string(),
+            language: "any".to_string(),
             upgrade_allowed: true,
             cutoff_quality: allowed_tiers
                 .first()
@@ -1054,6 +1055,7 @@ mod tests {
                     allowed: true,
                     min_mb_per_min: None,
                     max_mb_per_min: None,
+                    preferred_mb_per_min: None,
                     group: None,
                 })
                 .collect(),

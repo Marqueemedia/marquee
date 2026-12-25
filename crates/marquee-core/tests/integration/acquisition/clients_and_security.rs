@@ -34,6 +34,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
     let bad_ssrf = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "SSRF".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: "http://169.254.169.254/".to_string(),
@@ -57,6 +58,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
     let client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Main".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: qbit_srv.uri(),
@@ -95,6 +97,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
         .update_download_client(
             client.id,
             SaveDownloadClientInput {
+                options: Default::default(),
                 name: "qBit Main".to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 base_url: qbit_srv.uri(),
@@ -217,6 +220,7 @@ async fn acquisition_origin_change_guard_and_url_redaction() {
     let saved_dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Guard".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: dc_a.uri(),
@@ -243,6 +247,7 @@ async fn acquisition_origin_change_guard_and_url_redaction() {
         .update_download_client(
             saved_dc.id,
             SaveDownloadClientInput {
+                options: Default::default(),
                 name: "qBit Guard".to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 base_url: dc_b.uri(),
@@ -358,6 +363,7 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
     let dc = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "qBit Secret".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: "http://127.0.0.1:18080".to_string(),
@@ -633,6 +639,7 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
         .update_download_client(
             dcs[0].id,
             SaveDownloadClientInput {
+                options: Default::default(),
                 name: dcs[0].name.clone(),
                 client_type: dcs[0].client_type,
                 base_url: dcs[0].base_url.clone(),
@@ -704,6 +711,7 @@ async fn delete_download_client_blocks_active_and_allows_terminal_tracked_downlo
     let client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Removable qBit".to_string(),
             client_type: DownloadClientType::Qbittorrent,
             base_url: "http://127.0.0.1:8080".to_string(),
@@ -798,6 +806,7 @@ async fn wave2a_read_only_safe_mode_blocks_grabs_blackhole_probes_and_short_circ
     let bh_client = rt
         .acquisition
         .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
             name: "Blackhole Safe Test".to_string(),
             client_type: DownloadClientType::TorrentBlackhole,
             base_url: bh_dir.to_string_lossy().to_string(),

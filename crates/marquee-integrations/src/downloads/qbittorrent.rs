@@ -13,7 +13,7 @@ use reqwest::StatusCode;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 
-use marquee_domain::{DownloadClientType, DownloadProtocol};
+use marquee_domain::{DownloadClientType, DownloadProtocol, QbitContentLayout};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
@@ -253,7 +253,14 @@ pub async fn add_download(
         None
     };
     let url = format!("{}/api/v2/torrents/add", clean_base(conn));
-    let clean_tags = normalize_client_tags(&add.tags);
+    let mut merged_tags = add.tags.clone();
+    merged_tags.extend(add.options.qbit_tags.iter().cloned());
+    let clean_tags = normalize_client_tags(&merged_tags);
+    let content_layout_val = add.options.qbit_content_layout.map(|layout| match layout {
+        QbitContentLayout::Original => "Original",
+        QbitContentLayout::Subfolder => "Subfolder",
+        QbitContentLayout::NoSubfolder => "NoSubfolder",
+    });
 
     let (res, _) = send_authed(http, factory, conn, |auth| {
         let mut form = reqwest::multipart::Form::new();
@@ -296,6 +303,15 @@ pub async fn add_download(
         if add.paused {
             form = form.text("paused", "true").text("stopped", "true");
         }
+        if add.options.qbit_sequential_download {
+            form = form.text("sequentialDownload", "true");
+        }
+        if add.options.qbit_first_last_piece_prio {
+            form = form.text("firstLastPiecePrio", "true");
+        }
+        if let Some(layout) = content_layout_val {
+            form = form.text("contentLayout", layout);
+        }
         if let Some(ratio) = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0) {
             form = form.text("ratioLimit", format!("{ratio:.2}"));
         }
@@ -334,7 +350,107 @@ pub async fn add_download(
         .as_deref()
         .and_then(extract_torrent_infohash)
         .or_else(|| extract_magnet_infohash(&add.download_url));
+
+    if add.options.qbit_force_start
+        && !add.paused
+        && let Some(ref hash) = external_id
+        && let Err(err) = set_force_start(http, factory, conn, hash, true).await
+    {
+        tracing::warn!(
+            hash = %hash,
+            error = %err,
+            "qBittorrent setForceStart failed after torrent add"
+        );
+    }
+
     Ok(external_id)
+}
+
+async fn set_force_start(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    external_id: &str,
+    enabled: bool,
+) -> Result<()> {
+    let hash = validate_qbit_hash(external_id)?;
+    let url = format!("{}/api/v2/torrents/setForceStart", clean_base(conn));
+    let val = if enabled { "true" } else { "false" };
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(http.post(&url).form(&[("hashes", hash), ("value", val)]), a)
+    })
+    .await
+    .context("qBittorrent setForceStart failed")?;
+    if !res.status().is_success() {
+        bail!("qBittorrent setForceStart returned HTTP {}", res.status());
+    }
+    Ok(())
+}
+
+/// Move a torrent to `category` via `/api/v2/torrents/setCategory` (e.g. post-import category).
+/// If qBittorrent returns `409 Conflict` because the category does not exist yet, creates it via
+/// `/api/v2/torrents/createCategory` and retries `setCategory` once.
+pub async fn set_category(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    external_id: &str,
+    category: &str,
+) -> Result<()> {
+    let hash = validate_qbit_hash(external_id)?;
+    let category = category.trim();
+    if category.is_empty() || category.len() > 128 || category.chars().any(char::is_control) {
+        bail!("invalid qBittorrent category");
+    }
+    let url = format!("{}/api/v2/torrents/setCategory", clean_base(conn));
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(
+            http.post(&url)
+                .form(&[("hashes", hash), ("category", category)]),
+            a,
+        )
+    })
+    .await
+    .context("qBittorrent setCategory failed")?;
+    if res.status() == reqwest::StatusCode::CONFLICT {
+        let create_url = format!("{}/api/v2/torrents/createCategory", clean_base(conn));
+        let (create_res, _) = send_authed(http, factory, conn, |a| {
+            apply_auth(
+                http.post(&create_url).form(&[("category", category)]),
+                a,
+            )
+        })
+        .await
+        .context("qBittorrent createCategory failed")?;
+        if !create_res.status().is_success()
+            && create_res.status() != reqwest::StatusCode::CONFLICT
+        {
+            bail!(
+                "qBittorrent createCategory returned HTTP {}",
+                create_res.status()
+            );
+        }
+        let (retry_res, _) = send_authed(http, factory, conn, |a| {
+            apply_auth(
+                http.post(&url)
+                    .form(&[("hashes", hash), ("category", category)]),
+                a,
+            )
+        })
+        .await
+        .context("qBittorrent setCategory retry failed")?;
+        if !retry_res.status().is_success() {
+            bail!(
+                "qBittorrent setCategory returned HTTP {}",
+                retry_res.status()
+            );
+        }
+        return Ok(());
+    }
+    if !res.status().is_success() {
+        bail!("qBittorrent setCategory returned HTTP {}", res.status());
+    }
+    Ok(())
 }
 
 const QBIT_QUEUE_PAGE_SIZE: usize = 500;
@@ -1161,5 +1277,142 @@ mod tests {
         set_seed_limits(&http, &factory, &conn, hash, Some(3.0), None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_download_sends_qbit_options_force_start_and_set_category() {
+        use marquee_domain::DownloadClientOptions;
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/add"))
+            .and(body_string_contains("sequentialDownload"))
+            .and(body_string_contains("firstLastPiecePrio"))
+            .and(body_string_contains("contentLayout"))
+            .and(body_string_contains("NoSubfolder"))
+            .and(body_string_contains("extra-tag"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setForceStart"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("value=true"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setCategory"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("category=seeded"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let add_req = AddDownloadRequest {
+            download_url: format!("magnet:?xt=urn:btih:{hash}&dn=Test"),
+            title: "Test".to_string(),
+            category: "movies".to_string(),
+            tags: vec!["marquee".to_string()],
+            options: DownloadClientOptions {
+                qbit_sequential_download: true,
+                qbit_first_last_piece_prio: true,
+                qbit_force_start: true,
+                qbit_content_layout: Some(QbitContentLayout::NoSubfolder),
+                qbit_tags: vec!["extra-tag".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = add_download(&http, &factory, &conn, &add_req).await.unwrap();
+        assert_eq!(out.as_deref(), Some(hash));
+
+        set_category(&http, &factory, &conn, hash, "seeded")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_category_auto_creates_on_409_and_rejects_invalid_names() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let hash = "cccccccccccccccccccccccccccccccccccccccc";
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setCategory"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("category=seeded"))
+            .respond_with(ResponseTemplate::new(409))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/createCategory"))
+            .and(body_string_contains("category=seeded"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setCategory"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("category=seeded"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        set_category(&http, &factory, &conn, hash, "  seeded  ")
+            .await
+            .unwrap();
+
+        assert!(set_category(&http, &factory, &conn, hash, "   ").await.is_err());
+        assert!(
+            set_category(&http, &factory, &conn, hash, "bad\ncat")
+                .await
+                .is_err()
+        );
+        let too_long = "a".repeat(129);
+        assert!(
+            set_category(&http, &factory, &conn, hash, &too_long)
+                .await
+                .is_err()
+        );
     }
 }

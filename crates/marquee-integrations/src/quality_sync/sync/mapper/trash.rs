@@ -25,6 +25,29 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
     for spec in &cf.specifications {
         if spec
             .implementation
+            .eq_ignore_ascii_case("YearSpecification")
+        {
+            let min = spec.fields.get("min").and_then(|v| v.as_i64());
+            let max = spec.fields.get("max").and_then(|v| v.as_i64());
+            if min.is_some() || max.is_some() {
+                let pattern = match (min, max) {
+                    (Some(a), Some(b)) if b >= a => format!("{a}..{b}"),
+                    (Some(a), None) => format!("{a}.."),
+                    (None, Some(b)) => format!("..{b}"),
+                    _ => continue,
+                };
+                conditions.push(FormatCondition {
+                    name: spec.name.clone(),
+                    condition_type: "year".to_string(),
+                    pattern,
+                    negate: spec.negate,
+                    required: spec.required,
+                });
+                continue;
+            }
+        }
+        if spec
+            .implementation
             .eq_ignore_ascii_case("SizeSpecification")
         {
             let min = spec
@@ -254,6 +277,8 @@ pub fn map_trash_implementation(impl_name: &str) -> &'static str {
         "LanguageSpecification" => "language",
         "IndexerFlagSpecification" => "indexer_flag",
         "ReleaseTypeSpecification" => "release_type",
+        "YearSpecification" => "year",
+        "AudioChannelsSpecification" => "audio_channels",
         "SizeSpecification" => "size",
         _ => "release_title",
     }
@@ -268,6 +293,18 @@ pub fn map_arr_numeric_field(
     n: &serde_json::Number,
     is_sonarr: bool,
 ) -> Option<String> {
+    if impl_name == "AudioChannelsSpecification" {
+        let f = n.as_f64()?;
+        if !f.is_finite() || f <= 0.0 || f > 32.0 {
+            return None;
+        }
+        let formatted = if f.fract() == 0.0 {
+            format!("{f:.1}")
+        } else {
+            format!("{f}")
+        };
+        return Some(format!("^{}$", formatted.replace('.', r"\.")));
+    }
     let v = n.as_i64()?;
     match impl_name {
         "ResolutionSpecification" => Some(format!("{v}p")),
@@ -350,8 +387,8 @@ pub fn map_arr_numeric_field(
                 30 => Some("Ukrainian".to_string()),
                 31 => Some("Slovak".to_string()),
                 32 => Some("Thai".to_string()),
-                33 => Some("Portuguese".to_string()), // Portuguese (Brazil)
-                34 => Some("Spanish".to_string()),    // Spanish (Latino)
+                33 => Some("Portuguese (Brazil)".to_string()),
+                34 => Some("Spanish (Latino)".to_string()),
                 35 => Some("Romanian".to_string()),
                 36 => Some("Latvian".to_string()),
                 37 => Some("Persian".to_string()),
@@ -376,14 +413,14 @@ pub fn map_arr_numeric_field(
                 27 => Some("Romanian".to_string()),
                 28 => Some("Thai".to_string()),
                 29 => Some("Bulgarian".to_string()),
-                30 => Some("Portuguese".to_string()), // Portuguese (Brazil)
+                30 => Some("Portuguese (Brazil)".to_string()),
                 31 => Some("Arabic".to_string()),
                 32 => Some("Ukrainian".to_string()),
                 33 => Some("Persian".to_string()),
                 34 => Some("Bengali".to_string()),
                 35 => Some("Slovak".to_string()),
                 36 => Some("Latvian".to_string()),
-                37 => Some("Spanish".to_string()), // Spanish (Latino)
+                37 => Some("Spanish (Latino)".to_string()),
                 38 => Some("Catalan".to_string()),
                 39 => Some("Croatian".to_string()),
                 40 => Some("Serbian".to_string()),
@@ -427,24 +464,25 @@ fn resolve_trash_numeric_spec(
     n: &serde_json::Number,
     is_sonarr: bool,
 ) -> Option<(String, String)> {
-    let v = n.as_i64()?;
-    if impl_name == "SourceSpecification" {
-        if is_sonarr && matches!(v, 2 | 7) {
-            return map_arr_numeric_field(impl_name, n, is_sonarr)
-                .map(|pat| ("quality_modifier".to_string(), pat));
-        }
-        if !is_sonarr {
-            match v {
-                3 => return Some(("release_title".to_string(), r"\b(?:TELECINE|TC)\b".to_string())),
-                4 => return Some(("release_title".to_string(), r"\b(?:WORKPRINT|WP)\b".to_string())),
-                _ => {}
+    if let Some(v) = n.as_i64() {
+        if impl_name == "SourceSpecification" {
+            if is_sonarr && matches!(v, 2 | 7) {
+                return map_arr_numeric_field(impl_name, n, is_sonarr)
+                    .map(|pat| ("quality_modifier".to_string(), pat));
             }
+            if !is_sonarr {
+                match v {
+                    3 => return Some(("release_title".to_string(), r"\b(?:TELECINE|TC)\b".to_string())),
+                    4 => return Some(("release_title".to_string(), r"\b(?:WORKPRINT|WP)\b".to_string())),
+                    _ => {}
+                }
+            }
+        } else if impl_name == "QualityModifierSpecification" && v == 2 {
+            return Some((
+                "release_title".to_string(),
+                r"\b(?:SCREENER|SCR|DVDSCR|BDSCR)\b".to_string(),
+            ));
         }
-    } else if impl_name == "QualityModifierSpecification" && v == 2 {
-        return Some((
-            "release_title".to_string(),
-            r"\b(?:SCREENER|SCR|DVDSCR|BDSCR)\b".to_string(),
-        ));
     }
     map_arr_numeric_field(impl_name, n, is_sonarr)
         .map(|pat| (map_trash_implementation(impl_name).to_string(), pat))
@@ -500,5 +538,122 @@ mod phase0_trash_tests {
         let converted = convert_trash_cf(&cf, true).expect("convert cf");
         assert_eq!(converted.conditions[0].condition_type, "release_type");
         assert_eq!(converted.conditions[0].pattern, "season_pack");
+    }
+
+    #[test]
+    fn year_audio_channels_and_regional_languages_map_cleanly() {
+        let cf = TrashCustomFormat {
+            trash_id: "test-track-a".to_string(),
+            name: "Track A Specs".to_string(),
+            include_when_renaming: false,
+            trash_scores: BTreeMap::new(),
+            specifications: vec![
+                TrashSpecification {
+                    name: "2020s".to_string(),
+                    implementation: "YearSpecification".to_string(),
+                    negate: false,
+                    required: true,
+                    fields: serde_json::json!({ "min": 2020, "max": 2025 }),
+                },
+                TrashSpecification {
+                    name: "7.1".to_string(),
+                    implementation: "AudioChannelsSpecification".to_string(),
+                    negate: false,
+                    required: true,
+                    fields: serde_json::json!({ "value": "^7\\.1$" }),
+                },
+                TrashSpecification {
+                    name: "PT-BR".to_string(),
+                    implementation: "LanguageSpecification".to_string(),
+                    negate: false,
+                    required: false,
+                    fields: serde_json::json!({ "value": 30 }),
+                },
+            ],
+        };
+        let converted = convert_trash_cf(&cf, false).expect("convert cf");
+        assert_eq!(converted.conditions[0].condition_type, "year");
+        assert_eq!(converted.conditions[0].pattern, "2020..2025");
+        assert_eq!(converted.conditions[1].condition_type, "audio_channels");
+        assert_eq!(converted.conditions[2].pattern, "Portuguese (Brazil)");
+
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::json!(33).as_number().unwrap().clone(), true).as_deref(),
+            Some("Portuguese (Brazil)")
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::json!(34).as_number().unwrap().clone(), true).as_deref(),
+            Some("Spanish (Latino)")
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::json!(37).as_number().unwrap().clone(), false).as_deref(),
+            Some("Spanish (Latino)")
+        );
+    }
+
+    #[test]
+    fn audio_channels_numeric_floats_and_integers_map_to_regex() {
+        let cf = TrashCustomFormat {
+            trash_id: "test-audio-ch-num".to_string(),
+            name: "Surround Audio".to_string(),
+            include_when_renaming: false,
+            trash_scores: BTreeMap::new(),
+            specifications: vec![
+                TrashSpecification {
+                    name: "5.1".to_string(),
+                    implementation: "AudioChannelsSpecification".to_string(),
+                    negate: false,
+                    required: false,
+                    fields: serde_json::json!({ "value": 5.1 }),
+                },
+                TrashSpecification {
+                    name: "7.1".to_string(),
+                    implementation: "AudioChannelsSpecification".to_string(),
+                    negate: false,
+                    required: false,
+                    fields: serde_json::json!({ "value": 7.1 }),
+                },
+                TrashSpecification {
+                    name: "Stereo".to_string(),
+                    implementation: "AudioChannelsSpecification".to_string(),
+                    negate: false,
+                    required: false,
+                    fields: serde_json::json!({ "value": 2 }),
+                },
+            ],
+        };
+        let converted = convert_trash_cf(&cf, false).expect("convert cf");
+        assert_eq!(converted.conditions.len(), 3);
+        assert_eq!(converted.conditions[0].condition_type, "audio_channels");
+        assert_eq!(converted.conditions[0].pattern, r"^5\.1$");
+        assert_eq!(converted.conditions[1].condition_type, "audio_channels");
+        assert_eq!(converted.conditions[1].pattern, r"^7\.1$");
+        assert_eq!(converted.conditions[2].condition_type, "audio_channels");
+        assert_eq!(converted.conditions[2].pattern, r"^2\.0$");
+
+        let cf_51 = marquee_domain::quality::compiled::CompiledCustomFormat::compile(
+            marquee_domain::quality::CustomFormat {
+                id: marquee_domain::CustomFormatId::new(1),
+                name: "5.1".to_string(),
+                description: None,
+                category: "audio".to_string(),
+                include_when_renaming: false,
+                conditions: vec![converted.conditions[0].clone()],
+                source: "trash".to_string(),
+                external_id: None,
+            },
+        );
+        let title_51 = "Movie.2024.1080p.WEB-DL.DDP5.1-GRP";
+        let title_71 = "Movie.2024.1080p.WEB-DL.TrueHD.7.1-GRP";
+        assert!(marquee_domain::quality::matches_custom_format(
+            title_51,
+            &marquee_domain::parser::parse_release_name(title_51),
+            &cf_51,
+        ));
+        assert!(!marquee_domain::quality::matches_custom_format(
+            title_71,
+            &marquee_domain::parser::parse_release_name(title_71),
+            &cf_51,
+        ));
     }
 }

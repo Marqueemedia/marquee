@@ -96,12 +96,14 @@ pub fn normalize_external_quality(raw: &str) -> Option<String> {
         "bluray-1080p" => "Bluray-1080p",
         "webdl-1080p" | "web-dl-1080p" | "web-1080p" => "WEBDL-1080p",
         "webrip-1080p" => "WEBRip-1080p",
-        "bluray-720p" => "Bluray-720p",
+        "bluray-720p" | "remux-720p" | "bluray-720p-remux" => "Bluray-720p",
         "webdl-720p" | "web-dl-720p" | "web-720p" => "WEBDL-720p",
         "webrip-720p" => "WEBRip-720p",
-        "hdtv-1080p" => "HDTV-1080p",
+        "hdtv-1080p" | "hdtv-1080i" | "raw-hd" | "rawhd" => "HDTV-1080p",
+        "br-disk" | "brdisk" => "Bluray-1080p",
         "hdtv-720p" => "HDTV-720p",
-        "sd" | "dvd" | "sdtv" | "webdl-480p" | "webrip-480p" | "bluray-480p" | "576p" => "SD",
+        "sd" | "dvd" | "dvd-r" | "dvdr" | "dvd-screener" | "regional" | "sdtv" | "webdl-480p"
+        | "webrip-480p" | "bluray-480p" | "576p" => "SD",
         "telesync" | "ts" | "hdts" | "tsrip" | "telecine" | "tc" | "hdtc" | "dvdscr" | "bdscr"
         | "webscr" | "screener" | "scr" => "Telesync",
         "cam" | "hdcam" | "camrip" | "workprint" | "wp" => "CAM",

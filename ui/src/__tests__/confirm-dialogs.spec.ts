@@ -506,7 +506,73 @@ describe('Confirmation dialog safeguards', () => {
     document.body.querySelector<HTMLButtonElement>('button[data-confirm]')!.click();
     await flushPromises();
 
-    expect(qualityApi.applyQualitySizePreset).toHaveBeenCalledWith({ preset: 'compact' });
+    expect(qualityApi.applyQualitySizePreset).toHaveBeenCalledWith({
+      preset: 'compact',
+      media_type: 'movie',
+    });
+    wrapper.unmount();
+  });
+
+  it('FileSizeLimitsTab merges series preset updates without erasing movie definitions', async () => {
+    vi.mocked(qualityApi.applyQualitySizePreset).mockResolvedValue([
+      {
+        id: '2',
+        media_type: 'series',
+        quality_name: 'Bluray-1080p',
+        title: '1080p Blu-ray',
+        min_mb_per_min: 10,
+        max_mb_per_min: 60,
+        preferred_mb_per_min: null,
+      },
+    ] as never);
+
+    const wrapper = mount(FileSizeLimitsTab, {
+      props: {
+        definitions: [
+          {
+            id: '1',
+            media_type: 'movie',
+            quality_name: 'Bluray-1080p',
+            title: '1080p Blu-ray',
+            min_mb_per_min: 30,
+            max_mb_per_min: 200,
+            preferred_mb_per_min: 100,
+          },
+          {
+            id: '2',
+            media_type: 'series',
+            quality_name: 'Bluray-1080p',
+            title: '1080p Blu-ray',
+            min_mb_per_min: 20,
+            max_mb_per_min: 140,
+            preferred_mb_per_min: null,
+          },
+        ] as never,
+      },
+      global: { plugins: [i18n] },
+    });
+    await flushPromises();
+
+    const tvBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'TV Series');
+    expect(tvBtn).toBeDefined();
+    await tvBtn!.trigger('click');
+    await flushPromises();
+
+    const compactBtn = wrapper.findAll('button').find((b) => b.text().includes('Compact'));
+    await compactBtn!.trigger('click');
+    await flushPromises();
+
+    document.body.querySelector<HTMLButtonElement>('button[data-confirm]')!.click();
+    await flushPromises();
+
+    expect(qualityApi.applyQualitySizePreset).toHaveBeenCalledWith({
+      preset: 'compact',
+      media_type: 'series',
+    });
+    const emitted = wrapper.emitted('updated')?.[0]?.[0] as Array<{ id: string; media_type: string; min_mb_per_min: number }>;
+    expect(emitted).toHaveLength(2);
+    expect(emitted.find((d) => d.id === '1')).toMatchObject({ media_type: 'movie', min_mb_per_min: 30 });
+    expect(emitted.find((d) => d.id === '2')).toMatchObject({ media_type: 'series', min_mb_per_min: 10 });
     wrapper.unmount();
   });
 

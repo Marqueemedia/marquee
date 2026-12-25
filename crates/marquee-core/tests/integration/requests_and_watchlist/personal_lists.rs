@@ -33,6 +33,7 @@ fn sample_tmdb_config(list_id: u64) -> serde_json::Value {
 
 fn global_create_input(name: &str, list_id: u64, shared: bool) -> CreateImportListInput {
     CreateImportListInput {
+        sync_level: Default::default(),
         name: name.to_string(),
         provider: ImportListProviderType::Tmdb,
         enabled: true,
@@ -624,4 +625,500 @@ async fn personal_mdblist_never_falls_back_to_admin_global_api_key() {
             .await,
         Err(CoreError::Validation { .. })
     ));
+}
+
+#[tokio::test]
+async fn import_list_sync_level_reconciles_safely_with_provenance_and_empty_fetch_guard() {
+    use std::sync::{Arc, Mutex};
+    use marquee_core::{
+        CreateLibraryInput, UpdateImportListInput,
+    };
+    use marquee_db::entities::{
+        import_list_managed_targets, media_files, version_targets,
+    };
+    use marquee_domain::{
+        ImportListSyncLevel, MediaType, MinimumAvailability, MonitorPreset, ScanLabelMode,
+        ScanProfileMode,
+    };
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct DynamicJson(Arc<Mutex<serde_json::Value>>);
+    impl Respond for DynamicJson {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let body = self.0.lock().unwrap().clone();
+            ResponseTemplate::new(200).set_body_json(body)
+        }
+    }
+
+    let (dir, rt) = test_runtime_without_ffprobe("import_list_sync_level.sqlite", false).await;
+    let lib_root = dir.path().join("movies");
+    std::fs::create_dir_all(&lib_root).unwrap();
+
+    let (admin, _) = rt
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.test".to_string()),
+                password: "password1234".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("setup admin");
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![lib_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create movie library");
+
+    let now = Utc::now().fixed_offset();
+
+    let feed_a_payload = Arc::new(Mutex::new(serde_json::json!([
+        { "tmdbId": 550, "title": "Fight Club", "year": 1999, "media_type": "movie" },
+        { "tmdbId": 603, "title": "The Matrix", "year": 1999, "media_type": "movie" }
+    ])));
+    let feed_b_payload = Arc::new(Mutex::new(serde_json::json!([
+        { "tmdbId": 603, "title": "The Matrix", "year": 1999, "media_type": "movie" }
+    ])));
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list-a.json"))
+        .respond_with(DynamicJson(feed_a_payload.clone()))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/list-b.json"))
+        .respond_with(DynamicJson(feed_b_payload.clone()))
+        .mount(&srv)
+        .await;
+
+    let make_update = |name: &str, url: &str, sync_level: ImportListSyncLevel| UpdateImportListInput {
+        name: name.to_string(),
+        enabled: true,
+        action: ImportListAction::AddToLibrary,
+        media_filter: ImportListMediaFilter::Movie,
+        config: serde_json::json!({
+            "url": url,
+            "default_media_type": "movie",
+            "limit": 20
+        }),
+        secret_override: None,
+        clear_secret: None,
+        trakt_oauth_grant_id: None,
+        oauth_grant_id: None,
+        show_on_discover: false,
+        shared_with_users: false,
+        discover_sort_order: 10,
+        target_library_id: Some(lib.id),
+        quality_profile_id: None,
+        root_folder_id: None,
+        monitored: true,
+        search_on_add: false,
+        min_rating: None,
+        min_year: None,
+        max_items_per_sync: 20,
+        sync_interval_minutes: 60,
+        sync_level,
+        request_user_id: None,
+        tag_ids: vec![],
+    };
+
+    let url_a = format!("{}/list-a.json", srv.uri());
+    let url_b = format!("{}/list-b.json", srv.uri());
+
+    let list_a = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "List A".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: true,
+                action: ImportListAction::AddToLibrary,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({ "url": url_a, "default_media_type": "movie", "limit": 20 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 10,
+                target_library_id: Some(lib.id),
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::Disabled,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create list A");
+
+    let list_b = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "List B".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: true,
+                action: ImportListAction::AddToLibrary,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({ "url": url_b, "default_media_type": "movie", "limit": 20 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 11,
+                target_library_id: Some(lib.id),
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::Disabled,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create list B");
+
+    // Initial sync: list A adds 550 & 603; list B also claims provenance on 603.
+    let s1 = rt
+        .import_lists
+        .sync_list(list_a.id, CancellationToken::new())
+        .await
+        .expect("sync A initial");
+    assert_eq!(s1.added_to_library, 2);
+    let _ = rt
+        .import_lists
+        .sync_list(list_b.id, CancellationToken::new())
+        .await
+        .expect("sync B initial");
+
+    let prov_a_rows = import_list_managed_targets::Entity::find()
+        .filter(import_list_managed_targets::Column::ImportListId.eq(list_a.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(prov_a_rows.len(), 2, "list A should record provenance for both added movies");
+    let target_a_id = prov_a_rows
+        .iter()
+        .find(|r| r.tmdb_id == 550)
+        .expect("provenance for 550")
+        .version_target_id;
+    let target_b_id = prov_a_rows
+        .iter()
+        .find(|r| r.tmdb_id == 603)
+        .expect("provenance for 603")
+        .version_target_id;
+    let target_a = version_targets::Entity::find_by_id(target_a_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("target A created");
+
+    // 1. Empty upstream fetch safety: must never unmonitor/remove managed targets.
+    *feed_a_payload.lock().unwrap() = serde_json::json!([]);
+    rt.import_lists
+        .update_for_actor(
+            list_a.id,
+            make_update("List A", &url_a, ImportListSyncLevel::Unmonitor),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let empty_out = rt
+        .import_lists
+        .sync_list(list_a.id, CancellationToken::new())
+        .await
+        .expect("sync A empty");
+    assert_eq!(empty_out.unmonitored, 0, "empty fetch must never unmonitor targets");
+    assert!(
+        version_targets::Entity::find_by_id(target_a.id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored
+    );
+
+    // 2. Non-empty fetch dropping 550 & 603 (keeps 155)
+    *feed_a_payload.lock().unwrap() = serde_json::json!([
+        { "tmdbId": 155, "title": "The Dark Knight", "year": 2008, "media_type": "movie" }
+    ]);
+
+    // 2a. Disabled
+    rt.import_lists
+        .update_for_actor(
+            list_a.id,
+            make_update("List A", &url_a, ImportListSyncLevel::Disabled),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let disabled_out = rt
+        .import_lists
+        .sync_list(list_a.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(disabled_out.unmonitored, 0);
+    assert_eq!(disabled_out.removed, 0);
+    assert_eq!(disabled_out.sync_level_logged, 0);
+    assert!(
+        version_targets::Entity::find_by_id(target_a.id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored
+    );
+
+    // 2b. LogOnly (shared 603 skipped; only 550 logged)
+    rt.import_lists
+        .update_for_actor(
+            list_a.id,
+            make_update("List A", &url_a, ImportListSyncLevel::LogOnly),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let log_out = rt
+        .import_lists
+        .sync_list(list_a.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(log_out.sync_level_logged, 1);
+    assert!(
+        version_targets::Entity::find_by_id(target_a.id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored
+    );
+
+    // 2c. Unmonitor (unmonitors 550; leaves shared 603 monitored)
+    rt.import_lists
+        .update_for_actor(
+            list_a.id,
+            make_update("List A", &url_a, ImportListSyncLevel::Unmonitor),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let unmon_out = rt
+        .import_lists
+        .sync_list(list_a.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(unmon_out.unmonitored, 1);
+    assert!(
+        !version_targets::Entity::find_by_id(target_a.id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored
+    );
+    assert!(
+        version_targets::Entity::find_by_id(target_b_id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .monitored,
+        "shared target managed by list B must remain monitored"
+    );
+
+    // 2d. RemoveAndKeepFiles: re-insert provenance for target A, attach a real file on disk, and verify DB row removed while file stays.
+    let movie_dir = lib_root.join("Fight Club (1999)");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let movie_file = movie_dir.join("Fight Club (1999).mkv");
+    std::fs::write(&movie_file, b"keep-me-on-disk").unwrap();
+    let list_a_id_raw = list_a.id.as_i64();
+    let target_a_id_raw = target_a.id;
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_files::ActiveModel {
+                    version_target_id: Set(target_a_id_raw),
+                    relative_path: Set("Fight Club (1999)/Fight Club (1999).mkv".to_string()),
+                    size_bytes: Set(15),
+                    quality_tier: Set(Some("Bluray-1080p".to_string())),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                import_list_managed_targets::ActiveModel {
+                    import_list_id: Set(list_a_id_raw),
+                    version_target_id: Set(target_a_id_raw),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(550),
+                    added_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .expect("seed file and provenance for target A");
+
+    rt.import_lists
+        .update_for_actor(
+            list_a.id,
+            make_update("List A", &url_a, ImportListSyncLevel::RemoveAndKeepFiles),
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let rm_out = rt
+        .import_lists
+        .sync_list(list_a.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rm_out.removed, 1);
+    assert!(
+        version_targets::Entity::find_by_id(target_a.id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .is_none(),
+        "target A DB record should be removed"
+    );
+    assert!(
+        movie_file.exists(),
+        "remove_and_keep_files must preserve the media file on disk"
+    );
+    assert!(
+        version_targets::Entity::find_by_id(target_b_id)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .is_some(),
+        "shared target managed by list B must remain present"
+    );
+
+    // Non-AddToLibrary lists must persist sync_level as Disabled on create and reset on update.
+    let browse_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Browse Only Clamped".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: false,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({
+                    "url": url_a,
+                    "default_media_type": "movie",
+                    "limit": 20
+                }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 20,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: false,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::RemoveAndKeepFiles,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    assert_eq!(browse_list.sync_level, ImportListSyncLevel::Disabled);
+
+    let req_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Request Clamped".to_string(),
+                provider: ImportListProviderType::CustomJson,
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({
+                    "url": url_a,
+                    "default_media_type": "movie",
+                    "limit": 20
+                }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 21,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: false,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::RemoveAndKeepFiles,
+                request_user_id: Some(admin.user_id),
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_list.sync_level, ImportListSyncLevel::Disabled);
+
+    let mut downgrade_update = make_update("List A", &url_a, ImportListSyncLevel::RemoveAndKeepFiles);
+    downgrade_update.action = ImportListAction::BrowseOnly;
+    let downgraded = rt
+        .import_lists
+        .update_for_actor(list_a.id, downgrade_update, Some(&admin))
+        .await
+        .unwrap();
+    assert_eq!(downgraded.sync_level, ImportListSyncLevel::Disabled);
 }

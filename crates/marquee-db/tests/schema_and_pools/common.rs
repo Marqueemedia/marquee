@@ -1,4 +1,4 @@
-//! Shared SQLite fixture helpers and canonical 82-table inventory for `schema_and_pools`.
+//! Shared SQLite fixture helpers and canonical 86-table inventory for `schema_and_pools`.
 
 use marquee_db::pools::DbPools;
 use sea_orm::{ConnectionTrait, Statement};
@@ -88,6 +88,7 @@ pub(crate) const EXPECTED_TABLES: &[&str] = &[
     "user_invites",
     "import_lists",
     "import_list_items",
+    "import_list_managed_targets",
     "import_list_tags",
     "user_import_list_preferences",
 ];

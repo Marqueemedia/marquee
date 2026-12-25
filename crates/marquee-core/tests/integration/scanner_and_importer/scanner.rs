@@ -782,6 +782,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let prof_1080_web = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Simple 1080p WEB".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Simple,
@@ -803,6 +804,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let prof_4k_remux = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Simple 4K Remux".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Simple,
@@ -830,6 +832,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
     let _prof_advanced = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Advanced 4K Remux".to_string(),
             media_type: VirtualMediaType::Movie,
             mode: ProfileMode::Advanced,

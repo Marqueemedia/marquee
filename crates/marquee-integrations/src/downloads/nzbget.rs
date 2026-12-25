@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use marquee_domain::{DownloadClientType, DownloadProtocol};
+use marquee_domain::{DownloadClientType, DownloadProtocol, UsenetPriority};
 
 use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json};
@@ -78,6 +78,24 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
     })
 }
 
+fn nzbget_priority_value(add: &AddDownloadRequest) -> i32 {
+    if add.paused {
+        return -100;
+    }
+    let prio = if add.is_recent.unwrap_or(true) {
+        add.options.usenet_recent_priority
+    } else {
+        add.options.usenet_older_priority
+    };
+    match prio {
+        UsenetPriority::Default | UsenetPriority::Normal => 0,
+        UsenetPriority::Paused => -100,
+        UsenetPriority::Low => -50,
+        UsenetPriority::High => 50,
+        UsenetPriority::Force => 900,
+    }
+}
+
 pub async fn add_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
@@ -93,6 +111,7 @@ pub async fn add_download(
     } else {
         format!("{}.nzb", add.title)
     };
+    let priority = nzbget_priority_value(add);
     let val = rpc_call(
         http,
         conn,
@@ -101,7 +120,7 @@ pub async fn add_download(
             filename,
             content,
             add.category,
-            0,
+            priority,
             false,
             add.paused,
             "",
@@ -611,5 +630,69 @@ mod tests {
             found[0].remote_output_path.as_deref(),
             Some("/downloads/Release.205")
         );
+    }
+
+    #[tokio::test]
+    async fn add_download_sends_configured_priority_param() {
+        use marquee_domain::DownloadClientOptions;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/jsonrpc"))
+            .and(body_json(json!({
+                "version": "1.1",
+                "method": "append",
+                "params": [
+                    "Show.S01E01.nzb",
+                    "https://idx.example/get/1",
+                    "tv",
+                    50,
+                    false,
+                    false,
+                    "",
+                    0,
+                    "SCORE",
+                    []
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "version": "1.1",
+                "result": 42,
+                "error": null
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Nzbget,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let id = add_download(
+            &http,
+            &conn,
+            &AddDownloadRequest {
+                download_url: "https://idx.example/get/1".to_string(),
+                title: "Show.S01E01".to_string(),
+                category: "tv".to_string(),
+                options: DownloadClientOptions {
+                    usenet_recent_priority: UsenetPriority::High,
+                    usenet_older_priority: UsenetPriority::Low,
+                    ..Default::default()
+                },
+                is_recent: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(id.as_deref(), Some("42"));
     }
 }

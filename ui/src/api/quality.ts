@@ -55,8 +55,10 @@ export type SaveSyncSourceWithPolicy = SaveProfileSyncSourceBody;
 
 // ── Definitions ──────────────────────────────────────────────────────────
 
-export function listQualityDefinitions(): Promise<QualityDefinitionResponse[]> {
-  return api.get('/api/v1/quality/definitions');
+export function listQualityDefinitions(mediaType?: 'movie' | 'series'): Promise<QualityDefinitionResponse[]> {
+  return api.get('/api/v1/quality/definitions', {
+    query: mediaType ? { media_type: mediaType } : undefined,
+  });
 }
 
 export function updateQualityDefinition(

@@ -528,6 +528,7 @@ pub(crate) fn model_to_client_view(
         add_paused: r.add_paused,
         ignore_tls_errors: r.ignore_tls_errors,
         seed_relocate_path: r.seed_relocate_path,
+        options: serde_json::from_str(&r.options_json).unwrap_or_default(),
         tag_ids,
         source: "manual".to_string(),
         last_error: r.last_error,

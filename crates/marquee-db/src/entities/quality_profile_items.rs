@@ -13,6 +13,7 @@ pub struct Model {
     pub allowed: bool,
     pub min_mb_per_min: Option<f64>,
     pub max_mb_per_min: Option<f64>,
+    pub preferred_mb_per_min: Option<f64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

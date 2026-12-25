@@ -99,6 +99,7 @@ pub(super) async fn create_simple_profile(
     let p = rt
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: name.to_string(),
             media_type,
             mode: ProfileMode::Advanced,
@@ -109,6 +110,7 @@ pub(super) async fn create_simple_profile(
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -116,6 +118,7 @@ pub(super) async fn create_simple_profile(
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,

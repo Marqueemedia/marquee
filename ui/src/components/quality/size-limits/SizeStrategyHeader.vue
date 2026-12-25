@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Header bar for switching Movies/TV Series size limits, selecting preset strategies, toggling preview runtimes, and editing exact MB/min overrides.
+ */
 import { Check, Loader2, RotateCcw, Save, SlidersHorizontal } from 'lucide-vue-next';
 import type { QualityDefinitionResponse } from '@/api/quality';
 import { formatSizeFromMbMin, qualityDisplayLabel } from '@/lib/quality';
@@ -22,11 +25,13 @@ defineProps<{
 const showMbMin = defineModel<boolean>('showMbMin', { required: true });
 const showCustomTable = defineModel<boolean>('showCustomTable', { required: true });
 const runtimeId = defineModel<RuntimeId>('runtimeId', { required: true });
+const mediaType = defineModel<'movie' | 'series'>('mediaType', { required: true });
 
 const emit = defineEmits<{
   selectStrategy: [presetKey: string];
   updateMin: [tierName: string, raw: string];
   updateMax: [tierName: string, raw: string];
+  updatePreferred: [tierName: string, raw: string];
   discard: [];
   save: [];
 }>();
@@ -45,6 +50,32 @@ const emit = defineEmits<{
           <span v-if="dirty" class="chip text-warn">UNSAVED</span>
         </div>
         <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div class="inline-flex rounded-ui border border-border overflow-hidden" role="group" aria-label="Size limit media type">
+            <button
+              type="button"
+              class="px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors"
+              :class="
+                mediaType === 'movie'
+                  ? 'bg-accent text-accent-fg font-semibold'
+                  : 'bg-bg text-muted hover:text-fg'
+              "
+              @click="mediaType = 'movie'"
+            >
+              Movies
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors border-l border-border"
+              :class="
+                mediaType === 'series'
+                  ? 'bg-accent text-accent-fg font-semibold'
+                  : 'bg-bg text-muted hover:text-fg'
+              "
+              @click="mediaType = 'series'"
+            >
+              TV Series
+            </button>
+          </div>
           <label class="inline-flex items-center gap-1.5 text-xs text-muted cursor-pointer select-none">
             <input v-model="showMbMin" type="checkbox" class="accent-[var(--accent)]" />
             <span>Show raw MB/min</span>
@@ -121,7 +152,7 @@ const emit = defineEmits<{
                   {{ formatSizeFromMbMin(tier.max_mb_per_min ?? null, activeRuntime.mins) }}
                 </span>
               </div>
-              <div class="grid grid-cols-2 gap-2">
+              <div class="grid grid-cols-3 gap-2">
                 <label class="block space-y-1">
                   <span class="micro-label">Min MB/min</span>
                   <input
@@ -131,6 +162,18 @@ const emit = defineEmits<{
                     step="0.1"
                     class="field font-mono text-base sm:text-xs"
                     @input="emit('updateMin', tier.quality_name, ($event.target as HTMLInputElement).value)"
+                  />
+                </label>
+                <label class="block space-y-1">
+                  <span class="micro-label">Pref MB/min</span>
+                  <input
+                    :value="tier.preferred_mb_per_min ?? ''"
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    placeholder="Auto"
+                    class="field font-mono text-base sm:text-xs"
+                    @input="emit('updatePreferred', tier.quality_name, ($event.target as HTMLInputElement).value)"
                   />
                 </label>
                 <label class="block space-y-1">

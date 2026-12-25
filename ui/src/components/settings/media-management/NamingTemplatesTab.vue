@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Settings tab for movie/episode naming templates, custom colon replacement, presets, token insertion, and live path preview.
+ */
 import { computed, ref } from 'vue';
 import {
   ChevronDown,
@@ -175,7 +178,17 @@ function insertToken(token: string): void {
             <option value="space_dash">Space Dash ( -)</option>
             <option value="dash">Dash (-)</option>
             <option value="delete">Delete</option>
+            <option value="custom">Custom</option>
           </select>
+          <input
+            v-if="config.colon_replacement === 'custom'"
+            v-model="config.custom_colon_replacement"
+            type="text"
+            maxlength="16"
+            placeholder="Replacement text (e.g. ' - ')"
+            aria-label="Custom colon replacement"
+            class="field font-mono text-base sm:text-sm mt-1.5"
+          />
         </label>
         <label class="block space-y-1">
           <span class="micro-label">Multi-Episode Style</span>

@@ -21,8 +21,8 @@ use marquee_integrations::http::validate_base_url;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, is_valid_safe_unix_mode,
-    validate_recycle_bin_path,
+    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, is_valid_chown_group,
+    is_valid_safe_unix_mode, validate_recycle_bin_path,
 };
 use crate::requests::{CONFIG_KEY_REQUESTS_SETTINGS, RequestSettings};
 use crate::routing::{CONFIG_KEY_VERSIONS_SETTINGS, VersionsSettings};
@@ -571,6 +571,29 @@ fn validate_media_management_backup(cfg: &MediaManagementConfig) -> Result<(), C
                 Some("content"),
             ));
         }
+    }
+    if let Some(ref grp) = cfg.chown_group
+        && !grp.trim().is_empty()
+        && !is_valid_chown_group(grp)
+    {
+        return Err(CoreError::validation(
+            "media_management.chown_group must be a valid numeric GID or group name (1-64 characters)",
+            Some("content"),
+        ));
+    }
+    if cfg.custom_colon_replacement.chars().any(char::is_control)
+        || cfg.custom_colon_replacement.chars().count() > 16
+    {
+        return Err(CoreError::validation(
+            "media_management.custom_colon_replacement contains control characters or exceeds 16 characters",
+            Some("content"),
+        ));
+    }
+    if !(-365..=365).contains(&cfg.availability_delay_days) {
+        return Err(CoreError::validation(
+            "media_management.availability_delay_days must be between -365 and 365",
+            Some("content"),
+        ));
     }
     if cfg.recycle_bin_cleanup_days > MAX_RECYCLE_BIN_CLEANUP_DAYS {
         return Err(CoreError::validation(

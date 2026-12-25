@@ -117,6 +117,7 @@ function makeSimpleProfile(overrides: Partial<QualityProfileResponse> = {}): Qua
     id: 'prof-simple-1',
     name: '1080p Living Room',
     media_type: 'movie',
+    language: 'any',
     mode: 'simple',
     source: 'marquee',
     upgrade_allowed: true,
@@ -380,6 +381,7 @@ const compactAllDefinitions: QualityDefinitionResponse[] = sampleStrategies
   .find((p) => p.key === 'compact')!
   .tiers.map((t, i) => ({
     id: String(i + 1),
+    media_type: 'movie',
     quality_name: t.name,
     title: t.name,
     min_mb_per_min: t.min_mb_per_min,
@@ -433,7 +435,7 @@ describe('QualityProfileEditor presets helpers', () => {
   });
 
   it('exposes all 14 ConditionKind options and includes Telesync and CAM in TIER_META', () => {
-    expect(CONDITION_TYPE_OPTIONS).toHaveLength(14);
+    expect(CONDITION_TYPE_OPTIONS).toHaveLength(16);
     const values = CONDITION_TYPE_OPTIONS.map((o) => o.value);
     expect(values).toEqual(
       expect.arrayContaining([

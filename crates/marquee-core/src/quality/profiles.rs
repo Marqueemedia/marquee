@@ -75,7 +75,9 @@ impl QualityService {
         id: QualityProfileId,
     ) -> Result<QualityProfile, CoreError> {
         let profile = self.get_domain_profile(id).await?;
-        let global = self.global_size_limits().await?;
+        let global = self
+            .global_size_limits_for_media_type(&profile.media_type)
+            .await?;
         Ok(profile.with_global_size_limits(&global))
     }
 
@@ -111,6 +113,7 @@ impl QualityService {
                     let inserted = quality_profiles::ActiveModel {
                         name: Set(clean.name.clone()),
                         media_type: Set(clean.media_type.as_str().to_string()),
+                        language: Set(clean.language.clone()),
                         mode: Set(clean.mode.as_str().to_string()),
                         upgrade_allowed: Set(clean.upgrade_allowed),
                         cutoff_quality: Set(clean.cutoff_quality),
@@ -174,6 +177,7 @@ impl QualityService {
                     let mut active: quality_profiles::ActiveModel = existing.into();
                     active.name = Set(clean.name.clone());
                     active.media_type = Set(clean.media_type.as_str().to_string());
+                    active.language = Set(clean.language.clone());
                     active.mode = Set(clean.mode.as_str().to_string());
                     active.upgrade_allowed = Set(clean.upgrade_allowed);
                     active.cutoff_quality = Set(clean.cutoff_quality);
@@ -367,6 +371,7 @@ impl QualityService {
                     let inserted = quality_profiles::ActiveModel {
                         name: Set(final_name),
                         media_type: Set(existing.media_type.as_str().to_string()),
+                        language: Set(existing.language.clone()),
                         mode: Set(ProfileMode::Advanced.as_str().to_string()),
                         upgrade_allowed: Set(existing.upgrade_allowed),
                         cutoff_quality: Set(existing.cutoff_quality.clone()),
@@ -634,6 +639,7 @@ pub fn profile_view_to_domain(view: &QualityProfileView) -> QualityProfile {
         id: view.id,
         name: view.name.clone(),
         media_type: view.media_type.as_str().to_string(),
+        language: view.language.clone(),
         upgrade_allowed: view.upgrade_allowed,
         cutoff_quality: view.cutoff_quality.clone(),
         min_format_score: view.min_format_score,
@@ -680,6 +686,7 @@ pub(super) async fn hydrate_profiles(
                 allowed: item.allowed,
                 min_mb_per_min: item.min_mb_per_min,
                 max_mb_per_min: item.max_mb_per_min,
+                preferred_mb_per_min: item.preferred_mb_per_min,
                 group: item.group_name,
             });
     }
@@ -715,6 +722,7 @@ pub(super) async fn hydrate_profiles(
             id: QualityProfileId::new(row.id),
             name: row.name,
             media_type,
+            language: row.language,
             mode,
             upgrade_allowed: row.upgrade_allowed,
             cutoff_quality: row.cutoff_quality,
@@ -753,6 +761,7 @@ pub(super) async fn replace_profile_children(
             allowed: Set(q.allowed),
             min_mb_per_min: Set(q.min_mb_per_min),
             max_mb_per_min: Set(q.max_mb_per_min),
+            preferred_mb_per_min: Set(q.preferred_mb_per_min),
             ..Default::default()
         }
         .insert(tx)
@@ -795,6 +804,7 @@ mod tests {
             .create_profile(SaveQualityProfileInput {
                 name: "Living Room".to_string(),
                 media_type: VirtualMediaType::Movie,
+                language: "any".to_string(),
                 mode: ProfileMode::Simple,
                 upgrade_allowed: true,
                 cutoff_quality: "Bluray-1080p".to_string(),

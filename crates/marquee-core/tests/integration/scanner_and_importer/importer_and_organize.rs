@@ -1653,3 +1653,195 @@ async fn importer_blocks_symlinks_data_dir_system_paths_and_non_video_files() {
         ));
     }
 }
+
+#[tokio::test]
+async fn organize_preview_uses_tmdb_original_title_alias_and_falls_back_to_title() {
+    use marquee_db::entities::media_files;
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (tmp, rt) = test_runtime().await;
+    let movies_root = tmp.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies OriginalTitle".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.movie_folder_format = "{Movie Title} ({Release Year})".to_string();
+    cfg.movie_file_format = "{Movie OriginalTitle} ({Release Year})".to_string();
+    rt.importer
+        .update_media_management_config(cfg)
+        .await
+        .unwrap();
+
+    // Movie 1: has TMDB alias matching original_language = "ja".
+    let spirited = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Spirited Away".to_string(),
+            year: Some(2001),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(125),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![],
+            aliases: vec![marquee_core::UpsertAliasInput {
+                alias: "Sen to Chihiro no Kamikakushi".to_string(),
+                language: Some("ja".to_string()),
+                source: "tmdb".to_string(),
+            }],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let vt_spirited = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: spirited.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Spirited Away (2001)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Movie 2: no matching TMDB original-language alias -> falls back to localized title.
+    let arrival = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Arrival".to_string(),
+            year: Some(2016),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(116),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![],
+            aliases: vec![marquee_core::UpsertAliasInput {
+                alias: "Premier Contact".to_string(),
+                language: Some("fr".to_string()),
+                source: "tmdb".to_string(),
+            }],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let vt_arrival = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: arrival.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Arrival (2016)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let now = chrono::Utc::now().fixed_offset();
+    for (tid, folder, file) in [
+        (vt_spirited.summary.id.as_i64(), "Spirited Away (2001)", "old.mkv"),
+        (vt_arrival.summary.id.as_i64(), "Arrival (2016)", "old.mkv"),
+    ] {
+        let dir = movies_root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), b"dummy").unwrap();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    media_files::ActiveModel {
+                        version_target_id: Set(tid),
+                        relative_path: Set(file.to_string()),
+                        size_bytes: Set(5),
+                        quality_tier: Set(Some("Bluray-1080p".to_string())),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    let preview_spirited = rt
+        .importer
+        .preview_organize(vt_spirited.summary.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        preview_spirited[0].proposed_relative_path,
+        "Sen to Chihiro no Kamikakushi (2001).mkv"
+    );
+
+    let preview_arrival = rt
+        .importer
+        .preview_organize(vt_arrival.summary.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        preview_arrival[0].proposed_relative_path,
+        "Arrival (2016).mkv"
+    );
+}

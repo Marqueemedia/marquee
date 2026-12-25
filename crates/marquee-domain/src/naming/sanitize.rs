@@ -39,7 +39,7 @@ pub fn sanitize_segment(raw: &str, config: &MediaManagementConfig) -> String {
     s = s.replace(['/', '\\', '\0'], " ");
 
     if config.replace_illegal_characters {
-        s = replace_colons(&s, config.colon_replacement);
+        s = replace_colons(&s, config);
         // Remove Windows/SMB illegal chars: < > " | ? * and control / BiDi / invisible format chars.
         s = s
             .chars()
@@ -142,11 +142,28 @@ fn neutralize_windows_reserved_name(s: String) -> String {
     }
 }
 
-fn replace_colons(input: &str, mode: ColonReplacement) -> String {
+/// Sanitize a potentially multi-level relative folder template (e.g.
+/// `D/Dune (2024)` or `Franchise/Movie (2024)`) while blocking traversal (`..`),
+/// leading/trailing slashes, empty segments, and illegal path characters.
+pub fn sanitize_folder_path(raw: &str, config: &MediaManagementConfig) -> String {
+    raw.split(['/', '\\'])
+        .filter_map(|seg| {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                return None;
+            }
+            let clean = sanitize_segment(trimmed, config);
+            (!clean.is_empty()).then_some(clean)
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn replace_colons(input: &str, config: &MediaManagementConfig) -> String {
     if !input.contains(':') {
         return input.to_string();
     }
-    match mode {
+    match config.colon_replacement {
         ColonReplacement::Delete => input.replace(':', ""),
         ColonReplacement::Dash => input.replace(':', "-"),
         ColonReplacement::SpaceDash => input.replace(": ", " -").replace(':', " -"),
@@ -156,6 +173,18 @@ fn replace_colons(input: &str, mode: ColonReplacement) -> String {
             // "Title: Subtitle" -> "Title - Subtitle"
             // "12:30" or "S:T" -> "12-30"
             input.replace(": ", " - ").replace(':', "-")
+        }
+        ColonReplacement::Custom => {
+            let repl: String = config
+                .custom_colon_replacement
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '/' | '\\' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
+                })
+                .take(16)
+                .collect();
+            input.replace(':', &repl)
         }
     }
 }

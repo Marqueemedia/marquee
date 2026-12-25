@@ -612,11 +612,47 @@ impl AcquisitionService {
                 .await?
         {
             summary.imported += 1;
-            if should_remove_now && !any_already_in_place {
-                if self
-                    .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+            let has_sibling = if !any_already_in_place {
+                self.has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
                     .await?
-                {
+            } else {
+                false
+            };
+            if !should_remove_now
+                && !any_already_in_place
+                && client_type.is_some_and(|ct| {
+                    marquee_integrations::downloads::client_capabilities(ct)
+                        .supports_post_import_category
+                })
+            {
+                let mut opts: marquee_domain::DownloadClientOptions =
+                    serde_json::from_str(&client_row.options_json).unwrap_or_default();
+                opts.normalize();
+                if let Some(ref post_cat) = opts.post_import_category {
+                    if has_sibling {
+                        tracing::info!(
+                            tracked_download_id = td.id,
+                            client_id = client_row.id,
+                            client_name = %client_row.name,
+                            external_id = %ext_id,
+                            category = %post_cat,
+                            "CDH skipping post-import category change because another non-terminal tracked download shares the same external_id"
+                        );
+                    } else if let Ok(adapter) = self.build_client_adapter(client_row)
+                        && let Err(err) = adapter.set_category(&live.external_id, post_cat).await
+                    {
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            client_name = %client_row.name,
+                            category = %post_cat,
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "CDH failed to update post-import download category"
+                        );
+                    }
+                }
+            }
+            if should_remove_now && !any_already_in_place {
+                if has_sibling {
                     tracing::info!(
                         tracked_download_id = td.id,
                         client_id = client_row.id,

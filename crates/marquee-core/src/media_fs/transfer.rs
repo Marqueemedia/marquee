@@ -143,7 +143,7 @@ pub fn atomic_transfer_file(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<TransferOutcome, CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, false).map(|(outcome, _)| outcome)
+    atomic_transfer_file_inner(src, dest, mode, perms, None, false).map(|(outcome, _)| outcome)
 }
 
 /// Transfers `src` to `dest`, returning both the [`TransferOutcome`] and the actual final
@@ -155,7 +155,20 @@ pub fn atomic_transfer_file_with_fallback(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, true)
+    atomic_transfer_file_inner(src, dest, mode, perms, None, true)
+}
+
+/// Variant of [`atomic_transfer_file_with_fallback`] that also applies optional best-effort
+/// Unix group ownership (`chown_group`, numeric GID or `/etc/group` name) to newly created
+/// directories and moved/copied/reflinked files (never hardlinks).
+pub fn atomic_transfer_file_with_group_fallback(
+    src: &Path,
+    dest: &Path,
+    mode: TransferMode,
+    perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
+) -> Result<(TransferOutcome, PathBuf), CoreError> {
+    atomic_transfer_file_inner(src, dest, mode, perms, chown_group, true)
 }
 
 /// Returns `true` when `a` and `b` refer to the same file path (including case-only aliases on
@@ -191,6 +204,7 @@ fn atomic_transfer_file_inner(
     dest: &Path,
     mode: TransferMode,
     perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
     allow_enametoolong_fallback: bool,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
     ensure_regular_non_symlink_file(src, "transfer source")?;
@@ -245,13 +259,14 @@ fn atomic_transfer_file_inner(
             }
         };
         apply_file_permissions(&final_dest, perms);
+        apply_group_ownership(&final_dest, chown_group);
         return Ok((TransferOutcome::Moved, final_dest));
     }
 
     let parent = dest.parent().ok_or_else(|| {
         CoreError::Internal(anyhow::anyhow!("Destination path has no parent directory"))
     })?;
-    create_dir_all_with_perms(parent, perms.map(|(dir_mode, _)| dir_mode))?;
+    create_dir_all_with_perms_and_group(parent, perms.map(|(dir_mode, _)| dir_mode), chown_group)?;
 
     let tmp = parent.join(format!(".marquee-tmp-{}", Uuid::new_v4().simple()));
     let _cleanup = TempFileGuard(&tmp);
@@ -334,11 +349,14 @@ fn atomic_transfer_file_inner(
         }
     };
 
-    // Never chmod a hardlinked file: mutating its shared inode permissions can break seeding
+    // Never chmod/chown a hardlinked file: mutating its shared inode can break seeding
     // torrent clients or alter permissions on files still owned by external download clients.
     // Copied/reflinked files already received `fchmod` on their temp FD before rename.
     if outcome == TransferOutcome::Moved {
         apply_file_permissions(&final_dest, perms);
+        apply_group_ownership(&final_dest, chown_group);
+    } else if matches!(outcome, TransferOutcome::Copied | TransferOutcome::Reflinked) {
+        apply_group_ownership(&final_dest, chown_group);
     }
     Ok((outcome, final_dest))
 }
@@ -498,6 +516,14 @@ pub(crate) fn create_dir_all_with_perms(
     dir: &Path,
     dir_mode: Option<&str>,
 ) -> Result<(), CoreError> {
+    create_dir_all_with_perms_and_group(dir, dir_mode, None)
+}
+
+pub(crate) fn create_dir_all_with_perms_and_group(
+    dir: &Path,
+    dir_mode: Option<&str>,
+    chown_group: Option<&str>,
+) -> Result<(), CoreError> {
     let mut to_create = Vec::new();
     let mut cur = dir.to_path_buf();
     while !cur.exists() {
@@ -514,27 +540,74 @@ pub(crate) fn create_dir_all_with_perms(
             ))
         })?;
         #[cfg(unix)]
-        if let Some(mode) = dir_mode.and_then(parse_safe_unix_mode) {
+        {
             use std::os::unix::fs::PermissionsExt;
+            let mode_opt = dir_mode.and_then(parse_safe_unix_mode);
+            let gid_opt = chown_group.and_then(resolve_unix_gid);
             for created_dir in to_create.into_iter().rev() {
                 if let Ok(meta) = std::fs::symlink_metadata(&created_dir)
                     && !meta.file_type().is_symlink()
                     && meta.file_type().is_dir()
                 {
-                    let _ = std::fs::set_permissions(
-                        &created_dir,
-                        std::fs::Permissions::from_mode(mode),
-                    );
+                    if let Some(mode) = mode_opt {
+                        let _ = std::fs::set_permissions(
+                            &created_dir,
+                            std::fs::Permissions::from_mode(mode),
+                        );
+                    }
+                    if let Some(gid) = gid_opt {
+                        let _ = rustix::fs::chown(
+                            &created_dir,
+                            None,
+                            Some(rustix::fs::Gid::from_raw(gid)),
+                        );
+                    }
                 }
             }
         }
     }
     #[cfg(not(unix))]
-    let _ = dir_mode;
+    let _ = (dir_mode, chown_group);
     Ok(())
 }
 
-fn apply_file_permissions(path: &Path, perms: Option<(&str, &str)>) {
+#[cfg(unix)]
+fn resolve_unix_gid(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(gid) = trimmed.parse::<u32>() {
+        return Some(gid);
+    }
+    // Pure-Rust `/etc/group` lookup (avoids unsafe libc `getgrnam`).
+    let contents = std::fs::read_to_string("/etc/group").ok()?;
+    for line in contents.lines() {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _pw = parts.next()?;
+        let gid_str = parts.next()?;
+        if name == trimmed {
+            return gid_str.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+pub(crate) fn apply_group_ownership(path: &Path, chown_group: Option<&str>) {
+    #[cfg(unix)]
+    if let Some(group) = chown_group
+        && let Some(gid) = resolve_unix_gid(group)
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+    {
+        let _ = rustix::fs::chown(path, None, Some(rustix::fs::Gid::from_raw(gid)));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, chown_group);
+}
+
+pub(crate) fn apply_file_permissions(path: &Path, perms: Option<(&str, &str)>) {
     #[cfg(unix)]
     if let Some((_, file_mode)) = perms
         && let Some(mode) = parse_safe_unix_mode(file_mode)

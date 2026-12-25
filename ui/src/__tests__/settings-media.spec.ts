@@ -630,6 +630,7 @@ describe('Settings — Media, Quality & Tags', () => {
         id: '2',
         name: '1080p Movies',
         media_type: 'movie',
+        language: 'any',
         mode: 'simple',
         cutoff_quality: 'Bluray-1080p',
         upgrade_allowed: true,
@@ -663,6 +664,7 @@ describe('Settings — Media, Quality & Tags', () => {
     vi.mocked(qualityApi.applyQualitySizePreset).mockResolvedValueOnce([
       {
         id: '1',
+        media_type: 'movie',
         quality_name: 'Bluray-1080p',
         title: '1080p Blu-ray',
         min_mb_per_min: 15,

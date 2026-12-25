@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Settings tab listing delay profiles with priority reordering, scope badges, and CRUD modal triggers.
+ */
 import { Loader2, Pencil, Plus, Save, Trash2 } from 'lucide-vue-next';
 import type { DelayProfileResponse } from '@/api/quality';
 

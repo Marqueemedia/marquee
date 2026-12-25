@@ -13,7 +13,9 @@ use marquee_db::entities::{
     download_clients, episodes, indexers, media_items, movie_details, tracked_downloads,
     version_targets,
 };
-use marquee_domain::{DownloadProtocol, DownloadState, EpisodeId, VersionTargetId};
+use marquee_domain::{
+    DownloadProtocol, DownloadState, EpisodeId, EpisodeTitleRequired, VersionTargetId,
+};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::sea_query::NullOrdering;
 use sea_orm::{
@@ -47,14 +49,60 @@ pub(super) fn is_episode_pre_air(ep: &episodes::Model, now: DateTime<Utc>) -> bo
     false
 }
 
+pub(super) fn is_episode_tba(ep: &episodes::Model) -> bool {
+    match ep.title.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(t) => t.eq_ignore_ascii_case("tba") || t.eq_ignore_ascii_case("tbd"),
+    }
+}
+
+/// Returns `true` when `policy` requires skipping an automatic grab for `matched_eps`.
+/// Episodes that aired more than 48 hours ago bypass the TBA hold to avoid permanent deadlocks.
+pub(super) fn should_skip_tba_episodes(
+    policy: EpisodeTitleRequired,
+    is_bulk: bool,
+    matched_eps: &[&episodes::Model],
+    now: DateTime<Utc>,
+) -> bool {
+    if matched_eps.is_empty() {
+        return false;
+    }
+    match policy {
+        EpisodeTitleRequired::Never => false,
+        EpisodeTitleRequired::BulkSeasonReleases if !is_bulk => false,
+        EpisodeTitleRequired::Always | EpisodeTitleRequired::BulkSeasonReleases => {
+            let cutoff = now - Duration::hours(48);
+            let is_pending_tba = |ep: &episodes::Model| {
+                if !is_episode_tba(ep) {
+                    return false;
+                }
+                if let Some(ts) = ep.air_timestamp {
+                    return ts.with_timezone(&Utc) > cutoff;
+                }
+                if let Some(ad) = parse_iso_date(ep.air_date.as_deref()) {
+                    return ad >= cutoff.date_naive();
+                }
+                true
+            };
+            if is_bulk {
+                matched_eps.iter().any(|e| is_pending_tba(e))
+            } else {
+                matched_eps.iter().all(|e| is_pending_tba(e))
+            }
+        }
+    }
+}
+
 pub(super) fn is_movie_pre_air(
     minimum_availability: &str,
     details: Option<&movie_details::Model>,
     today: NaiveDate,
+    availability_delay_days: i32,
 ) -> bool {
     let Some(md) = details else {
         return false;
     };
+    let effective_today = today - Duration::days(i64::from(availability_delay_days));
     let cinemas = parse_iso_date(md.in_cinemas_date.as_deref());
     let digital = parse_iso_date(md.digital_release_date.as_deref());
     let physical = parse_iso_date(md.physical_release_date.as_deref());
@@ -62,19 +110,21 @@ pub(super) fn is_movie_pre_air(
     match minimum_availability.trim().to_ascii_lowercase().as_str() {
         "announced" => false,
         "in_cinemas" => {
-            if digital.is_some_and(|d| d <= today) || physical.is_some_and(|d| d <= today) {
+            if digital.is_some_and(|d| d <= effective_today)
+                || physical.is_some_and(|d| d <= effective_today)
+            {
                 return false;
             }
-            cinemas.is_some_and(|d| d > today)
+            cinemas.is_some_and(|d| d > effective_today)
         }
         _ => {
             // Default: "released"
             if digital.is_some() || physical.is_some() {
-                let any_released =
-                    digital.is_some_and(|d| d <= today) || physical.is_some_and(|d| d <= today);
+                let any_released = digital.is_some_and(|d| d <= effective_today)
+                    || physical.is_some_and(|d| d <= effective_today);
                 !any_released
             } else {
-                cinemas.is_some_and(|d| d > today)
+                cinemas.is_some_and(|d| d > effective_today)
             }
         }
     }
@@ -173,13 +223,25 @@ impl AcquisitionService {
             .flatten()
             .map(|(_, v)| v)
             .unwrap_or_default();
+        let media_cfg = crate::media_fs::load_media_management_config(&self.config_store)
+            .await
+            .unwrap_or_default();
         let now = Utc::now();
         let search_res = self.search_target(target_id, season, episode, false).await?;
 
         let (movie_pre_air, pre_air_episode_ids) = if auto_cfg.broadcast_pre_air_guard_enabled {
-            self.load_pre_air_guard_for_target(target_id, now).await?
+            self.load_pre_air_guard_for_target(target_id, now, media_cfg.availability_delay_days)
+                .await?
         } else {
             (false, HashSet::new())
+        };
+        let target_episodes_by_id: HashMap<i64, episodes::Model> = if media_cfg
+            .episode_title_required
+            != EpisodeTitleRequired::Never
+        {
+            self.load_episodes_for_target(target_id).await?
+        } else {
+            HashMap::new()
         };
 
         let mut covered_episodes: HashSet<EpisodeId> = HashSet::new();
@@ -210,6 +272,24 @@ impl AcquisitionService {
                     .all(|eid| pre_air_episode_ids.contains(&eid.as_i64()))
             {
                 continue;
+            }
+            if media_cfg.episode_title_required != EpisodeTitleRequired::Never
+                && !best.matched_episode_ids.is_empty()
+            {
+                let matched_models: Vec<&episodes::Model> = best
+                    .matched_episode_ids
+                    .iter()
+                    .filter_map(|eid| target_episodes_by_id.get(&eid.as_i64()))
+                    .collect();
+                let is_bulk = best.is_season_pack || best.matched_episode_ids.len() > 1;
+                if should_skip_tba_episodes(
+                    media_cfg.episode_title_required,
+                    is_bulk,
+                    &matched_models,
+                    now,
+                ) {
+                    continue;
+                }
             }
             // Skip single/multi-episode releases that overlap any episode already covered by a
             // season pack or earlier grab in this run so partial-overlap packs never double-grab.
@@ -298,10 +378,29 @@ impl AcquisitionService {
         })
     }
 
+    async fn load_episodes_for_target(
+        &self,
+        target_id: VersionTargetId,
+    ) -> Result<HashMap<i64, episodes::Model>, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Ok(HashMap::new());
+        };
+        let eps = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(target.media_item_id))
+            .all(conn)
+            .await?;
+        Ok(eps.into_iter().map(|e| (e.id, e)).collect())
+    }
+
     async fn load_pre_air_guard_for_target(
         &self,
         target_id: VersionTargetId,
         now: DateTime<Utc>,
+        availability_delay_days: i32,
     ) -> Result<(bool, HashSet<i64>), CoreError> {
         let conn = self.db.read().conn();
         let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
@@ -319,7 +418,12 @@ impl AcquisitionService {
         if item.media_type == "movie" {
             let md = movie_details::Entity::find_by_id(item.id).one(conn).await?;
             return Ok((
-                is_movie_pre_air(&target.minimum_availability, md.as_ref(), now.date_naive()),
+                is_movie_pre_air(
+                    &target.minimum_availability,
+                    md.as_ref(),
+                    now.date_naive(),
+                    availability_delay_days,
+                ),
                 HashSet::new(),
             ));
         }
@@ -340,10 +444,8 @@ impl AcquisitionService {
         max_targets: usize,
         cancel: CancellationToken,
     ) -> Result<SweepSummary, CoreError> {
-        if crate::media_fs::load_media_management_config(&self.config_store)
-            .await?
-            .read_only_mode
-        {
+        let media_cfg = crate::media_fs::load_media_management_config(&self.config_store).await?;
+        if media_cfg.read_only_mode {
             tracing::warn!("Read-Only Safe Mode is enabled; skipping missing/upgrade sweep");
             return Ok(SweepSummary::default());
         }
@@ -418,7 +520,10 @@ impl AcquisitionService {
         let mut movie_details_by_item: HashMap<i64, movie_details::Model> = HashMap::new();
         let mut media_type_by_item: HashMap<i64, String> = HashMap::new();
         let mut pre_air_eps_by_item: HashMap<i64, HashSet<i64>> = HashMap::new();
-        if auto_cfg.broadcast_pre_air_guard_enabled && !candidates.is_empty() {
+        let mut episodes_by_item: HashMap<i64, HashMap<i64, episodes::Model>> = HashMap::new();
+        let need_eps_loaded = auto_cfg.broadcast_pre_air_guard_enabled
+            || media_cfg.episode_title_required != EpisodeTitleRequired::Never;
+        if need_eps_loaded && !candidates.is_empty() {
             let conn = self.db.read().conn();
             let item_ids: Vec<i64> = candidates
                 .iter()
@@ -427,30 +532,38 @@ impl AcquisitionService {
                 .into_iter()
                 .collect();
             for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                for item in media_items::Entity::find()
-                    .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    media_type_by_item.insert(item.id, item.media_type);
-                }
-                for md in movie_details::Entity::find()
-                    .filter(movie_details::Column::MediaItemId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    movie_details_by_item.insert(md.media_item_id, md);
+                if auto_cfg.broadcast_pre_air_guard_enabled {
+                    for item in media_items::Entity::find()
+                        .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
+                        .all(conn)
+                        .await?
+                    {
+                        media_type_by_item.insert(item.id, item.media_type);
+                    }
+                    for md in movie_details::Entity::find()
+                        .filter(movie_details::Column::MediaItemId.is_in(chunk.iter().copied()))
+                        .all(conn)
+                        .await?
+                    {
+                        movie_details_by_item.insert(md.media_item_id, md);
+                    }
                 }
                 for ep in episodes::Entity::find()
                     .filter(episodes::Column::MediaItemId.is_in(chunk.iter().copied()))
                     .all(conn)
                     .await?
                 {
-                    if is_episode_pre_air(&ep, now) {
+                    if auto_cfg.broadcast_pre_air_guard_enabled && is_episode_pre_air(&ep, now) {
                         pre_air_eps_by_item
                             .entry(ep.media_item_id)
                             .or_default()
                             .insert(ep.id);
+                    }
+                    if media_cfg.episode_title_required != EpisodeTitleRequired::Never {
+                        episodes_by_item
+                            .entry(ep.media_item_id)
+                            .or_default()
+                            .insert(ep.id, ep);
                     }
                 }
             }
@@ -504,6 +617,7 @@ impl AcquisitionService {
                     &target.minimum_availability,
                     movie_details_by_item.get(&target.media_item_id),
                     now.date_naive(),
+                    media_cfg.availability_delay_days,
                 )
             {
                 tracing::debug!(
@@ -557,6 +671,25 @@ impl AcquisitionService {
                         .all(|eid| pre_set.contains(&eid.as_i64()))
                 {
                     continue;
+                }
+                if media_cfg.episode_title_required != EpisodeTitleRequired::Never
+                    && !best.matched_episode_ids.is_empty()
+                    && let Some(ep_map) = episodes_by_item.get(&target.media_item_id)
+                {
+                    let matched_models: Vec<&episodes::Model> = best
+                        .matched_episode_ids
+                        .iter()
+                        .filter_map(|eid| ep_map.get(&eid.as_i64()))
+                        .collect();
+                    let is_bulk = best.is_season_pack || best.matched_episode_ids.len() > 1;
+                    if should_skip_tba_episodes(
+                        media_cfg.episode_title_required,
+                        is_bulk,
+                        &matched_models,
+                        now,
+                    ) {
+                        continue;
+                    }
                 }
                 if !best.matched_episode_ids.is_empty()
                     && best
@@ -711,15 +844,60 @@ mod tests {
             physical_release_date: None,
             collection_checked_at: None,
         };
-        assert!(is_movie_pre_air("released", Some(&future_movie), now.date_naive()));
-        assert!(is_movie_pre_air("in_cinemas", Some(&future_movie), now.date_naive()));
-        assert!(!is_movie_pre_air("announced", Some(&future_movie), now.date_naive()));
+        assert!(is_movie_pre_air("released", Some(&future_movie), now.date_naive(), 0));
+        assert!(is_movie_pre_air("in_cinemas", Some(&future_movie), now.date_naive(), 0));
+        assert!(!is_movie_pre_air("announced", Some(&future_movie), now.date_naive(), 0));
 
         let released_movie = movie_details::Model {
             digital_release_date: Some(yesterday),
             ..future_movie
         };
-        assert!(!is_movie_pre_air("released", Some(&released_movie), now.date_naive()));
-        assert!(!is_movie_pre_air("released", None, now.date_naive()));
+        assert!(!is_movie_pre_air("released", Some(&released_movie), now.date_naive(), 0));
+        assert!(!is_movie_pre_air("released", None, now.date_naive(), 0));
+
+        // Positive delay holds back yesterday's release; negative delay unlocks tomorrow's.
+        assert!(is_movie_pre_air("released", Some(&released_movie), now.date_naive(), 5));
+        assert!(!is_movie_pre_air("released", Some(&released_movie), now.date_naive(), -2));
+    }
+
+    #[test]
+    fn episode_title_required_guard_handles_tba_bulk_and_48h_bypass() {
+        let now = Utc::now();
+        let make_ep = |id: i64, title: Option<&str>, days_offset: i64| episodes::Model {
+            id,
+            media_item_id: 1,
+            season_id: 1,
+            season_number: 1,
+            episode_number: id as i32,
+            absolute_number: None,
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            title: title.map(str::to_string),
+            overview: None,
+            air_date: Some((now + Duration::days(days_offset)).format("%Y-%m-%d").to_string()),
+            air_timestamp: None,
+            runtime_mins: None,
+        };
+        let tba_fresh = make_ep(1, Some("TBA"), 0);
+        let tba_old = make_ep(2, Some("TBD"), -5);
+        let named = make_ep(3, Some("Pilot"), 0);
+
+        assert!(!should_skip_tba_episodes(EpisodeTitleRequired::Never, false, &[&tba_fresh], now));
+        assert!(should_skip_tba_episodes(EpisodeTitleRequired::Always, false, &[&tba_fresh], now));
+        assert!(!should_skip_tba_episodes(EpisodeTitleRequired::Always, false, &[&tba_old], now));
+        assert!(!should_skip_tba_episodes(EpisodeTitleRequired::Always, false, &[&named], now));
+        assert!(!should_skip_tba_episodes(
+            EpisodeTitleRequired::BulkSeasonReleases,
+            false,
+            &[&tba_fresh],
+            now
+        ));
+        assert!(should_skip_tba_episodes(
+            EpisodeTitleRequired::BulkSeasonReleases,
+            true,
+            &[&named, &tba_fresh],
+            now
+        ));
     }
 }

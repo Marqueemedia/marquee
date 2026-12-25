@@ -1,3 +1,6 @@
+/**
+ * Quality profile draft conversion helpers, cached Simple Mode catalog loader, and active size strategy detection.
+ */
 import { ref, type Ref } from 'vue';
 import {
   getSimpleCatalog,
@@ -51,6 +54,7 @@ export interface DraftState {
   id: string;
   name: string;
   media_type: VirtualMediaType;
+  language: string;
   mode: 'simple' | 'advanced';
   source: string;
   upgrade_allowed: boolean;
@@ -241,6 +245,7 @@ export function defaultTiers(allowedNames: string[], stages?: LifecycleStage[]):
     allowed: allowedSet.has(name.toLowerCase()),
     min_mb_per_min: null,
     max_mb_per_min: null,
+    preferred_mb_per_min: null,
     group: stages ? stageGroupForTier(stages, name) : null,
   }));
 }
@@ -267,6 +272,7 @@ export function toDraft(
         allowed: false,
         min_mb_per_min: null,
         max_mb_per_min: null,
+        preferred_mb_per_min: null,
         group: resolvedGroup,
       };
     });
@@ -287,6 +293,7 @@ export function toDraft(
           allowed: false,
           min_mb_per_min: null,
           max_mb_per_min: null,
+          preferred_mb_per_min: null,
           group: null,
         });
       }
@@ -305,6 +312,7 @@ export function toDraft(
     id: String(p.id),
     name: p.name,
     media_type: p.media_type,
+    language: p.language || 'any',
     mode: p.mode,
     source: p.source,
     upgrade_allowed: p.upgrade_allowed,

@@ -11,13 +11,13 @@ use std::str::FromStr;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    import_exclusions, import_list_items, import_lists, libraries, media_external_ids,
-    root_folders,
+    import_exclusions, import_list_items, import_lists, libraries,
+    media_external_ids, root_folders,
 };
 use marquee_domain::{
-    ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter, LibraryId,
-    MediaType, MinimumAvailability, MonitorPreset, QueueClass, RequestSource, RootFolderId,
-    RoutingStage, SeriesType, SourceKind,
+    ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter,
+    ImportListSyncLevel, LibraryId, MediaType, MinimumAvailability, MonitorPreset, QueueClass,
+    RequestSource, RootFolderId, RoutingStage, SeriesType, SourceKind,
 };
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::lists::import_list_capabilities;
@@ -530,6 +530,18 @@ impl ImportListService {
             }
         }
 
+        // 8. Reconcile dropped items when `sync_level` is enabled on a global `AddToLibrary` list.
+        // Guard against empty upstream fetches so transient provider hiccups never wipe a library.
+        if list.action == ImportListAction::AddToLibrary
+            && !is_personal
+            && list.sync_level != ImportListSyncLevel::Disabled
+            && !resolved.is_empty()
+            && !cancel.is_cancelled()
+        {
+            self.reconcile_sync_level(&list, &resolved, &mut outcome)
+                .await;
+        }
+
         let status = if outcome.errors > 0 { "partial" } else { "ok" };
         let err_msg = if outcome.errors > 0 {
             Some(format!("{} item(s) failed during sync", outcome.errors))
@@ -643,6 +655,14 @@ impl ImportListService {
                 inherit_library_defaults: true,
             })
             .await?;
+
+        self.record_managed_target_provenance(
+            list.id.as_i64(),
+            target.summary.id.as_i64(),
+            item.media_type.as_str().to_string(),
+            item.tmdb_id,
+        )
+        .await;
 
         if list.search_on_add && list.monitored {
             let _ = self

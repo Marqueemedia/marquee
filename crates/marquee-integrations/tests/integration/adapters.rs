@@ -796,6 +796,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -854,6 +855,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -894,6 +896,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1057,6 +1060,7 @@ async fn download_client_session_caching_and_invalidation() {
                 paused: false,
                 seed_ratio_limit: None,
                 seed_time_limit_mins: None,
+                ..Default::default()
             })
             .await
             .is_err()
@@ -1111,6 +1115,7 @@ async fn download_client_input_guards_and_bencode_safety() {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect_err("rTorrent must reject command-injection characters in category");
@@ -1168,6 +1173,7 @@ async fn download_client_input_guards_and_bencode_safety() {
         paused: false,
         seed_ratio_limit: None,
         seed_time_limit_mins: None,
+        ..Default::default()
     };
 
     for client_type in [
@@ -1406,6 +1412,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
             paused: false,
             seed_ratio_limit: Some(1.5),
             seed_time_limit_mins: Some(60),
+            ..Default::default()
         })
         .await
         .expect("Transmission add should succeed even if labels torrent-set fails");
@@ -1470,6 +1477,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
             paused: false,
             seed_ratio_limit: Some(2.0),
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect("Deluge add should succeed even if set_torrent_options fails");
@@ -1556,6 +1564,7 @@ async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect("SABnzbd addfile should succeed");
@@ -1599,6 +1608,7 @@ async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
             paused: false,
             seed_ratio_limit: None,
             seed_time_limit_mins: None,
+            ..Default::default()
         })
         .await
         .expect("NZBGet base64 append should succeed");

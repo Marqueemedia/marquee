@@ -14,6 +14,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     let profile = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
             name: "Test HD-1080p".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Advanced,
@@ -24,6 +25,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             min_upgrade_increment: 1,
             qualities: vec![
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "Bluray-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -31,6 +33,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "WEBDL-1080p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
@@ -38,6 +41,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
                     group: None,
                 },
                 QualityTierConfig {
+                    preferred_mb_per_min: None,
                     name: "HDTV-720p".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
