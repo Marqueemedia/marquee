@@ -84,7 +84,9 @@ pub use media_servers::{
     SiloMediaServerClient, apply_path_mappings, build_media_server_client,
     media_server_capabilities, mediabrowser_auth_header, parse_plex_guid_strings,
 };
-pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
+pub use mediainfo::{
+    MediaInfoProber, ProbeError, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json,
+};
 pub use metadata::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
     ConditionalFetch, CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex,

@@ -105,13 +105,13 @@ impl MediaManagementConfig {
             custom_colon_replacement: String::new(),
             multi_episode_style: MultiEpisodeStyle::PrefixedRange,
             movie_folder_format: "{Movie Title} ({Release Year}) {tmdb-{TmdbId}}".to_string(),
-            movie_file_format: "{Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group}".to_string(),
+            movie_file_format: "{Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]{-Release Group}".to_string(),
             series_folder_format: "{Series Title} ({Series Year}) {tmdb-{TmdbId}}".to_string(),
             season_folder_format: "Season {Season:00}".to_string(),
             specials_folder_format: "Specials".to_string(),
-            standard_episode_format: "{Series Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group}".to_string(),
-            daily_episode_format: "{Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]-{Release Group}".to_string(),
-            anime_episode_format: "{Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]-{Release Group}".to_string(),
+            standard_episode_format: "{Series Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]{-Release Group}".to_string(),
+            daily_episode_format: "{Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]{-Release Group}".to_string(),
+            anime_episode_format: "{Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]{-Release Group}".to_string(),
             use_hardlinks: true,
             import_extra_files: true,
             extra_file_extensions: vec![
@@ -215,9 +215,9 @@ impl MediaManagementConfig {
         self.custom_colon_replacement = self
             .custom_colon_replacement
             .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !matches!(c, '/' | '\\' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
+            .filter(|&c| {
+                !super::sanitize::is_unsafe_unicode_char(c)
+                    && !matches!(c, ':' | '/' | '\\' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
             })
             .take(16)
             .collect();
@@ -362,6 +362,6 @@ pub fn token_reference() -> Vec<TokenDoc> {
         TokenDoc { token: "{Custom Formats}", category: "media", description: "Matched Custom Formats marked for renaming", example: "IMAX Enhanced" },
         TokenDoc { token: "{Custom Formats -Name}", category: "media", description: "Matched Custom Formats excluding specified names", example: "HDR10" },
         TokenDoc { token: "{Original Title}", category: "media", description: "Original release/file stem (without extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX" },
-        TokenDoc { token: "{Original Filename}", category: "media", description: "Original release/file name (with extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.mkv" },
+        TokenDoc { token: "{Original Filename}", category: "media", description: "Original release/file name (without extension)", example: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX" },
     ]
 }

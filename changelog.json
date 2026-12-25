@@ -1,5 +1,21 @@
 [
   {
+    "version": "2.0.0-rc.11",
+    "date": "2026-12-25",
+    "title": "Importer, Organize/Rename, MediaFS, MediaInfo & Naming Hardening",
+    "new": [],
+    "improved": [
+      "Split media_fs/paths into paths/{mod,validation,filters} and importer/organize into organize/{mod,preview,bulk,fs_ops} with lock-before-load, deduped old+new parent media-server refreshes, original_filename backfill, indexer_flags_json/DB metadata preservation, movie part_number stacking, and two-phase sibling-safe sidecar relocation",
+      "Enhanced ffprobe MediaInfo inspection with typed ProbeError reporting, bounded child termination (preventing D-state NFS/SMB semaphore deadlocks), per-frame SMPTE2094-40 HDR10+ detection using -select_streams V:0, DV Profile 5 vs 8.1/7 detection, case-insensitive MKV tags, und/unk filtering, and rare audio channel layouts",
+      "Fed normalized probed stream metadata (preserving Atmos, DTS-X, HDR10+, and Multi/Dual Audio) into Custom Format and Simple Profile language scoring, and improved naming templates with compound subtitle truncation, per-level folder / sanitization, non-contiguous multi-episode formatting, 2..=N split brackets, and accented/punctuated TitleFirstCharacter folding"
+    ],
+    "fixed": [
+      "Fixed ENAMETOOLONG 140-byte fallback silently overwriting colliding files and desyncing Organize DB/disk/rollback/sidecars; Organize Phase 2 now uses RENAME_NOREPLACE and propagates actual truncated destination paths back to DB commits and reports",
+      "Fixed ffprobe timeouts, transient I/O errors, and stdout caps being misclassified as corrupt media (which triggered false auto-blocklist and download deletion), and prevented raw ISO 639-2 container codes from breaking Simple Profile language rules",
+      "Fixed Read-Only Safe Mode directory pruning bypass in TargetService::move_target, path-scoped CDH scanning breaking seeding torrents, premature deletion of 0-claim moved multi-file season packs on manual import, false-positive video/extra/directory filters (.trailer, Trailer episodes, Sample People, 5 cm per Second, The Menu 2, top-level Extras/Shorts, scene -OTHER/-SHORT/-TRAILER groups), dangling/relative symlink canonicalization, and Arr v3/v1 import guard gaps"
+    ]
+  },
+  {
     "version": "2.0.0-rc.10",
     "date": "2026-12-25",
     "title": "Pipeline Hardening: Library Scanner, Release Search & Completed Download Handling",

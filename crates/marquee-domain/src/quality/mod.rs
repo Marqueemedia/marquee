@@ -27,8 +27,8 @@ pub use upgrade::is_upgrade_with_policy;
 pub use scorer::{
     MatchedFormat, ProfileMatchFile, ReleaseEvaluation, ScoreContext, UpgradeDecision, is_upgrade,
     matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,
-    release_matches_profile_language, score_release, score_release_with_bad_groups,
-    score_release_with_context, select_best_matching_simple_profile,
+    release_matches_profile_language, score_parsed_release_with_context, score_release,
+    score_release_with_bad_groups, score_release_with_context, select_best_matching_simple_profile,
 };
 pub use simple::{
     AnimeSimplePreset, BadGroupsFeed, FALLBACK_BAD_GROUPS, SimpleProfileConfig,

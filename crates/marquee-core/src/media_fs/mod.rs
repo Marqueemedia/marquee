@@ -27,16 +27,19 @@ pub use crate::outbox::{
     OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
 };
 
-pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
+pub use metadata::{
+    ExtractedFileMetadata, extract_file_metadata, extract_file_metadata_with_context,
+};
 pub use paths::{
     DiskUsage, check_minimum_free_space, ensure_recycle_bin_disjoint_from_root,
     ensure_recycle_bin_disjoint_from_root_async, ensure_within_root, is_forbidden_system_path,
-    is_ignored_dir_name, is_ignored_video_extra_filename, is_probable_sample_filename,
-    is_within_data_dir, is_within_recycle_bin, normalize_rel_path,
-    overlaps_data_dir, probe_disk_usage, reject_ancestor_symlinks,
-    reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_dir,
-    validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
-    validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
+    is_ignored_dir_name, is_ignored_extra_subdir_name, is_ignored_system_dir_name,
+    is_ignored_video_extra_filename, is_probable_sample_filename, is_within_data_dir,
+    is_within_recycle_bin, normalize_rel_path, overlaps_data_dir, probe_disk_usage,
+    reject_ancestor_symlinks, reject_ancestor_symlinks_for_field, resolve_target_base_dir,
+    resolve_target_dir, validate_non_root_non_system_path, validate_recycle_bin_path,
+    validate_recycle_bin_path_async, validate_recycle_bin_path_async_with_data_dir,
+    validate_recycle_bin_path_with_data_dir,
 };
 pub use os_primitives::{open_regular_file_nofollow, rename_noreplace, sync_parent_dir};
 pub use recycle_bin::{
@@ -46,8 +49,9 @@ pub use recycle_bin::{
 };
 pub(crate) use transfer::{apply_file_permissions, apply_group_ownership, create_dir_all_with_perms};
 pub use transfer::{
-    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
-    atomic_transfer_file_with_group_fallback, is_case_only_same_file,
+    TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback, atomic_transfer_file,
+    atomic_transfer_file_with_fallback, atomic_transfer_file_with_group_fallback,
+    is_case_only_same_file,
 };
 
 use transfer::parse_safe_unix_mode;

@@ -213,6 +213,11 @@ pub async fn manual_import_execute(
                     .collect()
             })
             .unwrap_or_default();
+        if episode_ids.len() > 500 {
+            return Err(ArrError::bad_request(
+                "episodeIds cannot exceed 500 entries",
+            ));
+        }
         let mode = match obj
             .get("importMode")
             .and_then(Value::as_str)

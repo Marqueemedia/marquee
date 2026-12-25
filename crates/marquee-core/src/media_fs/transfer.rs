@@ -66,6 +66,38 @@ fn format_rename_error(context: &str, src: &Path, dest: &Path, err: &std::io::Er
     }
 }
 
+fn split_stem_and_compound_suffix(filename: &str) -> (&str, String) {
+    const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup"];
+    let Some((mut stem, mut suffix)) = filename.rsplit_once('.') else {
+        return (filename, String::new());
+    };
+    if stem.is_empty() || suffix.is_empty() || suffix.len() > 16 {
+        return (filename, String::new());
+    }
+    if SUB_EXTS.contains(&suffix.to_ascii_lowercase().as_str()) {
+        for _ in 0..2 {
+            let Some((prev_stem, tag)) = stem.rsplit_once('.') else {
+                break;
+            };
+            let tlow = tag.to_ascii_lowercase();
+            let is_tag = matches!(
+                tlow.as_str(),
+                "forced" | "sdh" | "hi" | "cc" | "default" | "signs" | "commentary"
+                    | "eng" | "spa" | "fra" | "fre" | "deu" | "ger" | "jpn" | "ita" | "por"
+                    | "rus" | "kor" | "zho" | "chi" | "ara" | "hin" | "dut" | "nld" | "pol"
+                    | "swe" | "nor" | "dan" | "fin" | "tur" | "heb" | "gre" | "ell" | "ces"
+                    | "cze" | "hun" | "ron" | "rum" | "tha" | "vie" | "ind" | "ukr"
+            ) || (tlow.len() == 2 && tlow.bytes().all(|b| b.is_ascii_lowercase()));
+            if prev_stem.is_empty() || !is_tag {
+                break;
+            }
+            stem = prev_stem;
+            suffix = &filename[prev_stem.len() + 1..];
+        }
+    }
+    (stem, format!(".{suffix}"))
+}
+
 fn build_shortened_dest_on_enametoolong(dest: &Path) -> Option<PathBuf> {
     let parent = dest.parent()?;
     let fname = dest.file_name()?.to_str()?;
@@ -78,12 +110,33 @@ fn build_shortened_dest_on_enametoolong(dest: &Path) -> Option<PathBuf> {
         return None;
     }
     let candidate = parent.join(&shortened);
-    if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-        && (meta.file_type().is_symlink() || meta.file_type().is_dir())
-    {
-        return None;
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return Some(candidate);
     }
-    Some(candidate)
+    // Initial 140-byte truncated path is already occupied (regular file, dir, or symlink).
+    // Disambiguate with ` (n)` while preserving compound subtitle suffixes (`.en.forced.srt`)
+    // and keeping the total component byte length <= 140 bytes.
+    let (base_stem, suffix) = split_stem_and_compound_suffix(&shortened);
+    for n in 2..=99 {
+        let tag = format!(" ({n})");
+        let budget = ECRYPTFS_FALLBACK_MAX_BYTES.saturating_sub(tag.len() + suffix.len());
+        if budget == 0 {
+            break;
+        }
+        let mut end = base_stem.len().min(budget);
+        while end > 0 && !base_stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        let trimmed = base_stem[..end].trim_end_matches([' ', '.']);
+        if trimmed.is_empty() {
+            break;
+        }
+        let alt = parent.join(format!("{trimmed}{tag}{suffix}"));
+        if std::fs::symlink_metadata(&alt).is_err() {
+            return Some(alt);
+        }
+    }
+    None
 }
 
 fn rename_with_retry_and_fallback(
@@ -101,7 +154,32 @@ fn rename_with_retry_and_fallback(
                     shortened_dest = %short_dest.display(),
                     "Destination filename hit ENAMETOOLONG (e.g. eCryptfs 143-byte cap); retrying with 140-byte truncated filename"
                 );
-                rename_with_retry(src, &short_dest)
+                rename_noreplace_with_retry(src, &short_dest)
+                    .map_err(|e2| format_rename_error(context, src, &short_dest, &e2))?;
+                return Ok(short_dest);
+            }
+            Err(format_rename_error(context, src, dest, &e))
+        }
+        Err(e) => Err(format_rename_error(context, src, dest, &e)),
+    }
+}
+
+fn rename_noreplace_with_retry_and_fallback(
+    src: &Path,
+    dest: &Path,
+    allow_enametoolong_fallback: bool,
+    context: &str,
+) -> Result<PathBuf, CoreError> {
+    match rename_noreplace_with_retry(src, dest) {
+        Ok(()) => Ok(dest.to_path_buf()),
+        Err(e) if allow_enametoolong_fallback && is_name_too_long_error(&e) => {
+            if let Some(short_dest) = build_shortened_dest_on_enametoolong(dest) {
+                tracing::warn!(
+                    original_dest = %dest.display(),
+                    shortened_dest = %short_dest.display(),
+                    "Destination filename hit ENAMETOOLONG (e.g. eCryptfs 143-byte cap); retrying noreplace with 140-byte truncated filename"
+                );
+                rename_noreplace_with_retry(src, &short_dest)
                     .map_err(|e2| format_rename_error(context, src, &short_dest, &e2))?;
                 return Ok(short_dest);
             }
@@ -143,7 +221,7 @@ pub fn atomic_transfer_file(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<TransferOutcome, CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, None, false).map(|(outcome, _)| outcome)
+    atomic_transfer_file_inner(src, dest, mode, perms, None, false, false).map(|(outcome, _)| outcome)
 }
 
 /// Transfers `src` to `dest`, returning both the [`TransferOutcome`] and the actual final
@@ -155,7 +233,7 @@ pub fn atomic_transfer_file_with_fallback(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, None, true)
+    atomic_transfer_file_inner(src, dest, mode, perms, None, true, false)
 }
 
 /// Variant of [`atomic_transfer_file_with_fallback`] that also applies optional best-effort
@@ -168,7 +246,18 @@ pub fn atomic_transfer_file_with_group_fallback(
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, chown_group, true)
+    atomic_transfer_file_inner(src, dest, mode, perms, chown_group, true, false)
+}
+
+/// Non-overwriting move variant used by Organize Phase 2 so a TOCTOU destination collision can
+/// never silently overwrite an existing regular file.
+pub fn atomic_move_noreplace_with_group_fallback(
+    src: &Path,
+    dest: &Path,
+    perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
+) -> Result<(TransferOutcome, PathBuf), CoreError> {
+    atomic_transfer_file_inner(src, dest, TransferMode::Move, perms, chown_group, true, true)
 }
 
 /// Returns `true` when `a` and `b` refer to the same file path (including case-only aliases on
@@ -206,6 +295,7 @@ fn atomic_transfer_file_inner(
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
     allow_enametoolong_fallback: bool,
+    noreplace: bool,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
     ensure_regular_non_symlink_file(src, "transfer source")?;
 
@@ -246,12 +336,22 @@ fn atomic_transfer_file_inner(
         let tmp = parent.join(format!(".marquee-tmp-{}", Uuid::new_v4().simple()));
         rename_noreplace_with_retry(src, &tmp)
             .map_err(|e| format_rename_error("Failed staging case-only rename", src, &tmp, &e))?;
-        let final_dest = match rename_with_retry_and_fallback(
-            &tmp,
-            dest,
-            allow_enametoolong_fallback,
-            "Failed finishing case-only rename",
-        ) {
+        let final_dest_res = if noreplace {
+            rename_noreplace_with_retry_and_fallback(
+                &tmp,
+                dest,
+                allow_enametoolong_fallback,
+                "Failed finishing case-only rename",
+            )
+        } else {
+            rename_with_retry_and_fallback(
+                &tmp,
+                dest,
+                allow_enametoolong_fallback,
+                "Failed finishing case-only rename",
+            )
+        };
+        let final_dest = match final_dest_res {
             Ok(p) => p,
             Err(err) => {
                 let _ = rename_with_retry(&tmp, src);
@@ -312,40 +412,57 @@ fn atomic_transfer_file_inner(
         }
         TransferMode::Move => {
             let mut move_dest = dest.to_path_buf();
-            let first_attempt = rename_with_retry(src, &move_dest);
-            let rename_res = match first_attempt {
-                Ok(()) => Ok(()),
+            let first_attempt = if noreplace {
+                rename_noreplace_with_retry(src, &move_dest)
+            } else {
+                rename_with_retry(src, &move_dest)
+            };
+            let actual = match first_attempt {
+                Ok(()) => move_dest,
                 Err(e) if allow_enametoolong_fallback && is_name_too_long_error(&e) => {
                     if let Some(short_dest) = build_shortened_dest_on_enametoolong(&move_dest) {
                         tracing::warn!(
                             original_dest = %move_dest.display(),
                             shortened_dest = %short_dest.display(),
-                            "Move destination filename hit ENAMETOOLONG; retrying with 140-byte truncated filename"
+                            "Move destination filename hit ENAMETOOLONG; retrying noreplace with 140-byte truncated filename"
                         );
                         move_dest = short_dest;
-                        rename_with_retry(src, &move_dest)
+                        match rename_noreplace_with_retry(src, &move_dest) {
+                            Ok(()) => move_dest,
+                            Err(e2) if is_cross_device_error(&e2) => cross_device_copy_and_unlink(
+                                src,
+                                &tmp,
+                                &move_dest,
+                                allow_enametoolong_fallback,
+                                perms,
+                                noreplace,
+                            )?,
+                            Err(e2) => {
+                                return Err(format_rename_error(
+                                    "Failed moving",
+                                    src,
+                                    &move_dest,
+                                    &e2,
+                                ));
+                            }
+                        }
                     } else {
-                        Err(e)
+                        return Err(format_rename_error("Failed moving", src, &move_dest, &e));
                     }
                 }
-                Err(e) => Err(e),
-            };
-            match rename_res {
-                Ok(()) => (TransferOutcome::Moved, move_dest),
-                Err(e) if is_cross_device_error(&e) => {
-                    let actual = cross_device_copy_and_unlink(
-                        src,
-                        &tmp,
-                        &move_dest,
-                        allow_enametoolong_fallback,
-                        perms,
-                    )?;
-                    (TransferOutcome::Moved, actual)
-                }
+                Err(e) if is_cross_device_error(&e) => cross_device_copy_and_unlink(
+                    src,
+                    &tmp,
+                    &move_dest,
+                    allow_enametoolong_fallback,
+                    perms,
+                    noreplace,
+                )?,
                 Err(e) => {
                     return Err(format_rename_error("Failed moving", src, &move_dest, &e));
                 }
-            }
+            };
+            (TransferOutcome::Moved, actual)
         }
     };
 
@@ -476,25 +593,82 @@ fn cross_device_copy_and_unlink(
     dest: &Path,
     allow_enametoolong_fallback: bool,
     perms: Option<(&str, &str)>,
+    noreplace: bool,
 ) -> Result<PathBuf, CoreError> {
-    let (actual_dest, _) =
-        copy_to_tmp_and_rename(src, tmp, dest, true, allow_enametoolong_fallback, perms)?;
+    if noreplace && std::fs::symlink_metadata(dest).is_ok() {
+        return Err(CoreError::Conflict(format!(
+            "Destination '{}' already exists",
+            dest.display()
+        )));
+    }
+    // Stage any pre-existing regular file at `dest` so rollback on unlink failure never
+    // leaves a pre-existing destination file deleted.
+    let mut existing_backup: Option<PathBuf> = None;
+    if !noreplace
+        && let Ok(meta) = std::fs::symlink_metadata(dest)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+        && let Some(parent) = dest.parent()
+    {
+        let bak = parent.join(format!(".marquee-xdev-bak-{}", Uuid::new_v4().simple()));
+        super::os_primitives::rename_noreplace(dest, &bak).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed staging backup of existing destination '{}' before cross-device move: {e}",
+                dest.display()
+            ))
+        })?;
+        existing_backup = Some(bak);
+    }
+
+    let copy_res = if noreplace {
+        copy_to_tmp_verified(src, tmp, true, perms).and_then(|_| {
+            rename_noreplace_with_retry_and_fallback(
+                tmp,
+                dest,
+                allow_enametoolong_fallback,
+                "Failed renaming temp",
+            )
+        })
+    } else {
+        copy_to_tmp_and_rename(src, tmp, dest, true, allow_enametoolong_fallback, perms)
+            .map(|(p, _)| p)
+    };
+    let actual_dest = match copy_res {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(bak) = existing_backup {
+                let _ = rename_with_retry(&bak, dest);
+            }
+            return Err(err);
+        }
+    };
+
     // Ensure the new destination directory entry is durable before unlinking `src` so a sudden
     // power loss cannot persist the unlink while losing the destination entry.
-    sync_parent_dir(&actual_dest).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
+    if let Err(e) = sync_parent_dir(&actual_dest) {
+        let _ = std::fs::remove_file(&actual_dest);
+        if let Some(bak) = existing_backup {
+            let _ = rename_with_retry(&bak, dest);
+        }
+        return Err(CoreError::Internal(anyhow::anyhow!(
             "Moved file copied to '{}' but failed syncing parent directory before unlinking '{}': {e}",
             actual_dest.display(),
             src.display()
-        ))
-    })?;
+        )));
+    }
     if let Err(rm_err) = std::fs::remove_file(src) {
         let _ = std::fs::remove_file(&actual_dest);
+        if let Some(bak) = existing_backup {
+            let _ = rename_with_retry(&bak, dest);
+        }
         return Err(CoreError::Internal(anyhow::anyhow!(
             "Moved file copied to '{}' but failed removing source '{}': {rm_err}",
             actual_dest.display(),
             src.display()
         )));
+    }
+    if let Some(bak) = existing_backup {
+        let _ = std::fs::remove_file(&bak);
     }
     Ok(actual_dest)
 }
@@ -571,6 +745,30 @@ pub(crate) fn create_dir_all_with_perms_and_group(
     Ok(())
 }
 
+#[cfg(any(unix, test))]
+fn parse_group_gid_from_etc_group(contents: &str, group_name: &str) -> Option<u32> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(_pw) = parts.next() else {
+            continue;
+        };
+        let Some(gid_str) = parts.next() else {
+            continue;
+        };
+        if name == group_name {
+            return gid_str.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 fn resolve_unix_gid(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
@@ -582,16 +780,7 @@ fn resolve_unix_gid(raw: &str) -> Option<u32> {
     }
     // Pure-Rust `/etc/group` lookup (avoids unsafe libc `getgrnam`).
     let contents = std::fs::read_to_string("/etc/group").ok()?;
-    for line in contents.lines() {
-        let mut parts = line.split(':');
-        let name = parts.next()?;
-        let _pw = parts.next()?;
-        let gid_str = parts.next()?;
-        if name == trimmed {
-            return gid_str.trim().parse::<u32>().ok();
-        }
-    }
-    None
+    parse_group_gid_from_etc_group(&contents, trimmed)
 }
 
 pub(crate) fn apply_group_ownership(path: &Path, chown_group: Option<&str>) {
@@ -767,7 +956,7 @@ mod tests {
         assert!(verify_copied_length(&src, 100, 100).is_ok());
 
         // Full cross-device copy+sync+rename+unlink path succeeds and removes source.
-        let actual = cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true, None).unwrap();
+        let actual = cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true, None, false).unwrap();
         assert_eq!(actual, dest);
         assert!(!src.exists());
         assert_eq!(
@@ -796,6 +985,36 @@ mod tests {
         assert!(actual_name.len() <= ECRYPTFS_FALLBACK_MAX_BYTES);
         assert!(actual_name.ends_with(".mkv"));
         assert!(actual_dest.exists());
+
+        // Second file truncating to the same 140-byte prefix must NOT overwrite the first file.
+        let src2 = tmp.path().join("src2.mkv");
+        std::fs::write(&src2, b"second-video").unwrap();
+        let long_name2 = format!("{}B.mkv", "A".repeat(275));
+        let dest2 = tmp.path().join(&long_name2);
+        let (_, actual_dest2) =
+            atomic_transfer_file_with_fallback(&src2, &dest2, TransferMode::Copy, None).unwrap();
+        assert_ne!(actual_dest2, actual_dest);
+        assert_eq!(std::fs::read(&actual_dest).unwrap(), b"video");
+        assert_eq!(std::fs::read(&actual_dest2).unwrap(), b"second-video");
+    }
+
+    #[test]
+    fn parse_group_gid_skips_blank_and_comment_lines() {
+        let sample = "\n# comment\nmalformed\nroot:x:0:\nmedia:x:1001:alice\n";
+        assert_eq!(parse_group_gid_from_etc_group(sample, "media"), Some(1001));
+    }
+
+    #[test]
+    fn atomic_move_noreplace_refuses_to_overwrite_existing_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        let dest = tmp.path().join("dest.mkv");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dest, b"existing").unwrap();
+
+        assert!(atomic_move_noreplace_with_group_fallback(&src, &dest, None, None).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
     }
 
     #[cfg(unix)]

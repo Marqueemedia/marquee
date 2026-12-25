@@ -20,8 +20,8 @@ use marquee_domain::{EpisodeId, MediaType, RootFolderId};
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    ensure_within_root, is_ignored_dir_name, is_ignored_video_extra_filename,
-    is_within_recycle_bin, normalize_rel_path,
+    ensure_within_root, is_ignored_dir_name, is_ignored_system_dir_name,
+    is_ignored_video_extra_filename, is_within_recycle_bin, normalize_rel_path,
 };
 use super::MAX_SCAN_DEPTH;
 use super::types::{DiscoveredCandidate, DiscoveredVideoFile, UnmatchedFile};
@@ -475,7 +475,14 @@ pub(super) async fn discover_unmatched_files(
                     }
                     if entry.file_type().is_dir() {
                         let name = entry.file_name().to_str().unwrap_or("");
-                        if is_ignored_dir_name(name) {
+                        // At root depth 0, only skip system/NAS/disc dirs so top-level media
+                        // folders like `/media/tv/Extras` or `/media/movies/Shorts` remain visible.
+                        let ignored = if entry.depth == 1 {
+                            is_ignored_system_dir_name(name)
+                        } else {
+                            is_ignored_dir_name(name)
+                        };
+                        if ignored {
                             return false;
                         }
                         let entry_path = entry.path();

@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.10"
+    "version": "2.0.0-rc.11"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -26704,7 +26704,7 @@
         "properties": {
           "anime_episode_format": {
             "type": "string",
-            "default": "{Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]-{Release Group}"
+            "default": "{Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]{-Release Group}"
           },
           "availability_delay_days": {
             "type": "integer",
@@ -26740,7 +26740,7 @@
           },
           "daily_episode_format": {
             "type": "string",
-            "default": "{Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]-{Release Group}"
+            "default": "{Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]{-Release Group}"
           },
           "delete_empty_folders": {
             "type": "boolean",
@@ -26793,7 +26793,7 @@
           },
           "movie_file_format": {
             "type": "string",
-            "default": "{Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group}"
+            "default": "{Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]{-Release Group}"
           },
           "movie_folder_format": {
             "type": "string",
@@ -26851,7 +26851,7 @@
           },
           "standard_episode_format": {
             "type": "string",
-            "default": "{Series Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group}"
+            "default": "{Series Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]{-Release Group}"
           },
           "unmonitor_deleted_media": {
             "type": "boolean",

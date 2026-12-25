@@ -81,7 +81,7 @@ fn is_same_file_identity(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn append_rollback_warning(err: CoreError, rollback_failures: &[String]) -> CoreError {
+pub(super) fn append_rollback_warning(err: CoreError, rollback_failures: &[String]) -> CoreError {
     if rollback_failures.is_empty() {
         return err;
     }
@@ -354,25 +354,28 @@ pub(super) async fn rollback_disk_transfer(
     source_path: PathBuf,
     dest_abs: PathBuf,
     disk_transfer: DiskTransferResult,
-) {
+) -> Vec<String> {
     match tokio::task::spawn_blocking(move || {
         rollback_disk_transfer_sync(&source_path, &dest_abs, disk_transfer)
     })
     .await
     {
-        Ok(failures) if !failures.is_empty() => {
-            tracing::error!(
-                failure_count = failures.len(),
-                details = %failures.join("; "),
-                "Import disk rollback completed with partial failures; manual inspection required"
-            );
+        Ok(failures) => {
+            if !failures.is_empty() {
+                tracing::error!(
+                    failure_count = failures.len(),
+                    details = %failures.join("; "),
+                    "Import disk rollback completed with partial failures; manual inspection required"
+                );
+            }
+            failures
         }
-        Ok(_) => {}
         Err(join_err) => {
             tracing::error!(
                 error = %join_err,
                 "Import disk rollback task panicked"
             );
+            vec![format!("rollback task panicked: {join_err}")]
         }
     }
 }
@@ -592,21 +595,38 @@ fn transfer_primary_and_sidecars(
         let target_dir_canon = ensure_within_root(root_path, target_dir)?;
 
         if let Ok(entries) = std::fs::read_dir(src_dir) {
-            for entry in entries.filter_map(Result::ok) {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_file() {
-                    continue;
-                }
-                let extra_src = entry.path();
+            let dir_entries: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_file()))
+                .map(|e| e.path())
+                .collect();
+            let own_stem_lower = src_stem.to_ascii_lowercase();
+            let other_video_stems_lower: Vec<String> = dir_entries
+                .iter()
+                .filter(|p| p.as_path() != source_path)
+                .filter(|p| marquee_domain::parser::is_video_file(p))
+                .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| s.len() > own_stem_lower.len() && s.starts_with(&own_stem_lower))
+                .collect();
+            let mut used_sidecar_names: HashSet<String> = HashSet::new();
+
+            for extra_src in dir_entries {
                 if extra_src == source_path {
                     continue;
                 }
                 let Some(name) = extra_src.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                let name_lower = name.to_ascii_lowercase();
+                if !name_lower.starts_with(&prefix_lower) {
+                    continue;
+                }
+                if sidecar_belongs_to_sibling_video(
+                    &name_lower,
+                    &own_stem_lower,
+                    &other_video_stems_lower,
+                ) {
                     continue;
                 }
                 let Some(ext) = extra_src.extension().and_then(|e| e.to_str()) else {
@@ -625,7 +645,17 @@ fn transfer_primary_and_sidecars(
                 }
 
                 let suffix = &name[prefix.len()..];
-                let dest_extra_name = sanitize_and_cap_sidecar_name(dest_stem, suffix);
+                let mut dest_extra_name = sanitize_and_cap_sidecar_name(dest_stem, suffix);
+                if !used_sidecar_names.insert(dest_extra_name.to_ascii_lowercase()) {
+                    for n in 2..=99 {
+                        let tagged = format!("{n}.{suffix}");
+                        let alt = sanitize_and_cap_sidecar_name(dest_stem, &tagged);
+                        if used_sidecar_names.insert(alt.to_ascii_lowercase()) {
+                            dest_extra_name = alt;
+                            break;
+                        }
+                    }
+                }
                 let Ok(_) = ensure_within_root(root_path, &dest_dir_canon.join(&dest_extra_name))
                 else {
                     continue;
@@ -690,7 +720,25 @@ fn transfer_primary_and_sidecars(
     })
 }
 
-fn sanitize_and_cap_sidecar_name(dest_stem: &str, raw_suffix: &str) -> String {
+/// Returns `true` when `sidecar_name_lower` belongs to a longer sibling video stem in the
+/// same directory (e.g. `Dune.Part.Two.en.srt` must not be claimed by `Dune.mkv`).
+pub(super) fn sidecar_belongs_to_sibling_video(
+    sidecar_name_lower: &str,
+    own_stem_lower: &str,
+    other_video_stems_lower: &[String],
+) -> bool {
+    other_video_stems_lower.iter().any(|other| {
+        other.len() > own_stem_lower.len()
+            && other.starts_with(own_stem_lower)
+            && sidecar_name_lower.starts_with(other)
+            && sidecar_name_lower[other.len()..].starts_with('.')
+    })
+}
+
+/// Sanitizes and caps a sidecar filename (`{dest_stem}.{raw_suffix}`) to <= 255 UTF-8 bytes.
+/// Trims `dest_stem` first so compound subtitle tag suffixes (`.en.forced.srt`, `.en.sdh.srt`,
+/// `.zh-Hans.ass`) stay intact and never collide across languages.
+pub(super) fn sanitize_and_cap_sidecar_name(dest_stem: &str, raw_suffix: &str) -> String {
     let clean_suffix: String = raw_suffix
         .chars()
         .map(|c| {
@@ -707,31 +755,32 @@ fn sanitize_and_cap_sidecar_name(dest_stem: &str, raw_suffix: &str) -> String {
         return full;
     }
 
+    // Prefer keeping the entire subtitle suffix intact by trimming `dest_stem`.
+    if clean_suffix.len() + 2 <= 255 {
+        let stem_budget = 255 - clean_suffix.len() - 1;
+        let trimmed_stem = trim_utf8_bytes(dest_stem, stem_budget).trim_end_matches(['.', '-', ' ']);
+        if !trimmed_stem.is_empty() {
+            return format!("{trimmed_stem}.{clean_suffix}");
+        }
+    }
+
     let ext_part = Path::new(&clean_suffix)
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty())
         .map(|e| format!(".{e}"))
         .unwrap_or_else(|| ".sub".to_string());
-    let prefix_str = format!("{dest_stem}.");
-    let budget = 255usize.saturating_sub(prefix_str.len() + ext_part.len());
-    let stem_suffix = clean_suffix
-        .strip_suffix(&ext_part)
-        .unwrap_or(&clean_suffix);
-    let mut end = stem_suffix.len().min(budget);
-    while end > 0 && !stem_suffix.is_char_boundary(end) {
-        end -= 1;
-    }
-    let trimmed_mid = stem_suffix[..end].trim_end_matches(['.', '-', ' ']);
-    if trimmed_mid.is_empty() {
-        format!(
-            "{}{}",
-            trim_utf8_bytes(dest_stem, 255usize.saturating_sub(ext_part.len())),
-            ext_part
-        )
+    let capped_suffix = trim_utf8_bytes(&clean_suffix, 200usize.saturating_sub(ext_part.len()))
+        .trim_end_matches(['.', '-', ' ']);
+    let final_suffix = format!("{capped_suffix}{ext_part}");
+    let stem_budget = 255usize.saturating_sub(final_suffix.len() + 1);
+    let trimmed_stem = trim_utf8_bytes(dest_stem, stem_budget).trim_end_matches(['.', '-', ' ']);
+    let safe_stem = if trimmed_stem.is_empty() {
+        "media"
     } else {
-        format!("{prefix_str}{trimmed_mid}{ext_part}")
-    }
+        trimmed_stem
+    };
+    format!("{safe_stem}.{final_suffix}")
 }
 
 fn trim_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -807,6 +856,26 @@ mod tests {
         assert!(capped.len() <= 255);
         assert!(capped.ends_with(".srt"));
         assert!(capped.starts_with("Movie (2025)."));
+
+        // Long video stem trims stem rather than mangling `.en.forced.srt` / `.en.sdh.srt`.
+        let long_stem = "A".repeat(248);
+        let forced = sanitize_and_cap_sidecar_name(&long_stem, "en.forced.srt");
+        let sdh = sanitize_and_cap_sidecar_name(&long_stem, "en.sdh.srt");
+        assert!(forced.len() <= 255 && forced.ends_with(".en.forced.srt"));
+        assert!(sdh.len() <= 255 && sdh.ends_with(".en.sdh.srt"));
+        assert_ne!(forced, sdh);
+
+        // Sibling video guard prevents Dune from claiming Dune.Part.Two.en.srt.
+        assert!(sidecar_belongs_to_sibling_video(
+            "dune.part.two.en.srt",
+            "dune",
+            &["dune.part.two".to_string()]
+        ));
+        assert!(!sidecar_belongs_to_sibling_video(
+            "dune.en.srt",
+            "dune",
+            &["dune.part.two".to_string()]
+        ));
     }
 
     #[cfg(unix)]

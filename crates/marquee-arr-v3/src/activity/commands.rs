@@ -469,6 +469,16 @@ async fn handle_rename_command(
     body_obj: &Map<String, Value>,
     scoped_library_id: Option<i64>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
+    if runtime
+        .importer
+        .get_media_management_config()
+        .await?
+        .read_only_mode
+    {
+        return Err(ArrError::forbidden(
+            "Read-Only Safe Mode is enabled; organize renames are blocked".to_string(),
+        ));
+    }
     let is_movie = name == "RenameMovie";
     let label = if is_movie { "Movie" } else { "Series" };
     let target_ids = if is_movie {
@@ -960,6 +970,16 @@ async fn handle_downloaded_scan_command(
             // `library.manage` and `library.delete` permissions.
             principal.require_permission("library.manage")?;
             principal.require_permission("library.delete")?;
+            if runtime
+                .importer
+                .get_media_management_config()
+                .await?
+                .read_only_mode
+            {
+                return Err(ArrError::forbidden(
+                    "Read-Only Safe Mode is enabled; filesystem imports are blocked".to_string(),
+                ));
+            }
             let raw = v
                 .as_str()
                 .ok_or_else(|| ArrError::bad_request("path must be a non-empty string"))?;

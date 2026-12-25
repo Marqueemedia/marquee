@@ -102,6 +102,19 @@ pub fn score_release_with_context(
     ctx: &ScoreContext<'_>,
 ) -> ReleaseEvaluation {
     let parsed = parse_release_name(raw_title);
+    score_parsed_release_with_context(raw_title, &parsed, profile, ruleset, ctx)
+}
+
+/// Evaluate a pre-parsed release (allowing probed `ffprobe` metadata overrides) against a
+/// QualityProfile and CompiledRuleset using full `ScoreContext`.
+pub fn score_parsed_release_with_context(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    profile: &QualityProfile,
+    ruleset: &CompiledRuleset,
+    ctx: &ScoreContext<'_>,
+) -> ReleaseEvaluation {
+    let parsed = parsed.clone();
     let quality = resolve_quality_name(&parsed);
 
     let mut rejection_reasons = Vec::new();

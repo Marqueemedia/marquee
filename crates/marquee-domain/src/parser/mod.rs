@@ -16,7 +16,9 @@ mod types;
 mod tests;
 
 pub use episodes::{extract_bare_episode_number, extract_season_from_folder};
-pub use metadata::{extract_languages, is_anime_extra_filename, is_video_file};
+pub use metadata::{
+    extract_languages, find_first_technical_token, is_anime_extra_filename, is_video_file,
+};
 pub use target_match::{
     SUPPORTED_TARGET_LANGUAGES, build_target_search_terms, normalize_target_language,
     release_matches_target_edition, release_matches_target_language,
@@ -30,7 +32,7 @@ use metadata::{
     extract_audio_channels, extract_audio_codec, extract_bit_depth_with_tokens, extract_crc32,
     extract_edition, extract_hdr_format, extract_languages_with_tokens, extract_quality_modifier,
     extract_quality_source, extract_resolution, extract_revision_with_tokens, extract_video_codec,
-    extract_year_with_pos, find_first_technical_token, is_anime_extra_with_group,
+    extract_year_with_pos, is_anime_extra_with_group,
 };
 use release_group::extract_release_group;
 use title::extract_clean_title_fast;

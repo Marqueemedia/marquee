@@ -171,6 +171,22 @@ pub(super) async fn import_file(
         "Importing files outside configured library root folders or download path mappings requires system.settings permission",
     )
     .await?;
+    if let Some(td_id) = body.tracked_download_id {
+        principal.require_permission("queue.manage")?;
+        use marquee_db::migration::sea_orm::EntityTrait;
+        let exists = marquee_db::entities::tracked_downloads::Entity::find_by_id(td_id.as_i64())
+            .one(state.runtime.db.read().conn())
+            .await
+            .map_err(marquee_core::CoreError::from)?
+            .is_some();
+        if !exists {
+            return Err(marquee_core::CoreError::NotFound(format!(
+                "Tracked download {} not found",
+                td_id.as_i64()
+            ))
+            .into());
+        }
+    }
     let target_id = body.version_target_id;
     let res = state
         .runtime

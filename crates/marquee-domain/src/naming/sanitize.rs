@@ -23,7 +23,7 @@ pub(super) fn sanitize_extension(extension: &str) -> String {
         .collect()
 }
 
-fn is_unsafe_unicode_char(c: char) -> bool {
+pub(super) fn is_unsafe_unicode_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -73,42 +73,104 @@ pub fn sanitize_segment(raw: &str, config: &MediaManagementConfig) -> String {
     neutralize_windows_reserved_name(s)
 }
 
+/// Extracts a trailing compound subtitle/sidecar suffix (e.g. `en.forced.srt`, `zh-Hans.ass`)
+/// or standard single extension (`mkv`) when splitting a filename for byte-cap truncation.
+fn split_filename_stem_and_suffix(filename: &str, max_bytes: usize) -> Option<(&str, &str)> {
+    const COMPOUND_SIDE_EXTS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup"];
+    let (mut stem, mut suffix) = filename.rsplit_once('.')?;
+    if stem.is_empty()
+        || suffix.is_empty()
+        || suffix.len() > 16
+        || suffix.contains(['/', '\\', ' '])
+    {
+        return None;
+    }
+    if COMPOUND_SIDE_EXTS.contains(&suffix.to_ascii_lowercase().as_str()) {
+        for _ in 0..2 {
+            let Some((prev_stem, tag)) = stem.rsplit_once('.') else {
+                break;
+            };
+            if prev_stem.is_empty() || !is_subtitle_tag_segment(tag) {
+                break;
+            }
+            let cand_suffix_len = filename.len() - prev_stem.len() - 1;
+            if cand_suffix_len + 1 >= max_bytes {
+                break;
+            }
+            stem = prev_stem;
+            suffix = &filename[prev_stem.len() + 1..];
+        }
+    }
+    (suffix.len() + 1 < max_bytes).then_some((stem, suffix))
+}
+
+fn is_subtitle_tag_segment(seg: &str) -> bool {
+    if !(2..=10).contains(&seg.len()) {
+        return false;
+    }
+    let lower = seg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "forced" | "sdh" | "hi" | "cc" | "default" | "signs" | "commentary" | "eng" | "spa" | "fra" | "fre" | "deu" | "ger" | "jpn" | "ita" | "por" | "rus" | "kor" | "zho" | "chi" | "ara" | "hin" | "dut" | "nld" | "pol" | "swe" | "nor" | "dan" | "fin" | "tur" | "heb" | "gre" | "ell" | "ces" | "cze" | "hun" | "ron" | "rum" | "tha" | "vie" | "ind" | "ukr"
+    ) {
+        return true;
+    }
+    // ISO 639-1 / BCP-47 tags like `en`, `es`, `pt-BR`, `zh-Hans`, `zh-Hant`.
+    let parts: Vec<&str> = lower.split('-').collect();
+    match parts.as_slice() {
+        [lang] => lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_lowercase()),
+        [lang, region] => {
+            (2..=3).contains(&lang.len())
+                && lang.bytes().all(|b| b.is_ascii_lowercase())
+                && (2..=4).contains(&region.len())
+                && region.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
 /// Truncates a single filename segment so its UTF-8 byte length is at most `max_bytes`,
-/// preserving its trailing `.ext` extension when possible and always cutting on a valid
-/// UTF-8 character boundary. Used as an `ENAMETOOLONG` fallback for filesystems with tight
-/// per-component byte caps (such as eCryptfs's 143-byte limit).
+/// preserving its trailing `.ext` (or compound subtitle suffix like `.en.forced.srt`) when
+/// possible and always cutting on a valid UTF-8 character boundary. Used as an `ENAMETOOLONG`
+/// fallback for filesystems with tight per-component byte caps (such as eCryptfs's 143-byte limit).
 pub fn truncate_filename_bytes(filename: &str, max_bytes: usize) -> String {
     if max_bytes == 0 || filename.is_empty() {
         return String::new();
     }
     if filename.len() <= max_bytes {
-        return filename.to_string();
+        if is_windows_reserved_name(filename) && filename.len() < max_bytes {
+            return neutralize_windows_reserved_name(filename.to_string());
+        }
+        if !is_windows_reserved_name(filename) {
+            return filename.to_string();
+        }
     }
 
-    // Split off a reasonable extension (e.g. `.mkv`, `.en.srt` -> `.srt`) only when a non-empty
-    // stem precedes the final dot and the extension itself contains no path separators.
-    let split = filename.rsplit_once('.').filter(|(stem, ext)| {
-        !stem.is_empty()
-            && !ext.is_empty()
-            && ext.len() <= 16
-            && !ext.contains(['/', '\\', ' '])
-            && ext.len() + 1 < max_bytes
-    });
-
-    if let Some((stem, ext)) = split {
+    if let Some((stem, ext)) = split_filename_stem_and_suffix(filename, max_bytes) {
         let dot_ext_len = ext.len() + 1;
-        let stem_budget = max_bytes - dot_ext_len;
-        let mut end = stem.len().min(stem_budget);
-        while end > 0 && !stem.is_char_boundary(end) {
-            end -= 1;
-        }
-        let mut trimmed_stem = stem[..end].trim_end_matches([' ', '.']);
-        if trimmed_stem.is_empty() {
-            trimmed_stem = &stem[..end];
-        }
-        let mut candidate = format!("{trimmed_stem}.{ext}");
-        if is_windows_reserved_name(&candidate) && candidate.len() < max_bytes {
-            candidate = neutralize_windows_reserved_name(candidate);
+        let mut stem_budget = max_bytes - dot_ext_len;
+        let make_candidate = |budget: usize| -> String {
+            let mut end = stem.len().min(budget);
+            while end > 0 && !stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            let trimmed_stem = stem[..end].trim_end_matches([' ', '.']);
+            let safe_stem = if trimmed_stem.is_empty() {
+                let fb = "file";
+                &fb[..fb.len().min(budget)]
+            } else {
+                trimmed_stem
+            };
+            format!("{safe_stem}.{ext}")
+        };
+        let mut candidate = make_candidate(stem_budget);
+        if is_windows_reserved_name(&candidate) {
+            if candidate.len() < max_bytes {
+                candidate = neutralize_windows_reserved_name(candidate);
+            } else if stem_budget > 1 {
+                stem_budget -= 1;
+                candidate = neutralize_windows_reserved_name(make_candidate(stem_budget));
+            }
         }
         return candidate;
     }
@@ -118,16 +180,25 @@ pub fn truncate_filename_bytes(filename: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     let trimmed = filename[..end].trim_end_matches([' ', '.']);
-    let out = if trimmed.is_empty() {
-        filename[..end].to_string()
+    let mut out = if trimmed.is_empty() {
+        let fb = "file";
+        fb[..fb.len().min(max_bytes)].to_string()
     } else {
         trimmed.to_string()
     };
-    if is_windows_reserved_name(&out) && out.len() < max_bytes {
-        neutralize_windows_reserved_name(out)
-    } else {
-        out
+    if is_windows_reserved_name(&out) {
+        if out.len() < max_bytes {
+            out = neutralize_windows_reserved_name(out);
+        } else if out.len() > 1 {
+            let mut shrink = out.len() - 1;
+            while shrink > 0 && !out.is_char_boundary(shrink) {
+                shrink -= 1;
+            }
+            out.truncate(shrink);
+            out = neutralize_windows_reserved_name(out);
+        }
     }
+    out
 }
 
 fn neutralize_windows_reserved_name(s: String) -> String {
@@ -178,9 +249,9 @@ fn replace_colons(input: &str, config: &MediaManagementConfig) -> String {
             let repl: String = config
                 .custom_colon_replacement
                 .chars()
-                .filter(|c| {
-                    !c.is_control()
-                        && !matches!(c, '/' | '\\' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
+                .filter(|&c| {
+                    !is_unsafe_unicode_char(c)
+                        && !matches!(c, ':' | '/' | '\\' | '\0' | '<' | '>' | '"' | '|' | '?' | '*')
                 })
                 .take(16)
                 .collect();
@@ -302,5 +373,30 @@ mod tests {
         assert!(spaced_trunc.ends_with(".mkv"));
         assert!(!spaced_trunc.ends_with(" .mkv"));
         assert!(!spaced_trunc.ends_with("..mkv"));
+
+        // Compound subtitle suffixes stay intact so `.en.forced.srt` and `.en.sdh.srt` do not collide.
+        let sub_forced = format!("{}.en.forced.srt", "S".repeat(150));
+        let sub_sdh = format!("{}.en.sdh.srt", "S".repeat(150));
+        let trunc_forced = truncate_filename_bytes(&sub_forced, 140);
+        let trunc_sdh = truncate_filename_bytes(&sub_sdh, 140);
+        assert!(trunc_forced.len() <= 140 && trunc_forced.ends_with(".en.forced.srt"));
+        assert!(trunc_sdh.len() <= 140 && trunc_sdh.ends_with(".en.sdh.srt"));
+        assert_ne!(trunc_forced, trunc_sdh);
+
+        // Windows reserved name at exact max_bytes still neutralizes without exceeding max_bytes.
+        let con_trunc = truncate_filename_bytes("CON.mkv", 7);
+        assert!(con_trunc.len() <= 7);
+        assert!(!is_windows_reserved_name(&con_trunc));
+
+        // All-dots stem falls back to safe non-empty name instead of `.mkv` or `....mkv`.
+        assert_eq!(truncate_filename_bytes("........mkv", 7), "fil.mkv");
+    }
+
+    #[test]
+    fn custom_colon_replacement_strips_colons_and_bidi_chars() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.colon_replacement = ColonReplacement::Custom;
+        cfg.custom_colon_replacement = ":\u{202E}-".to_string();
+        assert_eq!(sanitize_segment("Title: Sub", &cfg), "Title- Sub");
     }
 }

@@ -597,6 +597,7 @@ fn prune_empty_children_recursive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn post_commit_move_cleanup(
     cfg: &marquee_domain::naming::MediaManagementConfig,
     replaced_target: Option<ReplacedTargetFiles>,
@@ -605,7 +606,11 @@ pub(super) async fn post_commit_move_cleanup(
     old_target_dir: PathBuf,
     old_root_path: PathBuf,
     dest_target_dir: PathBuf,
+    prune_old_target_dir: bool,
 ) {
+    if cfg.read_only_mode {
+        return;
+    }
     let recycle_bin_opt = cfg
         .recycle_bin_path
         .as_deref()
@@ -694,12 +699,12 @@ pub(super) async fn post_commit_move_cleanup(
                         }
                     }
                 }
-                if delete_empty_folders && !rep_standalone {
+                if delete_empty_folders && prune_old_target_dir && !rep_standalone {
                     prune_empty_relocated_dir(&rep_dir, &rep_root, Some(&dest_target_dir));
                 }
             }
         }
-        if delete_empty_folders {
+        if delete_empty_folders && prune_old_target_dir {
             let mut src_parents: HashSet<PathBuf> = HashSet::new();
             for (src, _) in &transferred_pairs {
                 if let Some(parent) = src.parent() {

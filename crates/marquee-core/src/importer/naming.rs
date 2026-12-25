@@ -61,7 +61,14 @@ pub(super) fn build_naming_context(
         });
 
     let primary_ep = matched_episodes.first();
-    let ep_nums: Vec<i32> = matched_episodes.iter().map(|e| e.episode_number).collect();
+    let primary_season = primary_ep.map(|e| e.season_number);
+    // Filter multi-episode numbers to the primary season so cross-season files cannot mash
+    // episodes from different seasons into one bogus range like `S01E01-E10`.
+    let ep_nums: Vec<i32> = matched_episodes
+        .iter()
+        .filter(|e| Some(e.season_number) == primary_season)
+        .map(|e| e.episode_number)
+        .collect();
 
     NamingContext {
         title: ctx.media_item.title.clone(),
@@ -104,11 +111,34 @@ pub(super) fn render_relative_path(
     naming_ctx: &NamingContext,
     extension: &str,
 ) -> String {
+    render_relative_path_with_part(cfg, ctx, matched_episodes, naming_ctx, extension, None)
+}
+
+pub(super) fn render_relative_path_with_part(
+    cfg: &MediaManagementConfig,
+    ctx: &TargetImportContext,
+    matched_episodes: &[episodes::Model],
+    naming_ctx: &NamingContext,
+    extension: &str,
+    part_number: Option<i32>,
+) -> String {
     if ctx.media_item.media_type == "movie" {
-        return render_movie_filename(cfg, naming_ctx, extension);
+        let rendered = render_movie_filename(cfg, naming_ctx, extension);
+        if let Some(pt) = part_number.filter(|&p| p >= 1) {
+            let suffix_lower = format!(" - pt{pt}");
+            if let Some((stem, ext)) = rendered.rsplit_once('.')
+                && !stem.to_ascii_lowercase().contains(&format!("pt{pt}"))
+                && !stem.to_ascii_lowercase().contains(&format!("part {pt}"))
+                && !stem.to_ascii_lowercase().contains(&format!("cd{pt}"))
+            {
+                return format!("{stem}{suffix_lower}.{ext}");
+            }
+        }
+        return rendered;
     }
 
-    let kind = if ctx.media_item.media_type == "anime" {
+    let primary_season = matched_episodes.first().map(|e| e.season_number).unwrap_or(1);
+    let base_kind = if ctx.media_item.media_type == "anime" {
         EpisodeFormatKind::Anime
     } else {
         match ctx
@@ -121,9 +151,25 @@ pub(super) fn render_relative_path(
             _ => EpisodeFormatKind::Standard,
         }
     };
+    // Fall back to Standard episode naming when a Season 0 special, a daily episode without
+    // an air_date, or an anime episode without an absolute number under a pure-absolute template
+    // would otherwise drop all episode identifiers.
+    let kind = if primary_season == 0
+        || (base_kind == EpisodeFormatKind::Daily
+            && naming_ctx
+                .air_date
+                .as_deref()
+                .is_none_or(|d| d.trim().is_empty()))
+        || (base_kind == EpisodeFormatKind::Anime
+            && naming_ctx.absolute_episode.is_none()
+            && !cfg.anime_episode_format.to_ascii_lowercase().contains("{episode"))
+    {
+        EpisodeFormatKind::Standard
+    } else {
+        base_kind
+    };
 
     let ep_filename = render_episode_filename(cfg, naming_ctx, kind, extension);
-    let primary_season = matched_episodes.first().map(|e| e.season_number).unwrap_or(1);
     if ctx.target.use_season_folders {
         let season_folder = render_season_folder(cfg, primary_season);
         format!("{season_folder}/{ep_filename}")

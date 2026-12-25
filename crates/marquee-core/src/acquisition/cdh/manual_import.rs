@@ -212,19 +212,12 @@ impl AcquisitionService {
                             claim_keys.push(format!("target:{orig_tid}:ep:{}", eid.as_i64()));
                         }
                     }
+                    let was_moved = imported.transfer_outcome == TransferOutcome::Moved;
                     self.db
                         .write_tx(|tx| {
                             let claim_keys = claim_keys.clone();
                             Box::pin(async move {
-                                let existing_claims = active_download_claims::Entity::find()
-                                    .filter(
-                                        active_download_claims::Column::TrackedDownloadId
-                                            .eq(td_id_raw),
-                                    )
-                                    .all(tx)
-                                    .await?;
-                                let clear_all = existing_claims.len() <= 1 || !has_other_video;
-                                if clear_all {
+                                if !has_other_video {
                                     active_download_claims::Entity::delete_many()
                                         .filter(
                                             active_download_claims::Column::TrackedDownloadId
@@ -234,18 +227,27 @@ impl AcquisitionService {
                                         .await?;
                                     return Ok::<_, CoreError>(0usize);
                                 }
-                                for chunk in claim_keys.chunks(500) {
-                                    active_download_claims::Entity::delete_many()
-                                        .filter(
-                                            active_download_claims::Column::TrackedDownloadId
-                                                .eq(td_id_raw),
-                                        )
-                                        .filter(
-                                            active_download_claims::Column::ClaimKey
-                                                .is_in(chunk.to_vec()),
-                                        )
-                                        .exec(tx)
-                                        .await?;
+                                let existing_claims = active_download_claims::Entity::find()
+                                    .filter(
+                                        active_download_claims::Column::TrackedDownloadId
+                                            .eq(td_id_raw),
+                                    )
+                                    .all(tx)
+                                    .await?;
+                                if !claim_keys.is_empty() {
+                                    for chunk in claim_keys.chunks(500) {
+                                        active_download_claims::Entity::delete_many()
+                                            .filter(
+                                                active_download_claims::Column::TrackedDownloadId
+                                                    .eq(td_id_raw),
+                                            )
+                                            .filter(
+                                                active_download_claims::Column::ClaimKey
+                                                    .is_in(chunk.to_vec()),
+                                            )
+                                            .exec(tx)
+                                            .await?;
+                                    }
                                 }
                                 let rem = active_download_claims::Entity::find()
                                     .filter(
@@ -254,7 +256,15 @@ impl AcquisitionService {
                                     )
                                     .all(tx)
                                     .await?;
-                                Ok::<_, CoreError>(rem.len())
+                                if !existing_claims.is_empty() {
+                                    Ok::<_, CoreError>(rem.len())
+                                } else if was_moved {
+                                    // Usenet/moved pack still has un-imported video files on disk;
+                                    // keep in NeedsManualImport so remaining files are not deleted.
+                                    Ok::<_, CoreError>(1usize)
+                                } else {
+                                    Ok::<_, CoreError>(0usize)
+                                }
                             })
                         })
                         .await?
@@ -1157,5 +1167,186 @@ mod tests {
             .await
             .unwrap();
         assert!(claims_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_import_zero_claim_moved_pack_stays_needs_manual_until_last_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manual_import_zero_claim_pack.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+        let secret = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let rt = crate::AppRuntime::new(db.clone(), secret);
+
+        // Disable hardlinks so Usenet files are moved out of the pack folder.
+        let mut mm_cfg = rt.importer.get_media_management_config().await.unwrap();
+        mm_cfg.use_hardlinks = false;
+        mm_cfg.use_ffprobe = false;
+        rt.importer.update_media_management_config(mm_cfg).await.unwrap();
+
+        let lib_root = dir.path().join("tv_lib");
+        let dl_dir = dir.path().join("dl_pack");
+        std::fs::create_dir_all(&lib_root).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let ep1_src = dl_dir.join("Zero.Claim.S01E01.1080p.WEB-DL.mkv");
+        let ep2_src = dl_dir.join("Zero.Claim.S01E02.1080p.WEB-DL.mkv");
+        std::fs::write(&ep1_src, b"ep1-video-bytes").unwrap();
+        std::fs::write(&ep2_src, b"ep2-video-bytes").unwrap();
+
+        rt.acquisition
+            .create_remote_path_mapping(crate::SaveRemotePathMappingInput {
+                host: "*".to_string(),
+                remote_path: dl_dir.to_string_lossy().to_string(),
+                local_path: dl_dir.to_string_lossy().to_string(),
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now().fixed_offset();
+        let (td_id, target_id, ep1_id, ep2_id) = db
+            .write_tx(|tx| {
+                let root_str = lib_root.to_string_lossy().to_string();
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set("Series".to_string()),
+                        media_type: Set("series".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set(root_str),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let show = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("Zero Claim".to_string()),
+                        sort_title: Set("zero claim".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let season = seasons::ActiveModel {
+                        media_item_id: Set(show.id),
+                        season_number: Set(1),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep1 = episodes::ActiveModel {
+                        media_item_id: Set(show.id),
+                        season_id: Set(season.id),
+                        season_number: Set(1),
+                        episode_number: Set(1),
+                        title: Set(Some("One".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep2 = episodes::ActiveModel {
+                        media_item_id: Set(show.id),
+                        season_id: Set(season.id),
+                        season_number: Set(1),
+                        episode_number: Set(2),
+                        title: Set(Some("Two".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target = version_targets::ActiveModel {
+                        media_item_id: Set(show.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("Zero Claim (2025)".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let client = download_clients::ActiveModel {
+                        name: Set("OfflineSABZeroClaim".to_string()),
+                        client_type: Set("sabnzbd".to_string()),
+                        protocol: Set("usenet".to_string()),
+                        base_url: Set("http://127.0.0.1:1".to_string()),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        media_item_id: Set(Some(show.id)),
+                        version_target_id: Set(Some(target.id)),
+                        client_id: Set(Some(client.id)),
+                        external_id: Set(Some("SABnzbd_nzo_zero_claim".to_string())),
+                        protocol: Set("usenet".to_string()),
+                        release_title: Set("Zero.Claim.S01.1080p.WEB-DL".to_string()),
+                        state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    // Intentionally NO active_download_claims rows (0-claim pack).
+                    Ok::<_, crate::error::CoreError>((td.id, target.id, ep1.id, ep2.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        // Import Ep1 while Ep2 remains on disk -> must stay NeedsManualImport.
+        rt.acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(td_id),
+                ep1_src,
+                VersionTargetId::new(target_id),
+                vec![EpisodeId::new(ep1_id)],
+            )
+            .await
+            .unwrap();
+        let td_mid = tracked_downloads::Entity::find_by_id(td_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(td_mid.state, DownloadState::NeedsManualImport.as_str());
+        assert!(ep2_src.exists());
+
+        // Import Ep2 (last remaining file) -> transitions cleanly to Imported.
+        rt.acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(td_id),
+                ep2_src,
+                VersionTargetId::new(target_id),
+                vec![EpisodeId::new(ep2_id)],
+            )
+            .await
+            .unwrap();
+        let td_after = tracked_downloads::Entity::find_by_id(td_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(td_after.state, DownloadState::Imported.as_str());
     }
 }

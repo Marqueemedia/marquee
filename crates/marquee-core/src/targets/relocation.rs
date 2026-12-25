@@ -188,16 +188,20 @@ impl TargetService {
         };
 
         // 4. Post-commit cleanup: retire staged backups & replaced sibling files, and optionally prune empty dirs.
-        post_commit_move_cleanup(
-            &plan.cfg,
-            plan.replaced_target,
-            transfer.staged_backups,
-            transfer.transferred_pairs,
-            plan.old_target_dir,
-            plan.old_root_path,
-            plan.dest_target_dir,
-        )
-        .await;
+        // Never touch the filesystem when Read-Only Safe Mode is active.
+        if !plan.cfg.read_only_mode {
+            post_commit_move_cleanup(
+                &plan.cfg,
+                plan.replaced_target,
+                transfer.staged_backups,
+                transfer.transferred_pairs,
+                plan.old_target_dir,
+                plan.old_root_path,
+                plan.dest_target_dir,
+                req.move_files,
+            )
+            .await;
+        }
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: MediaItemId::new(plan.target.media_item_id),

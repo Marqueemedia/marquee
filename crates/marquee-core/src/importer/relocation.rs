@@ -113,9 +113,16 @@ impl ImportService {
         }
 
         let remapped_folder = if Path::new(old_folder_path).is_absolute() {
-            Path::new(old_folder_path)
+            let old_p = Path::new(old_folder_path);
+            let old_root_canon = std::fs::canonicalize(old_root_path).ok();
+            old_p
                 .strip_prefix(old_root_path)
                 .ok()
+                .or_else(|| {
+                    old_root_canon
+                        .as_deref()
+                        .and_then(|c| old_p.strip_prefix(c).ok())
+                })
                 .map(|rel| {
                     Path::new(&dest_rf_path)
                         .join(rel)
@@ -238,18 +245,30 @@ impl ImportService {
                     .filter(media_files::Column::VersionTargetId.eq(sib_model.id))
                     .all(conn)
                     .await?;
-                let mut retire_pairs = Vec::new();
-                if let Some(srf) = sib_rf {
+                let retire_pairs = if let Some(srf) = sib_rf {
                     let sroot = PathBuf::from(&srf.path);
-                    if let Ok((sdir, _)) = resolve_target_base_dir(&sroot, &sib_model.folder_path) {
-                        for sf in sib_files {
-                            let abs = sdir.join(&sf.relative_path);
-                            if let Ok(checked) = ensure_within_root(&sroot, &abs) {
-                                retire_pairs.push((checked, sroot.clone()));
+                    let sib_folder = sib_model.folder_path.clone();
+                    let rel_paths: Vec<String> = sib_files
+                        .into_iter()
+                        .map(|sf| sf.relative_path)
+                        .collect();
+                    tokio::task::spawn_blocking(move || {
+                        let mut pairs = Vec::new();
+                        if let Ok((sdir, _)) = resolve_target_base_dir(&sroot, &sib_folder) {
+                            for rel in rel_paths {
+                                let abs = sdir.join(&rel);
+                                if let Ok(checked) = ensure_within_root(&sroot, &abs) {
+                                    pairs.push((checked, sroot.clone()));
+                                }
                             }
                         }
-                    }
-                }
+                        pairs
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 Ok(Some(ImportRelocationPlan {
                     new_library_id: dest_lib_id.as_i64(),
                     new_root_folder_id: dest_rf_id.as_i64(),

@@ -175,10 +175,24 @@ impl AcquisitionService {
             return Ok(summary);
         }
 
-        // Attempt to match an importable, in-scope tracked download via `download_client_id`.
+        // Attempt to match a tracked download via `download_client_id`.
+        // Include in-flight and completed/seeding states so Unpackerr/Arr v3 path scans never
+        // race an active import or fall through to untracked `ImportMode::Move` on a seeding torrent.
         if let Some(ref ext_id) = req.download_client_id
             && let Some(matched) = self.find_tracked_download_by_external_id(ext_id, &req).await?
         {
+            if matches!(
+                matched.0.state.as_str(),
+                "importing" | "imported_seeding" | "imported"
+            ) {
+                tracing::info!(
+                    tracked_download_id = matched.0.id,
+                    state = %matched.0.state,
+                    external_id = %ext_id,
+                    "Ignoring path-scoped scan for download already importing or imported"
+                );
+                return Ok(summary);
+            }
             summary.tracked_checked += 1;
             return self
                 .import_tracked_from_path_scan(
@@ -214,6 +228,9 @@ impl AcquisitionService {
                 "queued",
                 "downloading",
                 "relocating",
+                "importing",
+                "imported_seeding",
+                "imported",
                 "needs_manual_import",
             ]))
             .filter(tracked_downloads::Column::ExternalId.is_not_null())

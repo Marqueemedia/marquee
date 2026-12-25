@@ -6497,7 +6497,7 @@ export interface components {
             year?: number | null;
         };
         MediaManagementConfig: {
-            /** @default {Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]-{Release Group} */
+            /** @default {Series Title} - S{Season:00}E{Episode:00} - {Absolute:000} - {Episode Title} [{Quality Full}][{MediaInfo VideoCodec}]{-Release Group} */
             anime_episode_format: string;
             /**
              * Format: int32
@@ -6516,7 +6516,7 @@ export interface components {
             create_empty_folders: boolean;
             /** @default  */
             custom_colon_replacement: string;
-            /** @default {Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]-{Release Group} */
+            /** @default {Series Title} - {Air-Date} - {Episode Title} [{Quality Full}]{-Release Group} */
             daily_episode_format: string;
             /** @default true */
             delete_empty_folders: boolean;
@@ -6549,7 +6549,7 @@ export interface components {
              * @default 100
              */
             minimum_free_space_mb: number;
-            /** @default {Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group} */
+            /** @default {Movie Title} ({Release Year}) {edition-{Edition}} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]{-Release Group} */
             movie_file_format: string;
             /** @default {Movie Title} ({Release Year}) {tmdb-{TmdbId}} */
             movie_folder_format: string;
@@ -6581,7 +6581,7 @@ export interface components {
             set_permissions: boolean;
             /** @default Specials */
             specials_folder_format: string;
-            /** @default {Series Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]-{Release Group} */
+            /** @default {Series Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Quality Full}][{MediaInfo VideoDynamicRangeType}][{MediaInfo AudioCodec} {MediaInfo AudioChannels}][{MediaInfo VideoCodec}]{-Release Group} */
             standard_episode_format: string;
             /** @default false */
             unmonitor_deleted_media: boolean;

@@ -20,7 +20,7 @@ use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, LibraryId, MediaItemId, QualityProfileId,
     TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::mediainfo::ProbedMediaInfo;
+use marquee_integrations::mediainfo::{ProbeError, ProbedMediaInfo};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::json;
 
@@ -28,9 +28,9 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{
     ExtractedFileMetadata, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    TransferMode, TransferOutcome, extract_file_metadata, hash_dedup_key, is_forbidden_system_path,
-    is_within_data_dir, load_hygiene_policy, load_media_management_config,
-    reject_ancestor_symlinks_for_field, resolve_target_base_dir,
+    TransferMode, TransferOutcome, extract_file_metadata_with_context, hash_dedup_key,
+    is_forbidden_system_path, is_within_data_dir, load_hygiene_policy,
+    load_media_management_config, reject_ancestor_symlinks_for_field, resolve_target_base_dir,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
@@ -40,8 +40,8 @@ use super::naming::{
 };
 use super::relocation::ImportRelocationPlan;
 use super::transfer::{
-    PrepareTransferInput, RetireFilesInput, prepare_and_transfer_import, retire_import_files,
-    rollback_disk_transfer,
+    PrepareTransferInput, RetireFilesInput, append_rollback_warning, prepare_and_transfer_import,
+    retire_import_files, rollback_disk_transfer,
 };
 use super::{
     ImportFileRequest, ImportFileResult, ImportMode, ImportService, TargetImportContext,
@@ -93,17 +93,19 @@ impl ImportService {
         }
         let hygiene = load_hygiene_policy(&self.config_store).await?;
 
-        let size_bytes = validate_source_file(&req.source_path, self.data_dir.as_deref()).await?;
-        let _target_lock = self.target_locks.lock_target(req.version_target_id).await;
-        let ctx = self.load_target_context(req.version_target_id).await?;
+        let mut target_guard = Some(self.target_locks.lock_target(req.version_target_id).await);
+        let mut _multi_target_guard = None;
+
+        let mut size_bytes = validate_source_file(&req.source_path, self.data_dir.as_deref()).await?;
+        let mut ctx = self.load_target_context(req.version_target_id).await?;
         let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
         let src_file_name = self
             .enforce_hygiene(&ctx, &req, &compiled_hygiene)
             .await?;
 
-        let (ep_ids_raw, matched_episodes) = resolve_matched_episodes(&ctx, &req.episode_ids)?;
+        let (mut ep_ids_raw, mut matched_episodes) = resolve_matched_episodes(&ctx, &req.episode_ids)?;
 
-        let profile = match ctx.target.quality_profile_id {
+        let mut profile = match ctx.target.quality_profile_id {
             Some(pid) => Some(
                 self.quality
                     .get_domain_profile(QualityProfileId::new(pid))
@@ -114,15 +116,10 @@ impl ImportService {
         let ruleset = self.quality.compiled_ruleset().await?;
 
         let probed = if cfg.use_ffprobe {
-            let raw_probe = self.prober.probe_file(&req.source_path).await;
-            let ffprobe_installed = if raw_probe.is_none() {
-                self.prober.is_available().await
-            } else {
-                true
-            };
-            match evaluate_ffprobe_verdict(raw_probe, ffprobe_installed) {
+            let raw_probe = self.prober.probe_file_detailed(&req.source_path).await;
+            match evaluate_ffprobe_verdict(raw_probe) {
                 Ok(info) => info,
-                Err(msg) => {
+                Err(ProbeVerdictError::Corrupt(msg)) => {
                     let src_str = req.source_path.to_string_lossy().to_string();
                     self.record_import_failed(
                         &ctx,
@@ -137,6 +134,12 @@ impl ImportService {
                         Some("source_path"),
                     ));
                 }
+                Err(ProbeVerdictError::Transient(msg)) => {
+                    return Err(CoreError::Internal(anyhow::anyhow!(
+                        "Temporary ffprobe error for '{}': {msg}",
+                        req.source_path.display()
+                    )));
+                }
             }
         } else {
             None
@@ -148,16 +151,77 @@ impl ImportService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&src_file_name);
-        let meta = extract_file_metadata(
+        let mut meta = extract_file_metadata_with_context(
             &src_file_name,
             Some(orig_name),
             size_bytes,
             ctx.media_item.runtime_mins,
             ctx.media_item.original_language.as_deref(),
+            &[],
+            ctx.media_item.year,
             probed.as_ref(),
             profile.as_ref(),
             Some(ruleset.as_ref()),
         );
+
+        let mut old_root_path = PathBuf::from(&ctx.root_folder.path);
+        let mut old_folder_path = ctx.target.folder_path.clone();
+
+        let mut relocation: Option<ImportRelocationPlan> = self
+            .plan_import_relocation(&ctx, &meta, &old_root_path, &old_folder_path)
+            .await?;
+
+        // When import relocation selects ReplaceExisting on a sibling target, acquire BOTH
+        // target locks in ascending ID order and reload state before transferring/deleting.
+        if let Some(sib_id) = relocation.as_ref().and_then(|r| r.replace_sibling_id) {
+            drop(target_guard.take());
+            _multi_target_guard = Some(
+                self.target_locks
+                    .lock_targets([req.version_target_id, VersionTargetId::new(sib_id)])
+                    .await,
+            );
+            size_bytes = validate_source_file(&req.source_path, self.data_dir.as_deref()).await?;
+            ctx = self.load_target_context(req.version_target_id).await?;
+            let (re_ep_ids, re_matched) = resolve_matched_episodes(&ctx, &req.episode_ids)?;
+            ep_ids_raw = re_ep_ids;
+            matched_episodes = re_matched;
+            profile = match ctx.target.quality_profile_id {
+                Some(pid) => Some(
+                    self.quality
+                        .get_domain_profile(QualityProfileId::new(pid))
+                        .await?,
+                ),
+                None => None,
+            };
+            meta = extract_file_metadata_with_context(
+                &src_file_name,
+                Some(orig_name),
+                size_bytes,
+                ctx.media_item.runtime_mins,
+                ctx.media_item.original_language.as_deref(),
+                &[],
+                ctx.media_item.year,
+                probed.as_ref(),
+                profile.as_ref(),
+                Some(ruleset.as_ref()),
+            );
+            old_root_path = PathBuf::from(&ctx.root_folder.path);
+            old_folder_path = ctx.target.folder_path.clone();
+            relocation = self
+                .plan_import_relocation(&ctx, &meta, &old_root_path, &old_folder_path)
+                .await?;
+            if let Some(new_sib_id) = relocation.as_ref().and_then(|r| r.replace_sibling_id)
+                && new_sib_id != sib_id
+            {
+                tracing::warn!(
+                    target_id = ctx.target.id,
+                    expected_sibling = sib_id,
+                    new_sibling = new_sib_id,
+                    "Destination sibling changed while acquiring lock; skipping replace_existing relocation"
+                );
+                relocation = None;
+            }
+        }
 
         let naming_ctx = build_naming_context(&ctx, &matched_episodes, &meta, Some(orig_name));
         let ext = req
@@ -166,13 +230,6 @@ impl ImportService {
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
         let proposed_rel = render_relative_path(&cfg, &ctx, &matched_episodes, &naming_ctx, ext);
-
-        let old_root_path = PathBuf::from(&ctx.root_folder.path);
-        let old_folder_path = ctx.target.folder_path.clone();
-
-        let relocation: Option<ImportRelocationPlan> = self
-            .plan_import_relocation(&ctx, &meta, &old_root_path, &old_folder_path)
-            .await?;
 
         let root_path = relocation
             .as_ref()
@@ -297,13 +354,13 @@ impl ImportService {
         let (saved_row, history_id, reconciled_requests) = match self.commit_import_tx(commit_input).await {
             Ok(tuple) => tuple,
             Err(err) => {
-                rollback_disk_transfer(
+                let rollback_failures = rollback_disk_transfer(
                     req.source_path.clone(),
                     prepared.dest_abs,
                     prepared.disk_transfer,
                 )
                 .await;
-                return Err(err);
+                return Err(append_rollback_warning(err, &rollback_failures));
             }
         };
 
@@ -1040,22 +1097,35 @@ async fn write_import_nfo_sidecars(
     .await;
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeVerdictError {
+    Corrupt(&'static str),
+    Transient(String),
+}
+
 fn evaluate_ffprobe_verdict(
-    probed: Option<ProbedMediaInfo>,
-    ffprobe_installed: bool,
-) -> Result<Option<ProbedMediaInfo>, &'static str> {
-    match probed {
-        Some(info) => {
-            if info.video_codec.is_none() && info.resolution.is_none() {
-                Err("ffprobe found no playable video stream (corrupt or audio-only file)")
+    res: Result<ProbedMediaInfo, ProbeError>,
+) -> Result<Option<ProbedMediaInfo>, ProbeVerdictError> {
+    match res {
+        Ok(info) => {
+            if info.video_codec.is_none() || info.resolution.is_none() {
+                Err(ProbeVerdictError::Corrupt(
+                    "ffprobe found no playable video stream (corrupt or audio-only file)",
+                ))
             } else {
                 Ok(Some(info))
             }
         }
-        None if ffprobe_installed => {
-            Err("failed ffprobe media verification (corrupt, truncated, or unplayable video)")
-        }
-        None => Ok(None),
+        Err(ProbeError::NotInstalled) => Ok(None),
+        Err(ProbeError::CorruptOrUnplayable { .. }) => Err(ProbeVerdictError::Corrupt(
+            "failed ffprobe media verification (corrupt, truncated, or unplayable video)",
+        )),
+        Err(
+            err @ (ProbeError::Timeout
+            | ProbeError::OutputTooLarge
+            | ProbeError::Io(_)
+            | ProbeError::NotARegularFile),
+        ) => Err(ProbeVerdictError::Transient(err.to_string())),
     }
 }
 
@@ -1082,21 +1152,53 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_ffprobe_verdict_distinguishes_missing_binary_from_corrupt_media() {
+    fn evaluate_ffprobe_verdict_distinguishes_missing_binary_transient_and_corrupt_media() {
         // ffprobe binary not installed -> gracefully allow import without probed metadata.
-        assert!(evaluate_ffprobe_verdict(None, false).unwrap().is_none());
+        assert!(evaluate_ffprobe_verdict(Err(ProbeError::NotInstalled)).unwrap().is_none());
 
-        // ffprobe installed but returned None -> reject as corrupt/unplayable.
-        let corrupt_err = evaluate_ffprobe_verdict(None, true).unwrap_err();
-        assert!(corrupt_err.contains("corrupt"));
+        // Timeouts, stdout caps, and transient I/O errors must NEVER be classified as corrupt.
+        assert!(matches!(
+            evaluate_ffprobe_verdict(Err(ProbeError::Timeout)),
+            Err(ProbeVerdictError::Transient(_))
+        ));
+        assert!(matches!(
+            evaluate_ffprobe_verdict(Err(ProbeError::OutputTooLarge)),
+            Err(ProbeVerdictError::Transient(_))
+        ));
+        assert!(matches!(
+            evaluate_ffprobe_verdict(Err(ProbeError::Io("EBUSY".into()))),
+            Err(ProbeVerdictError::Transient(_))
+        ));
 
-        // ffprobe installed and returned JSON with no video stream -> reject.
+        // Corrupt/unplayable exit code -> Corrupt.
+        assert!(matches!(
+            evaluate_ffprobe_verdict(Err(ProbeError::CorruptOrUnplayable {
+                exit_code: Some(1),
+                reason: "bad container".into(),
+            })),
+            Err(ProbeVerdictError::Corrupt(_))
+        ));
+
+        // Valid video codec with missing/0x0 resolution -> Corrupt.
+        let zero_res = ProbedMediaInfo {
+            video_codec: Some("HEVC".to_string()),
+            resolution: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_ffprobe_verdict(Ok(zero_res)),
+            Err(ProbeVerdictError::Corrupt(_))
+        ));
+
+        // Audio-only stream -> Corrupt.
         let no_video = ProbedMediaInfo {
             audio_codec: Some("AAC".to_string()),
             ..Default::default()
         };
-        let no_video_err = evaluate_ffprobe_verdict(Some(no_video), true).unwrap_err();
-        assert!(no_video_err.contains("no playable video stream"));
+        assert!(matches!(
+            evaluate_ffprobe_verdict(Ok(no_video)),
+            Err(ProbeVerdictError::Corrupt(_))
+        ));
 
         // Valid video stream -> accepted.
         let valid = ProbedMediaInfo {
@@ -1104,6 +1206,6 @@ mod tests {
             video_codec: Some("HEVC".to_string()),
             ..Default::default()
         };
-        assert!(evaluate_ffprobe_verdict(Some(valid), true).unwrap().is_some());
+        assert!(evaluate_ffprobe_verdict(Ok(valid)).unwrap().is_some());
     }
 }

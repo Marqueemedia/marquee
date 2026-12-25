@@ -92,9 +92,12 @@ pub fn render_template(
     while out.starts_with('-') {
         out = out.trim_start_matches(['-', ' ']).to_string();
     }
-    // Fix ` - - ` and ` - [` artifacts when an optional middle token (like Episode Title) is missing.
+    // Fix ` - - ` / ` - -` and ` - [` artifacts when an optional middle token (like Episode Title) is missing.
     while out.contains(" - - ") {
         out = out.replace(" - - ", " - ");
+    }
+    while out.contains(" - -") {
+        out = out.replace(" - -", " - ");
     }
     while out.contains(" - [") {
         out = out.replace(" - [", " [");
@@ -174,9 +177,9 @@ fn expand_tokens_inner(
                     }
                 } else {
                     let (prefix1, core1, suffix1) = split_token_wrappers(inner);
-                    // Handle TRaSH Guides adjacent split-bracket pairs such as
-                    // `{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}` cleanly even when one
-                    // of the two halves resolves empty.
+                    // Handle TRaSH Guides adjacent split-bracket blocks (2..=N parts) such as
+                    // `{[MediaInfo AudioCodec}{ MediaInfo AudioChannels}{ MediaInfo AudioLanguages]}`
+                    // cleanly even when outer or middle tokens resolve empty.
                     let open_pair = if prefix1.starts_with('[') && !suffix1.ends_with(']') {
                         Some(('[', ']'))
                     } else if prefix1.starts_with('(') && !suffix1.ends_with(')') {
@@ -184,50 +187,76 @@ fn expand_tokens_inner(
                     } else {
                         None
                     };
-                    if let Some((open_ch, close_ch)) = open_pair
-                        && j + 1 < bytes.len()
-                        && bytes[j + 1] == b'{'
-                        && let Some((next_j, false)) = find_closing_brace(bytes, j + 1)
-                    {
-                        let next_inner = &input[j + 2..next_j];
-                        let (prefix2, core2, suffix2) = split_token_wrappers(next_inner);
-                        if !prefix2.starts_with(open_ch)
-                            && suffix2.ends_with(close_ch)
-                            && let (Some(v1), Some(v2)) = (
-                                resolve_token(core1, ctx, ep_list, parsed_orig),
-                                resolve_token(core2, ctx, ep_list, parsed_orig),
-                            )
-                        {
-                            let inner_prefix1 = &prefix1[open_ch.len_utf8()..];
-                            let inner_suffix2 = &suffix2[..suffix2.len() - close_ch.len_utf8()];
-                            let v1_ok = !v1.trim().is_empty();
-                            let v2_ok = !v2.trim().is_empty();
-                            if v1_ok && v2_ok {
-                                out.push(open_ch);
-                                out.push_str(inner_prefix1);
-                                out.push_str(&v1);
-                                out.push_str(suffix1);
-                                out.push_str(prefix2);
-                                out.push_str(&v2);
-                                out.push_str(inner_suffix2);
-                                out.push(close_ch);
-                                any_non_empty = true;
-                            } else if v1_ok {
-                                out.push(open_ch);
-                                out.push_str(inner_prefix1);
-                                out.push_str(&v1);
-                                out.push_str(suffix1);
-                                out.push(close_ch);
-                                any_non_empty = true;
-                            } else if v2_ok {
-                                out.push(open_ch);
-                                out.push_str(&v2);
-                                out.push_str(inner_suffix2);
-                                out.push(close_ch);
-                                any_non_empty = true;
+                    if let Some((open_ch, close_ch)) = open_pair {
+                        let mut parts: Vec<(&str, &str, &str)> = vec![(prefix1, core1, suffix1)];
+                        let mut cursor = j + 1;
+                        let mut closed_at: Option<usize> = None;
+                        while cursor < bytes.len() && bytes[cursor] == b'{' {
+                            let Some((next_j, false)) = find_closing_brace(bytes, cursor) else {
+                                break;
+                            };
+                            let next_inner = &input[cursor + 1..next_j];
+                            let (np, nc, ns) = split_token_wrappers(next_inner);
+                            if np.starts_with(open_ch) {
+                                break;
                             }
-                            i = next_j + 1;
-                            continue;
+                            parts.push((np, nc, ns));
+                            cursor = next_j + 1;
+                            if ns.ends_with(close_ch) {
+                                closed_at = Some(next_j);
+                                break;
+                            }
+                        }
+                        if let Some(end_j) = closed_at {
+                            let resolved: Option<Vec<String>> = parts
+                                .iter()
+                                .map(|(_, core, _)| {
+                                    resolve_token(core, ctx, ep_list, parsed_orig)
+                                })
+                                .collect();
+                            if let Some(vals) = resolved {
+                                let last_idx = parts.len() - 1;
+                                let mut buf = String::new();
+                                let mut emitted_any = false;
+                                for (p_idx, ((pfx, _, sfx), val)) in
+                                    parts.iter().zip(vals.iter()).enumerate()
+                                {
+                                    if val.trim().is_empty() {
+                                        continue;
+                                    }
+                                    let clean_pfx = if p_idx == 0 {
+                                        &pfx[open_ch.len_utf8()..]
+                                    } else {
+                                        pfx
+                                    };
+                                    let clean_sfx = if p_idx == last_idx {
+                                        &sfx[..sfx.len() - close_ch.len_utf8()]
+                                    } else {
+                                        sfx
+                                    };
+                                    if emitted_any {
+                                        buf.push_str(clean_pfx);
+                                    } else {
+                                        let trimmed_lead =
+                                            clean_pfx.trim_start_matches([' ', '-', '.', '_']);
+                                        if !trimmed_lead.is_empty() {
+                                            buf.push_str(trimmed_lead);
+                                        }
+                                    }
+                                    buf.push_str(val);
+                                    buf.push_str(clean_sfx);
+                                    emitted_any = true;
+                                }
+                                let trimmed_buf = buf.trim();
+                                if emitted_any && !trimmed_buf.is_empty() {
+                                    out.push(open_ch);
+                                    out.push_str(trimmed_buf);
+                                    out.push(close_ch);
+                                    any_non_empty = true;
+                                }
+                                i = end_j + 1;
+                                continue;
+                            }
                         }
                     }
 
@@ -331,7 +360,15 @@ fn format_season_episodes(
     let first = format!("{:0>e_width$}", episodes[0]);
     let last = format!("{:0>e_width$}", episodes[episodes.len() - 1]);
 
-    match style {
+    let contiguous = episodes.windows(2).all(|w| w[1] == w[0] + 1);
+    let effective_style = match style {
+        MultiEpisodeStyle::PrefixedRange | MultiEpisodeStyle::Range if !contiguous => {
+            MultiEpisodeStyle::Repeat
+        }
+        other => other,
+    };
+
+    match effective_style {
         MultiEpisodeStyle::PrefixedRange => format!("S{s}E{first}-E{last}"),
         MultiEpisodeStyle::Range => format!("S{s}E{first}-{last}"),
         MultiEpisodeStyle::Extend => {
@@ -395,13 +432,11 @@ fn resolve_token(
             let titled = make_title_the(&ctx.title);
             titled
                 .chars()
-                .find(|c| !c.is_whitespace())
+                .find(|c| c.is_alphanumeric())
                 .map(|c| {
-                    if c.is_ascii_alphabetic() {
-                        c.to_ascii_uppercase().to_string()
-                    } else {
-                        "#".to_string()
-                    }
+                    fold_latin_first_char(c)
+                        .map(|ch| ch.to_string())
+                        .unwrap_or_else(|| "#".to_string())
                 })
                 .unwrap_or_default()
         }
@@ -678,6 +713,26 @@ pub(super) fn make_title_the(title: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn fold_latin_first_char(c: char) -> Option<char> {
+    if c.is_ascii_alphabetic() {
+        return Some(c.to_ascii_uppercase());
+    }
+    match c {
+        'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => Some('A'),
+        'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => Some('C'),
+        'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ę' | 'ę' | 'Ě' | 'ě' => Some('E'),
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ī' | 'ī' => Some('I'),
+        'Ł' | 'ł' => Some('L'),
+        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => Some('N'),
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' => Some('O'),
+        'Ś' | 'ś' | 'Š' | 'š' => Some('S'),
+        'Ù'..='Ü' | 'ù'..='ü' | 'Ū' | 'ū' | 'Ů' | 'ů' => Some('U'),
+        'Ý' | 'Ÿ' | 'ý' | 'ÿ' => Some('Y'),
+        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => Some('Z'),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

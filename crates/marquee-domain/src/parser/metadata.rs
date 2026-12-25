@@ -91,7 +91,7 @@ pub(super) const TECH_TOKENS: &[&str] = &[
     "MULTI",
 ];
 
-pub(super) fn find_first_technical_token(upper: &str) -> Option<usize> {
+pub fn find_first_technical_token(upper: &str) -> Option<usize> {
     let bytes = upper.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -884,6 +884,11 @@ pub(super) fn is_anime_extra_with_group(raw_stem: &str, trailing_group: Option<&
             return true;
         }
         if *tok == "pv" || *tok == "cm" {
+            // Skip physical measurements such as `5 cm per Second` or `100 cm`.
+            let prev = idx.checked_sub(1).and_then(|i| tokens.get(i)).copied();
+            if *tok == "cm" && prev.is_some_and(|p| p.chars().all(|c| c.is_ascii_digit())) {
+                continue;
+            }
             let is_standalone = tokens.len() == 1;
             let is_delimited = stem.contains(&format!(" - {tok}"))
                 || stem.contains(&format!("[{tok}]"))
@@ -903,7 +908,11 @@ pub(super) fn is_anime_extra_with_group(raw_stem: &str, trailing_group: Option<&
                 .unwrap_or(false);
             let is_delimited_extra =
                 stem.contains(" - menu") || stem.contains("[menu]") || stem.contains("(menu)");
-            if is_standalone || has_disc_prefix || has_number_suffix || is_delimited_extra {
+            if is_standalone
+                || has_disc_prefix
+                || is_delimited_extra
+                || (has_anime_bracket && has_number_suffix)
+            {
                 return true;
             }
         }
@@ -923,8 +932,9 @@ pub fn is_video_file(path: &Path) -> bool {
         return false;
     }
 
-    // Ignore sample / trailer / unambiguous anime extra files using whole-token matching so
-    // titles like "Free Samples (2012).mkv" are not skipped.
+    // Ignore sample / trailer / unambiguous anime extra files using whole-token suffix matching
+    // so titles like "Free Samples (2012).mkv", "Sample People (2000).mkv", or
+    // "The.Trailer.Park.Boys.S01E01.1080p.mkv" are never skipped.
     let lower = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -934,6 +944,16 @@ pub fn is_video_file(path: &Path) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
+    let is_sample_leading_numbered = ["sample.", "sample-", "sample_", "sample "]
+        .iter()
+        .any(|prefix| {
+            lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().take(1).all(|c| c.is_ascii_digit()))
+        });
+    let is_sample_suffix = lower.ends_with(".sample")
+        || lower.ends_with("-sample")
+        || lower.ends_with("_sample");
     let is_scene_sample_group = tokens.len() >= 3
         && lower.rsplit_once('-').is_some_and(|(prefix, group)| {
             !group.is_empty()
@@ -943,11 +963,23 @@ pub fn is_video_file(path: &Path) -> bool {
                     || prefix.ends_with("-sample")
                     || prefix.ends_with("_sample"))
         });
+    let has_tech_tokens = find_first_technical_token(&lower.to_ascii_uppercase()).is_some();
+    let is_mid_stem_sample = has_tech_tokens
+        && (lower.contains(".sample.")
+            || lower.contains("-sample-")
+            || lower.contains("_sample_")
+            || lower.contains(".sample-")
+            || lower.contains("-sample."));
     let is_sample = lower == "sample"
-        || tokens.first() == Some(&"sample")
-        || tokens.last() == Some(&"sample")
-        || is_scene_sample_group;
-    let is_trailer = lower.ends_with("-trailer") || lower.contains(".trailer");
+        || is_sample_leading_numbered
+        || is_sample_suffix
+        || is_scene_sample_group
+        || is_mid_stem_sample;
+    let is_trailer = lower == "trailer"
+        || lower.ends_with(".trailer")
+        || lower.ends_with("_trailer")
+        || lower.ends_with(" - trailer")
+        || (!has_tech_tokens && lower.ends_with("-trailer"));
     let is_unambiguous_extra = tokens.iter().any(|t| {
         *t == "ncop"
             || *t == "nced"

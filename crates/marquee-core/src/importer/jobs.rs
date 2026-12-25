@@ -88,6 +88,8 @@ impl JobHandler for OrganizeApplyBulkJobHandler {
             .importer
             .apply_organize_bulk(req, Some(&ctx))
             .await?;
+        // Return Ok(Some(report)) even when `report.cancelled` is true so JobEngine's worker
+        // marks the job Cancelled (not Error) while preserving partial `result_json` stats.
         Ok(Some(serde_json::to_value(report)?))
     }
 }

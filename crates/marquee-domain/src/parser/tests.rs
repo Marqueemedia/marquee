@@ -118,10 +118,26 @@ fn parses_season_packs_separately_from_single_episodes() {
 #[test]
 fn handles_years_in_titles_crc32_bitrates_and_yearless_titles() {
     assert!(is_video_file(Path::new("Free Samples (2012).mkv")));
+    assert!(is_video_file(Path::new("Sample People (2000).mkv")));
+    assert!(is_video_file(Path::new("Show - S01E05 - The Sample.mkv")));
+    assert!(is_video_file(Path::new("The.Trailer.Park.Boys.S01E01.1080p.mkv")));
+    assert!(is_video_file(Path::new("Show.S01E03.Trailer.Trash.1080p.mkv")));
+    assert!(is_video_file(Path::new("Movie.Trailerpark.2024.mkv")));
+    assert!(is_video_file(Path::new("Show - S01E05 - The Trailer.mkv")));
+    assert!(is_video_file(Path::new("Movie.2024.1080p.WEB-DL-TRAILER.mkv")));
     assert!(!is_video_file(Path::new("Inception.2010-sample.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024.1080p.SAMPLE-GROUP.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024.Sample.1080p-GRP.mkv")));
+    assert!(!is_video_file(Path::new("sample 01.mkv")));
     assert!(!is_video_file(Path::new("sample.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024.trailer.mkv")));
+    assert!(!is_video_file(Path::new("Movie.2024-trailer.mkv")));
     assert!(!is_video_file(Path::new("Show - DVDMenu.mkv")));
     assert!(!is_video_file(Path::new("Show - Textless OP.mkv")));
+    assert!(!is_anime_extra_filename("[Coalgirls] 5 cm per Second (1080p).mkv"));
+    assert!(!is_anime_extra_filename("The Menu 2 (2025).mkv"));
+    assert!(is_anime_extra_filename("BD Menu 1.mkv"));
+    assert!(is_anime_extra_filename("[Sub] Show Menu 01.mkv"));
 
     let res_year = parse_release_name("Movie (2020) [1920x1080].mkv");
     assert_eq!(res_year.year, Some(2020));
