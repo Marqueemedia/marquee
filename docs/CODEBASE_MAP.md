@@ -21,7 +21,7 @@ marquee-domain ──▶ marquee-db ──────────────�
 | **`marquee-integrations`** | `crates/marquee-integrations/src/` | Pooled SSRF-safe `http/{mod,ssrf,redact}.rs`, `resilience.rs` (RPS/circuit breaker/ETag), `email/{mod,templates}.rs` (rustls SMTP client & templates), `mediainfo.rs` (`ffprobe`), `cross_seed.rs`, `update_check.rs`, pluggable target frameworks (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`), `indexers/`, `metadata/`, `quality_sync/` | Direct DB ownership of core domain entities; `openssl-sys`/`native-tls` |
 | **`marquee-core`** | `crates/marquee-core/src/` | Single source of truth for business rules, write transactions, `AppRuntime` (`runtime.rs`), `bootstrap.rs`, `ConfigStore`, `JobEngine` (`jobs/`), `OutboxDispatcher` (`outbox.rs`), Core Kernel services & 1-way Sidecars | Direct `reqwest` calls; SQL dialect `if/else` outside `marquee-db`; sidecar imports inside Core Kernel |
 | **`marquee-arr-v3`** | `crates/marquee-arr-v3/src/` | Radarr/Sonarr v3 compatibility DTO bridge (`activity/`, `integrations/`, `media/`, `quality/`, `system/`) | Direct SeaORM queries; weaker RBAC than `/api/v1/*` |
-| **`marquee-server`** | `crates/marquee-server/src/` | Axum binary (`main.rs`), `router.rs`, security/CSRF/audit `middleware.rs`, `proxy.rs`, `/api/v1/*` `routes/` (incl. `routes/account_lists.rs`, `routes/integrations/{mod,media_servers,notifications}.rs`, `routes/settings/*`, `routes/system/*`), `utoipa` OpenAPI + `openapi_public.rs` + `docs_ui.rs`, embedded `spa.rs` | Business rules; DB writes in `GET` handlers |
+| **`marquee-server`** | `crates/marquee-server/src/` | Axum binary (`main.rs`), `router.rs`, security/CSRF/audit `middleware.rs`, `proxy.rs`, `/api/v1/*` `routes/` (incl. `routes/account_lists.rs`, `routes/import_lists/{mod,dto,oauth}.rs`, `routes/integrations/{mod,media_servers,notifications}.rs`, `routes/settings/*`, `routes/system/*`), `utoipa` OpenAPI + `openapi_public.rs` + `docs_ui.rs`, embedded `spa.rs` | Business rules; DB writes in `GET` handlers |
 
 ---
 
@@ -39,7 +39,7 @@ Enforced by [`crates/marquee-core/tests/sidecar_boundaries.rs`](../crates/marque
 - `requests/` — User media requests, quotas, auto-approval, fulfillment orchestration.
 - `invites/` — Encrypted invite codes, role/quota grants, redemption via Core IAM contracts, `email.rs` (`InviteEmailOutboxHandler`).
 - `watchlist/` — User watchlists, Plex Discover / MDBList / Trakt sync, auto-request triggers.
-- `import_lists/` — MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS list sync jobs (`resolve.rs` local DB ID/poster cache + bounded `imdb_id`/`tvdb_id` → `tmdb_id` resolution), anti-exfiltration credential guards (`validation.rs`), OAuth grants & exclusions, `personal.rs` (personal user lists, 15-list cap, per-user shared-list visibility, legacy watchlist migration), and `settings.rs` (multi-user sharing banner & defaults).
+- `import_lists/` — MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON & RSS list sync jobs (`resolve.rs` local DB ID/poster cache + bounded `imdb_id`/`tvdb_id` → `tmdb_id` resolution), anti-exfiltration credential guards (`validation.rs`), `oauth/{mod,discovery,grants}.rs` & exclusions, `personal.rs` (personal user lists, 15-list cap, per-user shared-list visibility, legacy watchlist migration), and `settings.rs` (multi-user sharing banner & defaults).
 
 ---
 

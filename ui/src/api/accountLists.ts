@@ -28,6 +28,10 @@ export function listAccountLists(signal?: AbortSignal): Promise<AccountListsOver
   return api.get('/api/v1/account/lists', { signal });
 }
 
+export function getAccountList(id: string | number, signal?: AbortSignal): Promise<ImportListResponse> {
+  return api.get('/api/v1/account/lists/{id}', { path: { id: String(id) }, signal });
+}
+
 export function createAccountList(body: CreateAccountListBody): Promise<ImportListResponse> {
   return api.post('/api/v1/account/lists', { body });
 }

@@ -174,6 +174,7 @@ impl ImportListService {
         } else {
             (None, None)
         };
+        let allow_global_mdblist_fallback = scope == ListOwnerScope::GlobalOnly;
         let provider_impl = self
             .build_provider(
                 provider,
@@ -182,6 +183,7 @@ impl ImportListService {
                 persist_list_id,
                 clean_gid,
                 false,
+                allow_global_mdblist_fallback,
             )
             .await?;
         let items = match provider_impl.fetch_items(5).await {
@@ -196,8 +198,13 @@ impl ImportListService {
                     };
                     Some(resolved)
                 } else {
-                    self.resolve_list_secret(override_secret, persist_list_id, Some(provider))
-                        .await?
+                    self.resolve_list_secret_scoped(
+                        override_secret,
+                        persist_list_id,
+                        Some(provider),
+                        Some(scope),
+                    )
+                    .await?
                 };
                 let refreshed = self
                     .build_provider(
@@ -207,6 +214,7 @@ impl ImportListService {
                         persist_list_id,
                         clean_gid,
                         true,
+                        allow_global_mdblist_fallback,
                     )
                     .await?;
                 refreshed.fetch_items(5).await.map_err(|retry_err| {
@@ -323,6 +331,13 @@ impl ImportListService {
             (None, None)
         };
 
+        if matches!(owner_scope, ListOwnerScope::OwnedBy(_)) && raw_secret.is_none() {
+            return Err(CoreError::validation(
+                "Personal MDBList lists require connecting via OAuth or entering your personal MDBList API key",
+                Some("secret_override"),
+            ));
+        }
+
         let is_oauth_bundle = raw_secret
             .as_deref()
             .map(String::as_str)
@@ -383,8 +398,13 @@ impl ImportListService {
                         .await?,
                     )
                 } else if let Some(lid) = persist_list_id {
-                    self.resolve_list_secret(None, Some(lid), Some(ImportListProviderType::MdbList))
-                        .await?
+                    self.resolve_list_secret_scoped(
+                        None,
+                        Some(lid),
+                        Some(ImportListProviderType::MdbList),
+                        Some(owner_scope),
+                    )
+                    .await?
                 } else {
                     raw_secret
                 };
@@ -496,6 +516,7 @@ impl ImportListService {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_provider(
         &self,
         provider: ImportListProviderType,
@@ -504,6 +525,7 @@ impl ImportListService {
         saved_list_id: Option<ImportListId>,
         grant_id: Option<&str>,
         force_oauth_refresh: bool,
+        allow_global_mdblist_fallback: bool,
     ) -> Result<Box<dyn ImportListProvider>, CoreError> {
         let clean_secret = override_secret
             .map(str::trim)
@@ -511,6 +533,12 @@ impl ImportListService {
             .map(|s| SecretString::from(s.to_string()));
         let client = match provider {
             ImportListProviderType::MdbList => {
+                if !allow_global_mdblist_fallback && clean_secret.is_none() {
+                    return Err(CoreError::validation(
+                        "Personal MDBList lists require connecting via OAuth or entering your personal MDBList API key",
+                        Some("secret_override"),
+                    ));
+                }
                 // If an OAuth token bundle is stored in `secret_enc`, proactively refresh it via relay.
                 let effective_mdb_secret = if override_secret
                     .map(str::trim)

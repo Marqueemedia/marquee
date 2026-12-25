@@ -73,7 +73,10 @@ fn event_allowed_for_principal(
         | DomainEvent::DownloadImported { .. }
         | DomainEvent::DownloadFailed { .. } => can_view_queue,
         DomainEvent::MediaUpdated { .. } => can_view_library,
-        DomainEvent::ImportListSynced { .. } => can_view_system,
+        DomainEvent::ImportListSynced { owner_user_id, .. } => match owner_user_id {
+            Some(owner) => *owner == principal_user_id,
+            None => can_view_system,
+        },
         DomainEvent::RequestCreated { user_id, .. }
         | DomainEvent::RequestUpdated { user_id, .. } => {
             (*user_id == principal_user_id && can_create_requests) || can_manage_requests
@@ -280,4 +283,31 @@ pub async fn sse_events(
         ),
     ];
     Ok((headers, sse))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marquee_domain::ImportListId;
+
+    #[test]
+    fn import_list_synced_sse_filter_isolates_personal_lists_from_admins() {
+        let alice = UserId::new_v7();
+        let admin = UserId::new_v7();
+        let personal = DomainEvent::ImportListSynced {
+            import_list_id: ImportListId::new(1),
+            owner_user_id: Some(alice),
+            item_count: 5,
+        };
+        let global = DomainEvent::ImportListSynced {
+            import_list_id: ImportListId::new(2),
+            owner_user_id: None,
+            item_count: 10,
+        };
+
+        assert!(event_allowed_for_principal(&personal, alice, false, false, false, false, false));
+        assert!(!event_allowed_for_principal(&personal, admin, true, true, true, true, true));
+        assert!(event_allowed_for_principal(&global, admin, false, true, false, false, false));
+        assert!(!event_allowed_for_principal(&global, alice, true, false, false, true, false));
+    }
 }

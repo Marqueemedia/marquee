@@ -7,9 +7,10 @@
 
 use chrono::Utc;
 use marquee_core::{
-    AuditContext, CONFIG_KEY_IMPORT_LISTS_SETTINGS, CoreError, CreateImportListInput,
-    CreatePersonalImportListInput, CreateUserInput, DEFAULT_MAX_PERSONAL_LISTS_PER_USER,
-    ImportListsSettings, MultiUserSharingMode, ROLE_REQUESTER, ROLE_VIEWER, SetupRequest,
+    AuditContext, CONFIG_KEY_IMPORT_LISTS_SETTINGS, CONFIG_KEY_METADATA_SECRETS, CoreError,
+    CreateImportListInput, CreatePersonalImportListInput, CreateUserInput,
+    DEFAULT_MAX_PERSONAL_LISTS_PER_USER, ImportListsSettings, MetadataSecrets,
+    MultiUserSharingMode, ROLE_REQUESTER, ROLE_VIEWER, SetupRequest,
     UpdatePersonalImportListInput,
 };
 use marquee_db::entities::{import_lists, roles, user_watchlist_links};
@@ -538,6 +539,18 @@ async fn legacy_watchlist_links_migration_is_idempotent() {
         .expect("decrypt migrated trakt");
     assert_eq!(trakt_secret.expose_secret(), "legacy-trakt-token");
 
+    // Legacy rows must be deleted atomically so scheduled watchlist sync jobs cannot ghost-request.
+    let remaining_legacy = user_watchlist_links::Entity::find()
+        .filter(user_watchlist_links::Column::UserId.eq(&uid))
+        .all(rt.db.read().conn())
+        .await
+        .expect("query remaining legacy links");
+    assert!(
+        remaining_legacy.is_empty(),
+        "expected migrated user_watchlist_links rows to be deleted, found {}",
+        remaining_legacy.len()
+    );
+
     // Second call is strictly idempotent.
     let second_migrated = rt
         .import_lists
@@ -545,4 +558,70 @@ async fn legacy_watchlist_links_migration_is_idempotent() {
         .await
         .expect("second migration");
     assert_eq!(second_migrated, 0);
+}
+
+#[tokio::test]
+async fn personal_mdblist_never_falls_back_to_admin_global_api_key() {
+    let (_dir, rt) = test_runtime_without_ffprobe("personal_mdblist_isolation.sqlite", false).await;
+    let (_, alice, _) = setup_admin_and_requester(&rt).await;
+
+    // Seed a legacy global admin MDBList API key.
+    let mut secrets = MetadataSecrets::default();
+    secrets.mdblist_api_key = Some("admin-secret-mdblist-key".to_string());
+    rt.config_store
+        .set_secret_json(CONFIG_KEY_METADATA_SECRETS, &secrets, 1)
+        .await
+        .expect("seed global mdblist secret");
+
+    let cfg = serde_json::json!({ "list_kind": "watchlist", "limit": 20 });
+
+    // 1. Enabled personal MDBList list without personal key/OAuth must be rejected.
+    assert!(matches!(
+        rt.import_lists
+            .create_personal(
+                CreatePersonalImportListInput {
+                    name: "Alice MDBList".to_string(),
+                    provider: ImportListProviderType::MdbList,
+                    enabled: true,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::All,
+                    config: cfg.clone(),
+                    secret_override: None,
+                    oauth_grant_id: None,
+                    show_on_discover: true,
+                    discover_sort_order: 10,
+                    min_rating: None,
+                    min_year: None,
+                    max_items_per_sync: 20,
+                    sync_interval_minutes: 60,
+                },
+                &alice,
+            )
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // 2. Personal test without personal key/OAuth must be rejected.
+    assert!(matches!(
+        rt.import_lists
+            .test_personal_list(
+                ImportListProviderType::MdbList,
+                &cfg,
+                None,
+                None,
+                None,
+                false,
+                alice.user_id,
+            )
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // 3. Personal browse without personal key/OAuth must be rejected.
+    assert!(matches!(
+        rt.import_lists
+            .browse_personal_mdblist_lists("user", alice.user_id, None, None, None)
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
 }

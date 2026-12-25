@@ -44,6 +44,7 @@ export interface SseEventMap {
   'import_list.synced': {
     type: 'import_list_synced';
     import_list_id: string;
+    owner_user_id: string | null;
     item_count: number;
   };
   /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */

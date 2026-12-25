@@ -70,6 +70,7 @@ pub enum DomainEvent {
     },
     ImportListSynced {
         import_list_id: ImportListId,
+        owner_user_id: Option<UserId>,
         item_count: i32,
     },
 }
@@ -184,6 +185,7 @@ mod tests {
             },
             DomainEvent::ImportListSynced {
                 import_list_id: ImportListId::new(1),
+                owner_user_id: None,
                 item_count: 1,
             },
         ];

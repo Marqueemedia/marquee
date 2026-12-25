@@ -1,15 +1,15 @@
-//! Unified OAuth capability discovery, start, and poll flows for Import Lists.
+//! Unified OAuth start and poll flows for Import Lists.
 //!
-//! Owns `ImportListService` methods `get_oauth_providers`, `start_provider_oauth`, and
-//! `poll_provider_oauth` across Plex (direct PIN), Trakt (BYO or relay PKCE), TMDB v4, Simkl,
-//! MDBList, AniList, and MyAnimeList. Grant lifecycle, stored secret formats, and refresh-token
-//! rotation live in `oauth::grants`.
+//! Owns `ImportListService` methods `start_provider_oauth` and `poll_provider_oauth` across
+//! Plex (direct PIN), Trakt (BYO or relay PKCE), TMDB v4, Simkl, MDBList, AniList, and
+//! MyAnimeList. Capability discovery lives in `oauth::discovery`; grant lifecycle, stored secret
+//! formats, and refresh-token rotation live in `oauth::grants`.
 //! Does *not* own Trakt-specific list browsing (`import_lists::trakt_oauth`) or DB list CRUD
 //! (`import_lists::service`).
-//! Invariants: relay capability discovery is cached in an instance-owned 5-minute TTL `moka`
-//! cache keyed by relay base URL; plaintext OAuth tokens are never returned to browsers; Simkl
-//! preserves optional relay `client_id` in `SimklStoredSecret` JSON.
+//! Invariants: plaintext OAuth tokens are never returned to browsers; Simkl preserves optional
+//! relay `client_id` in `SimklStoredSecret` JSON.
 
+mod discovery;
 mod grants;
 
 use chrono::{DateTime, Utc};
@@ -27,6 +27,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use discovery::ImportListOAuthProviders;
 pub(super) use grants::{
     SimklStoredSecret, StoredOAuthTokenBundle, TmdbV4StoredSecret, is_oauth_unauthorized_error,
 };
@@ -37,25 +38,6 @@ use crate::error::CoreError;
 
 const PLEX_PIN_EXPIRES_SECS: u64 = 900;
 const PLEX_PIN_POLL_INTERVAL_SECS: u64 = 2;
-
-/// Live OAuth capability flags for Import List providers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ImportListOAuthProviders {
-    /// Always `true` (direct `plex.tv` PIN OAuth requires no relay credentials).
-    pub plex: bool,
-    /// `true` when personal Trakt Client ID+Secret OR relay Trakt OAuth is enabled.
-    pub trakt: bool,
-    /// `true` when the metadata relay advertises TMDB v4 OAuth.
-    pub tmdb: bool,
-    /// `true` when the metadata relay advertises Simkl PIN OAuth.
-    pub simkl: bool,
-    /// `true` when the metadata relay advertises AniList OAuth.
-    pub anilist: bool,
-    /// `true` when the metadata relay advertises MyAnimeList OAuth.
-    pub myanimelist: bool,
-    /// `true` when the metadata relay advertises MDBList Device OAuth.
-    pub mdblist: bool,
-}
 
 /// Unified OAuth start response for `POST /api/v1/import-lists/providers/{provider}/oauth/start`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,43 +108,6 @@ pub(super) struct AuthorizedProviderOAuthGrant {
 }
 
 impl ImportListService {
-    /// Returns which Import List providers currently support 1-click OAuth (direct Plex PIN,
-    /// personal Trakt credentials, and live relay `/oauth/providers` capability flags cached for
-    /// 5 minutes per relay base URL). Fails open to `false` if the relay is disabled or unreachable.
-    pub async fn get_oauth_providers(&self) -> ImportListOAuthProviders {
-        let mut out = ImportListOAuthProviders {
-            plex: true,
-            ..Default::default()
-        };
-        if let Ok(client) = self.settings.trakt_client().await
-            && client.has_client_secret()
-        {
-            out.trakt = true;
-        }
-        if let Ok(Some(relay)) = self.settings.relay_oauth_client().await {
-            let cache_key = relay.base_url().to_string();
-            let caps = if let Some(cached) = self.oauth_providers_cache.get(&cache_key).await {
-                Some(cached)
-            } else if let Ok(fetched) = relay.fetch_providers().await {
-                self.oauth_providers_cache
-                    .insert(cache_key, fetched.clone())
-                    .await;
-                Some(fetched)
-            } else {
-                None
-            };
-            if let Some(caps) = caps {
-                out.trakt = out.trakt || caps.trakt;
-                out.tmdb = caps.tmdb;
-                out.simkl = caps.simkl;
-                out.anilist = caps.anilist;
-                out.myanimelist = caps.mal;
-                out.mdblist = caps.mdblist;
-            }
-        }
-        out
-    }
-
     /// Starts a unified OAuth flow for the specified Import List provider.
     pub async fn start_provider_oauth(
         &self,

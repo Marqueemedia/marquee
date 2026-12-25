@@ -8,7 +8,12 @@
  */
 import { computed, ref } from 'vue';
 import { useLocalStorage } from '@vueuse/core';
-import { setSharedListVisibility } from '@/api/accountLists';
+import {
+  getAccountList,
+  listAccountLists,
+  setSharedListVisibility,
+  updateAccountList,
+} from '@/api/accountLists';
 import {
   getDiscoverShelves,
   getDiscoverShelvesCatalog,
@@ -125,16 +130,55 @@ export function useDiscoverShelves(initialFilterQuery = '') {
     });
   }
 
+  function isCustomShelf(id: ShelfId): boolean {
+    return id.startsWith('list:');
+  }
+
   function toggleShelf(id: ShelfId): void {
     const current = enabledShelves.value;
     const def = allShelves.value.find((s) => s.id === id);
     if (current.includes(id)) {
+      const prevAll = allShelves.value;
+      const prevEnabled = current;
+      const prevFocused = focusedShelf.value;
       enabledShelves.value = current.filter((x) => x !== id);
       if (focusedShelf.value === id) {
         focusedShelf.value = null;
       }
       if (def?.owner_scope === 'global' && def.import_list_id) {
-        void setSharedListVisibility(def.import_list_id, true).catch(() => {});
+        const listId = def.import_list_id;
+        allShelves.value = allShelves.value.filter((s) => s.id !== id);
+        void setSharedListVisibility(listId, true).catch((err) => {
+          allShelves.value = prevAll;
+          enabledShelves.value = prevEnabled;
+          focusedShelf.value = prevFocused;
+          toasts.error(errorMessage(err, 'Failed to hide server list.'));
+        });
+      } else if (def?.owner_scope === 'personal' && def.import_list_id) {
+        const listId = def.import_list_id;
+        allShelves.value = allShelves.value.filter((s) => s.id !== id);
+        void getAccountList(listId)
+          .then((existing) =>
+            updateAccountList(listId, {
+              name: existing.name,
+              enabled: existing.enabled,
+              action: existing.action === 'create_request' ? 'create_request' : 'browse_only',
+              media_filter: existing.media_filter,
+              config: existing.config,
+              show_on_discover: false,
+              discover_sort_order: existing.discover_sort_order,
+              min_rating: existing.min_rating ?? null,
+              min_year: existing.min_year ?? null,
+              max_items_per_sync: Math.min(100, existing.max_items_per_sync),
+              sync_interval_minutes: Math.max(60, existing.sync_interval_minutes),
+            }),
+          )
+          .catch((err) => {
+            allShelves.value = prevAll;
+            enabledShelves.value = prevEnabled;
+            focusedShelf.value = prevFocused;
+            toasts.error(errorMessage(err, 'Failed to hide personal list.'));
+          });
       }
     } else {
       enabledShelves.value = [...current, id];
@@ -147,10 +191,19 @@ export function useDiscoverShelves(initialFilterQuery = '') {
     }
   }
 
-  function restoreDefaultShelves(): void {
-    enabledShelves.value = allShelves.value.map((s) => s.id);
+  async function restoreDefaultShelves(): Promise<void> {
+    enabledShelves.value = DEFAULT_SHELVES.map((s) => s.id);
     focusedShelf.value = null;
-    void loadAll();
+    try {
+      const overview = await listAccountLists();
+      const hiddenShared = overview.shared_lists.filter((s) => s.hidden);
+      await Promise.allSettled(
+        hiddenShared.map((s) => setSharedListVisibility(s.id, false)),
+      );
+    } catch {
+      // Best-effort unhide; still reload Discover catalog below.
+    }
+    await loadAll();
   }
 
   async function loadShelf(id: ShelfId, page = 1, seq = loadSeq): Promise<void> {
@@ -221,21 +274,17 @@ export function useDiscoverShelves(initialFilterQuery = '') {
     try {
       const catalog = await getDiscoverShelvesCatalog();
       if (seq === loadSeq && catalog.length > 0) {
-        const prevIds = new Set(allShelves.value.map((s) => s.id));
         allShelves.value = catalog.map((c) => ({
           id: c.id,
           label: c.label,
           import_list_id: c.import_list_id ?? null,
           owner_scope: c.owner_scope ?? null,
         }));
-        // Auto-enable newly configured custom Discover shelves on first discovery.
-        const newlyAddedCustom = catalog
-          .filter((c) => !c.builtin && !prevIds.has(c.id))
-          .map((c) => c.id);
-        if (newlyAddedCustom.length > 0) {
-          const merged = Array.from(new Set([...enabledShelves.value, ...newlyAddedCustom]));
-          enabledShelves.value = merged;
-        }
+        // Built-in shelves remain localStorage-controlled; custom `list:*` shelves follow the
+        // backend catalog as the single source of truth so Profile Show/Hide changes sync cleanly.
+        const enabledBuiltins = enabledShelves.value.filter((id) => !isCustomShelf(id));
+        const customIds = catalog.filter((c) => !c.builtin).map((c) => c.id);
+        enabledShelves.value = Array.from(new Set([...enabledBuiltins, ...customIds]));
       }
     } catch {
       // Fall back to default shelves if catalog fails.

@@ -129,6 +129,8 @@ impl ImportListService {
         let secret = self
             .resolve_list_secret(None, Some(id), Some(list.provider))
             .await?;
+        let is_personal = list.owner_user_id.is_some();
+        let owner_user_id = list.owner_user_id;
         let provider = match self
             .build_provider(
                 list.provider,
@@ -137,6 +139,7 @@ impl ImportListService {
                 Some(id),
                 None,
                 false,
+                !is_personal,
             )
             .await
         {
@@ -168,6 +171,7 @@ impl ImportListService {
                         Some(id),
                         None,
                         true,
+                        !is_personal,
                     )
                     .await
                 {
@@ -264,6 +268,7 @@ impl ImportListService {
                 .await;
             self.events.publish(DomainEvent::ImportListSynced {
                 import_list_id: id,
+                owner_user_id,
                 item_count: cached_count as i32,
             });
             return Ok(outcome);
@@ -300,7 +305,6 @@ impl ImportListService {
         // 6. For CreateRequest lists, resolve and validate the target requester ONCE before the loop
         //    so disabled or demoted users never generate requests (F-02). For personal lists,
         //    missing `lists.personal` or `requests.create` gracefully degrades to BrowseOnly.
-        let is_personal = list.owner_user_id.is_some();
         let mut degraded_notice: Option<String> = None;
         let request_principal = if list.action == ImportListAction::CreateRequest {
             let Some(uid) = list.request_user_id.or(list.owner_user_id) else {
@@ -310,6 +314,7 @@ impl ImportListService {
                     .await;
                 self.events.publish(DomainEvent::ImportListSynced {
                     import_list_id: id,
+                    owner_user_id,
                     item_count: cached_count as i32,
                 });
                 return Ok(outcome);
@@ -321,6 +326,7 @@ impl ImportListService {
                     .await;
                 self.events.publish(DomainEvent::ImportListSynced {
                     import_list_id: id,
+                    owner_user_id,
                     item_count: cached_count as i32,
                 });
                 return Ok(outcome);
@@ -345,6 +351,7 @@ impl ImportListService {
                             .await;
                         self.events.publish(DomainEvent::ImportListSynced {
                             import_list_id: id,
+                            owner_user_id,
                             item_count: cached_count as i32,
                         });
                         return Ok(outcome);
@@ -380,6 +387,7 @@ impl ImportListService {
                             .await;
                         self.events.publish(DomainEvent::ImportListSynced {
                             import_list_id: id,
+                            owner_user_id,
                             item_count: cached_count as i32,
                         });
                         return Ok(outcome);
@@ -522,6 +530,7 @@ impl ImportListService {
             .await;
         self.events.publish(DomainEvent::ImportListSynced {
             import_list_id: id,
+            owner_user_id,
             item_count: cached_count as i32,
         });
         Ok(outcome)

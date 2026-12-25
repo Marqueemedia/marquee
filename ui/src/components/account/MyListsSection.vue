@@ -190,7 +190,12 @@ onMounted(() => void loadAll());
               <p class="text-[11px] text-muted font-mono break-words [overflow-wrap:anywhere]">
                 {{ item.last_item_count }} items ·
                 {{ item.last_synced_at ? `Synced ${new Date(item.last_synced_at).toLocaleString()}` : 'Never synced' }}
-                <span v-if="item.last_sync_status === 'error'" class="text-err"> · {{ item.last_sync_error }}</span>
+                <span
+                  v-if="item.last_sync_error"
+                  :class="item.last_sync_status === 'error' ? 'text-err' : 'text-warn'"
+                >
+                  · {{ item.last_sync_error }}
+                </span>
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">

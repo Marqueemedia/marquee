@@ -629,6 +629,9 @@ impl ImportListService {
                             .await?
                             > 0;
                         if exists {
+                            user_watchlist_links::Entity::delete_by_id(link.id)
+                                .exec(tx)
+                                .await?;
                             return Ok::<bool, CoreError>(false);
                         }
                         let inserted = import_lists::ActiveModel {
@@ -676,6 +679,9 @@ impl ImportListService {
                         let mut up: import_lists::ActiveModel = inserted.into();
                         up.secret_enc = Set(Some(enc));
                         up.update(tx).await?;
+                        user_watchlist_links::Entity::delete_by_id(link.id)
+                            .exec(tx)
+                            .await?;
                         Ok::<bool, CoreError>(true)
                     })
                 })
@@ -702,6 +708,12 @@ fn ensure_required_provider_secret(
     if provider == ImportListProviderType::Plex {
         return Err(CoreError::validation(
             "Enabled Plex import lists require an X-Plex-Token or Plex Watchlist RSS URL",
+            Some("secret_override"),
+        ));
+    }
+    if provider == ImportListProviderType::MdbList {
+        return Err(CoreError::validation(
+            "Enabled personal MDBList import lists require OAuth authentication or a personal MDBList API key",
             Some("secret_override"),
         ));
     }
