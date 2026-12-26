@@ -1911,3 +1911,159 @@ async fn sse_entry_gating_error_sanitization_no_compression_and_retry_after() {
         Some("5")
     );
 }
+
+#[tokio::test]
+async fn email_notifications_reject_api_keys_and_media_server_refresh_checks_paths() {
+    let (_tmp, runtime, app, _admin, admin_key) =
+        boot_admin_env("email_notif_rbac.sqlite", ProxyConfig::default()).await;
+
+    // 1. Admin API key MUST be rejected on Email notification create and unsaved test.
+    let email_payload = json!({
+        "name": "API Email Channel",
+        "channel_type": "email",
+        "enabled": true,
+        "config": {
+            "recipients": ["target@example.test"]
+        }
+    });
+    let (st_create_key, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        Some(&admin_key),
+        Some(email_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_create_key,
+        StatusCode::FORBIDDEN,
+        "API key must be rejected when creating email notification channel"
+    );
+
+    let (st_test_key, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/notifications/test",
+        Some(&admin_key),
+        Some(email_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_test_key,
+        StatusCode::FORBIDDEN,
+        "API key must be rejected when testing unsaved email notification channel"
+    );
+
+    let (st_arr_email, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v3/notification",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Arr Email",
+            "implementation": "Email",
+            "fields": [{ "name": "to", "value": "target@example.test" }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_arr_email,
+        StatusCode::FORBIDDEN,
+        "Arr v3 API key must be rejected when creating Email notification channel"
+    );
+
+    // 2. RefreshMediaServerBody path traversal (`..`) rejected with 400.
+    let (st_trav, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/media-servers/refresh-all",
+        Some(&admin_key),
+        Some(json!({ "path": "/media/../etc/passwd" })),
+    )
+    .await;
+    assert_eq!(st_trav, StatusCode::BAD_REQUEST);
+
+    // 3. `plex_discovery_token` with API key rejected with 403.
+    let (st_disc_key, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/media-servers",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Plex Disc",
+            "server_type": "plex",
+            "base_url": "http://127.0.0.1:32400",
+            "plex_discovery_token": "tok-disc",
+            "plex_machine_id": "mach-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_disc_key, StatusCode::FORBIDDEN);
+
+    // 4. Live DB demotion cannot bypass `create_for_actor` CustomScript Admin gate.
+    let (_u, demoted_user_id) = {
+        let user = runtime
+            .iam
+            .create_user(
+                CreateUserInput {
+                    username: "temp_admin".to_string(),
+                    email: None,
+                    password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                    role_ids: vec![],
+                    disabled: false,
+                },
+                None,
+                AuditContext::default(),
+            )
+            .await
+            .unwrap();
+        ("temp_admin", user.id)
+    };
+    let stale_admin_principal = marquee_core::AuthPrincipal {
+        user_id: demoted_user_id,
+        username: "temp_admin".to_string(),
+        email: None,
+        roles: vec!["Admin".to_string()],
+        permissions: ["system.settings".to_string()].into_iter().collect(),
+        auth_method: marquee_core::AuthMethod::Session,
+        api_key_id: None,
+        session_token_hash: None,
+        session_provider: Some("local".to_string()),
+        session_subject: None,
+        credential_expires_at: None,
+        auth_epoch: 0,
+    };
+    let gate_err = runtime
+        .notifications
+        .create_for_actor(
+            &stale_admin_principal,
+            marquee_core::SaveNotificationChannelInput {
+                name: "Demoted Script".to_string(),
+                channel_type: marquee_domain::NotificationChannelType::CustomScript,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: false,
+                on_import: true,
+                on_upgrade: false,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: false,
+                on_health_issue: false,
+                on_request_pending: false,
+                on_request_approved: false,
+                on_request_declined: false,
+                on_request_available: false,
+                tag_ids: vec![],
+                config: marquee_integrations::notifications::ChannelPublicConfig {
+                    script_path: Some("/bin/true".to_string()),
+                    ..Default::default()
+                },
+                secrets: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(gate_err, Err(marquee_core::CoreError::Forbidden(_))),
+        "live DB Admin check must reject demoted actor even with stale cached AuthPrincipal: {gate_err:?}"
+    );
+}

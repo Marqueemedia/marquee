@@ -304,8 +304,10 @@ pub(super) async fn plex_invite_start(
     let res = state.runtime.invites.plex_invite_start(&code).await?;
     let proxy = state.proxy.snapshot();
     let secure = cookie_is_secure(&ctx, &proxy);
+    let poll_nonce = res.poll_nonce.as_deref().unwrap_or_default();
     let jar = jar.add(build_plex_pin_cookie(
         res.pin_id,
+        poll_nonce,
         proxy.cookie_path(),
         secure,
     ));
@@ -337,11 +339,13 @@ pub(super) async fn plex_invite_poll(
     if body.pin_id <= 0 {
         return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
     }
-    let expected_pin = body.pin_id.to_string();
-    let cookie_pin = jar
+    let cookie_raw = jar
         .get(PLEX_PIN_COOKIE_NAME)
         .map(|c| c.value().to_string());
-    if cookie_pin.as_deref() != Some(expected_pin.as_str()) {
+    let Some(poll_nonce) = cookie_raw
+        .as_deref()
+        .and_then(|v| parse_plex_pin_cookie(v, body.pin_id))
+    else {
         state
             .record_security_audit(
                 None,
@@ -357,7 +361,7 @@ pub(super) async fn plex_invite_poll(
         return Err(ApiError::Unauthorized(
             "Missing or mismatched Plex PIN cookie".to_string(),
         ));
-    }
+    };
     let prev_session = jar
         .get(SESSION_COOKIE_NAME)
         .map(|c| c.value().to_string());
@@ -367,6 +371,7 @@ pub(super) async fn plex_invite_poll(
         .plex_invite_poll_with_prev(
             &code,
             body.pin_id,
+            poll_nonce,
             ctx.audit_context(),
             prev_session.as_deref(),
         )

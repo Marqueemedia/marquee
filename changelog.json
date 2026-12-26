@@ -1,5 +1,24 @@
 [
   {
+    "version": "2.0.0-rc.20",
+    "date": "2026-12-26",
+    "title": "Notifications, Email & Media Server Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Notifications, Email, and Media Server adapters and services with cohesive module splits (notifications/{capabilities,types,formatting}, media_servers/plex/{headers,cloud/}, core notifications/{crypto,testing}, core media_servers/{service,testing}), PostgreSQL row locking on updates/deletes, and stronger SecretString/error redaction",
+      "Enforced interactive session checks for Email notification channels and live-DB Admin session verification inside write transactions for Custom Script channels, plus ops rate limits and Arr v3 audit logging across notification and media server routes",
+      "Isolated Custom Script execution in Unix process groups with descendant cleanup on timeout, canonicalized executable paths, optional MARQUEE_SCRIPTS_DIR allowlist, and bounded pipe draining",
+      "Added dual-stack SMTP IP fallback (preserving TLS SNI), DNS/session timeouts, SASL base64 error redaction, space-preserving header sanitization, and rendered detail fields in notification emails",
+      "Hardened Plex.tv, Jellyfin/Emby, Silo, Apprise, Telegram, Gotify, ntfy, Discord, and Pushover adapters with strict URL/token validation, HttpResilience retries, best-effort Jellyfin session logout, Silo JSON capabilities checks, and mixed permanent/transient outbox fan-out splitting"
+    ],
+    "fixed": [
+      "Bound Plex login and invite OAuth PIN cookies with a constant-time verified cryptographic nonce to prevent sequential PIN ID hijacking",
+      "Fixed Import Lists Plex OAuth passing an empty base URL to PlexTvClient by defaulting to https://plex.tv with atomic pending-state consumption",
+      "Fixed Plex Watchlist sync treating HTTP 200 responses missing MediaContainer as empty/exhausted, preventing accidental pruning of synced watchlist items",
+      "Fixed dual-stack SMTP connections failing on IPv4-only hosts when DNS returns an AAAA address first, and fixed Apprise URL parsing/error redaction to preserve commas and scrub credential sub-components"
+    ]
+  },
+  {
     "version": "2.0.0-rc.19",
     "date": "2026-12-26",
     "title": "System, Backups, Jobs, SSE & Arr v3 Hardening",

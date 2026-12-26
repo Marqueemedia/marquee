@@ -1,22 +1,13 @@
-//! Plex Media Server (PMS) adapter plus Plex.tv cloud and Plex Discover Watchlist submodules.
+//! Plex Media Server (PMS) adapter plus Plex.tv cloud, headers, and Watchlist submodules.
 //!
-//! Owns [`PlexMediaServerClient`] (implementing [`MediaServerClient`] for PMS `/`, `/identity`,
-//! `/library/sections`, targeted partial refresh, and full refresh) as well as `cloud`
-//! (`PlexTvClient`, `PlexDiscoveryStore`) and `watchlist` (`PlexWatchlistClient`).
-//! Does *not* own DB persistence (`marquee-core::media_servers`) or watchlist orchestration
-//! (`marquee-core::watchlist`).
-//!
-//! # Protocol Quirks & Invariants
-//! - Sends the instance's persistent `X-Plex-Client-Identifier` (from `MediaServerContext`) along
-//!   with `Accept: application/json`, `X-Plex-Product`, `X-Plex-Version`, `X-Plex-Platform`, and
-//!   `X-Plex-Device` on every PMS request.
-//! - Captures `MediaContainer.machineIdentifier` on `test()` (and probes unauthenticated
-//!   `GET /identity` on 401/403 for clearer diagnostics).
-//! - For [`MediaServerEvent::Delete`], steps up to the parent directory (bounded by the matched
-//!   Plex section root) so Plex detects deleted movie/show folders instead of ignoring missing paths.
-//! - Never passes `force=1` on routine imports and never calls `emptyTrash` unconditionally.
+//! Owns [`PlexMediaServerClient`] (PMS `/`, `/identity`, `/library/sections`, targeted & full
+//! refresh) plus `cloud`, `headers`, and `watchlist`. Does *not* own DB persistence
+//! (`marquee-core::media_servers`) or watchlist orchestration (`marquee-core::watchlist`).
+//! Invariants: sends persistent `X-Plex-Client-Identifier`, steps up to parent directory on
+//! `Delete` bounded by section root, never passes `force=1`, and never calls `emptyTrash`.
 
 pub mod cloud;
+pub mod headers;
 pub mod watchlist;
 
 use anyhow::{Context, Result};
@@ -26,11 +17,11 @@ use secrecy::ExposeSecret;
 use serde_json::Value;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets, validate_base_url,
 };
 use crate::resilience::ClassifiedHttpError;
 
-use self::cloud::apply_plex_headers;
+use self::headers::{apply_plex_headers, is_valid_header_token};
 use super::{
     MediaServerClient, MediaServerConfig, MediaServerContext, MediaServerEvent,
     MediaServerTestResult, RemoteLibraryInfo, apply_path_mappings,
@@ -63,8 +54,13 @@ impl PlexMediaServerClient {
         if token.is_empty() {
             return Err(ClassifiedHttpError::permanent("API token is required").into());
         }
-        let base = self.config.base_url.trim().trim_end_matches('/').to_string();
-        reject_cloud_metadata_url(&base)
+        if !is_valid_header_token(token) {
+            return Err(ClassifiedHttpError::permanent(
+                "Plex API token contains invalid HTTP header characters",
+            )
+            .into());
+        }
+        let base = validate_base_url(self.config.base_url.trim(), "")
             .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
         Ok((base, token))
     }
@@ -178,13 +174,24 @@ impl PlexMediaServerClient {
             let matched: Vec<(&RemoteLibraryInfo, String)> = sections
                 .iter()
                 .filter_map(|sec| {
-                    let matched_loc = sec.locations.iter().find(|loc| {
-                        let norm_loc = loc.replace('\\', "/");
-                        let loc_trim = norm_loc.trim_end_matches('/').to_ascii_lowercase();
-                        !loc_trim.is_empty()
-                            && (scan_dir_lower == loc_trim
-                                || scan_dir_lower.starts_with(&format!("{loc_trim}/")))
-                    })?;
+                    let matched_loc = sec
+                        .locations
+                        .iter()
+                        .filter_map(|loc| {
+                            let norm_loc = loc.replace('\\', "/");
+                            let loc_cmp = norm_loc.to_ascii_lowercase();
+                            if loc_cmp == "/" {
+                                scan_dir_lower.starts_with('/').then_some((loc, 1usize))
+                            } else {
+                                let loc_trim = loc_cmp.trim_end_matches('/');
+                                (!loc_trim.is_empty()
+                                    && (scan_dir_lower == loc_trim
+                                        || scan_dir_lower.starts_with(&format!("{loc_trim}/"))))
+                                .then_some((loc, loc_trim.len()))
+                            }
+                        })
+                        .max_by_key(|(_, len)| *len)
+                        .map(|(loc, _)| loc)?;
                     let effective_dir =
                         plex_scan_dir_for_event(&scan_dir, matched_loc, event);
                     Some((sec, effective_dir))
@@ -249,18 +256,52 @@ impl PlexMediaServerClient {
                 section_count = sections.len(),
                 "Plex path did not match any configured library section location; falling back to rate-limited full scan (check media server path mappings)"
             );
-            if let Some(ref cache) = self.ctx.section_cache
-                && !cache.try_acquire_full_scan_fallback(&base).await
-            {
-                tracing::warn!(
-                    scan_dir = %scan_dir,
-                    "Skipping repeated Plex full-library fallback scan within 5m cooldown window"
-                );
-                return Ok(
-                    "Skipped redundant Plex full refresh fallback (rate-limited within 5m window); verify path mappings"
-                        .to_string(),
-                );
+            let mut acquired_fallback = false;
+            if let Some(ref cache) = self.ctx.section_cache {
+                if !cache.try_acquire_full_scan_fallback(&base).await {
+                    tracing::warn!(
+                        scan_dir = %scan_dir,
+                        "Skipping repeated Plex full-library fallback scan within 5m cooldown window"
+                    );
+                    return Ok(
+                        "Skipped redundant Plex full refresh fallback (rate-limited within 5m window); verify path mappings"
+                            .to_string(),
+                    );
+                }
+                acquired_fallback = true;
             }
+
+            let res = apply_plex_headers(
+                client.get(format!("{base}/library/sections/all/refresh")),
+                "application/json",
+                &self.ctx.instance_client_id,
+                Some(token),
+            )
+            .send()
+            .await;
+            let res = match res {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    if acquired_fallback && let Some(ref cache) = self.ctx.section_cache {
+                        cache.clear_full_scan_fallback(&base).await;
+                    }
+                    return Err(ClassifiedHttpError::from_status_and_headers(
+                        r.status(),
+                        r.headers(),
+                        format!("Plex full refresh returned HTTP {}", r.status()),
+                    )
+                    .into());
+                }
+                Err(e) => {
+                    if acquired_fallback && let Some(ref cache) = self.ctx.section_cache {
+                        cache.clear_full_scan_fallback(&base).await;
+                    }
+                    return Err(anyhow::Error::new(e.without_url())
+                        .context("Failed to trigger full Plex library refresh"));
+                }
+            };
+            let _ = res;
+            return Ok("Triggered full Plex library refresh".to_string());
         }
 
         let res = apply_plex_headers(

@@ -211,7 +211,7 @@ impl NotificationService {
                         ok: false,
                         error: Some(safe_err),
                     },
-                    persist_status: false,
+                    persist_status: true,
                     permanent: true,
                     retry_after: None,
                 };

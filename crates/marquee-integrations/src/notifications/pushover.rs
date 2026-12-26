@@ -7,14 +7,14 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::http::{HttpClientFactory, reject_cloud_metadata_url};
+use crate::http::{HttpClientFactory, read_limited_text, reject_cloud_metadata_url};
 use crate::resilience::ClassifiedHttpError;
 
 use super::{
     ChannelPublicConfig, ChannelSecretConfig, NotificationChannel, NotificationPayload,
-    classified_http_error, format_plain_message,
+    classified_http_error, format_plain_message, scrub_secrets_in_error_text,
 };
 
 const DEFAULT_PUSHOVER_URL: &str = "https://api.pushover.net/1/messages.json";
@@ -89,6 +89,12 @@ impl NotificationChannel for PushoverChannel {
             .chars()
             .take(1024)
             .collect();
+        if pushover_msg.trim().is_empty() {
+            return Err(ClassifiedHttpError::permanent(
+                "Pushover message must not be empty",
+            )
+            .into());
+        }
         let body = json!({
             "token": token,
             "user": user_key,
@@ -109,6 +115,31 @@ impl NotificationChannel for PushoverChannel {
             return Err(classified_http_error("Pushover", res, &[token, user_key, url])
                 .await
                 .into());
+        }
+        if let Ok(raw_body) = read_limited_text(res, 64 * 1024).await
+            && let Ok(val) = serde_json::from_str::<Value>(raw_body.trim())
+            && val.get("status").and_then(Value::as_i64) == Some(0)
+        {
+            let detail = val
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    scrub_secrets_in_error_text(&s, &[token, user_key, url])
+                        .chars()
+                        .take(180)
+                        .collect::<String>()
+                })
+                .unwrap_or_else(|| "Pushover API reported status=0".to_string());
+            return Err(
+                ClassifiedHttpError::permanent(format!("Pushover error: {detail}")).into(),
+            );
         }
         Ok(())
     }

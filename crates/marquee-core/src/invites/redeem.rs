@@ -24,11 +24,11 @@ use super::service::{MAX_USERNAME_CHARS, compute_invite_status};
 use super::types::{AcceptLocalInviteInput, InviteStatus};
 use super::{InviteService, PendingPlexInvitePin};
 use crate::auth::{AuditContext, AuthPrincipal, normalize_and_validate_email, record_audit_tx};
-use crate::crypto::sha256_hex;
+use crate::crypto::{generate_opaque_token, sha256_hex};
 use crate::error::CoreError;
 use crate::external_auth::identity::{allocate_unique_username, build_identity_metadata_json};
 use crate::external_auth::plex::{
-    create_plex_pin, fetch_plex_user, poll_plex_pin, verify_plex_server_access,
+    create_plex_pin, fetch_plex_user, poll_plex_pin, verify_plex_server_access, verify_poll_nonce,
 };
 use crate::external_auth::{ExternalAuthService, PlexLoginPinResponse, PlexLoginPollResponse};
 use crate::iam::{IamService, ProvisionUserSpec};
@@ -193,6 +193,7 @@ impl InviteService {
         let base = self.plex_api_base.clone();
         let client_identifier = self.external_auth.instance_client_id().await?;
         let pin = create_plex_pin(&self.http, &base, &client_identifier).await?;
+        let poll_nonce = generate_opaque_token();
 
         self.plex_invite_pins
             .insert(
@@ -200,6 +201,7 @@ impl InviteService {
                 PendingPlexInvitePin {
                     invite_code_hash: hash,
                     code: pin.code.clone(),
+                    poll_nonce: poll_nonce.clone(),
                     client_identifier,
                     api_base_url: base,
                 },
@@ -210,6 +212,7 @@ impl InviteService {
             pin_id: pin.id,
             code: pin.code,
             auth_url: pin.auth_url,
+            poll_nonce: Some(poll_nonce),
         })
     }
 
@@ -219,9 +222,10 @@ impl InviteService {
         &self,
         raw_code: &str,
         pin_id: i64,
+        poll_nonce: &str,
         audit: AuditContext,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
-        self.plex_invite_poll_with_prev(raw_code, pin_id, audit, None)
+        self.plex_invite_poll_with_prev(raw_code, pin_id, poll_nonce, audit, None)
             .await
     }
 
@@ -230,6 +234,7 @@ impl InviteService {
         &self,
         raw_code: &str,
         pin_id: i64,
+        poll_nonce: &str,
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
@@ -249,6 +254,11 @@ impl InviteService {
                 "Plex invite PIN is unknown or expired".into(),
             ));
         };
+        if !verify_poll_nonce(&pending.poll_nonce, poll_nonce) {
+            return Err(CoreError::Unauthorized(
+                "Missing or mismatched Plex PIN cookie".into(),
+            ));
+        }
         if pending.invite_code_hash != hash {
             return Err(CoreError::Forbidden(
                 "Plex PIN does not match this invite".into(),

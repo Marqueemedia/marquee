@@ -13,7 +13,7 @@ use marquee_integrations::{
     EmailMessage, SmtpClient, SmtpConfig, SmtpEncryption, SmtpSecrets, render_test_email,
     sanitize_header_value, validate_email_address, validate_smtp_host,
 };
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::CoreError;
 
@@ -117,6 +117,28 @@ pub(crate) fn check_email_secret_origin_binding(
     Ok((false, clear_username))
 }
 
+/// Validates an optional SMTP password without trimming intentional leading/trailing spaces
+/// (`""` signals explicit clearing).
+fn validate_optional_smtp_password(raw: &SecretString) -> Result<Option<String>, CoreError> {
+    let val = raw.expose_secret();
+    if val.is_empty() {
+        return Ok(None);
+    }
+    if val.len() > 1024 {
+        return Err(CoreError::validation(
+            "password must be at most 1024 characters",
+            Some("password"),
+        ));
+    }
+    if val.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "password must not contain control characters",
+            Some("password"),
+        ));
+    }
+    Ok(Some(val.to_string()))
+}
+
 fn resolve_test_email_config(
     saved_settings: EmailSettings,
     saved_secrets: EmailSecrets,
@@ -135,18 +157,12 @@ fn resolve_test_email_config(
             let tls_weakened = is_smtp_tls_weakened(&saved_settings, &ov.settings);
             let can_reuse_saved_secrets = same_endpoint && !tls_weakened;
             let username = match ov.username {
-                Some(u) => {
-                    let t = u.expose_secret().trim().to_string();
-                    (!t.is_empty()).then_some(t)
-                }
+                Some(ref u) => validate_optional_secret(u, "username", 1024)?,
                 None if can_reuse_saved_secrets => saved_secrets.username.clone(),
                 None => None,
             };
             let password = match ov.password {
-                Some(p) => {
-                    let raw = p.expose_secret();
-                    (!raw.is_empty()).then(|| raw.to_string())
-                }
+                Some(ref p) => validate_optional_smtp_password(p)?,
                 None if can_reuse_saved_secrets => saved_secrets.password.clone(),
                 None => None,
             };
@@ -260,7 +276,7 @@ impl SettingsService {
         let incoming_pass = input
             .password
             .as_ref()
-            .map(|p| validate_optional_secret(p, "password", 1024))
+            .map(validate_optional_smtp_password)
             .transpose()?;
 
         let config = self.config.clone();

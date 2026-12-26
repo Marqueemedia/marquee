@@ -9,16 +9,18 @@
 //! are persisted in a single batched `write_tx`; changing channel type, URL origin, or enabling
 //! `allow_insecure_tls` requires re-entering or clearing stored credentials.
 
+mod crypto;
 mod dispatch;
 mod email_outbox;
 mod outbox;
 mod service;
+mod testing;
 mod types;
 mod validation;
 
+pub(crate) use crypto::NOTIFICATION_SECRET_AAD;
 pub use email_outbox::EmailOutboxHandler;
 pub use outbox::NotificationOutboxHandler;
-pub(crate) use service::NOTIFICATION_SECRET_AAD;
 pub use service::NotificationService;
 pub use types::{
     NotificationChannelView, NotificationDispatchOutcome, SaveNotificationChannelInput,

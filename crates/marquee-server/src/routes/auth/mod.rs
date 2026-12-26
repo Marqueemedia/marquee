@@ -158,14 +158,28 @@ pub(super) fn clear_oidc_state_cookie(cookie_path: &str, is_https: bool) -> Cook
     c
 }
 
-pub(super) fn build_plex_pin_cookie(pin_id: i64, cookie_path: &str, is_https: bool) -> Cookie<'static> {
-    Cookie::build((PLEX_PIN_COOKIE_NAME, pin_id.to_string()))
+pub(super) fn build_plex_pin_cookie(
+    pin_id: i64,
+    poll_nonce: &str,
+    cookie_path: &str,
+    is_https: bool,
+) -> Cookie<'static> {
+    Cookie::build((PLEX_PIN_COOKIE_NAME, format!("{pin_id}.{poll_nonce}")))
         .path(cookie_path.to_string())
         .max_age(time::Duration::minutes(10))
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(is_https)
         .into()
+}
+
+/// Parses a `{pin_id}.{poll_nonce}` cookie and returns the nonce only when `pin_id` matches.
+pub(super) fn parse_plex_pin_cookie(raw: &str, expected_pin_id: i64) -> Option<&str> {
+    let (id_part, nonce) = raw.split_once('.')?;
+    if id_part != expected_pin_id.to_string() || nonce.is_empty() {
+        return None;
+    }
+    Some(nonce)
 }
 
 pub(super) fn clear_plex_pin_cookie(cookie_path: &str, is_https: bool) -> Cookie<'static> {

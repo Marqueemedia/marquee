@@ -21,9 +21,12 @@ use marquee_integrations::media_servers::{
     PlexPinCreated, PlexTvClient, PlexTvError, PlexUserProfile,
 };
 
+use subtle::ConstantTimeEq;
+
 use crate::auth::{
     AuditContext, load_auth_login_policy_tx, record_audit_tx, user_has_usable_login_tx,
 };
+use crate::crypto::generate_opaque_token;
 use crate::error::{CoreError, is_unique_violation};
 use crate::iam::anti_escalation::{lock_admin_role_tx, lock_users_sorted_tx};
 
@@ -36,8 +39,17 @@ use super::{
 #[derive(Clone)]
 pub(super) struct PendingPlexLoginPin {
     code: String,
+    poll_nonce: String,
     client_identifier: String,
     api_base_url: String,
+}
+
+/// Verifies a client-supplied Plex PIN cookie nonce against the server-stored value in constant time.
+pub(crate) fn verify_poll_nonce(expected: &str, supplied: &str) -> bool {
+    if expected.is_empty() || supplied.is_empty() {
+        return false;
+    }
+    expected.as_bytes().ct_eq(supplied.as_bytes()).into()
 }
 
 #[derive(Clone)]
@@ -108,7 +120,9 @@ pub(crate) async fn fetch_plex_user(
         .fetch_user(auth_token)
         .await
         .map_err(|e| match e {
-            PlexTvError::Unauthorized(msg) => CoreError::Unauthorized(msg),
+            PlexTvError::Unauthorized(msg) | PlexTvError::PinExpired(msg) => {
+                CoreError::Unauthorized(msg)
+            }
             PlexTvError::Forbidden { message, .. } => CoreError::Forbidden(message),
             PlexTvError::External(msg) => CoreError::External(msg),
         })
@@ -130,7 +144,9 @@ pub(crate) async fn verify_plex_server_access(
         .await
         .map_err(|e| match e {
             PlexTvError::Forbidden { reason, message } => (reason, CoreError::Forbidden(message)),
-            PlexTvError::Unauthorized(msg) => ("unauthorized", CoreError::Unauthorized(msg)),
+            PlexTvError::Unauthorized(msg) | PlexTvError::PinExpired(msg) => {
+                ("unauthorized", CoreError::Unauthorized(msg))
+            }
             PlexTvError::External(msg) => ("resources_lookup_failed", CoreError::External(msg)),
         })
 }
@@ -146,12 +162,14 @@ impl ExternalAuthService {
         let base = self.plex_api_base.clone();
         let client_identifier = self.instance_client_id().await?;
         let pin = create_plex_pin(&self.http, &base, &client_identifier).await?;
+        let poll_nonce = generate_opaque_token();
 
         self.plex_pins
             .insert(
                 pin.id,
                 PendingPlexLoginPin {
                     code: pin.code.clone(),
+                    poll_nonce: poll_nonce.clone(),
                     client_identifier,
                     api_base_url: base,
                 },
@@ -162,20 +180,24 @@ impl ExternalAuthService {
             pin_id: pin.id,
             code: pin.code,
             auth_url: pin.auth_url,
+            poll_nonce: Some(poll_nonce),
         })
     }
 
     pub async fn plex_poll(
         &self,
         pin_id: i64,
+        poll_nonce: &str,
         audit: AuditContext,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
-        self.plex_poll_with_prev(pin_id, audit, None).await
+        self.plex_poll_with_prev(pin_id, poll_nonce, audit, None)
+            .await
     }
 
     pub async fn plex_poll_with_prev(
         &self,
         pin_id: i64,
+        poll_nonce: &str,
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(PlexLoginPollResponse, Option<String>), CoreError> {
@@ -190,6 +212,13 @@ impl ExternalAuthService {
                 "Plex login PIN is unknown or expired".into(),
             ));
         };
+        if !verify_poll_nonce(&pending.poll_nonce, poll_nonce) {
+            self.record_login_failure("plex", None, &audit, "pin_nonce_mismatch")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Missing or mismatched Plex PIN cookie".into(),
+            ));
+        }
         let Some(auth_token) = poll_plex_pin(
             &self.http,
             &pending.api_base_url,
@@ -456,6 +485,7 @@ impl ExternalAuthService {
             pin_id: pin.id,
             code: pin.code,
             auth_url: pin.auth_url,
+            poll_nonce: None,
         })
     }
 

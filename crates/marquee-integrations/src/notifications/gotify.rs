@@ -14,7 +14,7 @@ use crate::resilience::ClassifiedHttpError;
 
 use super::{
     ChannelPublicConfig, ChannelSecretConfig, NotificationChannel, NotificationPayload,
-    classified_http_error, format_plain_message,
+    classified_http_error, format_plain_message, validate_http_header_token,
 };
 
 #[derive(Debug, Clone)]
@@ -71,6 +71,8 @@ impl NotificationChannel for GotifyChannel {
             };
             parsed.set_path(&next_path);
         }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
         let url = parsed.as_str();
 
         let token = self
@@ -84,6 +86,7 @@ impl NotificationChannel for GotifyChannel {
                     "Gotify app token is required",
                 ))
             })?;
+        validate_http_header_token("Gotify app token", token)?;
 
         let client = self
             .http

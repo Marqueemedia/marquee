@@ -14,15 +14,19 @@ use thiserror::Error;
 use marquee_domain::MediaType;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_urls_in_text,
-    reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_secrets_in_text,
+    validate_base_url,
 };
 use crate::resilience::HttpResilience;
+
+use super::headers::apply_plex_headers;
 
 pub const DEFAULT_PLEX_DISCOVER_BASE_URL: &str = "https://discover.provider.plex.tv";
 const WATCHLIST_PAGE_SIZE: usize = 50;
 const MAX_WATCHLIST_PAGES: usize = 40;
 const PLEX_RATE_LIMIT_RPS: u32 = 4;
+const SMALL_METADATA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RATING_KEY_LEN: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum PlexWatchlistError {
@@ -138,16 +142,16 @@ impl PlexWatchlistClient {
         plex_token: &SecretString,
         client_identifier: &str,
     ) -> Result<PlexWatchlistFetchResult, PlexWatchlistError> {
-        reject_cloud_metadata_url(&self.base_url)
-            .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
+        let base = validate_base_url(&self.base_url, DEFAULT_PLEX_DISCOVER_BASE_URL)
+            .map_err(|e| PlexWatchlistError::Http(redact_secrets_in_text(&e.to_string())))?;
 
         let client = self
             .http
             .get_or_build_no_redirects(false, None)
             .await
-            .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
+            .map_err(|e| PlexWatchlistError::Http(redact_secrets_in_text(&e.to_string())))?;
 
-        let url = format!("{}/library/sections/watchlist/all", self.base_url);
+        let url = format!("{base}/library/sections/watchlist/all");
         let mut entries = Vec::new();
         let mut start = 0usize;
         let mut exhausted = false;
@@ -162,22 +166,20 @@ impl PlexWatchlistClient {
             let res = self
                 .resilience
                 .send_with_retry("plex_discover", || {
-                    client
-                        .get(&url)
-                        .query(&[
+                    apply_plex_headers(
+                        client.get(&url).query(&[
                             ("includeCollections", "1"),
                             ("includeExternalMedia", "1"),
                             ("X-Plex-Container-Start", start_str.as_str()),
                             ("X-Plex-Container-Size", size_str.as_str()),
-                        ])
-                        .header("Accept", "application/json")
-                        .header("X-Plex-Product", "Marquee")
-                        .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
-                        .header("X-Plex-Client-Identifier", client_identifier)
-                        .header("X-Plex-Token", plex_token.expose_secret())
+                        ]),
+                        "application/json",
+                        client_identifier,
+                        Some(plex_token.expose_secret()),
+                    )
                 })
                 .await
-                .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
+                .map_err(|e| PlexWatchlistError::Http(redact_secrets_in_text(&e.to_string())))?;
 
             let status = res.status();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -194,9 +196,12 @@ impl PlexWatchlistClient {
                     .await
                     .map_err(|e| PlexWatchlistError::Parse(e.to_string()))?;
 
+            // Never treat a 200 payload missing `MediaContainer` as an empty/exhausted watchlist;
+            // doing so would prune all previously synced `source = 'plex'` items.
             let Some(container) = envelope.media_container else {
-                exhausted = true;
-                break;
+                return Err(PlexWatchlistError::Parse(
+                    "Plex Watchlist response missing MediaContainer".to_string(),
+                ));
             };
             let page_count = container.metadata.len();
             let total_size = container.total_size.unwrap_or(0);
@@ -239,6 +244,7 @@ impl PlexWatchlistClient {
     ) -> Result<PlexWatchlistGuids, PlexWatchlistError> {
         let key = rating_key.trim();
         if key.is_empty()
+            || key.len() > MAX_RATING_KEY_LEN
             || key
                 .chars()
                 .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
@@ -248,33 +254,32 @@ impl PlexWatchlistClient {
             ));
         }
 
-        reject_cloud_metadata_url(&self.base_url)
-            .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
+        let base = validate_base_url(&self.base_url, DEFAULT_PLEX_DISCOVER_BASE_URL)
+            .map_err(|e| PlexWatchlistError::Http(redact_secrets_in_text(&e.to_string())))?;
 
         let client = self
             .http
             .get_or_build_no_redirects(false, None)
             .await
-            .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
+            .map_err(|e| PlexWatchlistError::Http(redact_secrets_in_text(&e.to_string())))?;
 
         self.resilience
             .acquire_rate_limit("plex_discover", PLEX_RATE_LIMIT_RPS)
             .await;
 
-        let url = format!("{}/library/metadata/{key}", self.base_url);
+        let url = format!("{base}/library/metadata/{key}");
         let res = self
             .resilience
             .send_with_retry("plex_discover", || {
-                client
-                    .get(&url)
-                    .header("Accept", "application/json")
-                    .header("X-Plex-Product", "Marquee")
-                    .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
-                    .header("X-Plex-Client-Identifier", client_identifier)
-                    .header("X-Plex-Token", plex_token.expose_secret())
+                apply_plex_headers(
+                    client.get(&url),
+                    "application/json",
+                    client_identifier,
+                    Some(plex_token.expose_secret()),
+                )
             })
             .await
-            .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
+            .map_err(|e| PlexWatchlistError::Http(redact_secrets_in_text(&e.to_string())))?;
 
         let status = res.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -293,7 +298,7 @@ impl PlexWatchlistClient {
             )));
         }
 
-        let envelope: PlexContainerEnvelope = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        let envelope: PlexContainerEnvelope = read_limited_json(res, SMALL_METADATA_RESPONSE_BYTES)
             .await
             .map_err(|e| PlexWatchlistError::Parse(e.to_string()))?;
 
@@ -328,7 +333,10 @@ fn parse_watchlist_item(item: PlexMetadataItem) -> Option<PlexWatchlistEntry> {
         .thumb
         .as_deref()
         .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .filter(|u| {
+            !u.chars().any(char::is_control)
+                && (u.starts_with("https://") || u.starts_with("http://"))
+        })
         .map(str::to_string);
     let watchlisted_at = item
         .watchlisted_at
@@ -373,7 +381,11 @@ pub fn parse_plex_guid_strings(raw_ids: &[&str]) -> PlexWatchlistGuids {
             && let Some(rest) = trimmed.strip_prefix("imdb://")
         {
             let candidate = rest.split(['?', '/']).next().unwrap_or("").trim();
-            if candidate.starts_with("tt") && candidate.len() <= 32 {
+            if candidate.starts_with("tt")
+                && candidate.len() >= 3
+                && candidate.len() <= 32
+                && candidate[2..].bytes().all(|b| b.is_ascii_digit())
+            {
                 imdb_id = Some(candidate.to_string());
             }
         }
@@ -539,5 +551,23 @@ mod tests {
             .await
             .expect_err("401 should fail");
         assert!(matches!(err, PlexWatchlistError::Unauthorized(401)));
+
+        // HTTP 200 JSON missing `MediaContainer` must fail with Parse (never empty/exhausted).
+        let bad_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/library/sections/watchlist/all"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&bad_srv)
+            .await;
+        let bad_client = PlexWatchlistClient::new(
+            HttpClientFactory::new_default(),
+            HttpResilience::new(),
+        )
+        .with_base_url(bad_srv.uri());
+        let bad_err = bad_client
+            .fetch_watchlist(&token, "marquee-test")
+            .await
+            .expect_err("missing MediaContainer must error");
+        assert!(matches!(bad_err, PlexWatchlistError::Parse(_)));
     }
 }

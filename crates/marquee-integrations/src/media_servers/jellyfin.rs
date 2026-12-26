@@ -1,18 +1,11 @@
 //! Jellyfin and Emby media server & authentication adapter.
 //!
-//! Owns [`JellyfinMediaServerClient`] (implementing [`MediaServerClient`] for both
-//! `MediaServerType::Jellyfin` and `MediaServerType::Emby`) and [`JellyfinAuthClient`]
-//! (credential authentication, public server probe, and admin user directory discovery).
-//! Does *not* own DB persistence or IAM user provisioning (`marquee-core::media_servers`,
+//! Owns [`JellyfinMediaServerClient`] (implementing [`MediaServerClient`]) and
+//! [`JellyfinAuthClient`] (credential auth, public probe, user directory).
+//! Does *not* own DB persistence or IAM provisioning (`marquee-core::media_servers`,
 //! `marquee-core::external_auth`).
-//!
-//! # Protocol Quirks & Invariants
-//! - Sends standard `Authorization: MediaBrowser Client="Marquee", Device="Server", DeviceId="...", Version="..."[, Token="..."]`
-//!   headers on all authenticated requests (required for Jellyfin 10.11/12+ where legacy
-//!   `X-Emby-Token` / `X-Emby-Authorization` are deprecated/removed, and supported natively by Emby).
-//! - Never sends `?api_key=` in query strings and never sends legacy SHA-1 `Password` hashes.
-//! - Uses `HttpClientFactory::get_or_build_no_redirects` + `reject_cloud_metadata_url` and strips
-//!   URLs/secrets from all errors.
+//! Invariants: sends `Authorization: MediaBrowser ...` (never `?api_key=` or SHA-1 hashes),
+//! logs out ephemeral auth sessions best-effort, and validates tokens & URLs strictly.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -84,6 +77,15 @@ impl JellyfinMediaServerClient {
         let token = self.config.api_token.expose_secret().trim();
         if token.is_empty() {
             return Err(ClassifiedHttpError::permanent("API token is required").into());
+        }
+        if !token
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b'"' && b != b'\\')
+        {
+            return Err(ClassifiedHttpError::permanent(
+                "Jellyfin/Emby API token contains invalid characters",
+            )
+            .into());
         }
         let base = validate_base_url(self.config.base_url.trim(), "")
             .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
@@ -420,7 +422,7 @@ impl JellyfinAuthClient {
         label: &str,
     ) -> std::result::Result<JellyfinAuthenticatedUser, JellyfinAuthError> {
         let validated_base = validate_base_url(server_url.trim().trim_end_matches('/'), "")
-            .map_err(|e| JellyfinAuthError::External(e.to_string()))?;
+            .map_err(|e| JellyfinAuthError::Validation(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(allow_insecure_tls, None)
@@ -477,6 +479,22 @@ impl JellyfinAuthClient {
             .unwrap_or(username)
             .to_string();
 
+        // Best-effort logout so credential verification does not leave dangling sessions.
+        if let Some(access_token) = body
+            .get("AccessToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let logout_header = mediabrowser_auth_header(device_id, Some(access_token));
+            let _ = client
+                .post(format!("{validated_base}/Sessions/Logout"))
+                .header("Authorization", &logout_header)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await;
+        }
+
         Ok(JellyfinAuthenticatedUser {
             id,
             name,
@@ -493,7 +511,7 @@ impl JellyfinAuthClient {
         api_token: &str,
     ) -> std::result::Result<Vec<JellyfinDirectoryUser>, JellyfinAuthError> {
         let base = validate_base_url(server_url.trim(), "")
-            .map_err(|e| JellyfinAuthError::External(e.to_string()))?;
+            .map_err(|e| JellyfinAuthError::Validation(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(allow_insecure_tls, None)
@@ -559,5 +577,49 @@ impl JellyfinAuthClient {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn authenticate_by_name_logs_out_ephemeral_session_best_effort() {
+        use wiremock::Request;
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "AccessToken": "jf-ephemeral-tok",
+                "User": { "Id": "u1", "Name": "alice", "Policy": { "IsDisabled": false } }
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let expected_auth = mediabrowser_auth_header("dev-1", Some("jf-ephemeral-tok"));
+        Mock::given(method("POST"))
+            .and(path("/Sessions/Logout"))
+            .and(move |req: &Request| {
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected_auth.as_str())
+            })
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let client = JellyfinAuthClient::new(HttpClientFactory::new_default());
+        let user = client
+            .authenticate_by_name(&srv.uri(), false, "dev-1", "alice", "pw", "Jellyfin")
+            .await
+            .unwrap();
+        assert_eq!(user.id, "u1");
     }
 }

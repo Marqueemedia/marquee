@@ -373,6 +373,28 @@ impl OutboxHandler for MediaServerOutboxHandler {
             if !row.enabled || (path.is_some() && !MediaServerService::is_subscribed(&row, event)) {
                 return Ok(());
             }
+            let target_tags = if let Some(arr) = payload.get("tag_ids").and_then(Value::as_array) {
+                Some(
+                    arr.iter()
+                        .filter_map(Value::as_i64)
+                        .collect::<HashSet<i64>>(),
+                )
+            } else {
+                self.service
+                    .load_refresh_target_tags(
+                        payload.get("version_target_id").and_then(Value::as_i64),
+                        payload.get("media_item_id").and_then(Value::as_i64),
+                    )
+                    .await?
+            };
+            if let Some(ref t_tags) = target_tags {
+                let tags_map = self.service.load_server_tags_map(&[row.id]).await?;
+                if let Some(srv_tags) = tags_map.get(&row.id).filter(|t| !t.is_empty())
+                    && !srv_tags.iter().any(|t| t_tags.contains(&t.as_i64()))
+                {
+                    return Ok(());
+                }
+            }
             let detailed = self
                 .service
                 .refresh_row_detailed(&row, path, event, Some(cancel))
@@ -420,9 +442,12 @@ impl OutboxHandler for MediaServerOutboxHandler {
             return Ok(());
         }
 
-        // On partial failure, enqueue targeted per-server retries for transiently failed
-        // servers and record dead-letter rows for permanently failed servers so nothing is dropped.
-        if succeeded > 0 {
+        // On partial or mixed permanent+transient failure, enqueue targeted per-server retries
+        // for transiently failed servers and record dead-letter rows for permanently failed servers
+        // so nothing is dropped or retried needlessly.
+        let has_transient = failed.iter().any(|d| !d.permanent);
+        let has_permanent = failed.iter().any(|d| d.permanent);
+        if succeeded > 0 || (has_transient && has_permanent) {
             // Skip targeted retry enqueues if our lease was lost or shutdown cancelled us.
             if cancel.is_cancelled() {
                 return Err(OutboxDispatchError::transient(
@@ -435,7 +460,7 @@ impl OutboxHandler for MediaServerOutboxHandler {
                 .iter()
                 .filter(|d| !d.permanent)
                 .map(|d| {
-                    let delay_secs = d.retry_after.map(|ra| ra.as_secs()).unwrap_or(15);
+                    let delay_secs = d.retry_after.map(|ra| ra.as_secs().max(1)).unwrap_or(15);
                     (d.outcome.server_id.as_i64(), delay_secs)
                 })
                 .collect();
@@ -530,6 +555,7 @@ impl OutboxHandler for MediaServerOutboxHandler {
 mod tests {
     use super::*;
     use super::super::*;
+    use super::super::types::validate_path_mappings;
     use std::sync::Arc;
     use std::time::Duration as StdDuration;
     use marquee_integrations::resilience::ClassifiedHttpError;
@@ -573,7 +599,7 @@ mod tests {
                     name: "Plex 1".to_string(),
                     server_type: MediaServerType::Plex,
                     base_url: "http://plex1.local:32400".to_string(),
-                    api_token: Some("tok1".to_string()),
+                    api_token: Some(secrecy::SecretString::from("tok1".to_string())),
                     plex_discovery_token: None,
                     plex_machine_id: None,
                     allow_insecure_tls: false,
@@ -595,7 +621,7 @@ mod tests {
                     name: "Jellyfin 2".to_string(),
                     server_type: MediaServerType::Jellyfin,
                     base_url: "http://jf2.local:8096".to_string(),
-                    api_token: Some("tok2".to_string()),
+                    api_token: Some(secrecy::SecretString::from("tok2".to_string())),
                     plex_discovery_token: None,
                     plex_machine_id: None,
                     allow_insecure_tls: false,

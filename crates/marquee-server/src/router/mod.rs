@@ -113,7 +113,7 @@ impl Modify for SecurityAddon {
         (name = "Indexers", description = "Torznab/Newznab indexers and search"),
         (name = "Downloads", description = "Download clients, queue, grabs, delayed releases, history, and blocklist"),
         (name = "MediaManagement", description = "Naming, hygiene, organize, manual import, and exclusions"),
-        (name = "MediaServers", description = "Plex, Jellyfin, and Emby integration"),
+        (name = "MediaServers", description = "Plex, Jellyfin, Emby, and Silo integration"),
         (name = "Notifications", description = "Notification channels"),
         (name = "Settings", description = "Typed general, auth, automation, and metadata settings"),
         (name = "Jobs", description = "Persistent background jobs and schedules"),

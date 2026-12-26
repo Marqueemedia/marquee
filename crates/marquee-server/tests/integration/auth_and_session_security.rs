@@ -94,8 +94,9 @@ async fn external_auth_and_session_security() {
     .with_plex_api_base(plex_mock.uri());
 
     let pin = ext_auth.plex_start().await.expect("plex_start");
+    let pin_nonce = pin.poll_nonce.as_deref().unwrap();
     let poll_err = ext_auth
-        .plex_poll(pin.pin_id, marquee_core::AuditContext::default())
+        .plex_poll(pin.pin_id, pin_nonce, marquee_core::AuditContext::default())
         .await;
     assert!(
         matches!(poll_err, Err(marquee_core::CoreError::Forbidden(_))),
@@ -1377,5 +1378,125 @@ async fn security_audit_http_auth_settings_invites_sse_and_general_env_guard() {
         drain_res.is_ok(),
         "SSE stream must close automatically once session expires_at elapses"
     );
+}
+
+#[tokio::test]
+async fn plex_pin_cookie_binds_cryptographic_nonce_for_login_and_invite_poll() {
+    let plex_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 777,
+            "code": "ABCD",
+            "expiresIn": 900
+        })))
+        .mount(&plex_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 777,
+            "code": "ABCD",
+            "authToken": null
+        })))
+        .mount(&plex_mock)
+        .await;
+
+    let (_dir, base_runtime, _app, _admin, _api_key) =
+        boot_admin_env("plex_nonce.sqlite", ProxyConfig::default()).await;
+    let mut runtime = (*base_runtime).clone();
+    runtime.external_auth = runtime
+        .external_auth
+        .with_plex_api_base(plex_mock.uri());
+    let mut auth_settings = runtime.settings.get_auth().await.unwrap().settings;
+    auth_settings.plex.enabled = true;
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_settings,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let app = build_router(Arc::new(runtime), ProxyConfig::default());
+
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/start")
+                .header("X-Requested-With", "Marquee")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let set_cookie = start_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    assert!(
+        cookie_pair.starts_with("marquee_plex_pin=777."),
+        "cookie must contain pin_id.nonce, got: {cookie_pair}"
+    );
+
+    // 1. Forged raw pin_id-only cookie must be rejected with 401.
+    let forged_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header(header::COOKIE, "marquee_plex_pin=777")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Requested-With", "Marquee")
+                .body(Body::from(r#"{"pin_id":777}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong nonce with matching pin_id must be rejected with 401.
+    let wrong_nonce_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header(header::COOKIE, "marquee_plex_pin=777.wrongnoncevalue")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Requested-With", "Marquee")
+                .body(Body::from(r#"{"pin_id":777}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_nonce_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Matching server-issued cookie succeeds (returns pending authorized=false).
+    let valid_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header(header::COOKIE, cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Requested-With", "Marquee")
+                .body(Body::from(r#"{"pin_id":777}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_resp.status(), StatusCode::OK);
+    let body = valid_resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["authorized"], false);
 }
 

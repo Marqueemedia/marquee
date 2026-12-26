@@ -42,6 +42,7 @@ pub fn user_invite_code_aad(invite_id: i64) -> String {
 pub(super) struct PendingPlexInvitePin {
     pub invite_code_hash: String,
     pub code: String,
+    pub poll_nonce: String,
     pub client_identifier: String,
     pub api_base_url: String,
 }

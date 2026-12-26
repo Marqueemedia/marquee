@@ -1,9 +1,9 @@
-//! Notification channel CRUD, per-row secret encryption, and bounded-concurrency dispatch.
+//! Notification channel CRUD, live-DB actor RBAC gates, and target adapter construction.
 //!
-//! Owns [`NotificationService`]: reads/writes `notification_channels`, builds target adapters via
-//! `marquee_integrations::notifications::build_notification_channel`, fans out deliveries with
-//! bounded concurrency, and persists delivery statuses in a single batched `write_tx`.
-//! Does *not* own outbox topic routing (`outbox.rs`) or pure input validation (`validation.rs`).
+//! Owns [`NotificationService`] CRUD over `notification_channels` with PostgreSQL row locking
+//! (`lock_exclusive_pg`), actor-gated `*_for_actor` mutations, and channel factory wiring.
+//! Does *not* own AEAD crypto/view mapping (`crypto.rs`), delivery tests (`testing.rs`),
+//! outbox routing (`outbox.rs`), or pure input validation (`validation.rs`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -11,47 +11,44 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
-use secrecy::ExposeSecret;
-use zeroize::Zeroizing;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
+};
 
 use marquee_db::{
-    DbPools,
+    DbPools, PgLockExt,
     entities::{notification_channel_tags, notification_channels, tags},
 };
 use marquee_domain::{NotificationChannelId, NotificationChannelType, TagId};
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text};
+use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, EmailChannel, NotificationChannel,
-    NotificationChannelCapabilities, NotificationEvent, NotificationPayload,
-    build_notification_channel_with_data_dir, notification_channel_capabilities,
+    NotificationChannelCapabilities, build_notification_channel_with_data_dir,
+    notification_channel_capabilities,
 };
 
-use crate::auth::AuthPrincipal;
+use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::error::{CoreError, is_unique_violation};
+use crate::iam::resolve_actor_context_tx;
 use crate::settings::SettingsService;
 
-use super::types::{
-    NotificationChannelView, SaveNotificationChannelInput,
-};
+use super::types::{NotificationChannelView, SaveNotificationChannelInput};
 use super::validation::{
     normalize_email_recipients_in_config, notification_url_origin_changed,
     preserves_any_stored_channel_credentials, preserves_stored_channel_credentials,
-    redact_display_url, resolve_effective_public_config, url_contains_secrets,
-    validate_channel_input, validate_channel_ready_for_delivery, validate_custom_script_path_async,
+    resolve_effective_public_config, url_contains_secrets, validate_channel_input,
+    validate_channel_ready_for_delivery, validate_custom_script_path_async,
 };
 
-pub(crate) const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
-const ENC_PREFIX: &str = "enc:";
 pub(super) const NOTIFICATION_FANOUT_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub struct NotificationService {
     pub(super) db: DbPools,
-    secret_key: Arc<crate::crypto::SecretKey>,
-    http: HttpClientFactory,
-    data_dir: Option<PathBuf>,
-    settings: Option<SettingsService>,
+    pub(super) secret_key: Arc<crate::crypto::SecretKey>,
+    pub(super) http: HttpClientFactory,
+    pub(super) data_dir: Option<PathBuf>,
+    pub(super) settings: Option<SettingsService>,
 }
 
 impl NotificationService {
@@ -79,7 +76,9 @@ impl NotificationService {
         self
     }
 
-    fn ensure_custom_script_allowed(channel_type: NotificationChannelType) -> Result<(), CoreError> {
+    pub(super) fn ensure_custom_script_allowed(
+        channel_type: NotificationChannelType,
+    ) -> Result<(), CoreError> {
         if channel_type == NotificationChannelType::CustomScript
             && crate::media_fs::is_read_only_env_locked()
         {
@@ -91,7 +90,7 @@ impl NotificationService {
         Ok(())
     }
 
-    async fn ensure_email_smtp_ready(
+    pub(super) async fn ensure_email_smtp_ready(
         &self,
         channel_type: NotificationChannelType,
     ) -> Result<(), CoreError> {
@@ -115,183 +114,6 @@ impl NotificationService {
         channel_type: NotificationChannelType,
     ) -> NotificationChannelCapabilities {
         notification_channel_capabilities(channel_type)
-    }
-
-    fn row_aad(id: i64) -> Vec<u8> {
-        format!("notification_channels:{id}:secret_config").into_bytes()
-    }
-
-    fn config_url_aad(id: i64) -> Vec<u8> {
-        format!("notification_channels:{id}:config_url").into_bytes()
-    }
-
-    fn serialize_public_config_for_id(
-        &self,
-        id: i64,
-        cfg: &ChannelPublicConfig,
-    ) -> Result<String, CoreError> {
-        let mut stored = cfg.clone();
-        if let Some(ref raw_url) = cfg.url {
-            let trimmed = raw_url.trim();
-            if trimmed.is_empty() {
-                stored.url = None;
-            } else if url_contains_secrets(trimmed) {
-                let enc = self
-                    .secret_key
-                    .encrypt_with_aad(trimmed, &Self::config_url_aad(id))?;
-                stored.url = Some(format!("{ENC_PREFIX}{enc}"));
-            } else {
-                stored.url = Some(trimmed.to_string());
-            }
-        }
-        serde_json::to_string(&stored).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Failed serializing notification config: {e}"
-            ))
-        })
-    }
-
-    fn decrypt_public_config_for_id(
-        &self,
-        id: i64,
-        config_json: &str,
-    ) -> Result<ChannelPublicConfig, CoreError> {
-        let mut cfg: ChannelPublicConfig = serde_json::from_str(config_json).unwrap_or_default();
-        if let Some(ref stored_url) = cfg.url
-            && let Some(ct) = stored_url.strip_prefix(ENC_PREFIX)
-        {
-            let dec = self
-                .secret_key
-                .decrypt_with_aad(ct, &Self::config_url_aad(id))?;
-            cfg.url = Some(dec.expose_secret().to_string());
-        }
-        Ok(cfg)
-    }
-
-    fn encrypt_secrets_for_id(
-        &self,
-        id: i64,
-        secrets: &ChannelSecretConfig,
-    ) -> Result<Option<String>, CoreError> {
-        if secrets.is_empty() {
-            return Ok(None);
-        }
-        let raw = Zeroizing::new(serde_json::to_string(secrets).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Failed serializing notification secrets: {e}"
-            ))
-        })?);
-        let aad = Self::row_aad(id);
-        let enc = self.secret_key.encrypt_with_aad(&raw, &aad)?;
-        Ok(Some(enc))
-    }
-
-    fn decrypt_secrets_for_id(
-        &self,
-        id: i64,
-        enc: Option<&str>,
-    ) -> Result<ChannelSecretConfig, CoreError> {
-        let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
-            return Ok(ChannelSecretConfig::default());
-        };
-        let aad = Self::row_aad(id);
-        let dec = match self.secret_key.decrypt_with_aad(cipher, &aad) {
-            Ok(d) => d,
-            Err(_) => self
-                .secret_key
-                .decrypt_with_aad(cipher, NOTIFICATION_SECRET_AAD)?,
-        };
-        let parsed: ChannelSecretConfig =
-            serde_json::from_str(dec.expose_secret()).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!(
-                    "Invalid decrypted notification secret config: {e}"
-                ))
-            })?;
-        Ok(parsed)
-    }
-
-    fn model_to_view(
-        &self,
-        row: notification_channels::Model,
-        tag_ids: Vec<TagId>,
-    ) -> Result<NotificationChannelView, CoreError> {
-        let channel_type = NotificationChannelType::from_str(&row.channel_type)
-            .unwrap_or(NotificationChannelType::Webhook);
-        let mut config = match self.decrypt_public_config_for_id(row.id, &row.config_json) {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::warn!(
-                    notification_channel_id = row.id,
-                    error = %err,
-                    "Failed to decrypt notification channel config.url when building view"
-                );
-                let mut fallback: ChannelPublicConfig =
-                    serde_json::from_str(&row.config_json).unwrap_or_default();
-                fallback.url = None;
-                fallback
-            }
-        };
-        config.url = config.url.as_deref().map(redact_display_url);
-        let secrets = match self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref()) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(
-                    notification_channel_id = row.id,
-                    error = %err,
-                    "Failed to decrypt notification channel secrets when building view"
-                );
-                ChannelSecretConfig::default()
-            }
-        };
-        Ok(NotificationChannelView {
-            id: NotificationChannelId::new(row.id),
-            name: row.name,
-            channel_type,
-            enabled: row.enabled,
-            allow_insecure_tls: row.allow_insecure_tls,
-            on_grab: row.on_grab,
-            on_import: row.on_import,
-            on_upgrade: row.on_upgrade,
-            on_rename: row.on_rename,
-            on_delete: row.on_delete,
-            on_download_failed: row.on_download_failed,
-            on_health_issue: row.on_health_issue,
-            on_request_pending: row.on_request_pending,
-            on_request_approved: row.on_request_approved,
-            on_request_declined: row.on_request_declined,
-            on_request_available: row.on_request_available,
-            tag_ids,
-            config,
-            has_webhook_url: secrets
-                .webhook_url
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_token: secrets
-                .token
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_user_key: secrets
-                .user_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_signing_secret: secrets
-                .signing_secret
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_apprise_urls: secrets
-                .apprise_urls
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_apprise_config_key: secrets
-                .apprise_config_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            last_status: row.last_status,
-            last_error: row.last_error,
-            last_sent_at: row.last_sent_at.map(|ts| ts.with_timezone(&Utc)),
-            created_at: row.created_at.with_timezone(&Utc),
-            updated_at: row.updated_at.with_timezone(&Utc),
-        })
     }
 
     pub(super) async fn build_channel_for_type(
@@ -360,16 +182,15 @@ impl NotificationService {
     }
 
     /// Single-source-of-truth RBAC gate for `custom_script` notification channels across both
-    /// `/api/v1/notifications/*` and `/api/v3/notification/*`: requires an interactive
-    /// effective-`Admin` session whenever creating, modifying, testing, or deleting a
-    /// `custom_script` channel (rejecting API keys and non-Admin `system.settings` delegates).
+    /// `/api/v1/notifications/*` and `/api/v3/notification/*`.
     pub async fn require_custom_script_admin_gate(
         &self,
         principal: &AuthPrincipal,
         incoming_type: Option<NotificationChannelType>,
         existing_id: Option<NotificationChannelId>,
     ) -> Result<(), CoreError> {
-        let mut requires_admin_session = incoming_type == Some(NotificationChannelType::CustomScript);
+        let mut requires_admin_session =
+            incoming_type == Some(NotificationChannelType::CustomScript);
         if !requires_admin_session
             && let Some(id) = existing_id
             && self.get_channel_type(id).await? == Some(NotificationChannelType::CustomScript)
@@ -382,10 +203,73 @@ impl NotificationService {
         Ok(())
     }
 
+    pub(super) async fn require_channel_actor_gate_readonly(
+        &self,
+        principal: &AuthPrincipal,
+        incoming_type: Option<NotificationChannelType>,
+        existing_id: Option<NotificationChannelId>,
+    ) -> Result<(), CoreError> {
+        let existing_type = match existing_id {
+            Some(id) => self.get_channel_type(id).await?,
+            None => None,
+        };
+        let touches_email = incoming_type == Some(NotificationChannelType::Email)
+            || existing_type == Some(NotificationChannelType::Email);
+        if touches_email {
+            principal.require_session()?;
+        }
+        let touches_script = incoming_type == Some(NotificationChannelType::CustomScript)
+            || existing_type == Some(NotificationChannelType::CustomScript);
+        if touches_script {
+            principal.require_admin_session()?;
+            let live = self
+                .db
+                .write_tx(|tx| {
+                    let uid = principal.user_id;
+                    Box::pin(async move { resolve_actor_context_tx(tx, Some(uid), None, false).await })
+                })
+                .await?;
+            if !live.is_some_and(|a| a.is_effective_admin) {
+                return Err(CoreError::Forbidden(
+                    "Administrator role required for custom_script notification channels".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn enforce_channel_actor_gate_tx(
+        tx: &DatabaseTransaction,
+        principal: &AuthPrincipal,
+        incoming_type: Option<NotificationChannelType>,
+        existing_type: Option<NotificationChannelType>,
+    ) -> Result<(), CoreError> {
+        let touches_email = incoming_type == Some(NotificationChannelType::Email)
+            || existing_type == Some(NotificationChannelType::Email);
+        if touches_email {
+            principal.require_session()?;
+        }
+        let touches_script = incoming_type == Some(NotificationChannelType::CustomScript)
+            || existing_type == Some(NotificationChannelType::CustomScript);
+        if touches_script {
+            if principal.auth_method != AuthMethod::Session {
+                return Err(CoreError::Forbidden(
+                    "Interactive session required for custom_script notification channels".into(),
+                ));
+            }
+            let live = resolve_actor_context_tx(tx, Some(principal.user_id), None, false).await?;
+            if !live.is_some_and(|a| a.is_effective_admin) {
+                return Err(CoreError::Forbidden(
+                    "Administrator role required for custom_script notification channels".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves effective public config and merged secrets when updating or testing against an
-    /// existing channel row, enforcing anti-exfiltration invariants (forbidding silent secret/URL
-    /// reuse across `channel_type` changes, `allow_insecure_tls` enablement, or URL origin changes).
-    fn resolve_existing_channel_update(
+    /// existing channel row, enforcing anti-exfiltration invariants.
+    pub(super) fn resolve_existing_channel_update(
         &self,
         existing: &notification_channels::Model,
         incoming_type: NotificationChannelType,
@@ -471,7 +355,10 @@ impl NotificationService {
             .collect()
     }
 
-    pub async fn get(&self, id: NotificationChannelId) -> Result<NotificationChannelView, CoreError> {
+    pub async fn get(
+        &self,
+        id: NotificationChannelId,
+    ) -> Result<NotificationChannelView, CoreError> {
         let row = notification_channels::Entity::find_by_id(id.as_i64())
             .one(self.db.read().conn())
             .await?
@@ -481,11 +368,43 @@ impl NotificationService {
         self.model_to_view(row, tag_ids)
     }
 
+    /// Actor-gated channel creation enforcing live-DB `CustomScript` Admin session and `Email`
+    /// interactive session boundaries inside `write_tx`.
+    pub async fn create_for_actor(
+        &self,
+        principal: &AuthPrincipal,
+        input: SaveNotificationChannelInput,
+    ) -> Result<NotificationChannelView, CoreError> {
+        if input.channel_type == NotificationChannelType::Email {
+            principal.require_session()?;
+        }
+        if input.channel_type == NotificationChannelType::CustomScript {
+            principal.require_admin_session()?;
+        }
+        self.create_inner(input, Some(principal.clone())).await
+    }
+
     pub async fn create(
         &self,
+        input: SaveNotificationChannelInput,
+    ) -> Result<NotificationChannelView, CoreError> {
+        self.create_inner(input, None).await
+    }
+
+    async fn create_inner(
+        &self,
         mut input: SaveNotificationChannelInput,
+        actor: Option<AuthPrincipal>,
     ) -> Result<NotificationChannelView, CoreError> {
         Self::ensure_custom_script_allowed(input.channel_type)?;
+        if input
+            .config
+            .url
+            .as_deref()
+            .is_some_and(|u| u.trim().is_empty())
+        {
+            input.config.url = None;
+        }
         let name = validate_channel_input(&input)?;
         validate_custom_script_path_async(
             input.channel_type,
@@ -540,7 +459,17 @@ impl NotificationService {
                 let incoming_secrets = incoming_secrets.clone();
                 let clean_tags = clean_tags.clone();
                 let svc = svc.clone();
+                let actor = actor.clone();
                 Box::pin(async move {
+                    if let Some(ref principal) = actor {
+                        Self::enforce_channel_actor_gate_tx(
+                            tx,
+                            principal,
+                            Some(input.channel_type),
+                            None,
+                        )
+                        .await?;
+                    }
                     if !clean_tags.is_empty() {
                         let found = tags::Entity::find()
                             .filter(tags::Column::Id.is_in(clean_tags.clone()))
@@ -623,12 +552,42 @@ impl NotificationService {
         self.model_to_view(saved, clean_tags.into_iter().map(TagId::new).collect())
     }
 
+    /// Actor-gated channel update enforcing live-DB `CustomScript` Admin session and `Email`
+    /// interactive session boundaries inside `write_tx` under `lock_exclusive_pg`.
+    pub async fn update_for_actor(
+        &self,
+        principal: &AuthPrincipal,
+        id: NotificationChannelId,
+        input: SaveNotificationChannelInput,
+    ) -> Result<NotificationChannelView, CoreError> {
+        self.require_channel_actor_gate_readonly(principal, Some(input.channel_type), Some(id))
+            .await?;
+        self.update_inner(id, input, Some(principal.clone())).await
+    }
+
     pub async fn update(
         &self,
         id: NotificationChannelId,
+        input: SaveNotificationChannelInput,
+    ) -> Result<NotificationChannelView, CoreError> {
+        self.update_inner(id, input, None).await
+    }
+
+    async fn update_inner(
+        &self,
+        id: NotificationChannelId,
         mut input: SaveNotificationChannelInput,
+        actor: Option<AuthPrincipal>,
     ) -> Result<NotificationChannelView, CoreError> {
         Self::ensure_custom_script_allowed(input.channel_type)?;
+        if input
+            .config
+            .url
+            .as_deref()
+            .is_some_and(|u| u.trim().is_empty())
+        {
+            input.config.url = None;
+        }
         let name = validate_channel_input(&input)?;
         validate_custom_script_path_async(
             input.channel_type,
@@ -657,13 +616,26 @@ impl NotificationService {
                 let incoming_secrets = incoming_secrets.clone();
                 let clean_tags = clean_tags.clone();
                 let svc = svc.clone();
+                let actor = actor.clone();
                 Box::pin(async move {
                     let existing = notification_channels::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
                             CoreError::NotFound(format!("Notification channel {id} not found"))
                         })?;
+                    if let Some(ref principal) = actor {
+                        let existing_type =
+                            NotificationChannelType::from_str(&existing.channel_type).ok();
+                        Self::enforce_channel_actor_gate_tx(
+                            tx,
+                            principal,
+                            Some(input.channel_type),
+                            existing_type,
+                        )
+                        .await?;
+                    }
                     if !clean_tags.is_empty() {
                         let found = tags::Entity::find()
                             .filter(tags::Column::Id.is_in(clean_tags.clone()))
@@ -755,117 +727,50 @@ impl NotificationService {
         self.model_to_view(saved, clean_tags.into_iter().map(TagId::new).collect())
     }
 
+    /// Actor-gated channel deletion enforcing live-DB `CustomScript` Admin session and `Email`
+    /// interactive session boundaries inside `write_tx` under `lock_exclusive_pg`.
+    pub async fn delete_for_actor(
+        &self,
+        principal: &AuthPrincipal,
+        id: NotificationChannelId,
+    ) -> Result<(), CoreError> {
+        self.require_channel_actor_gate_readonly(principal, None, Some(id))
+            .await?;
+        self.delete_inner(id, Some(principal.clone())).await
+    }
+
     pub async fn delete(&self, id: NotificationChannelId) -> Result<(), CoreError> {
-        let deleted = self
-            .db
+        self.delete_inner(id, None).await
+    }
+
+    async fn delete_inner(
+        &self,
+        id: NotificationChannelId,
+        actor: Option<AuthPrincipal>,
+    ) -> Result<(), CoreError> {
+        self.db
             .write_tx(|tx| {
+                let actor = actor.clone();
                 Box::pin(async move {
-                    let res = notification_channels::Entity::delete_by_id(id.as_i64())
+                    let existing = notification_channels::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("Notification channel {id} not found"))
+                        })?;
+                    if let Some(ref principal) = actor {
+                        let existing_type =
+                            NotificationChannelType::from_str(&existing.channel_type).ok();
+                        Self::enforce_channel_actor_gate_tx(tx, principal, None, existing_type)
+                            .await?;
+                    }
+                    notification_channels::Entity::delete_by_id(existing.id)
                         .exec(tx)
                         .await?;
-                    Ok::<u64, CoreError>(res.rows_affected)
+                    Ok::<(), CoreError>(())
                 })
             })
-            .await?;
-        if deleted == 0 {
-            return Err(CoreError::NotFound(format!(
-                "Notification channel {id} not found"
-            )));
-        }
-        Ok(())
-    }
-
-    pub async fn test_channel(&self, id: NotificationChannelId) -> Result<(), CoreError> {
-        let row = notification_channels::Entity::find_by_id(id.as_i64())
-            .one(self.db.read().conn())
-            .await?
-            .ok_or_else(|| CoreError::NotFound(format!("Notification channel {id} not found")))?;
-        let channel_type = NotificationChannelType::from_str(&row.channel_type)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
-        Self::ensure_custom_script_allowed(channel_type)?;
-        self.ensure_email_smtp_ready(channel_type).await?;
-        let public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
-        let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
-        validate_channel_ready_for_delivery(channel_type, &public_config, &secret_config)?;
-        validate_custom_script_path_async(channel_type, &public_config, self.data_dir.clone())
-            .await?;
-        let payload = NotificationPayload::new(
-            NotificationEvent::Test,
-            "Marquee Test Notification",
-            "This is a test notification from Marquee.",
-            None,
-        );
-        let detailed = self.send_row_detailed(&row, &payload, None).await;
-        self.persist_delivery_statuses(std::slice::from_ref(&detailed))
-            .await;
-        let outcome = detailed.outcome;
-        if outcome.ok {
-            Ok(())
-        } else {
-            Err(CoreError::External(
-                outcome
-                    .error
-                    .unwrap_or_else(|| "Notification delivery failed".to_string()),
-            ))
-        }
-    }
-
-    pub async fn test_unsaved(
-        &self,
-        input: SaveNotificationChannelInput,
-        existing_id: Option<NotificationChannelId>,
-    ) -> Result<(), CoreError> {
-        Self::ensure_custom_script_allowed(input.channel_type)?;
-        self.ensure_email_smtp_ready(input.channel_type).await?;
-        let _name = validate_channel_input(&input)?;
-        let (effective_config, secret_config) = if let Some(id) = existing_id {
-            let existing = notification_channels::Entity::find_by_id(id.as_i64())
-                .one(self.db.read().conn())
-                .await?
-                .ok_or_else(|| {
-                    CoreError::NotFound(format!("Notification channel {id} not found"))
-                })?;
-            self.resolve_existing_channel_update(
-                &existing,
-                input.channel_type,
-                input.allow_insecure_tls,
-                &input.config,
-                input.secrets.as_ref(),
-            )?
-        } else {
-            (input.config, input.secrets.unwrap_or_default())
-        };
-
-        validate_channel_ready_for_delivery(
-            input.channel_type,
-            &effective_config,
-            &secret_config,
-        )?;
-        validate_custom_script_path_async(
-            input.channel_type,
-            &effective_config,
-            self.data_dir.clone(),
-        )
-        .await?;
-
-        let channel = self
-            .build_channel_for_type(
-                input.channel_type,
-                effective_config,
-                secret_config,
-                input.allow_insecure_tls,
-            )
-            .await?;
-        let payload = NotificationPayload::new(
-            NotificationEvent::Test,
-            "Marquee Test Notification",
-            "This is a test notification from Marquee.",
-            None,
-        );
-        channel
-            .send(&payload)
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
     }
-
 }

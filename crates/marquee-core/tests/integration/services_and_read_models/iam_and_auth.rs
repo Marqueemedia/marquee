@@ -560,7 +560,7 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
                 name: "Living Room Jellyfin".to_string(),
                 server_type: MediaServerType::Jellyfin,
                 base_url: mock.uri(),
-                api_token: Some("jf-row-aad-secret".to_string()),
+                api_token: Some(secrecy::SecretString::from("jf-row-aad-secret".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -831,9 +831,10 @@ async fn external_auth_audit_hardening_and_role_sync() {
     .with_plex_api_base(mock.uri());
 
     let pin = ext_auth.plex_start().await.expect("plex_start heals empty client_id row");
+    let pin_nonce = pin.poll_nonce.as_deref().unwrap();
     let (r_a, r_b) = tokio::join!(
-        ext_auth.plex_poll(pin.pin_id, marquee_core::AuditContext::default()),
-        ext_auth.plex_poll(pin.pin_id, marquee_core::AuditContext::default()),
+        ext_auth.plex_poll(pin.pin_id, pin_nonce, marquee_core::AuditContext::default()),
+        ext_auth.plex_poll(pin.pin_id, pin_nonce, marquee_core::AuditContext::default()),
     );
     let successes: Vec<_> = [r_a, r_b].into_iter().filter_map(Result::ok).collect();
     assert_eq!(
@@ -1380,7 +1381,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
                 name: "Plex Guard".to_string(),
                 server_type: MediaServerType::Plex,
                 base_url: "https://plex.local:32400".to_string(),
-                api_token: Some("plex-tok-secret".to_string()),
+                api_token: Some(secrecy::SecretString::from("plex-tok-secret".to_string())),
                 plex_discovery_token: None,
                 plex_machine_id: None,
                 allow_insecure_tls: false,
@@ -2414,8 +2415,8 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             name: "Plex".to_string(),
             server_type: MediaServerType::Plex,
             base_url: "http://plex:32400".to_string(),
-            api_token: Some("SUPER_SECRET_PLEX_API".to_string()),
-            plex_discovery_token: Some("SUPER_SECRET_PLEX_DISC".to_string()),
+            api_token: Some(secrecy::SecretString::from("SUPER_SECRET_PLEX_API".to_string())),
+            plex_discovery_token: Some(secrecy::SecretString::from("SUPER_SECRET_PLEX_DISC".to_string())),
             plex_machine_id: None,
             allow_insecure_tls: false,
             enabled: true,

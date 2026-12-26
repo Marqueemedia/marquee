@@ -3,9 +3,9 @@
 //! Owns thin Axum handlers and `utoipa` DTOs delegating CRUD and delivery tests to
 //! `marquee-core::notifications`. Does *not* own media server integrations (`media_servers.rs`),
 //! outbox dispatch, or secret encryption (`marquee-core::notifications`).
-//! Invariants: all endpoints require `system.settings`; `custom_script` channels require an
-//! interactive effective-`Admin` session via `NotificationService::require_custom_script_admin_gate`;
-//! all mutations and test deliveries (including unsaved `custom_script` tests) write audit logs.
+//! Invariants: all endpoints require `system.settings`; `custom_script` channels require a live
+//! interactive effective-`Admin` session via `*_for_actor`; `email` channels require an interactive
+//! session; test endpoints are ops-rate-limited and all mutations/tests write audit logs.
 
 use std::fmt;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use marquee_domain::{NotificationChannelId, NotificationChannelType};
 use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, RequireSystemSettings, ServerState};
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 fn default_true() -> bool {
@@ -198,6 +198,20 @@ pub struct SaveNotificationChannelBody {
     pub secrets: Option<ChannelSecretBody>,
 }
 
+impl fmt::Debug for SaveNotificationChannelBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveNotificationChannelBody")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("channel_type", &self.channel_type)
+            .field("enabled", &self.enabled)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("config", &self.config)
+            .field("secrets", &self.secrets.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
 impl From<SaveNotificationChannelBody> for SaveNotificationChannelInput {
     fn from(b: SaveNotificationChannelBody) -> Self {
         Self {
@@ -232,9 +246,8 @@ impl From<SaveNotificationChannelBody> for SaveNotificationChannelInput {
 )]
 async fn list_notifications(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<Vec<NotificationChannelResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
     let rows = state.runtime.notifications.list().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -253,19 +266,17 @@ async fn create_notification(
     RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<(StatusCode, Json<NotificationChannelResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
     if body.tag_ids.len() > 100 {
         return Err(ApiError::validation(
             "tag_ids",
             "tag_ids cannot exceed 100 items",
         ));
     }
-    state
+    let saved = state
         .runtime
         .notifications
-        .require_custom_script_admin_gate(&principal, Some(body.channel_type), None)
+        .create_for_actor(&principal, body.into())
         .await?;
-    let saved = state.runtime.notifications.create(body.into()).await?;
     state
         .record_audit(
             Some(principal.user_id),
@@ -293,10 +304,9 @@ async fn create_notification(
 )]
 async fn get_notification(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let row = state
         .runtime
         .notifications
@@ -321,7 +331,6 @@ async fn update_notification(
     Path(id): Path<i64>,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     if body.tag_ids.len() > 100 {
         return Err(ApiError::validation(
             "tag_ids",
@@ -329,15 +338,10 @@ async fn update_notification(
         ));
     }
     let channel_id = NotificationChannelId::new(id);
-    state
-        .runtime
-        .notifications
-        .require_custom_script_admin_gate(&principal, Some(body.channel_type), Some(channel_id))
-        .await?;
     let updated = state
         .runtime
         .notifications
-        .update(channel_id, body.into())
+        .update_for_actor(&principal, channel_id, body.into())
         .await?;
     state
         .record_audit(
@@ -370,17 +374,11 @@ async fn delete_notification(
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
     let channel_id = NotificationChannelId::new(id);
     state
         .runtime
         .notifications
-        .require_custom_script_admin_gate(&principal, None, Some(channel_id))
-        .await?;
-    state
-        .runtime
-        .notifications
-        .delete(channel_id)
+        .delete_for_actor(&principal, channel_id)
         .await?;
     state
         .record_audit(
@@ -411,21 +409,27 @@ async fn test_unsaved_notification(
     RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
     let existing_id = body.id;
     let channel_type = body.channel_type;
+    let existing_type = match existing_id {
+        Some(id) => state.runtime.notifications.get_channel_type(id).await?,
+        None => None,
+    };
+    let op = if channel_type == NotificationChannelType::Email
+        || existing_type == Some(NotificationChannelType::Email)
+    {
+        "settings.email_test"
+    } else {
+        "integration.notification_test"
+    };
+    state.check_ops_rate_limit(op, principal.user_id).await?;
     let script_path = (channel_type == NotificationChannelType::CustomScript)
         .then(|| body.config.script_path.clone())
         .flatten();
-    state
-        .runtime
-        .notifications
-        .require_custom_script_admin_gate(&principal, Some(channel_type), existing_id)
-        .await?;
     let result = state
         .runtime
         .notifications
-        .test_unsaved(body.into(), existing_id)
+        .test_unsaved_for_actor(&principal, body.into(), existing_id)
         .await;
     let mut details = json!({
         "channel_type": channel_type,
@@ -473,18 +477,21 @@ async fn test_notification(
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
     let channel_id = NotificationChannelId::new(id);
-    state
-        .runtime
-        .notifications
-        .require_custom_script_admin_gate(&principal, None, Some(channel_id))
-        .await?;
     let channel_view = state.runtime.notifications.get(channel_id).await.ok();
+    let op = if channel_view
+        .as_ref()
+        .is_some_and(|v| v.channel_type == NotificationChannelType::Email)
+    {
+        "settings.email_test"
+    } else {
+        "integration.notification_test"
+    };
+    state.check_ops_rate_limit(op, principal.user_id).await?;
     let result = state
         .runtime
         .notifications
-        .test_channel(channel_id)
+        .test_channel_for_actor(&principal, channel_id)
         .await;
     let mut details = json!({
         "id": id,

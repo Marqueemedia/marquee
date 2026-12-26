@@ -109,7 +109,8 @@ impl ClassifiedHttpError {
         Self {
             message: message.into(),
             status: Some(status.as_u16()),
-            permanent: is_permanent_http_status(status),
+            // Outbound adapters disable automatic redirects (`Policy::none()`); treat 3xx as permanent.
+            permanent: status.is_redirection() || is_permanent_http_status(status),
             retry_after,
         }
     }

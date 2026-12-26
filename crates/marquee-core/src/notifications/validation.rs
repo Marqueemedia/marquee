@@ -290,7 +290,9 @@ pub(super) fn validate_channel_ready_for_delivery(
         if channel_type == NotificationChannelType::Telegram
             && (token.contains("..")
                 || token.chars().any(|c| {
-                    c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\')
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '?' | '#' | '/' | '\\' | '%')
                 }))
         {
             return Err(CoreError::validation(

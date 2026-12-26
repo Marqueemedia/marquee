@@ -10,7 +10,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
 use marquee_domain::{MediaServerId, MediaServerType, TagId};
-use marquee_integrations::http::is_ssrf_blocked_error;
+use marquee_integrations::http::{is_ssrf_blocked_error, redact_url_secrets};
 use marquee_integrations::media_servers::PathMapping;
 use marquee_integrations::resilience::ClassifiedHttpError;
 use secrecy::SecretString;
@@ -62,7 +62,7 @@ impl std::fmt::Debug for MediaServerConnectionInfo {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("server_type", &self.server_type)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("api_token", &"[REDACTED]")
             .finish()
@@ -100,10 +100,10 @@ pub struct SaveMediaServerInput {
     pub name: String,
     pub server_type: MediaServerType,
     pub base_url: String,
-    /// Plaintext token; `None` preserves existing token on update, `Some("")` clears it.
-    pub api_token: Option<String>,
+    /// Secret token; `None` preserves existing token on update, `Some("")` clears it.
+    pub api_token: Option<SecretString>,
     /// Optional Plex PIN discovery session token (resolved server-side via `PlexDiscoveryStore`).
-    pub plex_discovery_token: Option<String>,
+    pub plex_discovery_token: Option<SecretString>,
     pub plex_machine_id: Option<String>,
     #[serde(default)]
     pub allow_insecure_tls: bool,
@@ -128,7 +128,7 @@ impl std::fmt::Debug for SaveMediaServerInput {
         f.debug_struct("SaveMediaServerInput")
             .field("name", &self.name)
             .field("server_type", &self.server_type)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
             .field(
                 "plex_discovery_token",

@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.19"
+    "version": "2.0.0-rc.20"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -39684,7 +39684,7 @@
     },
     {
       "name": "MediaServers",
-      "description": "Plex, Jellyfin, and Emby integration"
+      "description": "Plex, Jellyfin, Emby, and Silo integration"
     },
     {
       "name": "Notifications",

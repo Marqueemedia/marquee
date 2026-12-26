@@ -414,11 +414,12 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
     ));
 
     let pin = invite_svc.plex_invite_start(&plex_code).await.unwrap();
+    let pin_nonce = pin.poll_nonce.as_deref().unwrap();
 
     // Fail-closed server access check (FED-05): when require_server_access is true and no
     // allowed_machine_ids are configured, plex_invite_poll must reject with 403 Forbidden.
     let no_servers_err = invite_svc
-        .plex_invite_poll(&plex_code, pin.pin_id, AuditContext::default())
+        .plex_invite_poll(&plex_code, pin.pin_id, pin_nonce, AuditContext::default())
         .await;
     assert!(matches!(
         no_servers_err,
@@ -449,8 +450,9 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
         .await;
 
     let pin2 = invite_svc.plex_invite_start(&plex_code).await.unwrap();
+    let pin2_nonce = pin2.poll_nonce.as_deref().unwrap();
     let (poll_res, plex_sess) = invite_svc
-        .plex_invite_poll(&plex_code, pin2.pin_id, AuditContext::default())
+        .plex_invite_poll(&plex_code, pin2.pin_id, pin2_nonce, AuditContext::default())
         .await
         .unwrap();
     assert!(poll_res.authorized);

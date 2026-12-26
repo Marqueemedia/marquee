@@ -118,7 +118,11 @@ impl ImportListService {
         match provider {
             ImportListProviderType::Plex => {
                 let client_identifier = self.settings.instance_client_id().await?;
-                let pin = PlexTvClient::new(self.http.clone(), "", &client_identifier)
+                let pin = PlexTvClient::new(
+                    self.http.clone(),
+                    marquee_integrations::media_servers::DEFAULT_PLEX_TV_BASE_URL,
+                    &client_identifier,
+                )
                     .create_pin()
                     .await
                     .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
@@ -446,7 +450,11 @@ impl ImportListService {
                 ref code,
                 ref client_identifier,
             } => {
-                let plex_tv = PlexTvClient::new(self.http.clone(), "", client_identifier);
+                let plex_tv = PlexTvClient::new(
+                    self.http.clone(),
+                    marquee_integrations::media_servers::DEFAULT_PLEX_TV_BASE_URL,
+                    client_identifier,
+                );
                 let Some(auth_token) = plex_tv
                     .poll_pin(pin_id, code)
                     .await
@@ -454,7 +462,9 @@ impl ImportListService {
                 else {
                     return Ok(poll_status("pending"));
                 };
-                self.provider_oauth_pending.invalidate(clean_id).await;
+                if self.provider_oauth_pending.remove(clean_id).await.is_none() {
+                    return Ok(poll_status("expired"));
+                }
                 let token_str = auth_token.expose_secret().to_string();
                 let username = plex_tv
                     .fetch_user(&token_str)

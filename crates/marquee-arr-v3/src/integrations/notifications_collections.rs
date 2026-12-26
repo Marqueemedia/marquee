@@ -3,8 +3,8 @@
 //! Owns Radarr v5 / Sonarr v4 DTO translation for notification channels and movie collections.
 //! Does *not* own DB persistence, encryption, or notification delivery (`marquee-core::notifications`).
 //! Invariants: all notification endpoints enforce `system.settings` pre-body; `custom_script`
-//! channels additionally enforce an interactive effective-`Admin` session via
-//! `NotificationService::require_custom_script_admin_gate` (matching `/api/v1/notifications/*`).
+//! channels require a live interactive effective-`Admin` session and `email` channels require an
+//! interactive session via `*_for_actor`; all mutations/tests record audit logs.
 
 use super::*;
 use crate::{ArrRequireLibraryManage, ArrRequireSystemSettings, ArrScope};
@@ -289,29 +289,41 @@ pub async fn get_notification(
 pub async fn create_notification(
     State(runtime): State<Arc<AppRuntime>>,
     ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let input = parse_arr_notification_input(&body)?;
-    runtime
+    let saved = runtime
         .notifications
-        .require_custom_script_admin_gate(&principal, Some(input.channel_type), None)
+        .create_for_actor(&principal, input)
         .await?;
-    let saved = runtime.notifications.create(input).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_created",
+            Some("arr_v3"),
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "channel_type": saved.channel_type,
+                "enabled": saved.enabled,
+            })),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(notification_to_arr_json(&saved))))
 }
 
 pub async fn update_notification(
     State(runtime): State<Arc<AppRuntime>>,
     ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     let mut input = parse_arr_notification_input(&body)?;
     let channel_id = NotificationChannelId::new(id);
-    runtime
-        .notifications
-        .require_custom_script_admin_gate(&principal, Some(input.channel_type), Some(channel_id))
-        .await?;
     let existing = runtime.notifications.get(channel_id).await?;
     // Preserve Marquee-specific notification flags not represented in standard Arr v3 payloads.
     input.enabled = body
@@ -325,27 +337,56 @@ pub async fn update_notification(
     input.on_request_approved = existing.on_request_approved;
     input.on_request_declined = existing.on_request_declined;
     input.on_request_available = existing.on_request_available;
-    let saved = runtime.notifications.update(channel_id, input).await?;
+    let saved = runtime
+        .notifications
+        .update_for_actor(&principal, channel_id, input)
+        .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_updated",
+            Some("arr_v3"),
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "channel_type": saved.channel_type,
+                "enabled": saved.enabled,
+            })),
+        )
+        .await;
     Ok(Json(notification_to_arr_json(&saved)))
 }
 
 pub async fn delete_notification(
     State(runtime): State<Arc<AppRuntime>>,
     ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     let channel_id = NotificationChannelId::new(id);
     runtime
         .notifications
-        .require_custom_script_admin_gate(&principal, None, Some(channel_id))
+        .delete_for_actor(&principal, channel_id)
         .await?;
-    runtime.notifications.delete(channel_id).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_deleted",
+            Some("arr_v3"),
+            audit_ctx,
+            Some(json!({ "id": id })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
 pub async fn test_notification(
     State(runtime): State<Arc<AppRuntime>>,
     ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     let existing_id = body
@@ -354,29 +395,55 @@ pub async fn test_notification(
         .filter(|&id| id > 0)
         .map(NotificationChannelId::new);
     if let Some(id) = existing_id {
-        runtime
-            .notifications
-            .require_custom_script_admin_gate(&principal, None, Some(id))
-            .await?;
         let has_unsaved_edits = body.as_object().is_some_and(|o| {
             o.contains_key("implementation") || o.contains_key("fields") || o.contains_key("name")
         });
         if !has_unsaved_edits {
-            runtime.notifications.test_channel(id).await?;
+            let res = runtime
+                .notifications
+                .test_channel_for_actor(&principal, id)
+                .await;
+            let _ = runtime
+                .auth
+                .record_audit(
+                    Some(principal.user_id),
+                    "integration.notification_tested",
+                    Some("arr_v3"),
+                    audit_ctx,
+                    Some(json!({ "id": id.as_i64(), "unsaved": false, "ok": res.is_ok() })),
+                )
+                .await;
+            res?;
             return Ok(Json(json!({})));
         }
     }
     let mut input = parse_arr_notification_input(&body)?;
-    runtime
-        .notifications
-        .require_custom_script_admin_gate(&principal, Some(input.channel_type), existing_id)
-        .await?;
+    let channel_type = input.channel_type;
     if let Some(id) = existing_id
         && let Ok(existing) = runtime.notifications.get(id).await
     {
         input.allow_insecure_tls = existing.allow_insecure_tls;
     }
-    runtime.notifications.test_unsaved(input, existing_id).await?;
+    let res = runtime
+        .notifications
+        .test_unsaved_for_actor(&principal, input, existing_id)
+        .await;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_tested",
+            Some("arr_v3"),
+            audit_ctx,
+            Some(json!({
+                "id": existing_id.map(|i| i.as_i64()),
+                "channel_type": channel_type,
+                "unsaved": true,
+                "ok": res.is_ok(),
+            })),
+        )
+        .await;
+    res?;
     Ok(Json(json!({})))
 }
 

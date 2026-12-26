@@ -274,6 +274,7 @@ async fn notification_channels_all_six_providers() {
         secret_config: ChannelSecretConfig::default()
             .with_webhook_url(format!("{}/discord/hook", server.uri())),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -298,6 +299,7 @@ async fn notification_channels_all_six_providers() {
         },
         secret_config: ChannelSecretConfig::default().with_token("ntfy-tok"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -321,6 +323,7 @@ async fn notification_channels_all_six_providers() {
         },
         secret_config: ChannelSecretConfig::default().with_token("app-secret"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -346,6 +349,7 @@ async fn notification_channels_all_six_providers() {
             .with_token("po-app")
             .with_user_key("po-user"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -356,7 +360,7 @@ async fn notification_channels_all_six_providers() {
         .and(path("/tg/botbot-tok/sendMessage"))
         .and(body_string_contains("&lt;Dune&gt;"))
         .and(body_string_contains("&amp; Atmos"))
-        .respond_with(ResponseTemplate::new(200))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
         .mount(&server)
         .await;
 
@@ -370,6 +374,7 @@ async fn notification_channels_all_six_providers() {
         },
         secret_config: ChannelSecretConfig::default().with_token("bot-tok"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -396,6 +401,7 @@ async fn notification_channels_all_six_providers() {
         },
         secret_config: ChannelSecretConfig::default().with_signing_secret("wh-secret"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -426,6 +432,7 @@ async fn notification_channels_all_six_providers() {
             .with_token("apprise-tok")
             .with_apprise_urls("slack://TokenA/TokenB"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&payload)
     .await
@@ -460,6 +467,7 @@ async fn notification_channels_all_six_providers() {
         },
         secret_config: ChannelSecretConfig::default().with_apprise_config_key("homelab-key"),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     }
     .send(&failure_payload)
     .await
@@ -1286,6 +1294,7 @@ async fn http_redirect_ssrf_and_notification_error_redaction() {
         secret_config: ChannelSecretConfig::default()
             .with_webhook_url(format!("{}{}", discord_srv.uri(), webhook_path)),
         allow_insecure_tls: false,
+        excluded_data_dir: None,
     };
     let notif_err = channel
         .send(&NotificationPayload::new(

@@ -132,6 +132,10 @@ pub struct PlexLoginPinResponse {
     pub pin_id: i64,
     pub code: String,
     pub auth_url: String,
+    /// Server-side nonce echoed only in the `HttpOnly` `marquee_plex_pin` cookie to prevent
+    /// sequential `plex.tv` PIN ID hijacking. Never serialized to JSON responses.
+    #[serde(skip)]
+    pub poll_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

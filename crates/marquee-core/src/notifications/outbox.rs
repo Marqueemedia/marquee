@@ -145,7 +145,9 @@ impl OutboxHandler for NotificationOutboxHandler {
             return Ok(());
         }
 
-        if succeeded > 0 {
+        let has_transient = failed.iter().any(|d| !d.permanent);
+        let has_permanent = failed.iter().any(|d| d.permanent);
+        if succeeded > 0 || (has_transient && has_permanent) {
             // Skip targeted retry enqueues if our lease was lost or shutdown cancelled us.
             if cancel.is_cancelled() {
                 return Err(OutboxDispatchError::transient(
@@ -158,7 +160,7 @@ impl OutboxHandler for NotificationOutboxHandler {
                 .iter()
                 .filter(|d| !d.permanent)
                 .map(|d| {
-                    let delay_secs = d.retry_after.map(|ra| ra.as_secs()).unwrap_or(15);
+                    let delay_secs = d.retry_after.map(|ra| ra.as_secs().max(1)).unwrap_or(15);
                     (d.outcome.channel_id.as_i64(), delay_secs)
                 })
                 .collect();
@@ -251,5 +253,112 @@ impl OutboxHandler for NotificationOutboxHandler {
         }
         let max_retry_after = failed.iter().filter_map(|d| d.retry_after).max();
         Err(OutboxDispatchError::transient(msg, max_retry_after).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use marquee_db::entities::outbox_events;
+    use marquee_domain::NotificationChannelType;
+    use marquee_integrations::http::HttpClientFactory;
+    use marquee_integrations::notifications::{ChannelPublicConfig, ChannelSecretConfig};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::notifications::SaveNotificationChannelInput;
+    use crate::outbox::OutboxHandler;
+
+    #[tokio::test]
+    async fn outbox_splits_mixed_permanent_and_transient_failures_when_none_succeed() {
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/perm"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/trans"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&srv)
+            .await;
+
+        let pools = crate::connect_migrate_and_bootstrap("sqlite::memory:")
+            .await
+            .unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let svc = NotificationService::new(pools.clone(), key, HttpClientFactory::new_default());
+
+        svc.create(SaveNotificationChannelInput {
+            name: "Perm Fail".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: false,
+            on_import: true,
+            on_upgrade: false,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: false,
+            on_health_issue: false,
+            on_request_pending: false,
+            on_request_approved: false,
+            on_request_declined: false,
+            on_request_available: false,
+            tag_ids: vec![],
+            config: ChannelPublicConfig {
+                url: Some(format!("{}/perm", srv.uri())),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig::default()),
+        })
+        .await
+        .unwrap();
+        svc.create(SaveNotificationChannelInput {
+            name: "Trans Fail".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: false,
+            on_import: true,
+            on_upgrade: false,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: false,
+            on_health_issue: false,
+            on_request_pending: false,
+            on_request_approved: false,
+            on_request_declined: false,
+            on_request_available: false,
+            tag_ids: vec![],
+            config: ChannelPublicConfig {
+                url: Some(format!("{}/trans", srv.uri())),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig::default()),
+        })
+        .await
+        .unwrap();
+
+        let handler = NotificationOutboxHandler::new(svc);
+        let res = handler
+            .dispatch(
+                OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+                &serde_json::json!({ "event": "import", "title": "Dune" }),
+            )
+            .await;
+        assert!(res.is_ok(), "mixed batch splits into targeted retry + dead row");
+
+        let rows = outbox_events::Entity::find()
+            .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_NOTIFICATION_DISPATCH))
+            .all(pools.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.state == "dead"));
+        assert!(rows.iter().any(|r| r.state == "pending"));
     }
 }
