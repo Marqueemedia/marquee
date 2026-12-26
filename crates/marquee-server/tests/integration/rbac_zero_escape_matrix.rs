@@ -161,6 +161,10 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/system/backups/{filename}/stage-db-restore"),
     ("DELETE", "/api/v1/system/backups/staged-db-restore"),
     ("POST", "/api/v1/system/backups/restore-upload"),
+    ("DELETE", "/api/v1/system/artwork/cache"),
+    ("GET", "/api/v1/system/outbox/dead"),
+    ("POST", "/api/v1/system/outbox/dead/{id}/replay"),
+    ("DELETE", "/api/v1/system/outbox/dead/{id}"),
 ];
 
 fn materialize_path(template: &str) -> String {
@@ -187,7 +191,8 @@ fn materialize_path(template: &str) -> String {
         .replace("{pin_id}", "999999")
         .replace("{client_id}", "1")
         .replace("{target_id}", "999999")
-        .replace("{season_number}", "1");
+        .replace("{season_number}", "1")
+        .replace("{kind}", "poster");
     assert!(
         !out.contains('{'),
         "unhandled OpenAPI path template parameter in '{template}' -> '{out}'"
@@ -1465,5 +1470,444 @@ async fn custom_script_notification_enforces_interactive_admin_session_only() {
         st_admin_delete,
         StatusCode::NO_CONTENT,
         "Interactive Admin session should succeed deleting custom_script: {body_delete}"
+    );
+}
+
+#[tokio::test]
+async fn dead_outbox_session_control_plane_and_topic_gating() {
+    use marquee_core::outbox::{OutboxDispatchError, OutboxDispatcher, OutboxEventInput, OutboxHandler};
+    use marquee_core::OUTBOX_TOPIC_INVITE_EMAIL;
+
+    struct AlwaysPermanentFail;
+    impl OutboxHandler for AlwaysPermanentFail {
+        fn dispatch<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _topic: &'life1 str,
+            _payload: &'life2 Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(OutboxDispatchError::permanent("HTTP 400 permanent test failure").into())
+            })
+        }
+    }
+
+    let (_dir, runtime, app, admin, admin_api_key) =
+        boot_admin_env("rbac_matrix_dead_outbox.sqlite", ProxyConfig::default()).await;
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+
+    // Seed one normal event and one PII `invite.send_email` event, then dead-letter both.
+    let (normal_id, invite_id) = runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let normal = OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "notification.dispatch".to_string(),
+                        dedup_key: None,
+                        payload: json!({ "event": "import", "token": "raw-tok" }),
+                    },
+                )
+                .await?;
+                let invite = OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_INVITE_EMAIL.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "recipient_email": "secret@example.com", "token": "inv-tok" }),
+                    },
+                )
+                .await?;
+                Ok::<(i64, i64), marquee_core::CoreError>((normal.as_i64(), invite.as_i64()))
+            })
+        })
+        .await
+        .unwrap();
+    let batch = runtime
+        .outbox
+        .process_batch(&AlwaysPermanentFail)
+        .await
+        .unwrap();
+    assert_eq!(batch.dead_lettered, 2);
+
+    // Unauthenticated -> 401
+    let (st_unauth, _, _) = send(&app, Method::GET, "/api/v1/system/outbox/dead", &[], None).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    // Admin API key -> 403 (Interactive Session Control Plane)
+    let (st_apikey_list, _, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/system/outbox/dead",
+        &[("X-Api-Key", &admin_api_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st_apikey_list, StatusCode::FORBIDDEN);
+    let (st_apikey_replay, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/system/outbox/dead/{normal_id}/replay"),
+        &[("X-Api-Key", &admin_api_key), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(st_apikey_replay, StatusCode::FORBIDDEN);
+
+    // Operator with `system.settings` ONLY (no `system.users`)
+    let settings_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "SettingsOnly".to_string(),
+                description: Some("system.settings only".to_string()),
+                permissions: vec!["system.settings".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _ops_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "ops_settings_only".to_string(),
+                email: Some("ops@example.com".to_string()),
+                password: Some(secrecy::SecretString::from("OpsPassword123!".to_string())),
+                role_ids: vec![settings_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, ops_tok) = runtime
+        .auth
+        .login_local("ops_settings_only", "OpsPassword123!", None, None)
+        .await
+        .unwrap();
+    let ops_cookie = format!("marquee_v2_session={ops_tok}");
+
+    let (st_ops_list, _, ops_body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/system/outbox/dead",
+        &[("Cookie", &ops_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st_ops_list, StatusCode::OK);
+    let ops_rows = ops_body.as_array().unwrap();
+    assert_eq!(
+        ops_rows.len(),
+        1,
+        "system.settings-only must not see invite.send_email"
+    );
+    assert_eq!(ops_rows[0]["id"], normal_id.to_string());
+    assert_eq!(ops_rows[0]["payload"]["token"], "[REDACTED]");
+
+    let (st_ops_replay_invite, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/system/outbox/dead/{invite_id}/replay"),
+        &[("Cookie", &ops_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(st_ops_replay_invite, StatusCode::FORBIDDEN);
+    let (st_ops_dismiss_invite, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/system/outbox/dead/{invite_id}"),
+        &[("Cookie", &ops_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(st_ops_dismiss_invite, StatusCode::FORBIDDEN);
+
+    // Full Admin session (`system.settings` + `system.users`) sees masked invite row & can replay/dismiss.
+    let (st_admin_list, _, admin_body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/system/outbox/dead",
+        &[("Cookie", &admin_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st_admin_list, StatusCode::OK);
+    let invite_id_str = invite_id.to_string();
+    let invite_view = admin_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_str() == Some(invite_id_str.as_str()))
+        .expect("Admin must see invite.send_email dead row");
+    assert_eq!(invite_view["payload"]["recipient_email"], "s***@example.com");
+    assert_eq!(invite_view["payload"]["token"], "[REDACTED]");
+
+    let (st_admin_replay, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/system/outbox/dead/{normal_id}/replay"),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(st_admin_replay, StatusCode::OK);
+
+    let (st_admin_dismiss, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/system/outbox/dead/{invite_id}"),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(st_admin_dismiss, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn sse_entry_gating_error_sanitization_no_compression_and_retry_after() {
+    let (_dir, runtime, app, admin, _admin_key) =
+        boot_admin_env("rbac_matrix_sse_hardening.sqlite", ProxyConfig::default()).await;
+
+    // Zero-perm user -> 403
+    let _zero_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "zero_sse".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("ZeroPass123!".to_string())),
+                role_ids: vec![],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, zero_tok) = runtime
+        .auth
+        .login_local("zero_sse", "ZeroPass123!", None, None)
+        .await
+        .unwrap();
+    let st_zero = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("Cookie", format!("marquee_v2_session={zero_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(st_zero, StatusCode::FORBIDDEN);
+
+    // Narrow permissions: `queue.view`, `system.settings`, and interactive `lists.personal` -> 200
+    for perm in ["queue.view", "system.settings", "lists.personal"] {
+        let username = format!("sse_user_{}", perm.replace('.', "_"));
+        let role = runtime
+            .iam
+            .create_role(
+                SaveRoleInput {
+                    name: format!("SseRole_{perm}"),
+                    description: Some("narrow SSE role".to_string()),
+                    permissions: vec![perm.to_string()],
+                },
+                Some(admin.user_id),
+                AuditContext::default(),
+            )
+            .await
+            .unwrap();
+        let _u = runtime
+            .iam
+            .create_user(
+                CreateUserInput {
+                    username: username.clone(),
+                    email: None,
+                    password: Some(secrecy::SecretString::from("NarrowPass123!".to_string())),
+                    role_ids: vec![role.id],
+                    disabled: false,
+                },
+                Some(admin.user_id),
+                AuditContext::default(),
+            )
+            .await
+            .unwrap();
+        let (_, tok) = runtime
+            .auth
+            .login_local(&username, "NarrowPass123!", None, None)
+            .await
+            .unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/events")
+                    .header("Cookie", format!("marquee_v2_session={tok}"))
+                    .header(header::ACCEPT_ENCODING, "gzip, br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "narrow perm {perm} must be allowed on SSE"
+        );
+        assert_eq!(
+            res.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
+        assert!(
+            res.headers().get(header::CONTENT_ENCODING).is_none(),
+            "SSE response must never be compressed"
+        );
+    }
+
+    // Viewer (`library.view` only) gets sanitized JobFailed.error for library jobs;
+    // operator (`library.manage`) gets full message.
+    let (_, viewer_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "Viewer SSE Key",
+            Some(vec!["library.view".to_string()]),
+        )
+        .await
+        .unwrap();
+    let (_, manage_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "Manage SSE Key",
+            Some(vec!["library.view".to_string(), "library.manage".to_string()]),
+        )
+        .await
+        .unwrap();
+
+    let viewer_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("X-Api-Key", &viewer_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let manage_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("X-Api-Key", &manage_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut viewer_body = viewer_res.into_body();
+    let mut manage_body = manage_res.into_body();
+
+    runtime.events.publish(marquee_core::DomainEvent::JobFailed {
+        job_id: marquee_domain::JobId::new(77),
+        kind: "target_move".to_string(),
+        error: "EXDEV: failed moving /mnt/secret/movie.mkv".to_string(),
+    });
+    let viewer_chunk = tokio::time::timeout(Duration::from_secs(2), viewer_body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let viewer_text = String::from_utf8_lossy(viewer_chunk.data_ref().unwrap());
+    assert!(
+        viewer_text.contains("\"error\":\"Job failed\""),
+        "got: {viewer_text}"
+    );
+    assert!(!viewer_text.contains("/mnt/secret/movie.mkv"));
+
+    let manage_chunk = tokio::time::timeout(Duration::from_secs(2), manage_body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let manage_text = String::from_utf8_lossy(manage_chunk.data_ref().unwrap());
+    assert!(
+        manage_text.contains("/mnt/secret/movie.mkv"),
+        "got: {manage_text}"
+    );
+
+    // Exceeding MAX_SSE_CONNECTIONS_PER_USER returns 429 with `Retry-After: 5`.
+    let mut held_streams = Vec::new();
+    for _ in 0..marquee_server::middleware::MAX_SSE_CONNECTIONS_PER_USER {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/events")
+                    .header("X-Api-Key", &viewer_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(
+                r.headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("5")
+            );
+            return;
+        }
+        held_streams.push(r.into_body());
+    }
+    let overflow = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("X-Api-Key", &viewer_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        overflow
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
     );
 }

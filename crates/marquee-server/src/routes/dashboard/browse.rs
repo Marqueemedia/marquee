@@ -52,6 +52,8 @@ pub struct BrowseTargetCardResponse {
     pub imdb_votes: Option<i32>,
     pub status: String,
     pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
     pub label: String,
     pub monitored: bool,
     pub quality_profile_id: Option<QualityProfileId>,
@@ -83,6 +85,7 @@ impl From<BrowseTargetCard> for BrowseTargetCardResponse {
             imdb_votes: c.imdb_votes,
             status: c.status,
             poster_url: c.poster_url,
+            poster_rev: c.poster_rev,
             label: c.label,
             monitored: c.monitored,
             quality_profile_id: c.quality_profile_id,

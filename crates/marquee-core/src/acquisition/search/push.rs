@@ -11,8 +11,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use marquee_db::entities::{
     active_download_claims, download_clients, episodes, indexer_tags, indexers, libraries,
-    media_file_episodes, media_files, media_items, movie_details, version_target_episodes,
-    version_target_tags, version_targets,
+    media_file_episodes, media_files, media_items, movie_details, tracked_downloads,
+    version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::{CompiledRuleset, MatchedFormat, QualityProfile, resolve_quality_name};
@@ -745,6 +745,30 @@ impl AcquisitionService {
 
         let mut grabbed = false;
         let mut delayed = false;
+        if rejections.is_empty() {
+            let auto_cfg: crate::settings::AutomationSettings = self
+                .config_store
+                .get_json(crate::settings::CONFIG_KEY_AUTOMATION)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            let max_per_hour =
+                usize::try_from(auto_cfg.max_auto_grabs_per_hour.max(0)).unwrap_or(0);
+            if max_per_hour > 0 {
+                let since = (Utc::now() - chrono::Duration::hours(1)).fixed_offset();
+                let count = tracked_downloads::Entity::find()
+                    .filter(tracked_downloads::Column::GrabbedAt.gte(since))
+                    .count(self.db.read().conn())
+                    .await?;
+                if usize::try_from(count).unwrap_or(usize::MAX) >= max_per_hour {
+                    rejections.push(format!(
+                        "Hourly auto-grab limit reached ({max_per_hour}/hr)"
+                    ));
+                }
+            }
+        }
         if rejections.is_empty() {
             let grab_req = GrabReleaseRequest {
                 version_target_id: VersionTargetId::new(target.id),

@@ -26,6 +26,7 @@ import type {
   SearchLifecycleTone,
 } from '@/api/search';
 import type { PaletteCommand } from '@/composables/useGlobalSearch';
+import { mediaPosterUrl } from '@/lib/artwork';
 
 defineProps<{
   open: boolean;
@@ -212,8 +213,8 @@ function formatMediaTag(type: 'movie' | 'series' | 'anime'): string {
             >
               <div class="flex items-center gap-3 min-w-0">
                 <img
-                  v-if="item.poster_url"
-                  :src="item.poster_url"
+                  v-if="mediaPosterUrl(item, 250)"
+                  :src="mediaPosterUrl(item, 250)!"
                   :alt="item.title"
                   loading="lazy"
                   decoding="async"

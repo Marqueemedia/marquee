@@ -237,6 +237,55 @@ impl SecretKey {
             }
         }
     }
+
+    /// Computes a domain-separated `HMAC-SHA256(HMAC-SHA256(key, domain), data)` digest as lowercase hex.
+    pub fn derive_domain_hmac_hex(&self, domain: &[u8], data: &[u8]) -> String {
+        compute_domain_hmac_hex(self.bytes.as_slice(), domain, data)
+    }
+
+    /// Verifies a fixed-length lowercase hex domain-separated HMAC tag against the primary key
+    /// or optional `previous` rotation fallback key in constant time.
+    pub fn verify_domain_hmac_hex(
+        &self,
+        domain: &[u8],
+        data: &[u8],
+        provided_hex: &str,
+        hex_len: usize,
+    ) -> bool {
+        use subtle::ConstantTimeEq;
+
+        if provided_hex.len() != hex_len
+            || hex_len == 0
+            || hex_len > 64
+            || !provided_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return false;
+        }
+        let provided_lower = provided_hex.to_ascii_lowercase();
+        let primary = compute_domain_hmac_hex(self.bytes.as_slice(), domain, data);
+        if bool::from(primary.as_bytes()[..hex_len].ct_eq(provided_lower.as_bytes())) {
+            return true;
+        }
+        if let Some(ref prev) = self.previous {
+            let fallback = compute_domain_hmac_hex(prev.as_slice(), domain, data);
+            return bool::from(fallback.as_bytes()[..hex_len].ct_eq(provided_lower.as_bytes()));
+        }
+        false
+    }
+}
+
+fn compute_domain_hmac_hex(master_key: &[u8], domain: &[u8], data: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    type HmacSha256 = Hmac<Sha256>;
+    let mut kdf = HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key length");
+    kdf.update(domain);
+    let mut subkey = Zeroizing::new([0u8; 32]);
+    subkey.copy_from_slice(kdf.finalize().into_bytes().as_slice());
+
+    let mut mac = HmacSha256::new_from_slice(subkey.as_slice()).expect("HMAC accepts any key length");
+    mac.update(data);
+    hex::encode(mac.finalize().into_bytes())
 }
 
 fn decrypt_with_key_bytes(key_bytes: &[u8], encoded: &str, aad: &[u8]) -> Result<SecretString> {
@@ -290,14 +339,18 @@ fn decrypt_with_key_bytes(key_bytes: &[u8], encoded: &str, aad: &[u8]) -> Result
         bail!("Unsupported ciphertext version prefix");
     };
 
-    let s = String::from_utf8(plaintext).context("Decrypted secret is not valid UTF-8")?;
+    let s = String::from_utf8(plaintext).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        anyhow::anyhow!("Decrypted secret is not valid UTF-8")
+    })?;
     Ok(SecretString::from(s))
 }
 
 fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
     use std::io::Read;
 
-    let mut file = match crate::media_fs::open_regular_file_nofollow(key_path) {
+    let file = match crate::media_fs::open_regular_file_nofollow(key_path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -330,9 +383,17 @@ fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32
         }
     }
 
+    const MAX_SECRET_FILE_BYTES: u64 = 1024;
     let mut contents = Zeroizing::new(String::new());
-    file.read_to_string(&mut contents)
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
         .with_context(|| format!("Failed to read {}", key_path.display()))?;
+    if contents.len() as u64 > MAX_SECRET_FILE_BYTES {
+        bail!(
+            "secret.key exceeds maximum allowed size ({MAX_SECRET_FILE_BYTES} bytes): {}",
+            key_path.display()
+        );
+    }
 
     let bytes = decode_key_material(contents.trim())
         .with_context(|| format!("Invalid key material in {}", key_path.display()))?;
@@ -457,11 +518,11 @@ pub fn verify_password(password: &str, password_hash: &str) -> bool {
 }
 
 pub fn generate_opaque_token() -> String {
-    let mut buf = [0u8; 32];
+    let mut buf = Zeroizing::new([0u8; 32]);
     SysRng
-        .try_fill_bytes(&mut buf)
+        .try_fill_bytes(&mut *buf)
         .expect("OS CSPRNG unavailable");
-    URL_SAFE_NO_PAD.encode(buf)
+    URL_SAFE_NO_PAD.encode(*buf)
 }
 
 pub fn sha256_hex(input: &str) -> String {
@@ -532,5 +593,23 @@ mod tests {
             "fresh-secret"
         );
         assert!(old_key.decrypt_with_aad(&new_ct, b"setting:test").is_err());
+    }
+
+    #[test]
+    fn domain_hmac_enforces_domain_separation_and_previous_key_rotation() {
+        let old_key = SecretKey::from_bytes([0x33; 32], SecretKeySource::EnvVar);
+        let new_key = SecretKey::from_bytes([0x44; 32], SecretKeySource::EnvVar);
+        let rotating = new_key.clone().with_previous(old_key.clone());
+
+        let old_tag = old_key.derive_domain_hmac_hex(b"domain-a", b"payload");
+        let other_domain = old_key.derive_domain_hmac_hex(b"domain-b", b"payload");
+        assert_ne!(old_tag, other_domain);
+
+        assert!(old_key.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..32], 32));
+        assert!(!old_key.verify_domain_hmac_hex(b"domain-b", b"payload", &old_tag[..32], 32));
+        assert!(!new_key.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..32], 32));
+        assert!(rotating.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..32], 32));
+        assert!(!rotating.verify_domain_hmac_hex(b"domain-a", b"tampered", &old_tag[..32], 32));
+        assert!(!rotating.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..16], 32));
     }
 }

@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -231,9 +231,7 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
                 warn_on_copy_fallback: s.warn_on_copy_fallback,
                 cross_seed_webhook_url: s.cross_seed_webhook_url,
             },
-            cross_seed_api_key: s
-                .cross_seed_api_key
-                .map(|v| v.expose_secret().to_string()),
+            cross_seed_api_key: s.cross_seed_api_key,
         }
     }
 }

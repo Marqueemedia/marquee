@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { BrowseTargetCardResponse } from '@/api/libraries';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { formatBytes } from '@/lib/format';
 import { cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
@@ -35,8 +36,8 @@ const emit = defineEmits<{
     >
       <div class="relative aspect-[2/3] w-20 sm:w-24 shrink-0 overflow-hidden bg-obi border border-border rounded-ui">
         <img
-          v-if="card.poster_url"
-          :src="card.poster_url"
+          v-if="mediaPosterUrl(card, 250)"
+          :src="mediaPosterUrl(card, 250)!"
           :alt="card.title"
           class="h-full w-full object-cover"
           loading="lazy"

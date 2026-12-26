@@ -126,6 +126,7 @@ impl ReadModelService {
                         title: item.title.clone(),
                         year: item.year,
                         poster_url: item.poster_url.clone(),
+                        poster_rev: None,
                         episode_id: None,
                         season_number: None,
                         episode_number: None,
@@ -178,6 +179,7 @@ impl ReadModelService {
                         title: item.title.clone(),
                         year: item.year,
                         poster_url: item.poster_url.clone(),
+                        poster_rev: None,
                         episode_id: Some(EpisodeId::new(ep.id)),
                         season_number: Some(ep.season_number),
                         episode_number: Some(ep.episode_number),
@@ -198,7 +200,9 @@ impl ReadModelService {
                 .then_with(|| a.episode_number.cmp(&b.episode_number))
         });
 
-        Ok(paginate_wanted(results, &filter))
+        let mut page = paginate_wanted(results, &filter);
+        attach_wanted_poster_revs(conn, &mut page.items).await;
+        Ok(page)
     }
 
     pub async fn wanted_cutoff(
@@ -261,6 +265,7 @@ impl ReadModelService {
                     title: item.title.clone(),
                     year: item.year,
                     poster_url: item.poster_url.clone(),
+                    poster_rev: None,
                     episode_id: None,
                     season_number: None,
                     episode_number: None,
@@ -305,6 +310,7 @@ impl ReadModelService {
                         title: item.title.clone(),
                         year: item.year,
                         poster_url: item.poster_url.clone(),
+                        poster_rev: None,
                         episode_id: Some(EpisodeId::new(ep.id)),
                         season_number: Some(ep.season_number),
                         episode_number: Some(ep.episode_number),
@@ -325,7 +331,23 @@ impl ReadModelService {
                 .then_with(|| a.episode_number.cmp(&b.episode_number))
         });
 
-        Ok(paginate_wanted(results, &filter))
+        let mut page = paginate_wanted(results, &filter);
+        attach_wanted_poster_revs(conn, &mut page.items).await;
+        Ok(page)
+    }
+}
+
+async fn attach_wanted_poster_revs(
+    conn: &sea_orm::DatabaseConnection,
+    items: &mut [WantedItemView],
+) {
+    let media_ids: Vec<i64> = items.iter().map(|i| i.media_item_id.as_i64()).collect();
+    if let Ok(revs) = crate::artwork::load_media_artwork_revs_conn(conn, &media_ids).await {
+        for item in items {
+            item.poster_rev = revs
+                .get(&item.media_item_id.as_i64())
+                .and_then(|r| r.poster_rev.clone());
+        }
     }
 }
 

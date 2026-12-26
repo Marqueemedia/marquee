@@ -135,6 +135,7 @@ impl CatalogService {
                     if let Some(status_opt) = input.status {
                         active.status = Set(clean_status(status_opt.as_deref()));
                     }
+                    let artwork_changed = validated_poster.is_some() || validated_backdrop.is_some();
                     if let Some(poster) = validated_poster {
                         active.poster_url = Set(poster);
                     }
@@ -151,7 +152,17 @@ impl CatalogService {
                         active.original_language = Set(clean_opt_len(lang, MAX_LANGUAGE_CHARS));
                     }
                     active.updated_at = Set(now);
-                    active.update(tx).await.map_err(map_catalog_db_err)?;
+                    let updated_item = active.update(tx).await.map_err(map_catalog_db_err)?;
+                    if artwork_changed {
+                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                            tx,
+                            updated_item.id,
+                            updated_item.poster_url.as_deref(),
+                            updated_item.backdrop_url.as_deref(),
+                            now,
+                        )
+                        .await?;
+                    }
 
                     if is_movie {
                         if input.in_cinemas_date.is_some()
@@ -290,6 +301,7 @@ impl CatalogService {
             })
             .await?;
 
+        self.notify_artwork_pending();
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: id,
             reason: "media.updated".to_string(),

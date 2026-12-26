@@ -207,7 +207,7 @@ impl TargetService {
 
                     // Dual media-server refresh outbox events when path changed or files moved.
                     if files_moved > 0 || old_abs_dir_str != new_abs_dir_str {
-                        OutboxDispatcher::enqueue_in_tx(
+                        OutboxDispatcher::enqueue_in_tx_debounced(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -220,10 +220,11 @@ impl TargetService {
                                     "path": old_abs_dir_str,
                                 }),
                             },
+                            crate::outbox::MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
                         )
                         .await?;
 
-                        OutboxDispatcher::enqueue_in_tx(
+                        OutboxDispatcher::enqueue_in_tx_debounced(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -236,6 +237,7 @@ impl TargetService {
                                     "path": new_abs_dir_str,
                                 }),
                             },
+                            crate::outbox::MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
                         )
                         .await?;
                     }

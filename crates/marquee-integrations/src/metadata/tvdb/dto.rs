@@ -90,6 +90,10 @@ pub struct TvdbSeriesExtended {
     #[serde(default)]
     pub backdrop_url: Option<String>,
     #[serde(default)]
+    pub banner_url: Option<String>,
+    #[serde(default)]
+    pub clearlogo_url: Option<String>,
+    #[serde(default)]
     pub runtime_mins: Option<i32>,
     #[serde(default)]
     pub network_name: Option<String>,

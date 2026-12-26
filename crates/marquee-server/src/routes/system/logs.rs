@@ -121,6 +121,9 @@ pub(super) async fn download_log_file(
     Path(filename): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("logs.download", principal.user_id)
+        .await?;
     let bytes = state.runtime.system.read_log_file_redacted(&filename).await?;
     // Serve log downloads with a `.txt` extension so iOS Safari and Android Chrome
     // consistently download and open them as plain text instead of rejecting `.log`.

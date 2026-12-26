@@ -13,7 +13,7 @@ use crate::metadata::ConditionalFetch;
 use super::dto::{
     TmdbCollectionDetailRaw, TmdbCollectionDetails, TmdbCollectionPart, TmdbCreditPerson,
     TmdbMovieCreditsRaw, TmdbMovieDetailRaw, TmdbMovieDetails, TmdbPagedMovies, TmdbReleaseCountry,
-    TmdbSearchResult, collect_tmdb_alternative_titles,
+    TmdbSearchResult, collect_tmdb_alternative_titles, select_best_tmdb_logo,
 };
 use super::{
     MAX_STORED_CAST, TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient,
@@ -107,13 +107,26 @@ impl TmdbClient {
             bail!("Invalid TMDB movie ID {tmdb_id}");
         }
         let path = format!("/movie/{tmdb_id}");
-        let params = [
-            (
-                "append_to_response",
-                "alternative_titles,credits,external_ids,release_dates",
-            ),
-            ("language", self.preferences.language.as_str()),
-        ];
+        let img_lang = self.include_image_language_param();
+        let params: Vec<(&str, &str)> = if self.is_relay() {
+            // Keep relay query string canonical so edge allowlists & Tier-0 caching stay untouched.
+            vec![
+                (
+                    "append_to_response",
+                    "alternative_titles,credits,external_ids,release_dates",
+                ),
+                ("language", self.preferences.language.as_str()),
+            ]
+        } else {
+            vec![
+                (
+                    "append_to_response",
+                    "alternative_titles,credits,external_ids,images,release_dates",
+                ),
+                ("include_image_language", img_lang.as_str()),
+                ("language", self.preferences.language.as_str()),
+            ]
+        };
         let raw_fetch: ConditionalFetch<TmdbMovieDetailRaw> = self
             .get_json_conditional(&path, &params, if_none_match, "TMDB movie details failed")
             .await?;
@@ -204,6 +217,7 @@ impl TmdbClient {
             &raw.title,
         );
 
+        let clearlogo_url = select_best_tmdb_logo(raw.images.as_ref(), &self.preferences.language);
         Ok(ConditionalFetch::Modified {
             value: TmdbMovieDetails {
                 tmdb_id: raw.id,
@@ -215,6 +229,7 @@ impl TmdbClient {
                 status: normalize_status(raw.status.as_deref()),
                 poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
+                clearlogo_url,
                 runtime_mins: raw.runtime.filter(|&r| r > 0),
                 genres: raw.genres.into_iter().map(|g| g.name).collect(),
                 content_rating,

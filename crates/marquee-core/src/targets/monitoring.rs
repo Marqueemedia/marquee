@@ -145,6 +145,17 @@ impl TargetService {
         episode_ids: &[EpisodeId],
         monitored: bool,
     ) -> Result<VersionTargetDetail, CoreError> {
+        self.set_episode_monitoring_with_parent_flag(target_id, episode_ids, monitored, true)
+            .await
+    }
+
+    pub async fn set_episode_monitoring_with_parent_flag(
+        &self,
+        target_id: VersionTargetId,
+        episode_ids: &[EpisodeId],
+        monitored: bool,
+        allow_enable_target: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
         let raw_ep_ids: Vec<i64> = episode_ids
             .iter()
             .map(|id| id.as_i64())
@@ -245,7 +256,7 @@ impl TargetService {
                             }
                         }
 
-                        if monitored && rows_affected > 0 && !target.monitored {
+                        if allow_enable_target && monitored && rows_affected > 0 && !target.monitored {
                             let mut active: version_targets::ActiveModel = target.clone().into();
                             active.monitored = Set(true);
                             active.updated_at = Set(Utc::now().fixed_offset());
@@ -273,6 +284,17 @@ impl TargetService {
         season_number: i32,
         monitored: bool,
     ) -> Result<VersionTargetDetail, CoreError> {
+        self.set_season_monitoring_with_parent_flag(target_id, season_number, monitored, true)
+            .await
+    }
+
+    pub async fn set_season_monitoring_with_parent_flag(
+        &self,
+        target_id: VersionTargetId,
+        season_number: i32,
+        monitored: bool,
+        allow_enable_target: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
         let conn = self.db.read().conn();
         let Some(target_ro) = version_targets::Entity::find_by_id(target_id.as_i64())
             .one(conn)
@@ -297,8 +319,13 @@ impl TargetService {
         let mut latest = None;
         for chunk in ep_ids.chunks(500) {
             latest = Some(
-                self.set_episode_monitoring(target_id, chunk, monitored)
-                    .await?,
+                self.set_episode_monitoring_with_parent_flag(
+                    target_id,
+                    chunk,
+                    monitored,
+                    allow_enable_target,
+                )
+                .await?,
             );
         }
         match latest {

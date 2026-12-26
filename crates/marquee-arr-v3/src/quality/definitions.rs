@@ -3,8 +3,10 @@
 //! Owns projecting `QualityDefinitionView` MB/min bounds into Radarr/Sonarr quality definition DTOs
 //! and validating single/bulk updates via `QualityService`. Does *not* own quality profiles
 //! (`quality/profiles.rs`) or size-check scoring (`marquee-domain::quality`).
-//! Invariant: rejects non-finite floats, caps bulk updates at `MAX_BULK_QUALITY_DEFINITIONS` (200), and requires `system.settings` on writes.
+//! Invariants: rejects non-numeric/non-finite/out-of-range floats, enforces `ArrScope` isolation on
+//! reads and writes, performs bulk updates atomically, and requires pre-body `system.settings` on writes.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{Json, extract::State};
@@ -14,12 +16,76 @@ use marquee_core::{AppRuntime, QualityDefinitionView, UpdateQualityDefinitionInp
 use marquee_domain::QualityDefinitionId;
 
 use super::{canonical_quality_id, quality_object_json};
-use crate::{ArrError, ArrId, ArrPrincipal, ArrScopeExt, scope_is_sonarr};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrRequireSystemSettings, ArrScope, ArrScopeExt, scope_is_sonarr,
+};
 
 const MAX_BULK_QUALITY_DEFINITIONS: usize = 200;
+const MAX_MB_PER_MIN: f64 = 10_000.0;
 
-fn finite_f64(v: Option<&Value>) -> Option<f64> {
-    v.and_then(Value::as_f64).filter(|n| n.is_finite())
+fn parse_required_size(v: Option<&Value>, field: &str) -> Result<f64, ArrError> {
+    match v {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(raw) => {
+            let n = raw.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                ArrError::bad_request(format!("'{field}' must be a finite number"))
+            })?;
+            if !(0.0..=MAX_MB_PER_MIN).contains(&n) {
+                return Err(ArrError::bad_request(format!(
+                    "'{field}' must be between 0 and {MAX_MB_PER_MIN}"
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn parse_optional_size(v: Option<&Value>, field: &str) -> Result<Option<f64>, ArrError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let n = raw.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                ArrError::bad_request(format!("'{field}' must be a finite number or null"))
+            })?;
+            if !(0.0..=MAX_MB_PER_MIN).contains(&n) {
+                return Err(ArrError::bad_request(format!(
+                    "'{field}' must be between 0 and {MAX_MB_PER_MIN}"
+                )));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn parse_definition_input(item: &Value) -> Result<UpdateQualityDefinitionInput, ArrError> {
+    if !item.is_object() {
+        return Err(ArrError::bad_request(
+            "Quality definition entry must be a JSON object",
+        ));
+    }
+    Ok(UpdateQualityDefinitionInput {
+        title: item.get("title").and_then(Value::as_str).map(str::to_string),
+        min_mb_per_min: parse_required_size(item.get("minSize"), "minSize")?,
+        max_mb_per_min: parse_optional_size(item.get("maxSize"), "maxSize")?,
+        preferred_mb_per_min: parse_optional_size(item.get("preferredSize"), "preferredSize")?,
+    })
+}
+
+fn scope_definition_filter(
+    is_sonarr: bool,
+    scope: ArrScope,
+) -> Option<&'static str> {
+    if scope == ArrScope::Unified {
+        None
+    } else if is_sonarr {
+        Some("series")
+    } else {
+        Some("movie")
+    }
+}
+
+fn def_visible_in_scope(def_media_type: &str, scope_filter: Option<&str>) -> bool {
+    scope_filter.is_none_or(|mt| def_media_type.eq_ignore_ascii_case(mt))
 }
 
 fn qdef_to_arr_json(d: &QualityDefinitionView) -> Value {
@@ -41,10 +107,10 @@ pub async fn list_quality_definitions(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
-    let media_type = if is_sonarr { "series" } else { "movie" };
+    let filter = scope_definition_filter(is_sonarr, scope);
     let defs = runtime
         .quality
-        .list_quality_definitions_filtered(Some(media_type))
+        .list_quality_definitions_filtered(filter)
         .await?;
     Ok(Json(Value::Array(
         defs.iter().map(qdef_to_arr_json).collect(),
@@ -53,11 +119,17 @@ pub async fn list_quality_definitions(
 
 pub async fn get_quality_definition(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let defs = runtime.quality.list_quality_definitions().await?;
+    let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
+    let filter = scope_definition_filter(is_sonarr, scope);
+    let defs = runtime
+        .quality
+        .list_quality_definitions_filtered(filter)
+        .await?;
     let def = defs
         .into_iter()
         .find(|d| d.id.as_i64() == id)
@@ -67,54 +139,82 @@ pub async fn get_quality_definition(
 
 pub async fn update_quality_definition(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
+    let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
+    let filter = scope_definition_filter(is_sonarr, scope);
+    let existing = runtime.quality.list_quality_definitions().await?;
+    let matches_scope = existing
+        .iter()
+        .any(|d| d.id.as_i64() == id && def_visible_in_scope(&d.media_type, filter));
+    if !matches_scope {
+        return Err(ArrError::not_found(format!(
+            "Quality definition {id} not found"
+        )));
+    }
+    let input = parse_definition_input(&body)?;
     let updated = runtime
         .quality
-        .update_quality_definition(
-            QualityDefinitionId::new(id),
-            UpdateQualityDefinitionInput {
-                title: body.get("title").and_then(Value::as_str).map(str::to_string),
-                min_mb_per_min: finite_f64(body.get("minSize")).unwrap_or(0.0),
-                max_mb_per_min: finite_f64(body.get("maxSize")),
-                preferred_mb_per_min: finite_f64(body.get("preferredSize")),
-            },
-        )
+        .update_quality_definition(QualityDefinitionId::new(id), input)
         .await?;
     Ok(Json(qdef_to_arr_json(&updated)))
 }
 
 pub async fn bulk_update_quality_definitions(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     Json(items): Json<Vec<Value>>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     if items.len() > MAX_BULK_QUALITY_DEFINITIONS {
         return Err(ArrError::bad_request(format!(
             "Quality definition bulk update cannot exceed {MAX_BULK_QUALITY_DEFINITIONS} entries"
         )));
     }
-    let mut updated = Vec::new();
-    for item in items {
-        if let Some(id) = item.get("id").and_then(Value::as_i64).filter(|v| *v > 0) {
-            let row = runtime
-                .quality
-                .update_quality_definition(
-                    QualityDefinitionId::new(id),
-                    UpdateQualityDefinitionInput {
-                        title: item.get("title").and_then(Value::as_str).map(str::to_string),
-                        min_mb_per_min: finite_f64(item.get("minSize")).unwrap_or(0.0),
-                        max_mb_per_min: finite_f64(item.get("maxSize")),
-                        preferred_mb_per_min: finite_f64(item.get("preferredSize")),
-                    },
-                )
-                .await?;
-            updated.push(qdef_to_arr_json(&row));
+    let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
+    let filter = scope_definition_filter(is_sonarr, scope);
+    let all_defs: HashMap<i64, String> = runtime
+        .quality
+        .list_quality_definitions()
+        .await?
+        .into_iter()
+        .map(|d| (d.id.as_i64(), d.media_type))
+        .collect();
+
+    let mut updates = Vec::with_capacity(items.len());
+    for item in &items {
+        if !item.is_object() {
+            return Err(ArrError::bad_request(
+                "Quality definition entry must be a JSON object",
+            ));
         }
+        let id = item
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                ArrError::bad_request("Each quality definition entry requires a positive integer 'id'")
+            })?;
+        match all_defs.get(&id) {
+            Some(mt) if def_visible_in_scope(mt, filter) => {}
+            _ => {
+                return Err(ArrError::not_found(format!(
+                    "Quality definition {id} not found"
+                )));
+            }
+        }
+        let input = parse_definition_input(item)?;
+        updates.push((QualityDefinitionId::new(id), input));
     }
-    Ok(Json(Value::Array(updated)))
+
+    let updated = runtime
+        .quality
+        .bulk_update_quality_definitions(updates)
+        .await?;
+    Ok(Json(Value::Array(
+        updated.iter().map(qdef_to_arr_json).collect(),
+    )))
 }

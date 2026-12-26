@@ -73,7 +73,7 @@ impl CatalogService {
                         .filter(collections::Column::TmdbId.eq(tmdb_id))
                         .one(tx)
                         .await?;
-                    let cid = if let Some(col) = existing {
+                    let col_row = if let Some(col) = existing {
                         let mut active: collections::ActiveModel = col.into();
                         active.title = Set(title);
                         active.overview = Set(overview);
@@ -81,7 +81,7 @@ impl CatalogService {
                         active.backdrop_url = Set(backdrop_url);
                         active.last_synced_at = Set(Some(now));
                         active.updated_at = Set(now);
-                        active.update(tx).await?.id
+                        active.update(tx).await?
                     } else {
                         collections::ActiveModel {
                             tmdb_id: Set(tmdb_id),
@@ -104,8 +104,16 @@ impl CatalogService {
                         }
                         .insert(tx)
                         .await?
-                        .id
                     };
+                    let cid = col_row.id;
+                    let _ = crate::artwork::sync_collection_artwork_in_tx(
+                        tx,
+                        cid,
+                        col_row.poster_url.as_deref(),
+                        col_row.backdrop_url.as_deref(),
+                        now,
+                    )
+                    .await?;
 
                     // Resolve matching movies already in the catalog by tmdb_movie ID.
                     let part_ids_str: Vec<String> = parts_in
@@ -240,6 +248,7 @@ impl CatalogService {
             })
             .await?;
 
+        self.notify_artwork_pending();
         self.get_collection(cid).await
     }
 

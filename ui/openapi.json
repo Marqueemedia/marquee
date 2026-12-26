@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.15"
+    "version": "2.0.0-rc.19"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -1313,6 +1313,292 @@
         "security": [
           {
             "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/artwork/collections/{id}/{kind}": {
+      "get": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "get_collection_artwork",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Collection ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "Artwork kind (`poster` or `fanart`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "Optional size variant (`250`/`500` for posters; `180`/`360` for fanart; `70` for banner; `full` default).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "description": "Optional content-hash cache-buster (`?v=<12-hex-rev>`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached JPEG collection artwork",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "304": {
+            "description": "Not modified"
+          },
+          "400": {
+            "description": "Invalid kind or size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Artwork not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/artwork/media/{id}/seasons/{season_number}/poster": {
+      "get": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "get_season_poster",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Canonical media item ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "season_number",
+            "in": "path",
+            "description": "Season number (0+)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "Optional size variant (`250`/`500` for posters; `180`/`360` for fanart; `70` for banner; `full` default).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "description": "Optional content-hash cache-buster (`?v=<12-hex-rev>`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached JPEG season poster",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "304": {
+            "description": "Not modified"
+          },
+          "400": {
+            "description": "Invalid size or season number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Artwork not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/artwork/media/{id}/{kind}": {
+      "get": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "get_media_artwork",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Canonical media item ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "Artwork kind (`poster`, `fanart`, `banner`, or `clearlogo`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "Optional size variant (`250`/`500` for posters; `180`/`360` for fanart; `70` for banner; `full` default).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "description": "Optional content-hash cache-buster (`?v=<12-hex-rev>`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached artwork image (JPEG or PNG)",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "304": {
+            "description": "Not modified"
+          },
+          "400": {
+            "description": "Invalid kind or size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Artwork not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
           }
         ]
       }
@@ -4653,7 +4939,7 @@
             }
           },
           "403": {
-            "description": "Missing library.view permission",
+            "description": "Missing permission to subscribe to real-time events",
             "content": {
               "application/json": {
                 "schema": {
@@ -16444,6 +16730,123 @@
         ]
       }
     },
+    "/api/v1/system/artwork/cache": {
+      "delete": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "artwork_clear_cache",
+        "responses": {
+          "200": {
+            "description": "Artwork cache cleared and queued for rebuild",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtworkCacheClearResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Interactive Admin session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/artwork/stats": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "artwork_stats",
+        "responses": {
+          "200": {
+            "description": "Local artwork cache statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtworkCacheStatsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/artwork/sync": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "artwork_sync",
+        "responses": {
+          "202": {
+            "description": "Artwork sync job enqueued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/system/backups": {
       "get": {
         "tags": [
@@ -17124,7 +17527,7 @@
             }
           },
           "403": {
-            "description": "Missing system.settings permission",
+            "description": "Missing interactive system.settings session",
             "content": {
               "application/json": {
                 "schema": {
@@ -17140,9 +17543,6 @@
           },
           {
             "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -17168,6 +17568,16 @@
           "204": {
             "description": "Dead outbox event dismissed"
           },
+          "403": {
+            "description": "Missing interactive system.settings session or system.users for email/invite topics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Not found",
             "content": {
@@ -17185,9 +17595,6 @@
           },
           {
             "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -17220,8 +17627,28 @@
               }
             }
           },
+          "403": {
+            "description": "Missing interactive system.settings session or system.users for email/invite topics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
             "content": {
               "application/json": {
                 "schema": {
@@ -17237,9 +17664,6 @@
           },
           {
             "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -19158,6 +19582,68 @@
           }
         }
       },
+      "ArtworkCacheClearResponse": {
+        "type": "object",
+        "required": [
+          "cleared_rows"
+        ],
+        "properties": {
+          "cleared_rows": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ArtworkCacheStatsResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "season_posters_enabled",
+          "max_mb",
+          "cached_items",
+          "pending_items",
+          "failed_items",
+          "total_bytes",
+          "cache_dir"
+        ],
+        "properties": {
+          "cache_dir": {
+            "type": "string"
+          },
+          "cached_items": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "failed_items": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_mb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_items": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "season_posters_enabled": {
+            "type": "boolean"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "AssignFileEpisodesBody": {
         "type": "object",
         "required": [
@@ -19819,6 +20305,12 @@
             "type": "integer",
             "format": "int32"
           },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "poster_url": {
             "type": [
               "string",
@@ -20284,6 +20776,12 @@
           },
           "monitored": {
             "type": "boolean"
+          },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "poster_url": {
             "type": [
@@ -20778,6 +21276,12 @@
             "type": "integer",
             "minimum": 0
           },
+          "backdrop_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "backdrop_url": {
             "type": [
               "string",
@@ -20837,6 +21341,12 @@
             "items": {
               "$ref": "#/components/schemas/CollectionPartResponse"
             }
+          },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "poster_url": {
             "type": [
@@ -26345,7 +26855,37 @@
               "$ref": "#/components/schemas/MediaAliasDto"
             }
           },
+          "backdrop_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "backdrop_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "banner_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "banner_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clearlogo_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clearlogo_url": {
             "type": [
               "string",
               "null"
@@ -26444,6 +26984,12 @@
               "null"
             ]
           },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "poster_url": {
             "type": [
               "string",
@@ -26531,6 +27077,12 @@
           "updated_at"
         ],
         "properties": {
+          "backdrop_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "backdrop_url": {
             "type": [
               "string",
@@ -26570,6 +27122,12 @@
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
+          },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "poster_url": {
             "type": [
@@ -26745,6 +27303,26 @@
             ]
           },
           "import_extra_files": {
+            "type": "boolean",
+            "default": true
+          },
+          "metadata_artwork_enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "metadata_artwork_movies": {
+            "type": "boolean",
+            "default": true
+          },
+          "metadata_artwork_overwrite": {
+            "type": "boolean",
+            "default": false
+          },
+          "metadata_artwork_seasons": {
+            "type": "boolean",
+            "default": true
+          },
+          "metadata_artwork_series": {
             "type": "boolean",
             "default": true
           },
@@ -27299,6 +27877,9 @@
           "mdblist_ratings_ttl_days",
           "trakt_base_url",
           "trakt_client_id",
+          "artwork_cache_enabled",
+          "artwork_cache_season_posters",
+          "artwork_cache_max_mb",
           "has_tmdb_api_key",
           "has_tvdb_api_key",
           "has_tvdb_pin",
@@ -27307,6 +27888,17 @@
         ],
         "properties": {
           "anime_mapping_sync_enabled": {
+            "type": "boolean"
+          },
+          "artwork_cache_enabled": {
+            "type": "boolean"
+          },
+          "artwork_cache_max_mb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "artwork_cache_season_posters": {
             "type": "boolean"
           },
           "default_episode_ordering": {
@@ -28263,6 +28855,12 @@
                   "type": "integer",
                   "minimum": 0
                 },
+                "backdrop_rev": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "backdrop_url": {
                   "type": [
                     "string",
@@ -28322,6 +28920,12 @@
                   "items": {
                     "$ref": "#/components/schemas/CollectionPartResponse"
                   }
+                },
+                "poster_rev": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "poster_url": {
                   "type": [
@@ -28973,6 +29577,12 @@
                 "updated_at"
               ],
               "properties": {
+                "backdrop_rev": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "backdrop_url": {
                   "type": [
                     "string",
@@ -29012,6 +29622,12 @@
                 },
                 "media_type": {
                   "$ref": "#/components/schemas/MediaType"
+                },
+                "poster_rev": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "poster_url": {
                   "type": [
@@ -33953,6 +34569,12 @@
               "null"
             ]
           },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "poster_url": {
             "type": [
               "string",
@@ -36994,6 +37616,17 @@
           "anime_mapping_sync_enabled": {
             "type": "boolean"
           },
+          "artwork_cache_enabled": {
+            "type": "boolean"
+          },
+          "artwork_cache_max_mb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "artwork_cache_season_posters": {
+            "type": "boolean"
+          },
           "default_episode_ordering": {
             "type": "string"
           },
@@ -38758,6 +39391,12 @@
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
+          },
+          "poster_rev": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "poster_url": {
             "type": [

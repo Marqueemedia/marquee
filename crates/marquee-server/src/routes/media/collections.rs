@@ -69,6 +69,10 @@ pub struct CollectionSummaryResponse {
     pub overview: Option<String>,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_rev: Option<String>,
     pub monitored: bool,
     pub library_id: Option<LibraryId>,
     pub root_folder_id: Option<RootFolderId>,
@@ -94,6 +98,8 @@ impl From<CollectionSummary> for CollectionSummaryResponse {
             overview: v.overview,
             poster_url: v.poster_url,
             backdrop_url: v.backdrop_url,
+            poster_rev: v.poster_rev,
+            backdrop_rev: v.backdrop_rev,
             monitored: v.monitored,
             library_id: v.library_id,
             root_folder_id: v.root_folder_id,

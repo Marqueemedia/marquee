@@ -106,6 +106,48 @@ impl TagService {
         self
     }
 
+    /// Lightweight single-table tag list (`(id, name)`) skipping the 11 usage `GROUP BY` queries.
+    pub async fn list_basic(&self) -> Result<Vec<(TagId, String)>, CoreError> {
+        let rows: Vec<(i64, String)> = tags::Entity::find()
+            .select_only()
+            .column(tags::Column::Id)
+            .column(tags::Column::Name)
+            .order_by_asc(tags::Column::Name)
+            .into_tuple()
+            .all(self.db.read().conn())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name)| (TagId::new(id), name))
+            .collect())
+    }
+
+    /// Lightweight single-table tag lookup by ID.
+    pub async fn get_basic(&self, id: TagId) -> Result<Option<(TagId, String)>, CoreError> {
+        let row: Option<(i64, String)> = tags::Entity::find_by_id(id.as_i64())
+            .select_only()
+            .column(tags::Column::Id)
+            .column(tags::Column::Name)
+            .into_tuple()
+            .one(self.db.read().conn())
+            .await?;
+        Ok(row.map(|(id, name)| (TagId::new(id), name)))
+    }
+
+    /// Lightweight single-table tag lookup by normalized name.
+    pub async fn find_by_name(&self, name: &str) -> Result<Option<(TagId, String)>, CoreError> {
+        let norm = normalize_tag_name(name)?;
+        let row: Option<(i64, String)> = tags::Entity::find()
+            .select_only()
+            .column(tags::Column::Id)
+            .column(tags::Column::Name)
+            .filter(tags::Column::Name.eq(norm))
+            .into_tuple()
+            .one(self.db.read().conn())
+            .await?;
+        Ok(row.map(|(id, name)| (TagId::new(id), name)))
+    }
+
     pub async fn list(&self) -> Result<Vec<TagSummary>, CoreError> {
         let conn = self.db.read().conn();
         let rows = tags::Entity::find()

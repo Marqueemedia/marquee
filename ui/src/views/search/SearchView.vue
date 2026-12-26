@@ -19,6 +19,7 @@ import { lookupMedia, type MediaLookupResult } from '@/api/media';
 import { searchPeople, type PersonSearchResultResponse } from '@/api/people';
 import { browseCardTone } from '@/api/search';
 import { errorMessage } from '@/lib/api';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { useAuthStore } from '@/stores/auth';
 
 type SearchTab = 'all' | 'library' | 'movies' | 'tv' | 'people';
@@ -350,7 +351,7 @@ watch(
             :key="String(card.version_target_id)"
             :title="card.title"
             :year="card.year"
-            :poster-url="card.poster_url"
+            :poster-url="mediaPosterUrl(card, 250)"
             :media-type="card.media_type"
             :status="cardTone(card)"
             :versions="cardChips(card)"

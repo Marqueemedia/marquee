@@ -11,6 +11,7 @@ use utoipa_axum::router::OpenApiRouter;
 use crate::error::ApiError;
 use crate::middleware::ServerState;
 
+mod artwork;
 mod catalog;
 mod collections;
 mod lookup;
@@ -167,6 +168,7 @@ pub(super) fn validate_positive_id_opt(field: &str, val: Option<i32>) -> Result<
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
+        .merge(artwork::router())
         .merge(catalog::router())
         .merge(lookup::router())
         .merge(people::router())

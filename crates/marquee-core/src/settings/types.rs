@@ -323,7 +323,7 @@ pub struct UpdateAuthSettingsInput {
     #[serde(flatten)]
     pub settings: AuthSettings,
     /// `None` preserves existing secret; `Some("")` clears it.
-    pub oidc_client_secret: Option<String>,
+    pub oidc_client_secret: Option<SecretString>,
 }
 
 impl std::fmt::Debug for UpdateAuthSettingsInput {
@@ -490,7 +490,7 @@ pub struct UpdateAutomationSettingsInput {
     #[serde(flatten)]
     pub settings: AutomationSettings,
     /// `None` preserves existing secret; `Some("")` clears it.
-    pub cross_seed_api_key: Option<String>,
+    pub cross_seed_api_key: Option<SecretString>,
 }
 
 impl std::fmt::Debug for UpdateAutomationSettingsInput {
@@ -541,6 +541,12 @@ pub struct MetadataSettings {
     pub trakt_base_url: String,
     #[serde(default)]
     pub trakt_client_id: String,
+    #[serde(default = "default_true")]
+    pub artwork_cache_enabled: bool,
+    #[serde(default = "default_true")]
+    pub artwork_cache_season_posters: bool,
+    #[serde(default)]
+    pub artwork_cache_max_mb: u64,
 }
 
 fn default_meta_lang() -> String {
@@ -579,6 +585,9 @@ impl Default for MetadataSettings {
             mdblist_ratings_ttl_days: default_mdblist_ratings_ttl_days(),
             trakt_base_url: String::new(),
             trakt_client_id: String::new(),
+            artwork_cache_enabled: true,
+            artwork_cache_season_posters: true,
+            artwork_cache_max_mb: 0,
         }
     }
 }
@@ -620,12 +629,12 @@ pub struct UpdateMetadataSettingsInput {
     #[serde(flatten)]
     pub settings: MetadataSettings,
     /// `None` preserves existing key; `Some("")` clears it.
-    pub tmdb_api_key: Option<String>,
-    pub tvdb_api_key: Option<String>,
-    pub tvdb_pin: Option<String>,
-    pub mdblist_api_key: Option<String>,
+    pub tmdb_api_key: Option<SecretString>,
+    pub tvdb_api_key: Option<SecretString>,
+    pub tvdb_pin: Option<SecretString>,
+    pub mdblist_api_key: Option<SecretString>,
     #[serde(default)]
-    pub trakt_client_secret: Option<String>,
+    pub trakt_client_secret: Option<SecretString>,
 }
 
 impl std::fmt::Debug for UpdateMetadataSettingsInput {

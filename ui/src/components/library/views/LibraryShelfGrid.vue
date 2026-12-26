@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { cardProgress, cardScore, cardTone, cardVersions } from '@/lib/libraryCard';
 
 defineProps<{
@@ -30,7 +31,7 @@ const emit = defineEmits<{
       :content-rating="card.content_rating"
       :score="showScore ? cardScore(card)?.label ?? null : null"
       :score-title="showScore ? cardScore(card)?.title ?? null : null"
-      :poster-url="card.poster_url"
+      :poster-url="mediaPosterUrl(card, 250)"
       :media-type="card.media_type"
       :status="cardTone(card)"
       :versions="cardVersions(card, libraryId, libraryNames)"

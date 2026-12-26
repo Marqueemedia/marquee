@@ -18,7 +18,7 @@ use marquee_domain::{
     TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::DownloadClient;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 use serde_json::json;
 
@@ -245,7 +245,7 @@ impl AcquisitionService {
     ) -> Result<bool, CoreError> {
         let td_id = td.id;
         let now = Utc::now().fixed_offset();
-        let reason_owned = reason.to_string();
+        let reason_owned = redact_secrets_in_text(reason);
         let client_name = client_row.name.clone();
         let updated = self
             .db
@@ -348,7 +348,7 @@ impl AcquisitionService {
                 tracked_download_id: TrackedDownloadId::new(td_id),
                 media_item_id: td.media_item_id.map(MediaItemId::new),
                 title: td.release_title.clone(),
-                reason: reason.to_string(),
+                reason: reason_owned,
             });
         }
         Ok(updated)
@@ -609,7 +609,7 @@ impl AcquisitionService {
             tracing::warn!(
                 tracked_download_id = td_id,
                 target_id,
-                error = %redact_urls_in_text(&err.to_string()),
+                error = %redact_secrets_in_text(&err.to_string()),
                 "CDH automatic fallback search failed"
             );
         }

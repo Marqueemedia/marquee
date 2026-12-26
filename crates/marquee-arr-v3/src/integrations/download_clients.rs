@@ -403,18 +403,45 @@ pub async fn download_client_schema(
         .into_iter()
         .map(|(ct, proto)| {
             let (imp, name, contract) = client_type_to_arr(ct);
+            let fields = match ct {
+                DownloadClientType::TorrentBlackhole => vec![
+                    arr_field("torrentFolder", json!("")),
+                    arr_field("watchFolder", json!("")),
+                    arr_field("movieCategory", json!("movies")),
+                    arr_field("tvCategory", json!("tv")),
+                ],
+                DownloadClientType::UsenetBlackhole => vec![
+                    arr_field("nzbFolder", json!("")),
+                    arr_field("watchFolder", json!("")),
+                    arr_field("movieCategory", json!("movies")),
+                    arr_field("tvCategory", json!("tv")),
+                ],
+                DownloadClientType::Sabnzbd => vec![
+                    arr_field("host", json!("localhost")),
+                    arr_field("port", json!(8080)),
+                    arr_field("useSsl", json!(false)),
+                    arr_field("urlBase", json!("")),
+                    arr_field("apiKey", json!("")),
+                    arr_field("movieCategory", json!("movies")),
+                    arr_field("tvCategory", json!("tv")),
+                ],
+                _ => vec![
+                    arr_field("host", json!("localhost")),
+                    arr_field("port", json!(8080)),
+                    arr_field("useSsl", json!(false)),
+                    arr_field("urlBase", json!("")),
+                    arr_field("username", json!("")),
+                    arr_field("password", json!("")),
+                    arr_field("movieCategory", json!("movies")),
+                    arr_field("tvCategory", json!("tv")),
+                ],
+            };
             json!({
                 "implementation": imp,
                 "implementationName": name,
                 "configContract": contract,
                 "protocol": proto,
-                "fields": [
-                    arr_field("host", json!("localhost")),
-                    arr_field("port", json!(8080)),
-                    arr_field("useSsl", json!(false)),
-                    arr_field("username", json!("")),
-                    arr_field("password", json!(""))
-                ]
+                "fields": fields,
             })
         })
         .collect();

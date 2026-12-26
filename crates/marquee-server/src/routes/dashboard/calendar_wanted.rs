@@ -12,6 +12,8 @@ pub struct CalendarEntryResponse {
     pub media_type: MediaType,
     pub title: String,
     pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
     pub episode_id: Option<EpisodeId>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
@@ -31,6 +33,7 @@ impl From<CalendarEntryView> for CalendarEntryResponse {
             media_type: v.media_type,
             title: v.title,
             poster_url: v.poster_url,
+            poster_rev: v.poster_rev,
             episode_id: v.episode_id,
             season_number: v.season_number,
             episode_number: v.episode_number,
@@ -61,6 +64,8 @@ pub struct WantedItemResponse {
     pub title: String,
     pub year: Option<i32>,
     pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
     pub episode_id: Option<EpisodeId>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
@@ -80,6 +85,7 @@ impl From<WantedItemView> for WantedItemResponse {
             title: v.title,
             year: v.year,
             poster_url: v.poster_url,
+            poster_rev: v.poster_rev,
             episode_id: v.episode_id,
             season_number: v.season_number,
             episode_number: v.episode_number,

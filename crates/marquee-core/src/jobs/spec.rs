@@ -25,6 +25,7 @@ pub const DEDUP_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
 pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
 pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
 pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
+pub const DEDUP_ARTWORK_SYNC: &str = "artwork_sync";
 pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
 pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
 pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
@@ -168,6 +169,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         schedule_dedup_key: Some(DEDUP_METADATA_REFRESH),
         default_interval_secs: Some(43_200),
         visibility: JobVisibility::Library,
+    },
+    JobSpec {
+        kind: "artwork_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_ARTWORK_SYNC),
+        default_interval_secs: Some(21_600),
+        visibility: JobVisibility::System,
     },
     JobSpec {
         kind: "library_rescan",
@@ -341,6 +350,69 @@ pub fn schedule_queue_class(task_key: &str) -> QueueClass {
         .unwrap_or(QueueClass::Fast)
 }
 
+pub fn target_search_dedup_key(target_id: impl std::fmt::Display) -> String {
+    format!("target_search:{target_id}")
+}
+
+pub fn library_scan_dedup_key(library_id: impl std::fmt::Display) -> String {
+    format!("scan:library:{library_id}")
+}
+
+pub fn target_move_dedup_key(target_id: impl std::fmt::Display) -> String {
+    format!("target_move:{target_id}")
+}
+
+pub fn organize_apply_dedup_key(target_id: impl std::fmt::Display) -> String {
+    format!("organize_apply:{target_id}")
+}
+
+pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
+    format!("import_list_sync:{list_id}")
+}
+
+/// Deterministic, length-bounded dedup key for path-scoped completed-download scans
+/// (`DownloadedMoviesScan` / `DownloadedEpisodesScan` with an explicit `path`).
+pub fn cdh_path_scan_dedup_key(
+    scan_path: &str,
+    scope_tag: &str,
+    arr_command: &str,
+    library_id: Option<i64>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut collapsed = String::with_capacity(scan_path.len());
+    let mut prev_slash = false;
+    for ch in scan_path.trim().chars() {
+        let c = if ch == '\\' { '/' } else { ch };
+        if c == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(c);
+            prev_slash = false;
+        }
+    }
+    let trimmed = if collapsed.len() > 1 {
+        collapsed.trim_end_matches('/')
+    } else {
+        collapsed.as_str()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(arr_command.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(scope_tag.as_bytes());
+    hasher.update(b"\0");
+    if let Some(lib_id) = library_id {
+        hasher.update(lib_id.to_string().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(trimmed.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("cdh:path:{}", &digest[..32])
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -367,7 +439,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 20);
+        assert_eq!(scheduled_count, 21);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));

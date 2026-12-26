@@ -604,6 +604,53 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
         );
     }
 
+    // H-11: Non-Admin `system.settings` delegate cannot trigger full SQLite DB backups (which
+    // also prune existing .sqlite snapshots), and omitted kind restricts to config_json only.
+    let res_op_create_sqlite = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={op_session}"))
+                .body(Body::from(r#"{"kind":"sqlite_database"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_op_create_sqlite.status(), StatusCode::FORBIDDEN);
+
+    let res_op_create_default = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={op_session}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_op_create_default.status(), StatusCode::ACCEPTED);
+    let accepted_json: serde_json::Value =
+        serde_json::from_slice(&res_op_create_default.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let job_id = accepted_json["job_id"]
+        .as_i64()
+        .or_else(|| accepted_json["job_id"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap();
+    let job_view = runtime
+        .jobs
+        .get(marquee_domain::JobId::new(job_id))
+        .await
+        .unwrap();
+    assert_eq!(job_view.payload["kind"].as_str(), Some("config_json"));
+
     // Live JSON restore endpoint rejects .sqlite snapshots with 400.
     let res_live_sqlite = app
         .clone()

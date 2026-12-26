@@ -15,8 +15,8 @@ use super::dto::{
     TvdbYearRaw, extract_remote_ids, normalize_tvdb_image_url,
 };
 use super::{
-    ARTWORK_TYPE_SEASON_POSTER, ARTWORK_TYPE_SERIES_BACKDROP, ARTWORK_TYPE_SERIES_POSTER,
-    TvdbClient,
+    ARTWORK_TYPE_SEASON_POSTER, ARTWORK_TYPE_SERIES_BACKDROP, ARTWORK_TYPE_SERIES_BANNER,
+    ARTWORK_TYPE_SERIES_CLEARLOGO, ARTWORK_TYPE_SERIES_POSTER, TvdbClient,
 };
 use crate::metadata::ConditionalFetch;
 
@@ -217,6 +217,18 @@ impl TvdbClient {
             None,
             pref_lang,
         );
+        let banner_url = select_best_artwork(
+            &raw.artworks,
+            ARTWORK_TYPE_SERIES_BANNER,
+            None,
+            pref_lang,
+        );
+        let clearlogo_url = select_best_artwork(
+            &raw.artworks,
+            ARTWORK_TYPE_SERIES_CLEARLOGO,
+            None,
+            pref_lang,
+        );
 
         // Prefer seasons matching `defaultSeasonType` (so season posters/names align with
         // `/episodes/default`), falling back to `"official"` and finally all seasons.
@@ -363,6 +375,8 @@ impl TvdbClient {
                     .filter(|s| !s.is_empty()),
                 poster_url,
                 backdrop_url,
+                banner_url,
+                clearlogo_url,
                 runtime_mins: raw.average_runtime.filter(|&r| r > 0),
                 network_name,
                 content_rating,

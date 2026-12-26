@@ -28,6 +28,7 @@ import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
 import { toneColorVar } from '@/components/primitives/types';
 import { formatShortDay, useCalendarState } from '@/composables/useCalendarState';
 import { episodeCode, formatDate } from '@/lib/format';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { useShellStore } from '@/stores/shell';
 
 const shell = useShellStore();
@@ -587,8 +588,8 @@ const {
         <div class="flex items-start gap-3">
           <div class="w-20 aspect-[2/3] shrink-0 border border-border bg-obi rounded-ui overflow-hidden flex items-center justify-center">
             <img
-              v-if="inspected.poster_url"
-              :src="inspected.poster_url"
+              v-if="mediaPosterUrl(inspected, 250)"
+              :src="mediaPosterUrl(inspected, 250)!"
               :alt="inspected.title"
               loading="lazy"
               decoding="async"

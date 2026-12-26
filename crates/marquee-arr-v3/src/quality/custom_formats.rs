@@ -14,7 +14,30 @@ use marquee_core::{AppRuntime, CustomFormatView, SaveCustomFormatInput};
 use marquee_domain::CustomFormatId;
 use marquee_domain::quality::FormatCondition;
 
-use crate::{ArrError, ArrId, ArrPrincipal, ArrScopeExt};
+use crate::{ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrRequireSystemSettings, ArrScopeExt};
+
+fn arr_release_type_id_to_name(id: i64) -> Option<&'static str> {
+    match id {
+        1 => Some("single_episode"),
+        2 => Some("multi_episode"),
+        3 => Some("season_pack"),
+        _ => None,
+    }
+}
+
+fn release_type_name_to_arr_id(name: &str) -> Option<i64> {
+    match name
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "")
+        .as_str()
+    {
+        "singleepisode" | "1" => Some(1),
+        "multiepisode" | "2" => Some(2),
+        "seasonpack" | "3" => Some(3),
+        _ => None,
+    }
+}
 
 fn arr_source_id_to_name(id: i64, is_sonarr: bool) -> Option<&'static str> {
     if is_sonarr {
@@ -183,6 +206,9 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
         "language" | "language_except" => "LanguageSpecification",
         "indexer_flag" => "IndexerFlagSpecification",
         "size" => "SizeSpecification",
+        "release_type" => "ReleaseTypeSpecification",
+        "year" => "YearSpecification",
+        "audio_channels" => "AudioChannelsSpecification",
         other => other,
     };
 
@@ -202,6 +228,22 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
             { "name": "min", "value": min_val },
             { "name": "max", "value": max_val },
         ])
+    } else if cond.condition_type == "year" {
+        if let Some((mn_s, mx_s)) = cond.pattern.split_once("..") {
+            let min_val = mn_s.trim().parse::<i64>().unwrap_or(0);
+            let max_val = mx_s.trim().parse::<i64>().unwrap_or(0);
+            json!([
+                { "name": "min", "value": min_val },
+                { "name": "max", "value": max_val },
+            ])
+        } else if let Ok(exact) = cond.pattern.trim().parse::<i64>() {
+            json!([
+                { "name": "min", "value": exact },
+                { "name": "max", "value": exact },
+            ])
+        } else {
+            json!([{ "name": "value", "value": cond.pattern }])
+        }
     } else if cond.condition_type == "language" || cond.condition_type == "language_except" {
         let lang_val = crate::system::LANGUAGES
             .iter()
@@ -224,6 +266,9 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
                 .map(Value::from)
                 .unwrap_or_else(|| Value::String(cond.pattern.clone())),
             "indexer_flag" => indexer_flag_name_to_id(&cond.pattern)
+                .map(Value::from)
+                .unwrap_or_else(|| Value::String(cond.pattern.clone())),
+            "release_type" => release_type_name_to_arr_id(&cond.pattern)
                 .map(Value::from)
                 .unwrap_or_else(|| Value::String(cond.pattern.clone())),
             _ => Value::String(cond.pattern.clone()),
@@ -267,6 +312,9 @@ fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatConditio
         "LanguageSpecification" => ("language".to_string(), true),
         "IndexerFlagSpecification" => ("indexer_flag".to_string(), true),
         "SizeSpecification" => ("size".to_string(), true),
+        "ReleaseTypeSpecification" => ("release_type".to_string(), true),
+        "YearSpecification" => ("year".to_string(), true),
+        "AudioChannelsSpecification" => ("audio_channels".to_string(), true),
         other => (other.to_string(), false),
     };
     let negate = spec.get("negate").and_then(Value::as_bool).unwrap_or(false);
@@ -292,6 +340,22 @@ fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatConditio
             (Some(mn), Some(mx)) => format!("{mn}..{mx}"),
             (Some(mn), None) => format!("{mn}.."),
             (None, Some(mx)) => format!("0..{mx}"),
+            (None, None) => extract_arr_field(spec, "value")
+                .map(json_value_to_pattern)
+                .unwrap_or_default(),
+        }
+    } else if field == "year" {
+        let min_v = extract_arr_field(spec, "min")
+            .map(json_value_to_pattern)
+            .filter(|s| !s.trim().is_empty());
+        let max_v = extract_arr_field(spec, "max")
+            .map(json_value_to_pattern)
+            .filter(|s| !s.trim().is_empty());
+        match (min_v, max_v) {
+            (Some(mn), Some(mx)) if mn == mx => mn,
+            (Some(mn), Some(mx)) => format!("{mn}..{mx}"),
+            (Some(mn), None) => format!("{mn}.."),
+            (None, Some(mx)) => format!("..{mx}"),
             (None, None) => extract_arr_field(spec, "value")
                 .map(json_value_to_pattern)
                 .unwrap_or_default(),
@@ -328,6 +392,9 @@ fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatConditio
                 })
                 .unwrap_or_else(|| id.to_string()),
             ("indexer_flag", Some(id)) => indexer_flag_id_to_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| id.to_string()),
+            ("release_type", Some(id)) => arr_release_type_id_to_name(id)
                 .map(str::to_string)
                 .unwrap_or_else(|| id.to_string()),
             _ => {
@@ -417,54 +484,18 @@ pub async fn custom_format_schema(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     Ok(Json(json!([
-        {
-            "implementation": "ReleaseTitleSpecification",
-            "implementationName": "Release Title",
-            "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }]
-        },
-        {
-            "implementation": "ReleaseGroupSpecification",
-            "implementationName": "Release Group",
-            "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }]
-        },
-        {
-            "implementation": "EditionSpecification",
-            "implementationName": "Edition",
-            "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }]
-        },
-        {
-            "implementation": "SourceSpecification",
-            "implementationName": "Source",
-            "fields": [{ "name": "value", "label": "Source", "type": "select" }]
-        },
-        {
-            "implementation": "ResolutionSpecification",
-            "implementationName": "Resolution",
-            "fields": [{ "name": "value", "label": "Resolution", "type": "select" }]
-        },
-        {
-            "implementation": "QualityModifierSpecification",
-            "implementationName": "Quality Modifier",
-            "fields": [{ "name": "value", "label": "Quality Modifier", "type": "select" }]
-        },
-        {
-            "implementation": "LanguageSpecification",
-            "implementationName": "Language",
-            "fields": [
-                { "name": "value", "label": "Language", "type": "select" },
-                { "name": "exceptLanguage", "label": "Except Language", "type": "checkbox" }
-            ]
-        },
-        {
-            "implementation": "IndexerFlagSpecification",
-            "implementationName": "Indexer Flag",
-            "fields": [{ "name": "value", "label": "Flag", "type": "select" }]
-        },
-        {
-            "implementation": "SizeSpecification",
-            "implementationName": "Size",
-            "fields": [{ "name": "min", "type": "number" }, { "name": "max", "type": "number" }]
-        }
+        { "implementation": "ReleaseTitleSpecification", "implementationName": "Release Title", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] },
+        { "implementation": "ReleaseGroupSpecification", "implementationName": "Release Group", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] },
+        { "implementation": "EditionSpecification", "implementationName": "Edition", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] },
+        { "implementation": "SourceSpecification", "implementationName": "Source", "fields": [{ "name": "value", "label": "Source", "type": "select" }] },
+        { "implementation": "ResolutionSpecification", "implementationName": "Resolution", "fields": [{ "name": "value", "label": "Resolution", "type": "select" }] },
+        { "implementation": "QualityModifierSpecification", "implementationName": "Quality Modifier", "fields": [{ "name": "value", "label": "Quality Modifier", "type": "select" }] },
+        { "implementation": "LanguageSpecification", "implementationName": "Language", "fields": [{ "name": "value", "label": "Language", "type": "select" }, { "name": "exceptLanguage", "label": "Except Language", "type": "checkbox" }] },
+        { "implementation": "IndexerFlagSpecification", "implementationName": "Indexer Flag", "fields": [{ "name": "value", "label": "Flag", "type": "select" }] },
+        { "implementation": "SizeSpecification", "implementationName": "Size", "fields": [{ "name": "min", "type": "number" }, { "name": "max", "type": "number" }] },
+        { "implementation": "ReleaseTypeSpecification", "implementationName": "Release Type", "fields": [{ "name": "value", "label": "Release Type", "type": "select" }] },
+        { "implementation": "YearSpecification", "implementationName": "Year", "fields": [{ "name": "min", "type": "number" }, { "name": "max", "type": "number" }] },
+        { "implementation": "AudioChannelsSpecification", "implementationName": "Audio Channels", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] }
     ])))
 }
 
@@ -499,10 +530,9 @@ pub async fn get_custom_format(
 pub async fn create_custom_format(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("system.settings")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
     let input = parse_cf_input(&body, is_sonarr)?;
     let created = runtime.quality.create_custom_format(input).await?;
@@ -512,13 +542,17 @@ pub async fn create_custom_format(
 pub async fn update_custom_format(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let input = parse_cf_input(&body, is_sonarr)?;
+    let existing = runtime
+        .quality
+        .get_custom_format(CustomFormatId::new(id))
+        .await?;
+    let mut input = parse_cf_input(&body, is_sonarr)?;
+    input.description = existing.description;
     let updated = runtime
         .quality
         .update_custom_format(CustomFormatId::new(id), input)
@@ -528,14 +562,24 @@ pub async fn update_custom_format(
 
 pub async fn delete_custom_format(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("system.settings")?;
     runtime
         .quality
         .delete_custom_format(CustomFormatId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "custom_format.deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "custom_format_id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
@@ -583,18 +627,62 @@ mod tests {
     #[test]
     fn unknown_spec_is_not_corrupted_into_release_title() {
         let spec = json!({
-            "name": "Season Pack",
-            "implementation": "ReleaseTypeSpecification",
+            "name": "Future Spec",
+            "implementation": "SomeFutureSpecification",
             "negate": false,
             "required": false,
             "fields": [{ "name": "value", "value": 2 }]
         });
         let cond = arr_spec_to_condition(&spec, true).unwrap();
-        assert_eq!(cond.condition_type, "ReleaseTypeSpecification");
+        assert_eq!(cond.condition_type, "SomeFutureSpecification");
         assert_ne!(cond.condition_type, "release_title");
         assert_eq!(cond.pattern, "2");
         let out = condition_to_arr_spec(&cond, true);
-        assert_eq!(out["implementation"], "ReleaseTypeSpecification");
+        assert_eq!(out["implementation"], "SomeFutureSpecification");
+    }
+
+    #[test]
+    fn release_type_year_and_audio_channels_roundtrip() {
+        let rt = json!({
+            "name": "Season Pack",
+            "implementation": "ReleaseTypeSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": 3 }]
+        });
+        let rt_cond = arr_spec_to_condition(&rt, true).unwrap();
+        assert_eq!(rt_cond.condition_type, "release_type");
+        assert_eq!(rt_cond.pattern, "season_pack");
+        assert_eq!(condition_to_arr_spec(&rt_cond, true)["fields"][0]["value"], 3);
+
+        let yr = json!({
+            "name": "2020s",
+            "implementation": "YearSpecification",
+            "negate": false,
+            "required": true,
+            "fields": [{ "name": "min", "value": 2020 }, { "name": "max", "value": 2025 }]
+        });
+        let yr_cond = arr_spec_to_condition(&yr, false).unwrap();
+        assert_eq!(yr_cond.condition_type, "year");
+        assert_eq!(yr_cond.pattern, "2020..2025");
+        let yr_out = condition_to_arr_spec(&yr_cond, false);
+        assert_eq!(yr_out["fields"][0]["value"], 2020);
+        assert_eq!(yr_out["fields"][1]["value"], 2025);
+
+        let ac = json!({
+            "name": "5.1 Audio",
+            "implementation": "AudioChannelsSpecification",
+            "negate": false,
+            "required": false,
+            "fields": [{ "name": "value", "value": "5\\.1" }]
+        });
+        let ac_cond = arr_spec_to_condition(&ac, false).unwrap();
+        assert_eq!(ac_cond.condition_type, "audio_channels");
+        assert_eq!(ac_cond.pattern, "5\\.1");
+        assert_eq!(
+            condition_to_arr_spec(&ac_cond, false)["fields"][0]["value"],
+            "5\\.1"
+        );
     }
 
     #[test]

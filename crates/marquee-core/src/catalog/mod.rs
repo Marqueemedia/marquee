@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use marquee_db::DbPools;
 
+use crate::artwork::ArtworkService;
 use crate::events::EventBus;
 use crate::hooks::TargetLifecycleHook;
 use crate::jobs::JobEngine;
@@ -56,6 +57,7 @@ pub struct CatalogService {
     pub(super) db: DbPools,
     pub(super) events: EventBus,
     pub(super) jobs: Option<JobEngine>,
+    pub(super) artwork: Option<ArtworkService>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
@@ -65,6 +67,7 @@ impl CatalogService {
             db,
             events,
             jobs: None,
+            artwork: None,
             target_hooks: Vec::new(),
         }
     }
@@ -72,6 +75,17 @@ impl CatalogService {
     pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
         self.jobs = Some(jobs);
         self
+    }
+
+    pub fn with_artwork(mut self, artwork: ArtworkService) -> Self {
+        self.artwork = Some(artwork);
+        self
+    }
+
+    pub(super) fn notify_artwork_pending(&self) {
+        if let Some(ref art) = self.artwork {
+            art.notify_pending();
+        }
     }
 
     pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acquisition;
+pub mod artwork;
 pub mod auth;
 pub mod bootstrap;
 pub mod catalog;
@@ -60,6 +61,10 @@ pub use acquisition::{
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
     SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler, TargetSearchResult,
     TrackedDownloadView,
+};
+pub use artwork::{
+    ArtworkCacheStats, ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC, MediaArtworkRevs,
+    SeasonPosterRev, ServedArtwork, SidecarExportSummary,
 };
 pub use auth::{
     ALL_PERMISSIONS, ActorContext, ApiKeySummary, AuditContext, AuthInvalidation, AuthMethod,

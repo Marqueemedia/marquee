@@ -394,6 +394,12 @@
                     "seasons": [
                         { "id": 10, "number": 1, "name": "Official S1", "type": { "id": 1, "type": "official" } },
                         { "id": 30, "number": 1, "name": "DVD Default S1", "type": { "id": 3, "type": "dvd" } }
+                    ],
+                    "artworks": [
+                        { "type": 1, "image": "https://artworks.thetvdb.com/banners/graphical/banner_fr.jpg", "language": "fra", "score": 10.0 },
+                        { "type": 1, "image": "/banners/graphical/banner_en.jpg", "language": "eng", "score": 5.0 },
+                        { "type": 23, "image": "https://artworks.thetvdb.com/banners/v4/series/500/clearlogo/logo_low.png", "language": "eng", "score": 2.0 },
+                        { "type": 23, "image": "/banners/v4/series/500/clearlogo/logo_hi.png", "language": "eng", "score": 9.5 }
                     ]
                 }
             })))
@@ -437,6 +443,14 @@
         assert_eq!(ext.seasons.len(), 1);
         assert_eq!(ext.seasons[0].name.as_deref(), Some("DVD Default S1"));
         assert!(ext.aliases.iter().any(|a| a == "Nested Translation Alias"));
+        assert_eq!(
+            ext.banner_url.as_deref(),
+            Some("https://artworks.thetvdb.com/banners/graphical/banner_en.jpg")
+        );
+        assert_eq!(
+            ext.clearlogo_url.as_deref(),
+            Some("https://artworks.thetvdb.com/banners/v4/series/500/clearlogo/logo_hi.png")
+        );
 
         let matches = relay.find_all_series_by_remote_id("1396").await.unwrap();
         assert_eq!(matches.len(), 2);

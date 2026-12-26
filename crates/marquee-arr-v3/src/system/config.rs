@@ -1,10 +1,29 @@
 //! Arr v3 `/config/naming*` and `/config/mediamanagement*` compatibility handlers.
+//!
+//! Owns reading and updating naming templates and media-management settings via `ImportService`.
+//! Does *not* own naming template evaluation (`marquee-domain::naming`) or config storage.
+//! Invariants: enforces pre-body `ArrRequireSystemSettings`, object JSON body, length/count/control-char
+//! bounds matching `/api/v1/media-management`, strict enum parsing, and audit log emission.
 
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Config (`/config/naming`, `/config/naming/{id}`, `/config/mediamanagement`, `/config/mediamanagement/{id}`)
-// ---------------------------------------------------------------------------
+const MAX_TEMPLATE_LEN: usize = 512;
+const MAX_EXTENSIONS: usize = 100;
+const MAX_EXTENSION_LEN: usize = 32;
+
+fn validate_template_field(raw: &str, field: &str) -> Result<String, ArrError> {
+    if raw.len() > MAX_TEMPLATE_LEN {
+        return Err(ArrError::bad_request(format!(
+            "{field} must not exceed {MAX_TEMPLATE_LEN} characters"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ArrError::bad_request(format!(
+            "{field} cannot contain control characters"
+        )));
+    }
+    Ok(raw.to_string())
+}
 
 fn format_colon_replacement(val: ColonReplacement, is_sonarr: bool) -> Value {
     if is_sonarr {
@@ -64,6 +83,7 @@ pub async fn get_naming_config(
         "renameEpisodes": cfg.rename_episodes,
         "replaceIllegalCharacters": cfg.replace_illegal_characters,
         "colonReplacementFormat": format_colon_replacement(cfg.colon_replacement, is_sonarr),
+        "customColonReplacementFormat": cfg.custom_colon_replacement,
         "standardMovieFormat": cfg.movie_file_format,
         "movieFolderFormat": cfg.movie_folder_format,
         "standardEpisodeFormat": cfg.standard_episode_format,
@@ -92,10 +112,13 @@ pub async fn get_naming_config_by_id(
 pub async fn update_naming_config(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireSystemSettings(principal): crate::ArrRequireSystemSettings,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let mut cfg = runtime.importer.get_media_management_config().await?;
     if let Some(v) = body.get("renameMovies").and_then(Value::as_bool) {
         cfg.rename_movies = v;
@@ -106,56 +129,69 @@ pub async fn update_naming_config(
     if let Some(v) = body.get("replaceIllegalCharacters").and_then(Value::as_bool) {
         cfg.replace_illegal_characters = v;
     }
-    if let Some(v) = body.get("colonReplacementFormat")
-        && let Some(parsed) = parse_colon_replacement(v)
-    {
+    if let Some(v) = body.get("colonReplacementFormat") {
+        let parsed = parse_colon_replacement(v)
+            .ok_or_else(|| ArrError::bad_request("Invalid colonReplacementFormat value"))?;
         cfg.colon_replacement = parsed;
     }
-    if let Some(v) = body.get("multiEpisodeStyle")
-        && let Some(parsed) = parse_multi_episode_style(v)
-    {
+    if let Some(v) = body.get("customColonReplacementFormat").and_then(Value::as_str) {
+        cfg.custom_colon_replacement = validate_template_field(v, "customColonReplacementFormat")?;
+    }
+    if let Some(v) = body.get("multiEpisodeStyle") {
+        let parsed = parse_multi_episode_style(v)
+            .ok_or_else(|| ArrError::bad_request("Invalid multiEpisodeStyle value"))?;
         cfg.multi_episode_style = parsed;
     }
     if let Some(v) = body.get("standardMovieFormat").and_then(Value::as_str) {
-        cfg.movie_file_format = v.to_string();
+        cfg.movie_file_format = validate_template_field(v, "standardMovieFormat")?;
     }
     if let Some(v) = body.get("movieFolderFormat").and_then(Value::as_str) {
-        cfg.movie_folder_format = v.to_string();
+        cfg.movie_folder_format = validate_template_field(v, "movieFolderFormat")?;
     }
     if let Some(v) = body.get("standardEpisodeFormat").and_then(Value::as_str) {
-        cfg.standard_episode_format = v.to_string();
+        cfg.standard_episode_format = validate_template_field(v, "standardEpisodeFormat")?;
     }
     if let Some(v) = body.get("dailyEpisodeFormat").and_then(Value::as_str) {
-        cfg.daily_episode_format = v.to_string();
+        cfg.daily_episode_format = validate_template_field(v, "dailyEpisodeFormat")?;
     }
     if let Some(v) = body.get("animeEpisodeFormat").and_then(Value::as_str) {
-        cfg.anime_episode_format = v.to_string();
+        cfg.anime_episode_format = validate_template_field(v, "animeEpisodeFormat")?;
     }
     if let Some(v) = body.get("seriesFolderFormat").and_then(Value::as_str) {
-        cfg.series_folder_format = v.to_string();
+        cfg.series_folder_format = validate_template_field(v, "seriesFolderFormat")?;
     }
     if let Some(v) = body.get("seasonFolderFormat").and_then(Value::as_str) {
-        cfg.season_folder_format = v.to_string();
+        cfg.season_folder_format = validate_template_field(v, "seasonFolderFormat")?;
     }
     if let Some(v) = body.get("specialsFolderFormat").and_then(Value::as_str) {
-        cfg.specials_folder_format = v.to_string();
+        cfg.specials_folder_format = validate_template_field(v, "specialsFolderFormat")?;
     }
     runtime.importer.update_media_management_config(cfg).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.config_updated",
+            None,
+            audit_ctx,
+            Some(json!({ "section": "naming", "via": "arr_v3" })),
+        )
+        .await;
     get_naming_config(State(runtime), ArrScopeExt(scope), ArrPrincipal(principal)).await
 }
 
 pub async fn update_naming_config_by_id(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    principal: ArrPrincipal,
+    principal: crate::ArrRequireSystemSettings,
+    audit_ctx: crate::ArrAuditContext,
     ArrId(id): ArrId,
     body: Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.0.require_permission("system.settings")?;
     if id != 1 {
         return Err(ArrError::not_found(format!("Naming config {id} not found")));
     }
-    update_naming_config(state, scope, principal, body).await
+    update_naming_config(state, scope, principal, audit_ctx, body).await
 }
 
 fn parse_colon_replacement(v: &Value) -> Option<ColonReplacement> {
@@ -231,8 +267,8 @@ pub async fn get_media_management_config(
         "recycleBinCleanupDays": cfg.recycle_bin_cleanup_days,
         "enableMediaInfo": cfg.use_ffprobe,
         "deleteEmptyFolders": cfg.delete_empty_folders,
-        "createEmptyMovieFolders": false,
-        "createEmptySeriesFolders": false,
+        "createEmptyMovieFolders": cfg.create_empty_folders,
+        "createEmptySeriesFolders": cfg.create_empty_folders,
     })))
 }
 
@@ -252,10 +288,13 @@ pub async fn get_media_management_config_by_id(
 
 pub async fn update_media_management_config(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireSystemSettings(principal): crate::ArrRequireSystemSettings,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let mut cfg = runtime.importer.get_media_management_config().await?;
     if let Some(v) = body.get("copyUsingHardlinks").and_then(Value::as_bool) {
         cfg.use_hardlinks = v;
@@ -264,12 +303,25 @@ pub async fn update_media_management_config(
         cfg.import_extra_files = v;
     }
     if let Some(v) = body.get("extraFileExtensions").and_then(Value::as_str) {
-        cfg.extra_file_extensions = v
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let mut exts = Vec::new();
+        for part in v.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > MAX_EXTENSION_LEN || trimmed.chars().any(char::is_control) {
+                return Err(ArrError::bad_request(format!(
+                    "Each extraFileExtensions entry must be <= {MAX_EXTENSION_LEN} chars without control characters"
+                )));
+            }
+            exts.push(trimmed.to_string());
+        }
+        if exts.len() > MAX_EXTENSIONS {
+            return Err(ArrError::bad_request(format!(
+                "extraFileExtensions cannot exceed {MAX_EXTENSIONS} entries"
+            )));
+        }
+        cfg.extra_file_extensions = exts;
     }
     if let Some(v) = body.get("recycleBin").and_then(Value::as_str) {
         let trimmed = v.trim();
@@ -284,22 +336,38 @@ pub async fn update_media_management_config(
     if let Some(v) = body.get("deleteEmptyFolders").and_then(Value::as_bool) {
         cfg.delete_empty_folders = v;
     }
+    if let Some(v) = body
+        .get("createEmptyMovieFolders")
+        .or_else(|| body.get("createEmptySeriesFolders"))
+        .and_then(Value::as_bool)
+    {
+        cfg.create_empty_folders = v;
+    }
     runtime.importer.update_media_management_config(cfg).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.config_updated",
+            None,
+            audit_ctx,
+            Some(json!({ "section": "media_management", "via": "arr_v3" })),
+        )
+        .await;
     get_media_management_config(State(runtime), ArrPrincipal(principal)).await
 }
 
 pub async fn update_media_management_config_by_id(
     state: State<Arc<AppRuntime>>,
-    principal: ArrPrincipal,
+    principal: crate::ArrRequireSystemSettings,
+    audit_ctx: crate::ArrAuditContext,
     ArrId(id): ArrId,
     body: Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.0.require_permission("system.settings")?;
     if id != 1 {
         return Err(ArrError::not_found(format!(
             "Media management config {id} not found"
         )));
     }
-    update_media_management_config(state, principal, body).await
+    update_media_management_config(state, principal, audit_ctx, body).await
 }
-

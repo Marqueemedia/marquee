@@ -39,6 +39,7 @@ import {
 import { browseCardTone } from '@/api/search';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { useAuthStore } from '@/stores/auth';
 import { useToastStore } from '@/stores/toasts';
 
@@ -522,7 +523,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
               <ObiPosterPlate
                 :title="item.title"
                 :year="item.year"
-                :poster-url="item.poster_url"
+                :poster-url="mediaPosterUrl(item, 250)"
                 :media-type="item.media_type"
                 :status="browseCardTone(item)"
                 :versions="[{ label: item.best_resolution || item.label, status: browseCardTone(item) }]"

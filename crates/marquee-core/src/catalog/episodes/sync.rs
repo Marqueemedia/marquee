@@ -73,6 +73,7 @@ impl CatalogService {
             })
             .await?;
 
+        self.notify_artwork_pending();
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id,
             reason: "catalog.episodes_synced".to_string(),
@@ -211,6 +212,13 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
             season_by_num.insert(inserted.season_number, inserted.clone());
             inserted
         };
+        let _ = crate::artwork::sync_season_artwork_in_tx(
+            tx,
+            season_row.id,
+            season_row.poster_url.as_deref(),
+            now_utc.fixed_offset(),
+        )
+        .await?;
         seasons_upserted += 1;
 
         for ep_in in season_in.episodes {

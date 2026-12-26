@@ -28,6 +28,7 @@ mod m20270101_000025_import_lists_oauth_providers;
 mod m20270101_000026_multi_user_import_lists;
 mod m20270101_000027_sonarr_radarr_parity_phase0;
 mod m20270101_000028_sonarr_radarr_parity_track_a;
+mod m20270101_000029_media_artwork_cache;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -64,6 +65,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000026_multi_user_import_lists::Migration),
             Box::new(m20270101_000027_sonarr_radarr_parity_phase0::Migration),
             Box::new(m20270101_000028_sonarr_radarr_parity_track_a::Migration),
+            Box::new(m20270101_000029_media_artwork_cache::Migration),
         ]
     }
 }

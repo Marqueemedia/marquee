@@ -41,7 +41,7 @@ use super::validation::{
     validate_channel_input, validate_channel_ready_for_delivery, validate_custom_script_path_async,
 };
 
-const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
+pub(crate) const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
 const ENC_PREFIX: &str = "enc:";
 pub(super) const NOTIFICATION_FANOUT_CONCURRENCY: usize = 4;
 

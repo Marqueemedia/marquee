@@ -711,7 +711,7 @@ async fn read_models_audit_discover_and_lookup_respect_custom_tmdb_base_url_and_
                 tmdb_base_url: mock.uri(),
                 ..MetadataSettings::default()
             },
-            tmdb_api_key: Some("test-tmdb-key".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("test-tmdb-key".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,

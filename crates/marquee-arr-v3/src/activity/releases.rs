@@ -88,7 +88,13 @@ pub async fn list_releases(
             "Series",
         )
         .await?;
-        (detail.summary.id, false, q.get_i32("seasonNumber"), None)
+        let season_num = q.get_i32("seasonNumber");
+        if let Some(sn) = season_num
+            && sn < 0
+        {
+            return Err(ArrError::bad_request("seasonNumber must be non-negative"));
+        }
+        (detail.summary.id, false, season_num, None)
     } else {
         return Err(ArrError::bad_request(
             "GET /release requires movieId, episodeId, or seriesId",
@@ -152,21 +158,32 @@ pub async fn grab_release(
             "Series",
         )
         .await?;
-        let sn = body
-            .get("seasonNumber")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok());
-        let ep_ids: Vec<EpisodeId> = body
-            .get("episodeIds")
-            .and_then(Value::as_array)
-            .map(|arr| {
+        let sn = match body.get("seasonNumber") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let parsed = v
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| ArrError::bad_request("seasonNumber must be a non-negative integer"))?;
+                Some(parsed)
+            }
+        };
+        let ep_ids: Vec<EpisodeId> = match body.get("episodeIds").and_then(Value::as_array) {
+            Some(arr) => {
+                if arr.len() > 500 {
+                    return Err(ArrError::bad_request(
+                        "episodeIds cannot exceed 500 entries",
+                    ));
+                }
                 arr.iter()
                     .filter_map(Value::as_i64)
                     .filter(|v| *v > 0)
                     .map(EpisodeId::new)
                     .collect()
-            })
-            .unwrap_or_default();
+            }
+            None => Vec::new(),
+        };
         (detail.summary.id, false, sn, None, ep_ids)
     } else {
         return Err(ArrError::bad_request(

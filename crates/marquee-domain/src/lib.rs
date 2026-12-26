@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artwork;
 pub mod download_options;
 pub mod download_state;
 pub mod enums;
@@ -20,6 +21,12 @@ pub mod quality;
 pub mod requests;
 pub mod routing;
 
+pub use artwork::{
+    ArtworkFormat, ArtworkKind, ArtworkVariant, ParsedMediaCoverFilename,
+    dotnet_ticks_from_unix_millis, is_valid_proxy_filename, parse_collection_cover_filename,
+    parse_mediacover_filename, short_revision_from_hash, sidecar_artwork_filename,
+    sidecar_season_poster_filename,
+};
 pub use download_options::DownloadClientOptions;
 pub use download_state::{DownloadEvent, DownloadState};
 pub use enums::*;

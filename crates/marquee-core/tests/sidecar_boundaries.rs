@@ -67,9 +67,9 @@ const CORE_TO_SIDECAR_ALLOWLIST: &[&str] = &[
     "runtime.rs",
     "read_models/discover.rs",
     "tags.rs",
-    "system/backups/mod.rs",
+    "system/backups/config_restore.rs",
     "system/backups/settings_registry.rs",
-    "system/backups/validation.rs",
+    "system/backups/validation/mod.rs",
     "system/backups/key_rotation.rs",
 ];
 

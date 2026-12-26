@@ -14,20 +14,24 @@ use serde_json::{Value, json};
 
 use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH, MediaItemDetail,
-    TargetListFilter, UpdateVersionTargetInput, UpsertMovieInput,
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH, TargetListFilter,
+    UpdateVersionTargetInput, UpsertMovieInput,
 };
 use marquee_domain::{
-    ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability, MonitorPreset,
-    QualityProfileId, QueueClass, SourceKind, TagId, VersionTargetId,
+    ExternalIdProvider, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId,
+    QueueClass, SourceKind, TagId, VersionTargetId,
 };
 
 use super::{
-    derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
-    list_targets_with_filter, load_scoped_target_and_item, movie_to_arr_json,
-    resolve_exact_scoped_root_folder, resolve_routed_target_placement, root_folder_path_map,
+    MediaCoverCtx, derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
+    list_targets_with_filter, load_scoped_target_and_item, mediacover_cache_enabled,
+    movie_to_arr_json, resolve_exact_scoped_root_folder, resolve_routed_target_placement,
+    resolve_scoped_root_folder, root_folder_path_map,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrRequireLibraryManage,
+    ArrScope, ArrScopeExt,
+};
 
 const MAX_EDITOR_IDS: usize = 200;
 const METADATA_SYNC_TIMEOUT_SECS: u64 = 10;
@@ -53,9 +57,14 @@ pub async fn list_movies(
         return Ok(Json(Value::Array(Vec::new())));
     }
 
+    let cover_ctx = MediaCoverCtx {
+        scope,
+        cache_enabled: mediacover_cache_enabled(&runtime).await,
+    };
+
     // Fast path when ?tmdbId= is supplied (common Seerr/Bazarr/Maintainerr lookup):
     // resolve the single MediaItemId via indexed external ID instead of scanning all targets.
-    if let Some(tid) = q.get_i32("tmdbId") {
+    let target_ids: Vec<VersionTargetId> = if let Some(tid) = q.get_i32("tmdbId") {
         if tid <= 0 {
             return Ok(Json(Value::Array(Vec::new())));
         }
@@ -69,7 +78,7 @@ pub async fn list_movies(
         if item.media_type != MediaType::Movie {
             return Ok(Json(Value::Array(Vec::new())));
         }
-        let summaries = list_targets_with_filter(
+        list_targets_with_filter(
             &runtime,
             TargetListFilter {
                 library_id: scope.library_id(),
@@ -77,36 +86,30 @@ pub async fn list_movies(
                 ..Default::default()
             },
         )
-        .await?;
-        let mut out = Vec::new();
-        for s in summaries {
-            if !movie_lib_ids.contains(&s.library_id.as_i64()) {
-                continue;
-            }
-            let detail = runtime.targets.get_target(s.id).await?;
-            out.push(movie_to_arr_json(&detail, &item, &rf_map));
-        }
-        return Ok(Json(Value::Array(out)));
-    }
+        .await?
+        .into_iter()
+        .filter(|s| movie_lib_ids.contains(&s.library_id.as_i64()))
+        .map(|s| s.id)
+        .collect()
+    } else {
+        list_scoped_targets(&runtime, scope)
+            .await?
+            .into_iter()
+            .filter(|s| movie_lib_ids.contains(&s.library_id.as_i64()))
+            .map(|s| s.id)
+            .collect()
+    };
 
-    let summaries = list_scoped_targets(&runtime, scope).await?;
-    let mut item_cache: HashMap<MediaItemId, MediaItemDetail> = HashMap::new();
-    let mut out = Vec::new();
-    for s in summaries {
-        if !movie_lib_ids.contains(&s.library_id.as_i64()) {
-            continue;
-        }
-        let item = if let Some(cached) = item_cache.get(&s.media_item_id) {
-            cached
-        } else {
-            let loaded = runtime.catalog.get_item(s.media_item_id).await?;
-            item_cache.entry(s.media_item_id).or_insert(loaded)
-        };
+    let pairs = runtime
+        .targets
+        .load_arr_targets_batch(&target_ids, false)
+        .await?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for (detail, item) in pairs {
         if item.media_type != MediaType::Movie {
             continue;
         }
-        let detail = runtime.targets.get_target(s.id).await?;
-        out.push(movie_to_arr_json(&detail, item, &rf_map));
+        out.push(movie_to_arr_json(&detail, &item, &rf_map, cover_ctx));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -123,16 +126,19 @@ pub async fn get_movie(
             .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    Ok(Json(movie_to_arr_json(&detail, &item, &rf_map)))
+    let cover_ctx = crate::media::MediaCoverCtx {
+        scope,
+        cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
+    };
+    Ok(Json(movie_to_arr_json(&detail, &item, &rf_map, cover_ctx)))
 }
 
 pub async fn add_movie(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("library.manage")?;
     let search_for_movie = body
         .get("addOptions")
         .and_then(|o| o.get("searchForMovie"))
@@ -146,6 +152,14 @@ pub async fn add_movie(
             "This Arr endpoint is not a Radarr/movie scope",
         ));
     }
+    let raw_req_root = body
+        .get("rootFolderPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // Validate scope and explicit root folder BEFORE mutating the catalog.
+    resolve_scoped_root_folder(&runtime, scope, MediaType::Movie, raw_req_root.as_deref()).await?;
 
     let mut tmdb_id = body
         .get("tmdbId")
@@ -265,12 +279,6 @@ pub async fn add_movie(
         }
     }
 
-    let raw_req_root = body
-        .get("rootFolderPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     let raw_path = body
         .get("path")
         .and_then(Value::as_str)
@@ -408,41 +416,47 @@ pub async fn add_movie(
     rf_map.insert(rf_id.as_i64(), root_path);
     Ok((
         StatusCode::CREATED,
-        Json(movie_to_arr_json(&detail, &item, &rf_map)),
+        Json(movie_to_arr_json(
+            &detail,
+            &item,
+            &rf_map,
+            crate::media::MediaCoverCtx {
+                scope,
+                cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
+            },
+        )),
     ))
 }
 
 pub async fn update_movie_by_path(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    principal: ArrPrincipal,
+    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    update_movie_inner(state.0, scope.0, principal.0, id, body).await
+    update_movie_inner(state.0, scope.0, id, body).await
 }
 
 pub async fn update_movie_from_body(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    principal: ArrPrincipal,
+    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     let id = body
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| ArrError::bad_request("Missing movie 'id'"))?;
-    update_movie_inner(state.0, scope.0, principal.0, id, body).await
+    update_movie_inner(state.0, scope.0, id, body).await
 }
 
 async fn update_movie_inner(
     runtime: Arc<AppRuntime>,
     scope: ArrScope,
-    principal: marquee_core::AuthPrincipal,
     id: i64,
     body: Value,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.manage")?;
     let (_existing, _existing_item) =
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
             .await?;
@@ -487,17 +501,24 @@ async fn update_movie_inner(
         .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    Ok(Json(movie_to_arr_json(&updated, &item, &rf_map)))
+    Ok(Json(movie_to_arr_json(
+        &updated,
+        &item,
+        &rf_map,
+        crate::media::MediaCoverCtx {
+            scope,
+            cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
+        },
+    )))
 }
 
 pub async fn delete_movie(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
     ArrId(id): ArrId,
-    q: crate::ArrQuery,
+    q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.delete")?;
     let _ = load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
         .await?;
     let delete_files = q.get_bool("deleteFiles").unwrap_or(false);
@@ -515,10 +536,9 @@ pub async fn delete_movie(
 pub async fn bulk_edit_movies(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.manage")?;
     let movie_ids: Vec<i64> = body
         .get("movieIds")
         .and_then(Value::as_array)
@@ -538,17 +558,14 @@ pub async fn bulk_edit_movies(
         )));
     }
 
-    // Validate all requested targets belong to scope before mutating any of them.
-    let mut loaded = Vec::with_capacity(movie_ids.len());
-    let mut seen = HashSet::with_capacity(movie_ids.len());
-    for id in movie_ids {
-        if !seen.insert(id) {
-            continue;
-        }
-        let pair =
-            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
-                .await?;
-        loaded.push(pair);
+    let move_files = body
+        .get("moveFiles")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if move_files && runtime.importer.get_media_management_config().await?.read_only_mode {
+        return Err(ArrError::conflict(
+            "Cannot move files while Read-Only Safe Mode is enabled",
+        ));
     }
 
     let monitored = body.get("monitored").and_then(Value::as_bool);
@@ -565,13 +582,13 @@ pub async fn bulk_edit_movies(
             "incinemas" | "in_cinemas" => MinimumAvailability::InCinemas,
             _ => MinimumAvailability::Released,
         });
-    let root_folder_id = if let Some(rf_path) = body
+    let root_folder_target = if let Some(rf_path) = body
         .get("rootFolderPath")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let (_, rf_id, _) =
+        let (lib_id, rf_id, _) =
             resolve_exact_scoped_root_folder(&runtime, scope, MediaType::Movie, rf_path)
                 .await?
                 .ok_or_else(|| {
@@ -579,10 +596,32 @@ pub async fn bulk_edit_movies(
                         "Root folder '{rf_path}' does not exist in this Arr scope"
                     ))
                 })?;
-        Some(rf_id)
+        Some((lib_id, rf_id))
     } else {
         None
     };
+
+    // Validate all requested targets belong to scope (and match destination library when moving)
+    // before mutating any of them.
+    let mut loaded = Vec::with_capacity(movie_ids.len());
+    let mut seen = HashSet::with_capacity(movie_ids.len());
+    for id in movie_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let pair =
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+                .await?;
+        if let Some((dest_lib_id, _)) = root_folder_target
+            && pair.0.summary.library_id != dest_lib_id
+        {
+            return Err(ArrError::bad_request(format!(
+                "Movie {} belongs to a different library than the requested rootFolderPath",
+                pair.0.summary.id.as_i64()
+            )));
+        }
+        loaded.push(pair);
+    }
 
     let req_tags: Option<Vec<TagId>> = body.get("tags").and_then(Value::as_array).map(|arr| {
         arr.iter()
@@ -594,11 +633,15 @@ pub async fn bulk_edit_movies(
     let apply_tags = body
         .get("applyTags")
         .and_then(Value::as_str)
-        .unwrap_or("replace")
+        .unwrap_or("add")
         .to_ascii_lowercase();
 
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let cover_ctx = MediaCoverCtx {
+        scope,
+        cache_enabled: mediacover_cache_enabled(&runtime).await,
+    };
     let mut out = Vec::with_capacity(loaded.len());
 
     for (detail, item) in loaded {
@@ -626,7 +669,7 @@ pub async fn bulk_edit_movies(
             .update_target(
                 detail.summary.id,
                 UpdateVersionTargetInput {
-                    root_folder_id,
+                    root_folder_id: root_folder_target.map(|(_, rf_id)| rf_id),
                     quality_profile_id,
                     monitored,
                     minimum_availability,
@@ -635,7 +678,7 @@ pub async fn bulk_edit_movies(
                 },
             )
             .await?;
-        out.push(movie_to_arr_json(&updated, &item, &rf_map));
+        out.push(movie_to_arr_json(&updated, &item, &rf_map, cover_ctx));
     }
 
     Ok(Json(Value::Array(out)))
@@ -644,10 +687,9 @@ pub async fn bulk_edit_movies(
 pub async fn bulk_delete_movies(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.delete")?;
     let movie_ids: Vec<i64> = body
         .get("movieIds")
         .and_then(Value::as_array)

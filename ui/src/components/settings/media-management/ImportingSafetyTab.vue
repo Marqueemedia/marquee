@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * Settings tab for hardlinks, ffprobe verification, recycle bin safety, Unix chmod/chown_group, TBA/availability rules, and local .nfo sidecars.
+ * Settings tab for hardlinks, ffprobe verification, recycle bin safety, Unix chmod/chown_group, TBA/availability rules, and local .nfo / artwork sidecars.
  */
 import { ref } from 'vue';
 import {
@@ -26,6 +26,7 @@ defineProps<{
   isDirty: boolean;
   saving: boolean;
   cleaningRecycleBin: boolean;
+  syncingArtworkSidecars: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   'update:warnOnCopyFallback': [value: boolean];
   save: [];
   requestCleanup: [];
+  requestArtworkSync: [];
 }>();
 
 const showRecycleBrowser = ref(false);
@@ -373,6 +375,56 @@ const showRecycleBrowser = ref(false);
               <input v-model="config.metadata_nfo_episodes" type="checkbox" class="accent-[var(--accent)]" />
               <span>Episodes (.nfo)</span>
             </label>
+          </div>
+        </div>
+
+        <div class="rounded-ui border border-border bg-bg p-3.5 space-y-3">
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input
+              v-model="config.metadata_artwork_enabled"
+              type="checkbox"
+              class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
+            />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Write Local Artwork Sidecars (Kodi / Jellyfin / Emby)</div>
+              <p class="text-xs text-muted">
+                Copies poster.jpg, fanart.jpg, banner.jpg, clearlogo.png, and seasonXX-poster.jpg directly from Marquee's local media_cover/ cache into existing media folders (zero extra upstream requests; honors Read-Only Safe Mode and permissions).
+              </p>
+            </div>
+          </label>
+          <div v-if="config.metadata_artwork_enabled" class="space-y-3 pl-6">
+            <div class="flex flex-wrap gap-4">
+              <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+                <input v-model="config.metadata_artwork_movies" type="checkbox" class="accent-[var(--accent)]" />
+                <span>Movies (poster, fanart, banner, clearlogo)</span>
+              </label>
+              <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+                <input v-model="config.metadata_artwork_series" type="checkbox" class="accent-[var(--accent)]" />
+                <span>TV Series (poster, fanart, banner, clearlogo)</span>
+              </label>
+              <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+                <input v-model="config.metadata_artwork_seasons" type="checkbox" class="accent-[var(--accent)]" />
+                <span>Season Posters (seasonXX-poster.jpg)</span>
+              </label>
+              <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+                <input v-model="config.metadata_artwork_overwrite" type="checkbox" class="accent-[var(--accent)]" />
+                <span>Overwrite existing artwork files</span>
+              </label>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="isReadOnlyEffective || isDirty || saving || syncingArtworkSidecars"
+                @click="emit('requestArtworkSync')"
+              >
+                <Loader2 v-if="syncingArtworkSidecars" class="h-3.5 w-3.5 animate-spin" />
+                <span>Sync Existing Library Artwork</span>
+              </button>
+              <span v-if="isDirty" class="text-[11px] text-muted">
+                Save settings first to sync.
+              </span>
+            </div>
           </div>
         </div>
       </div>

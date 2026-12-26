@@ -3,10 +3,10 @@
 //! Owns `ProfileSyncJobHandler`, running remote HTTP fetches outside DB write transactions and
 //! delegating persistence to `QualityService::apply_sync_bundle`. Does *not* own sync-source CRUD
 //! (`sync::sources`) or transactional upsert helpers (`sync::apply`).
-//! Invariant: redacts all error strings with `redact_urls_in_text` before logging or storing in jobs.
+//! Invariant: redacts all error strings with `redact_secrets_in_text` before logging or storing in jobs.
 
 use async_trait::async_trait;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::quality_sync::QualitySyncClient;
 use serde_json::json;
 
@@ -104,7 +104,7 @@ impl JobHandler for ProfileSyncJobHandler {
                         );
                     }
                     Err(err) => {
-                        let safe_err = redact_urls_in_text(&err.to_string());
+                        let safe_err = redact_secrets_in_text(&err.to_string());
                         ctx.runtime
                             .quality
                             .record_sync_source_error(src.id, &safe_err)
@@ -114,7 +114,7 @@ impl JobHandler for ProfileSyncJobHandler {
                     }
                 },
                 Err(err) => {
-                    let safe_err = redact_urls_in_text(&err.to_string());
+                    let safe_err = redact_secrets_in_text(&err.to_string());
                     ctx.runtime
                         .quality
                         .record_sync_source_error(src.id, &safe_err)

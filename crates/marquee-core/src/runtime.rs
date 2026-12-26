@@ -28,6 +28,7 @@ use crate::acquisition::{
     AcquisitionService, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
     JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
 };
+use crate::artwork::{ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC};
 use crate::auth::AuthService;
 use crate::catalog::{
     AnimeMappingSyncJobHandler, CatalogService, CollectionSyncJobHandler,
@@ -98,6 +99,7 @@ pub struct AppRuntime {
     pub quality: QualityService,
     pub routing: RoutingService,
     pub catalog: CatalogService,
+    pub artwork: ArtworkService,
     pub targets: TargetService,
     pub scanner: ScannerService,
     pub importer: ImportService,
@@ -208,9 +210,23 @@ impl AppRuntime {
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
+        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
+            .with_http_resilience(http_resilience.clone())
+            .with_metadata_relay_url(metadata_relay_url)
+            .with_metadata_relay_token(metadata_relay_token);
+        let artwork = ArtworkService::new(
+            db.clone(),
+            config_store.clone(),
+            settings.clone(),
+            secret_key.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+            data_dir.clone(),
+        );
         let request_target_hook = Arc::new(RequestTargetLifecycleHook);
         let catalog = CatalogService::new(db.clone(), events.clone())
             .with_jobs(jobs.clone())
+            .with_artwork(artwork.clone())
             .with_target_hook(request_target_hook.clone());
         let target_locks = Arc::new(TargetLockRegistry::new());
         let targets = TargetService::new(
@@ -221,14 +237,11 @@ impl AppRuntime {
         )
         .with_routing(routing.clone())
         .with_jobs(jobs.clone())
+        .with_artwork(artwork.clone())
         .with_target_locks(target_locks.clone())
         .with_target_hook(request_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
-        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
-            .with_http_resilience(http_resilience.clone())
-            .with_metadata_relay_url(metadata_relay_url)
-            .with_metadata_relay_token(metadata_relay_token);
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),
@@ -249,6 +262,7 @@ impl AppRuntime {
             ffprobe_semaphore.clone(),
         )
         .with_routing(routing.clone())
+        .with_artwork(artwork.clone())
         .with_data_dir(data_dir.clone())
         .with_target_locks(target_locks)
         .with_target_hook(request_target_hook);
@@ -278,7 +292,9 @@ impl AppRuntime {
             secret_key_source,
             data_dir,
         )
-        .with_http_factory(http_factory.clone());
+        .with_http_factory(http_factory.clone())
+        .with_events(events.clone())
+        .with_sessions(auth.sessions().clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
@@ -351,6 +367,7 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_LIBRARY_RESCAN, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_LIBRARY_SCAN_ALL, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_METADATA_REFRESH, Arc::new(MetadataRefreshJobHandler));
+        jobs.register_handler_sync(JOB_ARTWORK_SYNC, Arc::new(ArtworkSyncJobHandler));
         jobs.register_handler_sync(JOB_COLLECTION_SYNC, Arc::new(CollectionSyncJobHandler));
         jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
         jobs.register_handler_sync(JOB_ORGANIZE_APPLY, Arc::new(OrganizeApplyJobHandler));
@@ -415,6 +432,7 @@ impl AppRuntime {
             quality,
             routing,
             catalog,
+            artwork,
             targets,
             scanner,
             importer,

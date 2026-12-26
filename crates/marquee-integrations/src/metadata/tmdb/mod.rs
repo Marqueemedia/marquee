@@ -147,6 +147,21 @@ impl TmdbClient {
         matches!(self.auth, TmdbAuth::KeylessRelay { .. })
     }
 
+    /// Formats TMDB's `include_image_language` query value for direct API-key mode clearlogo fetches.
+    pub(super) fn include_image_language_param(&self) -> String {
+        let lang2 = self
+            .preferences
+            .language
+            .split(['-', '_'])
+            .next()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        match lang2.as_deref() {
+            Some(l) if l != "en" => format!("{l},en,null"),
+            _ => "en,null".to_string(),
+        }
+    }
+
     fn provider_label(&self) -> &'static str {
         if self.is_relay() {
             "tmdb_relay"

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artwork;
 pub mod auth_providers;
 pub mod cross_seed;
 pub mod downloads;
@@ -22,6 +23,13 @@ pub mod quality_sync;
 pub mod resilience;
 pub mod update_check;
 
+pub use artwork::{
+    ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, BANNER_MAX_H, BANNER_MAX_W, CLEARLOGO_MAX_H,
+    CLEARLOGO_MAX_W, FANART_MAX_H, FANART_MAX_W, FetchedArtwork, JPEG_QUALITY,
+    MAX_ARTWORK_DOWNLOAD_BYTES, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION, POSTER_MAX_H,
+    POSTER_MAX_W, ProcessedArtworkVariant, ProxyImageResult, fetch_and_process_artwork,
+    fetch_and_process_proxy_image, process_artwork_bytes,
+};
 pub use auth_providers::{
     OidcDiscoveryDoc, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
     OidcTokenResponse,

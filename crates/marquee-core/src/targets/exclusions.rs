@@ -27,12 +27,52 @@ impl TargetService {
         &self,
         page: PageRequest,
     ) -> Result<Paginated<ImportExclusionView>, CoreError> {
+        self.list_import_exclusions_scoped(page, None, None, true)
+            .await
+    }
+
+    pub async fn get_import_exclusion(
+        &self,
+        id: ImportExclusionId,
+    ) -> Result<Option<ImportExclusionView>, CoreError> {
+        let row = import_exclusions::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?;
+        Ok(row.map(model_to_exclusion_view))
+    }
+
+    pub async fn list_import_exclusions_scoped(
+        &self,
+        page: PageRequest,
+        media_types: Option<&[MediaType]>,
+        sort_key: Option<&str>,
+        sort_desc: bool,
+    ) -> Result<Paginated<ImportExclusionView>, CoreError> {
         let conn = self.db.read().conn();
         let norm = page.normalized();
-        let total = import_exclusions::Entity::find().count(conn).await?;
-        let rows = import_exclusions::Entity::find()
-            .order_by_desc(import_exclusions::Column::CreatedAt)
-            .order_by_desc(import_exclusions::Column::Id)
+        let mut q = import_exclusions::Entity::find();
+        if let Some(mts) = media_types {
+            if mts.is_empty() {
+                return Ok(Paginated::new(Vec::new(), norm, 0));
+            }
+            let strs: Vec<&str> = mts.iter().copied().map(MediaType::as_str).collect();
+            q = q.filter(import_exclusions::Column::MediaType.is_in(strs));
+        }
+        let total = q.clone().count(conn).await?;
+        let col = match sort_key.map(str::trim).unwrap_or("created_at") {
+            "id" => import_exclusions::Column::Id,
+            "title" => import_exclusions::Column::Title,
+            "year" => import_exclusions::Column::Year,
+            "tmdb_id" | "tmdbid" => import_exclusions::Column::TmdbId,
+            "tvdb_id" | "tvdbid" => import_exclusions::Column::TvdbId,
+            _ => import_exclusions::Column::CreatedAt,
+        };
+        let ordered = if sort_desc {
+            q.order_by_desc(col).order_by_desc(import_exclusions::Column::Id)
+        } else {
+            q.order_by_asc(col).order_by_asc(import_exclusions::Column::Id)
+        };
+        let rows = ordered
             .offset(norm.offset)
             .limit(norm.page_size)
             .all(conn)

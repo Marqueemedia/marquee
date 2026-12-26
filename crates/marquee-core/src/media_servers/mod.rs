@@ -11,7 +11,9 @@ mod refresh;
 mod types;
 
 pub use refresh::MediaServerOutboxHandler;
-pub(crate) use types::{MediaServerConnectionInfo, media_server_row_aad};
+pub(crate) use types::{
+    MEDIA_SERVER_TOKEN_AAD, MediaServerConnectionInfo, media_server_row_aad,
+};
 pub use types::{MediaServerRefreshOutcome, MediaServerView, SaveMediaServerInput};
 
 use std::collections::{BTreeSet, HashMap};

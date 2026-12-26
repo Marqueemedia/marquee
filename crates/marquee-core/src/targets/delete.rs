@@ -186,6 +186,14 @@ impl TargetService {
 
                     media_items::Entity::delete_by_id(item.id).exec(tx).await?;
 
+                    let all_tag_ids: Vec<i64> = target_tags_map
+                        .values()
+                        .flatten()
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+
                     for t in &targets {
                         if let Some(path_str) = precomputed_refresh_paths.get(&t.id) {
                             let tag_ids = target_tags_map.remove(&t.id).unwrap_or_default();
@@ -220,6 +228,7 @@ impl TargetService {
                                 "message": format!("Deleted '{}' from library", item.title),
                                 "media_item_id": MediaItemId::new(item.id),
                                 "delete_files": delete_files,
+                                "tag_ids": all_tag_ids,
                             }),
                         },
                     )
@@ -230,6 +239,9 @@ impl TargetService {
             })
             .await?;
 
+        if let Some(ref art) = self.artwork {
+            art.remove_media_dir(id.as_i64()).await;
+        }
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: id,
             reason: "media.deleted".to_string(),
@@ -288,7 +300,7 @@ impl TargetService {
             delete_disk_files(&mm_cfg, deletions).await?;
         }
 
-        let (media_item_id, hook_events) = self
+        let (media_item_id, media_deleted, hook_events) = self
             .db
             .write_tx(|tx| {
                 let target_hooks = self.target_hooks.clone();
@@ -341,7 +353,8 @@ impl TargetService {
                         .filter(version_targets::Column::MediaItemId.eq(item_id))
                         .count(tx)
                         .await?;
-                    if remaining == 0 {
+                    let media_deleted = remaining == 0;
+                    if media_deleted {
                         for hook in &target_hooks {
                             hook_events.extend(
                                 hook.before_media_deleted_tx(tx, MediaItemId::new(item_id))
@@ -385,16 +398,22 @@ impl TargetService {
                                 "media_item_id": MediaItemId::new(item_id),
                                 "version_target_id": id,
                                 "delete_files": delete_files,
+                                "tag_ids": tag_ids,
                             }),
                         },
                     )
                     .await?;
 
-                    Ok::<_, CoreError>((MediaItemId::new(item_id), hook_events))
+                    Ok::<_, CoreError>((MediaItemId::new(item_id), media_deleted, hook_events))
                 })
             })
             .await?;
 
+        if media_deleted
+            && let Some(ref art) = self.artwork
+        {
+            art.remove_media_dir(media_item_id.as_i64()).await;
+        }
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id,
             reason: "target.deleted".to_string(),

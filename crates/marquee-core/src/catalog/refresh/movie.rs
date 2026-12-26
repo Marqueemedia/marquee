@@ -86,6 +86,7 @@ impl CatalogService {
         let overview = clean_opt_text(details.overview.clone());
         let poster_url = clean_opt_len(details.poster_url.clone(), MAX_IMAGE_URL_CHARS);
         let backdrop_url = clean_opt_len(details.backdrop_url.clone(), MAX_IMAGE_URL_CHARS);
+        let clearlogo_url = clean_opt_len(details.clearlogo_url.clone(), MAX_IMAGE_URL_CHARS);
         let content_rating =
             clean_opt_len(details.content_rating.clone(), MAX_CONTENT_RATING_CHARS);
         let original_language =
@@ -156,6 +157,7 @@ impl CatalogService {
                 let overview = overview.clone();
                 let poster_url = poster_url.clone();
                 let backdrop_url = backdrop_url.clone();
+                let clearlogo_url = clearlogo_url.clone();
                 let content_rating = content_rating.clone();
                 let original_language = original_language.clone();
                 let in_cinemas_date = in_cinemas_date.clone();
@@ -211,6 +213,8 @@ impl CatalogService {
                             status,
                             poster_url,
                             backdrop_url,
+                            banner_url: None,
+                            clearlogo_url,
                             runtime_mins,
                             content_rating,
                             tmdb_rating,
@@ -325,6 +329,12 @@ impl CatalogService {
         for ev in hook_events {
             self.events.publish(ev);
         }
+        if surviving_id != id
+            && let Some(ref art) = self.artwork
+        {
+            art.remove_media_dir(id.as_i64()).await;
+        }
+        self.notify_artwork_pending();
 
         if surviving_id == id
             && let Some(col_tmdb_id) = details.collection_tmdb_id

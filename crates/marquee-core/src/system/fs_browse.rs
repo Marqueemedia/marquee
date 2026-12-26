@@ -3,7 +3,8 @@
 //! Owns `FsEntryView`, `FsBrowseResult`, `SystemService::browse_fs`, filename validation, and
 //! `cap_std::fs::Dir` confined regular-file open/read/remove primitives shared by `system::backups`
 //! and `system::logs`. Does *not* own media library path rules (`media_fs::paths`).
-//! Invariants: rejects control chars/`..`/symlinks, hides internal DB/secret files in `data_dir`.
+//! Invariants: requires absolute non-UNC paths, caps directory scan volume, opens regular files
+//! with `O_NOFOLLOW | O_NONBLOCK` + post-open `fstat`, and hides internal DB/secret files.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,7 @@ use super::SystemService;
 use crate::error::CoreError;
 
 const MAX_FS_BROWSE_ENTRIES: usize = 2_000;
+const MAX_FS_SCAN_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsEntryView {
@@ -53,6 +55,12 @@ impl SystemService {
                         PathBuf::from("/")
                     }
                 } else {
+                    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+                        return Err(CoreError::validation(
+                            "UNC and device-namespace paths are not permitted",
+                            Some("path"),
+                        ));
+                    }
                     if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
                         return Err(CoreError::validation(
                             "Path must not contain '..' segments",
@@ -60,6 +68,12 @@ impl SystemService {
                         ));
                     }
                     let pb = PathBuf::from(trimmed);
+                    if !pb.is_absolute() {
+                        return Err(CoreError::validation(
+                            "Path must be absolute",
+                            Some("path"),
+                        ));
+                    }
                     if pb
                         .components()
                         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -111,16 +125,20 @@ impl SystemService {
                     Some("path"),
                 )
             })?;
-            for item in rd.flatten() {
+            for (scanned, item) in rd.flatten().enumerate() {
+                if scanned >= MAX_FS_SCAN_ENTRIES {
+                    break;
+                }
                 let p = item.path();
                 let Ok(meta) = std::fs::symlink_metadata(&p) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
                     continue;
                 }
-                let is_dir = meta.is_dir();
-                if !is_dir && !include_files {
+                let is_dir = ft.is_dir();
+                if !is_dir && (!include_files || !ft.is_file()) {
                     continue;
                 }
                 let name = item.file_name().to_string_lossy().to_string();
@@ -171,6 +189,39 @@ fn is_hidden_data_dir_file(name: &str) -> bool {
         )
 }
 
+fn is_windows_reserved_stem(filename: &str) -> bool {
+    let stem = filename
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError> {
     if filename.chars().any(char::is_control) {
         return Err(CoreError::validation(
@@ -184,8 +235,10 @@ pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError
         || trimmed.len() > 200
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
         || trimmed.contains("..")
         || trimmed.starts_with('.')
+        || is_windows_reserved_stem(trimmed)
     {
         return Err(CoreError::validation(
             "Invalid filename",
@@ -196,9 +249,6 @@ pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError
 }
 
 /// Opens a capability-confined directory handle (`cap-std::fs::Dir`), refusing symlinked roots.
-///
-/// Operations through the returned [`cap_std::fs::Dir`] use Linux `openat2(RESOLVE_BENEATH)` or
-/// component-wise `openat(..., O_NOFOLLOW)`, eliminating multi-component symlink/traversal races.
 pub(super) fn open_confined_dir(
     dir: &Path,
     label: &str,
@@ -224,41 +274,37 @@ pub(super) fn open_confined_dir(
 }
 
 /// Opens a regular non-symlink file inside `dir` using a capability-confined [`cap_std::fs::Dir`]
-/// handle so neither the leaf nor any intermediate directory component can escape `dir`.
+/// handle with `O_NOFOLLOW | O_NONBLOCK` on Unix so intra-directory symlink swaps cannot be
+/// followed and FIFO swaps cannot block a worker thread.
 pub(super) fn open_confined_regular_file(
     dir: &Path,
     safe_filename: &str,
     label: &str,
 ) -> Result<std::fs::File, CoreError> {
     let cap_dir = open_confined_dir(dir, label)?;
-    let sym_meta = match cap_dir.symlink_metadata(safe_filename) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CoreError::NotFound(format!(
-                "{label} '{safe_filename}' not found"
-            )));
-        }
-        Err(e) => {
-            return Err(CoreError::Internal(anyhow::anyhow!(
-                "Failed inspecting {label} '{safe_filename}': {e}"
-            )));
-        }
-    };
-    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
-        return Err(CoreError::validation(
-            format!("{label} '{safe_filename}' must be a regular non-symlink file"),
-            Some("filename"),
-        ));
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW.bits() | rustix::fs::OFlags::NONBLOCK.bits();
+        opts.custom_flags(flags as i32);
     }
-    let cap_file = cap_dir.open(safe_filename).map_err(|e| {
+    let cap_file = cap_dir.open_with(safe_filename, &opts).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            CoreError::NotFound(format!("{label} '{safe_filename}' not found"))
-        } else {
-            CoreError::validation(
-                format!("{label} '{safe_filename}' cannot be opened safely: {e}"),
-                Some("filename"),
-            )
+            return CoreError::NotFound(format!("{label} '{safe_filename}' not found"));
         }
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return CoreError::validation(
+                format!("{label} '{safe_filename}' must be a regular non-symlink file"),
+                Some("filename"),
+            );
+        }
+        CoreError::validation(
+            format!("{label} '{safe_filename}' cannot be opened safely: {e}"),
+            Some("filename"),
+        )
     })?;
     let std_file = cap_file.into_std();
     let fd_meta = std_file.metadata().map_err(|e| {
@@ -346,4 +392,104 @@ pub(super) fn read_confined_file_bounded(
         ));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use marquee_integrations::http::HttpClientFactory;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config_store::ConfigStore;
+    use crate::crypto::SecretKeySource;
+    use crate::settings::SettingsService;
+
+    #[test]
+    fn validate_safe_filename_blocks_colon_and_reserved_names() {
+        assert_eq!(validate_safe_filename("marquee.log").unwrap(), "marquee.log");
+        assert!(validate_safe_filename("foo:bar.log").is_err());
+        assert!(validate_safe_filename("CON.log").is_err());
+        assert!(validate_safe_filename("nul").is_err());
+        assert!(validate_safe_filename("LPT1.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_confined_regular_file_rejects_symlink_via_nofollow() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.log");
+        std::fs::write(&target, b"hello").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("link.log")).unwrap();
+        let err = open_confined_regular_file(dir.path(), "link.log", "Log file").unwrap_err();
+        assert!(matches!(err, CoreError::Validation { .. }));
+    }
+
+    #[tokio::test]
+    async fn browse_fs_rejects_traversal_relative_unc_and_hides_internal_files() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        for name in [
+            "secret.key",
+            "marquee.db",
+            "marquee.db-wal",
+            "marquee.db-shm",
+            "visible.txt",
+        ] {
+            std::fs::write(data_dir.join(name), b"test").unwrap();
+        }
+        std::fs::create_dir_all(data_dir.join("media")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, data_dir.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(data_dir.join("visible.txt"), data_dir.join("file_link"))
+                .unwrap();
+        }
+
+        let db_path = dir.path().join("browse_fs.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let settings = SettingsService::new(cfg.clone(), HttpClientFactory::new_default());
+        let sys = SystemService::new(
+            pools,
+            cfg,
+            settings,
+            Utc::now(),
+            SecretKeySource::Ephemeral,
+            data_dir.clone(),
+        );
+
+        assert!(sys.browse_fs(Some("/tmp\0bad"), false).await.is_err());
+        assert!(sys.browse_fs(Some("/tmp\nbad"), false).await.is_err());
+        assert!(sys.browse_fs(Some("relative/path"), false).await.is_err());
+        assert!(sys.browse_fs(Some("//server/share"), false).await.is_err());
+        assert!(sys.browse_fs(Some("\\\\server\\share"), false).await.is_err());
+        let traversal = format!("{}/../outside", data_dir.display());
+        assert!(sys.browse_fs(Some(&traversal), false).await.is_err());
+        assert!(sys.browse_fs(Some("..\\outside"), false).await.is_err());
+
+        let res = sys
+            .browse_fs(Some(&data_dir.to_string_lossy()), true)
+            .await
+            .unwrap();
+        let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"media"));
+        assert!(names.contains(&"visible.txt"));
+        for hidden in ["secret.key", "marquee.db", "marquee.db-wal", "marquee.db-shm"] {
+            assert!(!names.contains(&hidden));
+        }
+        #[cfg(unix)]
+        {
+            assert!(!names.contains(&"escape_link"));
+            assert!(!names.contains(&"file_link"));
+        }
+    }
 }

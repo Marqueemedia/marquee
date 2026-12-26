@@ -17,7 +17,7 @@ use marquee_db::entities::{
     notification_channel_tags, notification_channels, version_target_tags, version_targets,
 };
 use marquee_domain::NotificationChannelId;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::notifications::{NotificationEvent, NotificationPayload};
 
 use super::service::{NOTIFICATION_FANOUT_CONCURRENCY, NotificationService};
@@ -34,6 +34,15 @@ impl NotificationService {
         let Some(data) = payload.details.as_ref() else {
             return Ok(None);
         };
+        // Prefer snapshotted tag_ids embedded in delete payloads because `version_target_tags`
+        // rows are already cascade-deleted when the outbox handler executes.
+        if let Some(arr) = data.get("tag_ids").and_then(serde_json::Value::as_array) {
+            return Ok(Some(
+                arr.iter()
+                    .filter_map(serde_json::Value::as_i64)
+                    .collect::<HashSet<i64>>(),
+            ));
+        }
         let conn = self.db.read().conn();
         if let Some(vt_id) = data.get("version_target_id").and_then(serde_json::Value::as_i64) {
             let rows = version_target_tags::Entity::find()
@@ -194,7 +203,7 @@ impl NotificationService {
         let channel = match self.build_channel(row).await {
             Ok(c) => c,
             Err(err) => {
-                let safe_err = redact_urls_in_text(&err.to_string());
+                let safe_err = redact_secrets_in_text(&err.to_string());
                 return DetailedNotificationOutcome {
                     outcome: NotificationDispatchOutcome {
                         channel_id,
@@ -244,7 +253,7 @@ impl NotificationService {
             },
             Err(err) => {
                 let (permanent, retry_after) = classify_notification_error(&err);
-                let safe_err = redact_urls_in_text(&err.to_string());
+                let safe_err = redact_secrets_in_text(&err.to_string());
                 DetailedNotificationOutcome {
                     outcome: NotificationDispatchOutcome {
                         channel_id,
@@ -539,5 +548,102 @@ mod tests {
             &row,
             NotificationEvent::Import
         ));
+    }
+
+    #[tokio::test]
+    async fn tag_scoped_channel_matches_delete_notification_via_snapshotted_tag_ids() {
+        use marquee_db::entities::tags;
+        use serde_json::json;
+
+        let pools = crate::connect_migrate_and_bootstrap("sqlite::memory:")
+            .await
+            .unwrap();
+        let now = Utc::now().fixed_offset();
+        let (tag_x, tag_y) = pools
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let tx_row = tags::ActiveModel {
+                        name: Set("anime-tag".to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ty_row = tags::ActiveModel {
+                        name: Set("other-tag".to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<(i64, i64), sea_orm::DbErr>((tx_row.id, ty_row.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let svc = NotificationService::new(pools, key, HttpClientFactory::new_default());
+        let ch = svc
+            .create(SaveNotificationChannelInput {
+                name: "Tag X Delete".to_string(),
+                channel_type: NotificationChannelType::Email,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: false,
+                on_import: false,
+                on_upgrade: false,
+                on_rename: false,
+                on_delete: true,
+                on_download_failed: false,
+                on_health_issue: false,
+                on_request_pending: false,
+                on_request_approved: false,
+                on_request_declined: false,
+                on_request_available: false,
+                tag_ids: vec![marquee_domain::TagId::new(tag_x)],
+                config: ChannelPublicConfig {
+                    recipients: Some(vec!["ops@example.com".to_string()]),
+                    ..Default::default()
+                },
+                secrets: None,
+            })
+            .await
+            .unwrap();
+
+        // Simulate post-cascade-delete payload referencing a deleted media_item_id with snapshotted tag_ids.
+        let match_payload = NotificationPayload {
+            event: NotificationEvent::Delete,
+            title: "Deleted Show".to_string(),
+            message: "Deleted".to_string(),
+            details: Some(json!({
+                "media_item_id": 999999,
+                "version_target_id": 888888,
+                "tag_ids": [tag_x],
+            })),
+            timestamp: Utc::now(),
+        };
+        assert!(
+            svc.channel_matches_event_tags(ch.id.as_i64(), &match_payload)
+                .await
+                .unwrap()
+        );
+
+        let mismatch_payload = NotificationPayload {
+            event: NotificationEvent::Delete,
+            title: "Deleted Other".to_string(),
+            message: "Deleted".to_string(),
+            details: Some(json!({
+                "media_item_id": 999999,
+                "version_target_id": 888888,
+                "tag_ids": [tag_y],
+            })),
+            timestamp: Utc::now(),
+        };
+        assert!(
+            !svc.channel_matches_event_tags(ch.id.as_i64(), &mismatch_payload)
+                .await
+                .unwrap()
+        );
     }
 }

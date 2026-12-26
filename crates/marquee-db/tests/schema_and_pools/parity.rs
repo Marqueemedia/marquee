@@ -1,6 +1,6 @@
 //! Dual-DB (SQLite + PostgreSQL) schema introspection, constraint, and concurrency parity tests.
 //!
-//! Verifies all 86 tables, CHECK constraints, unique indexes, and foreign-key policies match
+//! Verifies all 87 tables, CHECK constraints, unique indexes, and foreign-key policies match
 //! between SQLite and PostgreSQL (enforced strictly when `REQUIRE_POSTGRES_PARITY=true`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, PaginatorTrait, Se
 use crate::common::{EXPECTED_TABLES, assert_rejected_sql, open_sqlite_temp};
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 86);
+    assert_eq!(EXPECTED_TABLES.len(), 87);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.
@@ -424,6 +424,7 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
 
     assert_wave4_check_constraints_parity(pools).await;
     assert_requests_and_watchlist_constraints_parity(pools).await;
+    assert_media_artwork_constraints_parity(pools).await;
 
     // Clean up test rows so repeated runs against a persistent PostgreSQL database remain idempotent.
     pools
@@ -1426,5 +1427,225 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
         })
         .await
         .expect("cleanup requests parity fixtures");
+}
+
+async fn assert_media_artwork_constraints_parity(pools: &DbPools) {
+    use marquee_db::entities::{collections, media_artwork, seasons};
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let now = Utc::now().fixed_offset();
+    let now_str = now.to_rfc3339();
+
+    let (item_id, season_id, col_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Artwork Parity Show".to_string()),
+                    sort_title: Set("artwork parity show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    name: Set(Some("Season 1".to_string())),
+                    overview: Set(None),
+                    poster_url: Set(Some("https://image.tmdb.org/t/p/w500/s1.jpg".to_string())),
+                    air_date: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let col = collections::ActiveModel {
+                    tmdb_id: Set(987_654_321),
+                    title: Set("Artwork Parity Collection".to_string()),
+                    overview: Set(None),
+                    poster_url: Set(Some("https://image.tmdb.org/t/p/w500/col.jpg".to_string())),
+                    backdrop_url: Set(None),
+                    monitored: Set(false),
+                    library_id: Set(None),
+                    root_folder_id: Set(None),
+                    quality_profile_id: Set(None),
+                    minimum_availability: Set("released".to_string()),
+                    search_on_add: Set(false),
+                    last_synced_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((item.id, season.id, col.id))
+            })
+        })
+        .await
+        .expect("insert artwork parity owners");
+
+    // 0 owners and 2 owners must be rejected.
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ('poster', 'https://example.com/a.jpg', 'abc', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork with zero owners",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, collection_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, {col_id}, 'poster', 'https://example.com/a.jpg', 'abc', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork with two owners",
+    )
+    .await;
+    // Invalid kind, state, and format must be rejected.
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'thumbnail', 'https://example.com/a.jpg', 'abc', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork invalid kind",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'poster', 'https://example.com/a.jpg', 'abc', 0, 0, 'bogus', 0, '{now_str}')"
+        ),
+        "media_artwork invalid state",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, format, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'poster', 'https://example.com/a.jpg', 'abc', 'svg', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "media_artwork invalid format",
+    )
+    .await;
+
+    // Insert one row for each owner type and verify partial unique index blocks duplicate.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_artwork::ActiveModel {
+                    media_item_id: Set(Some(item_id)),
+                    season_id: Set(None),
+                    collection_id: Set(None),
+                    kind: Set("poster".to_string()),
+                    source_url: Set("https://image.tmdb.org/t/p/w500/m.jpg".to_string()),
+                    source_url_hash: Set("h1".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("pending".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_artwork::ActiveModel {
+                    media_item_id: Set(None),
+                    season_id: Set(Some(season_id)),
+                    collection_id: Set(None),
+                    kind: Set("poster".to_string()),
+                    source_url: Set("https://image.tmdb.org/t/p/w500/s1.jpg".to_string()),
+                    source_url_hash: Set("h2".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("pending".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_artwork::ActiveModel {
+                    media_item_id: Set(None),
+                    season_id: Set(None),
+                    collection_id: Set(Some(col_id)),
+                    kind: Set("poster".to_string()),
+                    source_url: Set("https://image.tmdb.org/t/p/w500/col.jpg".to_string()),
+                    source_url_hash: Set("h3".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("pending".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert artwork rows for all 3 owners");
+
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_artwork (media_item_id, kind, source_url, source_url_hash, byte_size, variants_mask, state, failure_count, updated_at) \
+             VALUES ({item_id}, 'poster', 'https://example.com/dup.jpg', 'dup', 0, 0, 'pending', 0, '{now_str}')"
+        ),
+        "duplicate media_artwork (media_item_id, kind)",
+    )
+    .await;
+
+    // ON DELETE CASCADE for season, media_item, and collection.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                seasons::Entity::delete_by_id(season_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete season");
+    assert_eq!(
+        media_artwork::Entity::find()
+            .filter(media_artwork::Column::SeasonId.eq(season_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_items::Entity::delete_by_id(item_id).exec(tx).await?;
+                collections::Entity::delete_by_id(col_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("delete media_item and collection");
+    assert_eq!(
+        media_artwork::Entity::find()
+            .filter(media_artwork::Column::MediaItemId.eq(item_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        media_artwork::Entity::find()
+            .filter(media_artwork::Column::CollectionId.eq(col_id))
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
 }
 

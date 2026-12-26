@@ -24,7 +24,7 @@ use marquee_domain::{
     DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, TagId,
     VersionTargetId,
 };
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::indexers::{IndexerClient, RawRelease};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -221,7 +221,7 @@ impl AcquisitionService {
                     }
                 }
                 Err(CoreError::Conflict(_)) => {}
-                Err(e) => summary.errors.push(redact_urls_in_text(&e.to_string())),
+                Err(e) => summary.errors.push(redact_secrets_in_text(&e.to_string())),
             }
         }
 
@@ -461,7 +461,7 @@ impl AcquisitionService {
         let client = match self.build_indexer_adapter(idx_row) {
             Ok(c) => c,
             Err(err) => {
-                let msg = redact_urls_in_text(&err.to_string());
+                let msg = redact_secrets_in_text(&err.to_string());
                 self.record_indexer_outcome(idx_row.id, false, 0, Some(msg.clone()), None, true)
                     .await;
                 summary.errors.push(format!("{}: {}", idx_row.name, msg));
@@ -481,7 +481,7 @@ impl AcquisitionService {
             Err(err) => {
                 let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
                 let (retry_after, is_local) = classify_indexer_error(&err);
-                let msg = redact_urls_in_text(&err.to_string());
+                let msg = redact_secrets_in_text(&err.to_string());
                 self.record_indexer_outcome(
                     idx_row.id,
                     false,

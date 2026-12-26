@@ -101,7 +101,48 @@ pub fn validate_update_branch(raw: &str) -> Result<String, String> {
             "Branch name may only contain letters, numbers, '.', '_', '-', and '/'".to_string(),
         );
     }
+    for seg in branch.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('.')
+            || seg.ends_with('.')
+            || seg.to_ascii_lowercase().ends_with(".lock")
+        {
+            return Err("Branch name contains invalid path segment".to_string());
+        }
+    }
     Ok(branch.to_string())
+}
+
+fn validate_repo_segment(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("Invalid GitHub {label}"));
+    }
+    if trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Invalid GitHub {label} characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_clean_base_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).map_err(|_| format!("Invalid {label} URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("{label} must use http:// or https://"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{label} must not contain embedded credentials"));
+    }
+    if parsed.origin().ascii_serialization() == "null" {
+        return Err(format!("{label} must have a valid host"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Extracts `version = "..."` from `[workspace.package]` (or `[package]`) in a `Cargo.toml`.
@@ -122,10 +163,16 @@ pub fn parse_workspace_cargo_version(toml_text: &str) -> Option<String> {
         if let Some(rest) = line.strip_prefix("version") {
             let rest = rest.trim_start();
             if let Some(val) = rest.strip_prefix('=') {
-                let val = val.split('#').next().unwrap_or("").trim();
-                let unquoted = val.trim_matches('"').trim_matches('\'').trim();
-                if !unquoted.is_empty() {
-                    return Some(unquoted.to_string());
+                let val = val.trim_start();
+                let parsed = if let Some(after_q) = val.strip_prefix('"') {
+                    after_q.split_once('"').map(|(v, _)| v)
+                } else if let Some(after_q) = val.strip_prefix('\'') {
+                    after_q.split_once('\'').map(|(v, _)| v)
+                } else {
+                    Some(val.split('#').next().unwrap_or("").trim())
+                };
+                if let Some(v) = parsed.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(v.to_string());
                 }
             }
         }
@@ -144,6 +191,9 @@ fn encode_branch_segments(branch: &str) -> String {
 fn sanitize_commit_url(raw: Option<String>) -> Option<String> {
     let candidate = raw?.trim().to_string();
     let parsed = url::Url::parse(&candidate).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
     match parsed.scheme() {
         "https" | "http" => Some(candidate),
         _ => None,
@@ -164,15 +214,16 @@ pub async fn check_github_branch_update(
     if_none_match: Option<&str>,
 ) -> Result<BranchUpdateFetchResult, String> {
     let branch = validate_update_branch(branch)?;
+    let api_base = validate_clean_base_url(api_base, "api_base")?;
+    let raw_base = validate_clean_base_url(raw_base, "raw_base")?;
+    let owner = validate_repo_segment(owner, "owner")?;
+    let repo = validate_repo_segment(repo, "repo")?;
     let encoded_branch = encode_branch_segments(&branch);
     let client = http
         .default_client()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-    let commit_url = format!(
-        "{}/repos/{owner}/{repo}/commits/{encoded_branch}",
-        api_base.trim_end_matches('/')
-    );
+    let commit_url = format!("{api_base}/repos/{owner}/{repo}/commits/{encoded_branch}");
     let mut req = client
         .get(&commit_url)
         .timeout(UPDATE_CHECK_TIMEOUT)
@@ -232,14 +283,16 @@ pub async fn check_github_branch_update(
     });
 
     // Best-effort concurrent fetch of Cargo.toml (workspace version) and changelog.json (notes).
-    let raw_url = format!(
-        "{}/{owner}/{repo}/{encoded_branch}/Cargo.toml",
-        raw_base.trim_end_matches('/')
-    );
-    let changelog_url = format!(
-        "{}/{owner}/{repo}/{encoded_branch}/changelog.json",
-        raw_base.trim_end_matches('/')
-    );
+    // Pin to the exact commit SHA when valid hex to avoid Fastly CDN 5-minute branch skew.
+    let raw_ref = if commit_data.sha.len() == 40
+        && commit_data.sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        commit_data.sha.as_str()
+    } else {
+        encoded_branch.as_str()
+    };
+    let raw_url = format!("{raw_base}/{owner}/{repo}/{raw_ref}/Cargo.toml");
+    let changelog_url = format!("{raw_base}/{owner}/{repo}/{raw_ref}/changelog.json");
     let cargo_fut = async {
         match client.get(&raw_url).timeout(UPDATE_CHECK_TIMEOUT).send().await {
             Ok(r) if r.status().is_success() => read_limited_text(r, MAX_CARGO_TOML_BYTES)
@@ -295,6 +348,9 @@ mod tests {
         );
         assert!(validate_update_branch("").is_err());
         assert!(validate_update_branch("../evil").is_err());
+        assert!(validate_update_branch("foo/./bar").is_err());
+        assert!(validate_update_branch("foo/bar.lock").is_err());
+        assert!(validate_update_branch("foo/.hidden").is_err());
         assert!(validate_update_branch("branch with spaces").is_err());
         assert!(validate_update_branch("/leading").is_err());
     }
@@ -313,6 +369,14 @@ edition = "2024"
             parse_workspace_cargo_version(sample).as_deref(),
             Some("2.1.0-rc.2")
         );
+        let hash_in_val = r#"
+[workspace.package]
+version = "2.1.0+build#1" # trailing
+"#;
+        assert_eq!(
+            parse_workspace_cargo_version(hash_in_val).as_deref(),
+            Some("2.1.0+build#1")
+        );
     }
 
     #[test]
@@ -327,6 +391,10 @@ edition = "2024"
         assert_eq!(
             sanitize_commit_url(Some("http://127.0.0.1:8080/commit/abc".into())).as_deref(),
             Some("http://127.0.0.1:8080/commit/abc")
+        );
+        assert_eq!(
+            sanitize_commit_url(Some("https://user:pass@github.com/commit/abc".into())),
+            None
         );
         assert_eq!(
             sanitize_commit_url(Some("javascript:alert(1)".into())),

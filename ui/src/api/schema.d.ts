@@ -324,6 +324,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/artwork/collections/{id}/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_collection_artwork"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/artwork/media/{id}/seasons/{season_number}/poster": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_season_poster"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/artwork/media/{id}/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_media_artwork"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/change-password": {
         parameters: {
             query?: never;
@@ -3956,6 +4004,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/artwork/cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["artwork_clear_cache"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/artwork/stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["artwork_stats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/artwork/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["artwork_sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/backups": {
         parameters: {
             query?: never;
@@ -4584,6 +4680,25 @@ export interface components {
             seasons?: number[] | null;
             target_library_id?: components["schemas"]["LibraryId"] | null;
         };
+        ArtworkCacheClearResponse: {
+            /** Format: int64 */
+            cleared_rows: number;
+        };
+        ArtworkCacheStatsResponse: {
+            cache_dir: string;
+            /** Format: int64 */
+            cached_items: number;
+            enabled: boolean;
+            /** Format: int64 */
+            failed_items: number;
+            /** Format: int64 */
+            max_mb: number;
+            /** Format: int64 */
+            pending_items: number;
+            season_posters_enabled: boolean;
+            /** Format: int64 */
+            total_bytes: number;
+        };
         AssignFileEpisodesBody: {
             episode_ids: components["schemas"]["EpisodeId"][];
         };
@@ -4765,6 +4880,7 @@ export interface components {
             monitored: boolean;
             /** Format: int32 */
             monitored_episode_count: number;
+            poster_rev?: string | null;
             poster_url?: string | null;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             sort_title: string;
@@ -4866,6 +4982,7 @@ export interface components {
             media_item_id: components["schemas"]["MediaItemId"];
             media_type: components["schemas"]["MediaType"];
             monitored: boolean;
+            poster_rev?: string | null;
             poster_url?: string | null;
             /** Format: int32 */
             season_number?: number | null;
@@ -4989,6 +5106,7 @@ export interface components {
         };
         CollectionSummaryResponse: {
             available_count: number;
+            backdrop_rev?: string | null;
             backdrop_url?: string | null;
             /** Format: date-time */
             created_at: string;
@@ -5003,6 +5121,7 @@ export interface components {
             owned_count: number;
             part_count: number;
             parts: components["schemas"]["CollectionPartResponse"][];
+            poster_rev?: string | null;
             poster_url?: string | null;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
@@ -6406,7 +6525,12 @@ export interface components {
         };
         MediaItemDetailResponse: {
             aliases: components["schemas"]["MediaAliasDto"][];
+            backdrop_rev?: string | null;
             backdrop_url?: string | null;
+            banner_rev?: string | null;
+            banner_url?: string | null;
+            clearlogo_rev?: string | null;
+            clearlogo_url?: string | null;
             collection_id?: components["schemas"]["CollectionId"] | null;
             collection_name?: string | null;
             content_rating?: string | null;
@@ -6426,6 +6550,7 @@ export interface components {
             movie_details?: components["schemas"]["MovieDetailsResponse"] | null;
             original_language?: string | null;
             overview?: string | null;
+            poster_rev?: string | null;
             poster_url?: string | null;
             ratings: components["schemas"]["MediaRatingResponse"][];
             /** Format: int32 */
@@ -6447,6 +6572,7 @@ export interface components {
         /** @example 1 */
         MediaItemId: string;
         MediaItemSummaryResponse: {
+            backdrop_rev?: string | null;
             backdrop_url?: string | null;
             collection_id?: components["schemas"]["CollectionId"] | null;
             /** Format: date-time */
@@ -6457,6 +6583,7 @@ export interface components {
             /** Format: int32 */
             imdb_votes?: number | null;
             media_type: components["schemas"]["MediaType"];
+            poster_rev?: string | null;
             poster_url?: string | null;
             sort_title: string;
             status: string;
@@ -6524,6 +6651,16 @@ export interface components {
             extra_file_extensions: string[];
             /** @default true */
             import_extra_files: boolean;
+            /** @default false */
+            metadata_artwork_enabled: boolean;
+            /** @default true */
+            metadata_artwork_movies: boolean;
+            /** @default false */
+            metadata_artwork_overwrite: boolean;
+            /** @default true */
+            metadata_artwork_seasons: boolean;
+            /** @default true */
+            metadata_artwork_series: boolean;
             /** @default false */
             metadata_nfo_enabled: boolean;
             /** @default true */
@@ -6683,6 +6820,10 @@ export interface components {
         MediaType: "movie" | "series" | "anime";
         MetadataSettingsResponse: {
             anime_mapping_sync_enabled: boolean;
+            artwork_cache_enabled: boolean;
+            /** Format: int64 */
+            artwork_cache_max_mb: number;
+            artwork_cache_season_posters: boolean;
             default_episode_ordering: string;
             has_mdblist_api_key: boolean;
             has_tmdb_api_key: boolean;
@@ -6913,6 +7054,7 @@ export interface components {
             has_more: boolean;
             items: {
                 available_count: number;
+                backdrop_rev?: string | null;
                 backdrop_url?: string | null;
                 /** Format: date-time */
                 created_at: string;
@@ -6927,6 +7069,7 @@ export interface components {
                 owned_count: number;
                 part_count: number;
                 parts: components["schemas"]["CollectionPartResponse"][];
+                poster_rev?: string | null;
                 poster_url?: string | null;
                 quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
                 root_folder_id?: components["schemas"]["RootFolderId"] | null;
@@ -7086,6 +7229,7 @@ export interface components {
         Paginated_MediaItemSummaryResponse: {
             has_more: boolean;
             items: {
+                backdrop_rev?: string | null;
                 backdrop_url?: string | null;
                 collection_id?: components["schemas"]["CollectionId"] | null;
                 /** Format: date-time */
@@ -7096,6 +7240,7 @@ export interface components {
                 /** Format: int32 */
                 imdb_votes?: number | null;
                 media_type: components["schemas"]["MediaType"];
+                poster_rev?: string | null;
                 poster_url?: string | null;
                 sort_title: string;
                 status: string;
@@ -8340,6 +8485,7 @@ export interface components {
             id: components["schemas"]["SeasonId"];
             name?: string | null;
             overview?: string | null;
+            poster_rev?: string | null;
             poster_url?: string | null;
             /** Format: int32 */
             season_number: number;
@@ -9100,6 +9246,10 @@ export interface components {
         };
         UpdateMetadataSettingsBody: {
             anime_mapping_sync_enabled: boolean;
+            artwork_cache_enabled?: boolean;
+            /** Format: int64 */
+            artwork_cache_max_mb?: number;
+            artwork_cache_season_posters?: boolean;
             default_episode_ordering: string;
             imdb_ratings_sync_enabled?: boolean;
             include_adult: boolean;
@@ -9496,6 +9646,7 @@ export interface components {
             library_id: components["schemas"]["LibraryId"];
             media_item_id: components["schemas"]["MediaItemId"];
             media_type: components["schemas"]["MediaType"];
+            poster_rev?: string | null;
             poster_url?: string | null;
             /** Format: int32 */
             season_number?: number | null;
@@ -10553,6 +10704,171 @@ export interface operations {
             };
             /** @description Requires interactive session and watchlist/request permission */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_collection_artwork: {
+        parameters: {
+            query?: {
+                /** @description Optional size variant (`250`/`500` for posters; `180`/`360` for fanart; `70` for banner; `full` default). */
+                size?: string | null;
+                /** @description Optional content-hash cache-buster (`?v=<12-hex-rev>`). */
+                v?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Collection ID */
+                id: number;
+                /** @description Artwork kind (`poster` or `fanart`) */
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached JPEG collection artwork */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": unknown;
+                };
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid kind or size */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Artwork not available */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_season_poster: {
+        parameters: {
+            query?: {
+                /** @description Optional size variant (`250`/`500` for posters; `180`/`360` for fanart; `70` for banner; `full` default). */
+                size?: string | null;
+                /** @description Optional content-hash cache-buster (`?v=<12-hex-rev>`). */
+                v?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Canonical media item ID */
+                id: number;
+                /** @description Season number (0+) */
+                season_number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached JPEG season poster */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": unknown;
+                };
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid size or season number */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Artwork not available */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_media_artwork: {
+        parameters: {
+            query?: {
+                /** @description Optional size variant (`250`/`500` for posters; `180`/`360` for fanart; `70` for banner; `full` default). */
+                size?: string | null;
+                /** @description Optional content-hash cache-buster (`?v=<12-hex-rev>`). */
+                v?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Canonical media item ID */
+                id: number;
+                /** @description Artwork kind (`poster`, `fanart`, `banner`, or `clearlogo`) */
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached artwork image (JPEG or PNG) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": unknown;
+                };
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid kind or size */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Artwork not available */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12597,7 +12913,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing library.view permission */
+            /** @description Missing permission to subscribe to real-time events */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -19603,6 +19919,93 @@ export interface operations {
             };
         };
     };
+    artwork_clear_cache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Artwork cache cleared and queued for rebuild */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtworkCacheClearResponse"];
+                };
+            };
+            /** @description Interactive Admin session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    artwork_stats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local artwork cache statistics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtworkCacheStatsResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    artwork_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Artwork sync job enqueued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_backups: {
         parameters: {
             query?: never;
@@ -20048,7 +20451,7 @@ export interface operations {
                     "application/json": components["schemas"]["DeadOutboxEventResponse"][];
                 };
             };
-            /** @description Missing system.settings permission */
+            /** @description Missing interactive system.settings session */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -20077,6 +20480,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Missing interactive system.settings session or system.users for email/invite topics */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
             /** @description Not found */
             404: {
@@ -20110,8 +20522,26 @@ export interface operations {
                     "application/json": components["schemas"]["DeadOutboxEventResponse"];
                 };
             };
+            /** @description Missing interactive system.settings session or system.users for email/invite topics */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

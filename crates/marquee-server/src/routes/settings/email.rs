@@ -241,6 +241,9 @@ async fn test_email(
     Json(body): Json<TestEmailSettingsBody>,
 ) -> Result<Json<TestEmailSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("settings.email_test", principal.user_id)
+        .await?;
     let recipient_email = body.recipient_email.trim().to_string();
     let outcome = state
         .runtime

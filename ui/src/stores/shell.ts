@@ -312,17 +312,38 @@ export const useShellStore = defineStore('shell', () => {
     }, expDelay + jitter);
   }
 
-  async function verifySessionAfterSseErrors(gen: number): Promise<void> {
-    if (verifyingAuthOnError || gen !== telemetryGeneration) return;
+  function canConnectSse(auth: ReturnType<typeof useAuthStore>): boolean {
+    return auth.hasAnyPermission([
+      'library.view',
+      'system.settings',
+      'queue.view',
+      'requests.create',
+      'requests.manage',
+      'lists.personal',
+    ]);
+  }
+
+  async function verifySessionAfterSseErrors(gen: number): Promise<boolean> {
+    if (verifyingAuthOnError || gen !== telemetryGeneration) return false;
     verifyingAuthOnError = true;
     try {
-      await getCurrentUser();
+      const fresh = await getCurrentUser();
+      if (gen !== telemetryGeneration) return false;
+      const auth = useAuthStore();
+      auth.syncPrincipal(fresh);
+      return canConnectSse(auth);
     } catch (err) {
-      if (gen === telemetryGeneration && err instanceof ApiClientError && err.status === 401) {
+      if (
+        gen === telemetryGeneration &&
+        err instanceof ApiClientError &&
+        (err.status === 401 || err.status === 403)
+      ) {
         if (!notifyUnauthorized('/api/v1/events')) {
           useAuthStore().handleSessionExpired();
         }
+        return false;
       }
+      return gen === telemetryGeneration;
     } finally {
       verifyingAuthOnError = false;
     }
@@ -334,7 +355,7 @@ export const useShellStore = defineStore('shell', () => {
       typeof EventSource === 'undefined' ||
       !auth.isAuthenticated ||
       auth.demoPreview ||
-      !auth.hasAnyPermission(['library.view', 'requests.create', 'requests.manage'])
+      !canConnectSse(auth)
     ) {
       sseConnected.value = auth.demoPreview;
       sseConnecting.value = false;
@@ -382,8 +403,9 @@ export const useShellStore = defineStore('shell', () => {
         es.close();
         if (eventSource === es) eventSource = null;
         sseConnecting.value = false;
-        void verifySessionAfterSseErrors(gen);
-        scheduleSseReconnect(gen);
+        void verifySessionAfterSseErrors(gen).then((shouldReconnect) => {
+          if (shouldReconnect) scheduleSseReconnect(gen);
+        });
       } else {
         sseConnecting.value = true;
         sseRetryAttempt += 1;

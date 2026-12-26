@@ -319,7 +319,17 @@ impl CatalogService {
             .all(conn)
             .await?;
 
-        let items = rows.into_iter().map(model_to_item_summary).collect();
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let revs = crate::artwork::load_media_artwork_revs_conn(conn, &ids)
+            .await
+            .unwrap_or_default();
+        let items = rows
+            .into_iter()
+            .map(|row| {
+                let rev = revs.get(&row.id);
+                model_to_item_summary(row, rev)
+            })
+            .collect();
         Ok(Paginated::new(items, norm, total))
     }
 
@@ -380,7 +390,10 @@ impl CatalogService {
 
 }
 
-fn model_to_item_summary(row: media_items::Model) -> MediaItemSummary {
+fn model_to_item_summary(
+    row: media_items::Model,
+    revs: Option<&crate::artwork::MediaArtworkRevs>,
+) -> MediaItemSummary {
     let media_type = row.media_type.parse::<MediaType>().unwrap_or(MediaType::Movie);
     MediaItemSummary {
         id: MediaItemId::new(row.id),
@@ -391,6 +404,8 @@ fn model_to_item_summary(row: media_items::Model) -> MediaItemSummary {
         status: row.status,
         poster_url: row.poster_url,
         backdrop_url: row.backdrop_url,
+        poster_rev: revs.and_then(|r| r.poster_rev.clone()),
+        backdrop_rev: revs.and_then(|r| r.backdrop_rev.clone()),
         tmdb_rating: row.tmdb_rating,
         tmdb_votes: row.tmdb_votes,
         imdb_rating: row.imdb_rating,
@@ -548,16 +563,23 @@ async fn hydrate_media_item_detail(
                 });
         }
 
+        let season_ids: Vec<i64> = season_rows.iter().map(|s| s.id).collect();
+        let season_revs = crate::artwork::load_season_poster_revs_conn(conn, &season_ids)
+            .await
+            .unwrap_or_default();
+
         season_rows
             .into_iter()
             .map(|s| {
                 let episodes = eps_by_season.remove(&s.id).unwrap_or_default();
+                let poster_rev = season_revs.get(&s.id).map(|r| r.poster_rev.clone());
                 SeasonWithEpisodesView {
                     id: SeasonId::new(s.id),
                     season_number: s.season_number,
                     name: s.name,
                     overview: s.overview,
                     poster_url: s.poster_url,
+                    poster_rev,
                     air_date: s.air_date,
                     episodes,
                 }
@@ -596,6 +618,22 @@ async fn hydrate_media_item_detail(
         })
         .collect();
 
+    let item_revs = crate::artwork::load_media_artwork_revs_conn(conn, &[row.id])
+        .await
+        .unwrap_or_default();
+    let rev_opt = item_revs.get(&row.id);
+    let artwork_updated_at = rev_opt.and_then(|r| {
+        [
+            r.poster_updated_at,
+            r.backdrop_updated_at,
+            r.banner_updated_at,
+            r.clearlogo_updated_at,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    });
+
     Ok(MediaItemDetail {
         id: MediaItemId::new(row.id),
         media_type,
@@ -606,6 +644,13 @@ async fn hydrate_media_item_detail(
         status: row.status,
         poster_url: row.poster_url,
         backdrop_url: row.backdrop_url,
+        banner_url: rev_opt.and_then(|r| r.banner_url.clone()),
+        clearlogo_url: rev_opt.and_then(|r| r.clearlogo_url.clone()),
+        poster_rev: rev_opt.and_then(|r| r.poster_rev.clone()),
+        backdrop_rev: rev_opt.and_then(|r| r.backdrop_rev.clone()),
+        banner_rev: rev_opt.and_then(|r| r.banner_rev.clone()),
+        clearlogo_rev: rev_opt.and_then(|r| r.clearlogo_rev.clone()),
+        artwork_updated_at,
         runtime_mins: row.runtime_mins,
         content_rating: row.content_rating,
         tmdb_rating: row.tmdb_rating,

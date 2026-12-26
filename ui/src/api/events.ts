@@ -48,7 +48,7 @@ export interface SseEventMap {
     item_count: number;
   };
   /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */
-  'system.resync': { missed: number };
+  'system.resync': { resync: boolean };
 }
 
 export type SseEventName = keyof SseEventMap;

@@ -4,6 +4,7 @@
 //! inspection DTOs. Does *not* perform filesystem transfers or DB imports directly (`marquee-core`).
 //! Invariant: pure DTO translation; zero direct SeaORM queries.
 
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -14,9 +15,36 @@ use marquee_core::{AppRuntime, ImportFileRequest, ImportMode};
 use marquee_domain::{EpisodeId, MediaType, VersionTargetId};
 
 use crate::media::{arr_quality_payload, load_scoped_target_and_item};
-use crate::{ArrError, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
+use crate::{
+    ArrError, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScope, ArrScopeExt,
+};
 
 use super::{MAX_COMMAND_TARGET_IDS, load_target_scope_map_for_ids};
+
+const MAX_MANUAL_IMPORT_PATH_LEN: usize = 4096;
+
+fn validate_manual_import_path(raw: &str) -> Result<&Path, ArrError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_MANUAL_IMPORT_PATH_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(ArrError::bad_request(
+            "path must be a non-empty string without control characters",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ArrError::bad_request(
+            "path must be an absolute path without '..' components",
+        ));
+    }
+    Ok(path)
+}
 
 pub async fn manual_import_scan(
     State(runtime): State<Arc<AppRuntime>>,
@@ -28,10 +56,11 @@ pub async fn manual_import_scan(
     let folder = query
         .get_non_empty_str("folder")
         .ok_or_else(|| ArrError::bad_request("Query parameter 'folder' is required"))?;
+    let folder_path = validate_manual_import_path(folder)?;
     runtime
         .ensure_path_within_configured_roots(
             &principal,
-            std::path::Path::new(folder),
+            folder_path,
             "Scanning paths outside configured library root folders or remote path mappings requires system.settings permission",
         )
         .await?;
@@ -126,10 +155,9 @@ pub async fn manual_import_scan(
 pub async fn manual_import_execute(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.manage")?;
     let items: Vec<&Value> = if let Some(arr) = body.as_array() {
         arr.iter().collect()
     } else if body.is_object() {
@@ -156,6 +184,7 @@ pub async fn manual_import_execute(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ArrError::bad_request("path is required"))?;
+        let source_path = validate_manual_import_path(path)?;
         let movie_id = obj
             .get("movieId")
             .and_then(Value::as_i64)
@@ -218,16 +247,24 @@ pub async fn manual_import_execute(
                 "episodeIds cannot exceed 500 entries",
             ));
         }
-        let mode = match obj
-            .get("importMode")
-            .and_then(Value::as_str)
-            .unwrap_or("auto")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "copy" => ImportMode::Copy,
-            "move" => ImportMode::Move,
-            _ => ImportMode::Auto,
+        let mode = match obj.get("importMode") {
+            None | Some(Value::Null) => ImportMode::Auto,
+            Some(v) => {
+                let raw = v.as_str().map(str::trim).ok_or_else(|| {
+                    ArrError::bad_request("importMode must be 'Auto', 'Move', or 'Copy'")
+                })?;
+                if raw.eq_ignore_ascii_case("copy") {
+                    ImportMode::Copy
+                } else if raw.eq_ignore_ascii_case("move") {
+                    ImportMode::Move
+                } else if raw.eq_ignore_ascii_case("auto") {
+                    ImportMode::Auto
+                } else {
+                    return Err(ArrError::bad_request(format!(
+                        "Invalid importMode '{raw}'; expected 'Auto', 'Move', or 'Copy'"
+                    )));
+                }
+            }
         };
         let replace_existing = obj
             .get("replaceExisting")
@@ -239,7 +276,7 @@ pub async fn manual_import_execute(
         runtime
             .ensure_path_within_configured_roots(
                 &principal,
-                std::path::Path::new(path),
+                source_path,
                 "Importing files outside configured library root folders or remote path mappings requires system.settings permission",
             )
             .await?;
@@ -247,7 +284,7 @@ pub async fn manual_import_execute(
             target_id,
             is_movie,
             ImportFileRequest {
-                source_path: std::path::PathBuf::from(path),
+                source_path: source_path.to_path_buf(),
                 version_target_id: VersionTargetId::new(target_id),
                 episode_ids,
                 mode,

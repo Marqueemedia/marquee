@@ -138,6 +138,15 @@ vi.mock('@/api/mediaManagement', () => ({
     set_permissions: false,
     chmod_file: '644',
     chmod_folder: '755',
+    metadata_nfo_enabled: false,
+    metadata_nfo_movies: true,
+    metadata_nfo_series: true,
+    metadata_nfo_episodes: true,
+    metadata_artwork_enabled: false,
+    metadata_artwork_movies: true,
+    metadata_artwork_series: true,
+    metadata_artwork_seasons: true,
+    metadata_artwork_overwrite: false,
   }),
   putMediaManagementConfig: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getHygienePolicy: vi.fn().mockResolvedValue({
@@ -278,6 +287,7 @@ vi.mock('@/api/system', () => ({
   listJobs: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 50, has_more: false }),
   getJob: vi.fn().mockResolvedValue({ id: '900', kind: 'organize_apply_bulk', state: 'completed', result: null }),
   cancelJob: vi.fn().mockResolvedValue(undefined),
+  triggerArtworkSync: vi.fn().mockResolvedValue({ job_id: 'job-art-1' }),
 }));
 
 vi.mock('@/api/quality', () => ({
@@ -543,6 +553,71 @@ describe('Settings — Media, Quality & Tags', () => {
         minimum_free_space_mb: 0,
       }),
     );
+  });
+
+  it('Local Artwork Sidecars toggles sub-options, saves config, and triggers Artwork Sync', async () => {
+    const mmApi = await import('@/api/mediaManagement');
+    const sysApi = await import('@/api/system');
+    vi.mocked(mmApi.putMediaManagementConfig).mockClear();
+    vi.mocked(sysApi.triggerArtworkSync).mockClear();
+
+    const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+
+    const importingTab = wrapper.findAll('button').find((b) => b.text().includes('Importing & Safety'));
+    expect(importingTab).toBeDefined();
+    await importingTab!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).not.toContain('Overwrite existing artwork files');
+
+    const masterCheckbox = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Write Local Artwork Sidecars'))!
+      .find('input[type="checkbox"]');
+    await masterCheckbox.setValue(true);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Movies (poster, fanart, banner, clearlogo)');
+    expect(wrapper.text()).toContain('TV Series (poster, fanart, banner, clearlogo)');
+    expect(wrapper.text()).toContain('Season Posters (seasonXX-poster.jpg)');
+    expect(wrapper.text()).toContain('Overwrite existing artwork files');
+
+    const overwriteCheckbox = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Overwrite existing artwork files'))!
+      .find('input[type="checkbox"]');
+    await overwriteCheckbox.setValue(true);
+
+    // Sync button stays disabled while unsaved changes exist.
+    const syncBtnBefore = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Sync Existing Library Artwork'));
+    expect(syncBtnBefore).toBeDefined();
+    expect(syncBtnBefore!.attributes('disabled')).toBeDefined();
+
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(mmApi.putMediaManagementConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata_artwork_enabled: true,
+        metadata_artwork_movies: true,
+        metadata_artwork_series: true,
+        metadata_artwork_seasons: true,
+        metadata_artwork_overwrite: true,
+      }),
+    );
+
+    const syncBtnAfter = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Sync Existing Library Artwork'));
+    expect(syncBtnAfter!.attributes('disabled')).toBeUndefined();
+    await syncBtnAfter!.trigger('click');
+    await flushPromises();
+
+    expect(sysApi.triggerArtworkSync).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('Artwork sidecar sync queued.');
   });
 
   it('Bulk Organize tab uses server-side paginated preview, tracks exclusions, and queues a single cancellable bulk job', async () => {

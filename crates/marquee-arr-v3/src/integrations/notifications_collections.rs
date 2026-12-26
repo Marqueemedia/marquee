@@ -7,7 +7,11 @@
 //! `NotificationService::require_custom_script_admin_gate` (matching `/api/v1/notifications/*`).
 
 use super::*;
-use crate::ArrRequireSystemSettings;
+use crate::{ArrRequireLibraryManage, ArrRequireSystemSettings, ArrScope};
+use crate::media::{arr_collection_images_json, mediacover_cache_enabled};
+use marquee_domain::MediaType;
+
+const MAX_TAG_IDS: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Notifications (/notification)
@@ -213,6 +217,11 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
                 .collect()
         })
         .unwrap_or_default();
+    if tag_ids.len() > MAX_TAG_IDS {
+        return Err(ArrError::bad_request(format!(
+            "Too many tags (max {MAX_TAG_IDS})"
+        )));
+    }
 
     Ok(SaveNotificationChannelInput {
         name,
@@ -297,12 +306,25 @@ pub async fn update_notification(
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    let input = parse_arr_notification_input(&body)?;
+    let mut input = parse_arr_notification_input(&body)?;
     let channel_id = NotificationChannelId::new(id);
     runtime
         .notifications
         .require_custom_script_admin_gate(&principal, Some(input.channel_type), Some(channel_id))
         .await?;
+    let existing = runtime.notifications.get(channel_id).await?;
+    // Preserve Marquee-specific notification flags not represented in standard Arr v3 payloads.
+    input.enabled = body
+        .get("enabled")
+        .or_else(|| body.get("enable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(existing.enabled);
+    input.allow_insecure_tls = existing.allow_insecure_tls;
+    input.on_download_failed = existing.on_download_failed;
+    input.on_request_pending = existing.on_request_pending;
+    input.on_request_approved = existing.on_request_approved;
+    input.on_request_declined = existing.on_request_declined;
+    input.on_request_available = existing.on_request_available;
     let saved = runtime.notifications.update(channel_id, input).await?;
     Ok(Json(notification_to_arr_json(&saved)))
 }
@@ -336,22 +358,31 @@ pub async fn test_notification(
             .notifications
             .require_custom_script_admin_gate(&principal, None, Some(id))
             .await?;
-        runtime.notifications.test_channel(id).await?;
-    } else {
-        let input = parse_arr_notification_input(&body)?;
-        runtime
-            .notifications
-            .require_custom_script_admin_gate(&principal, Some(input.channel_type), None)
-            .await?;
-        runtime.notifications.test_unsaved(input, None).await?;
+        let has_unsaved_edits = body.as_object().is_some_and(|o| {
+            o.contains_key("implementation") || o.contains_key("fields") || o.contains_key("name")
+        });
+        if !has_unsaved_edits {
+            runtime.notifications.test_channel(id).await?;
+            return Ok(Json(json!({})));
+        }
     }
+    let mut input = parse_arr_notification_input(&body)?;
+    runtime
+        .notifications
+        .require_custom_script_admin_gate(&principal, Some(input.channel_type), existing_id)
+        .await?;
+    if let Some(id) = existing_id
+        && let Ok(existing) = runtime.notifications.get(id).await
+    {
+        input.allow_insecure_tls = existing.allow_insecure_tls;
+    }
+    runtime.notifications.test_unsaved(input, existing_id).await?;
     Ok(Json(json!({})))
 }
 
 pub async fn notification_schema(
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let all = [
         NotificationChannelType::Webhook,
         NotificationChannelType::Discord,
@@ -367,11 +398,53 @@ pub async fn notification_schema(
         .into_iter()
         .map(|ct| {
             let (imp, name, contract) = notification_type_to_arr(ct);
+            let fields = match ct {
+                NotificationChannelType::Discord => vec![
+                    arr_field("webHookUrl", json!("")),
+                    arr_field("username", json!("")),
+                ],
+                NotificationChannelType::Ntfy => vec![
+                    arr_field("serverUrl", json!("https://ntfy.sh")),
+                    arr_field("password", json!("")),
+                    arr_field("priority", json!(3)),
+                ],
+                NotificationChannelType::Gotify => vec![
+                    arr_field("serverUrl", json!("")),
+                    arr_field("appToken", json!("")),
+                    arr_field("priority", json!(5)),
+                ],
+                NotificationChannelType::Pushover => vec![
+                    arr_field("apiKey", json!("")),
+                    arr_field("userKey", json!("")),
+                    arr_field("priority", json!(0)),
+                ],
+                NotificationChannelType::Telegram => vec![
+                    arr_field("botToken", json!("")),
+                    arr_field("chatId", json!("")),
+                ],
+                NotificationChannelType::Webhook => vec![
+                    arr_field("url", json!("")),
+                    arr_field("password", json!("")),
+                ],
+                NotificationChannelType::Apprise => vec![
+                    arr_field("serverUrl", json!("")),
+                    arr_field("statelessUrls", json!("")),
+                    arr_field("configurationKey", json!("")),
+                    arr_field("tags", json!("")),
+                    arr_field("format", json!("text")),
+                ],
+                NotificationChannelType::CustomScript => vec![
+                    arr_field("path", json!("")),
+                    arr_field("arguments", json!("")),
+                    arr_field("timeoutSecs", json!(30)),
+                ],
+                NotificationChannelType::Email => vec![arr_field("to", json!(""))],
+            };
             json!({
                 "implementation": imp,
                 "implementationName": name,
                 "configContract": contract,
-                "fields": [arr_field("url", json!(""))]
+                "fields": fields,
             })
         })
         .collect();
@@ -399,7 +472,20 @@ fn parse_arr_min_availability(raw: &str) -> Option<MinimumAvailability> {
     }
 }
 
-fn collection_summary_to_arr_json(c: &CollectionSummary) -> Value {
+fn collection_summary_to_arr_json(
+    c: &CollectionSummary,
+    scope: ArrScope,
+    cache_enabled: bool,
+) -> Value {
+    let last_write = c.artwork_updated_at.unwrap_or(c.updated_at);
+    let images = arr_collection_images_json(
+        scope,
+        cache_enabled,
+        c.id.as_i64(),
+        c.poster_url.as_deref(),
+        c.backdrop_url.as_deref(),
+        last_write,
+    );
     json!({
         "id": c.id.as_i64(),
         "title": c.title,
@@ -410,13 +496,17 @@ fn collection_summary_to_arr_json(c: &CollectionSummary) -> Value {
         "qualityProfileId": c.quality_profile_id.map(|id| id.as_i64()).unwrap_or(0),
         "searchOnAdd": c.search_on_add,
         "minimumAvailability": min_availability_to_arr(c.minimum_availability),
-        "images": c.poster_url.as_ref().map(|u| vec![json!({"coverType": "poster", "remoteUrl": u})]).unwrap_or_default(),
+        "images": images,
         "missingMovies": c.missing_count,
     })
 }
 
-fn collection_detail_to_arr_json(c: &CollectionDetail) -> Value {
-    let mut base = collection_summary_to_arr_json(&c.summary);
+fn collection_detail_to_arr_json(
+    c: &CollectionDetail,
+    scope: ArrScope,
+    cache_enabled: bool,
+) -> Value {
+    let mut base = collection_summary_to_arr_json(&c.summary, scope, cache_enabled);
     if let Some(obj) = base.as_object_mut() {
         let movies: Vec<Value> = c
             .parts
@@ -435,46 +525,82 @@ fn collection_detail_to_arr_json(c: &CollectionDetail) -> Value {
     base
 }
 
+async fn ensure_collection_scope_movie(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+) -> Result<bool, ArrError> {
+    if !scope.allows_media_type(MediaType::Movie) {
+        return Ok(false);
+    }
+    if let ArrScope::Library(lib_id) = scope {
+        let lib = runtime.libraries.get(lib_id).await?;
+        if lib.media_type != MediaType::Movie {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub async fn list_collections(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     query: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let tmdb_filter = query.get_i32("tmdbId");
-    let page = runtime
+    if !ensure_collection_scope_movie(&runtime, scope).await? {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+    let tmdb_filter = query.get_i32("tmdbId").map(i64::from);
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    let rows = runtime
         .catalog
-        .list_collections(marquee_core::PageRequest {
-            page: Some(1),
-            page_size: Some(250),
-        })
+        .list_collections_for_library(scope.library_id(), tmdb_filter)
         .await?;
-    let items: Vec<Value> = page
-        .items
+    let items: Vec<Value> = rows
         .iter()
-        .filter(|c| tmdb_filter.is_none_or(|t| c.tmdb_id == t))
-        .map(collection_summary_to_arr_json)
+        .map(|c| collection_summary_to_arr_json(c, scope, cache_enabled))
         .collect();
     Ok(Json(Value::Array(items)))
 }
 
 pub async fn get_collection(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let detail = runtime.catalog.get_collection(CollectionId::new(id)).await?;
-    Ok(Json(collection_detail_to_arr_json(&detail)))
+    if !ensure_collection_scope_movie(&runtime, scope).await? {
+        return Err(ArrError::not_found(format!("Collection {id} not found")));
+    }
+    let cid = CollectionId::new(id);
+    if let ArrScope::Library(lib_id) = scope
+        && !runtime.catalog.collection_visible_in_library(cid, lib_id).await?
+    {
+        return Err(ArrError::not_found(format!("Collection {id} not found")));
+    }
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    let detail = runtime.catalog.get_collection(cid).await?;
+    Ok(Json(collection_detail_to_arr_json(&detail, scope, cache_enabled)))
 }
 
 pub async fn update_collection(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.manage")?;
+    if !ensure_collection_scope_movie(&runtime, scope).await? {
+        return Err(ArrError::not_found(format!("Collection {id} not found")));
+    }
+    let cid = CollectionId::new(id);
+    if let ArrScope::Library(lib_id) = scope
+        && !runtime.catalog.collection_visible_in_library(cid, lib_id).await?
+    {
+        return Err(ArrError::not_found(format!("Collection {id} not found")));
+    }
     let obj = body
         .as_object()
         .ok_or_else(|| ArrError::bad_request("Expected JSON object"))?;
@@ -490,6 +616,14 @@ pub async fn update_collection(
         .get("libraryId")
         .and_then(Value::as_i64)
         .map(|lid| (lid > 0).then(|| LibraryId::new(lid)));
+    if let ArrScope::Library(scoped_lib_id) = scope
+        && let Some(Some(req_lib_id)) = library_id
+        && req_lib_id != scoped_lib_id
+    {
+        return Err(ArrError::bad_request(
+            "Requested libraryId does not match this library-scoped Arr endpoint",
+        ));
+    }
     let root_folder_id = obj
         .get("rootFolderId")
         .and_then(Value::as_i64)
@@ -498,7 +632,7 @@ pub async fn update_collection(
     let updated = runtime
         .catalog
         .update_collection(
-            CollectionId::new(id),
+            cid,
             UpdateCollectionInput {
                 monitored: obj.get("monitored").and_then(Value::as_bool),
                 library_id,
@@ -509,5 +643,6 @@ pub async fn update_collection(
             },
         )
         .await?;
-    Ok(Json(collection_detail_to_arr_json(&updated)))
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    Ok(Json(collection_detail_to_arr_json(&updated, scope, cache_enabled)))
 }

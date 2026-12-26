@@ -88,6 +88,8 @@ pub struct TmdbMovieDetails {
     pub status: String,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub clearlogo_url: Option<String>,
     pub runtime_mins: Option<i32>,
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
@@ -139,6 +141,8 @@ pub struct TmdbTvDetails {
     pub status: String,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub clearlogo_url: Option<String>,
     pub runtime_mins: Option<i32>,
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
@@ -594,6 +598,77 @@ pub(super) fn collect_tmdb_alternative_titles(
     out
 }
 
+#[derive(Default, Deserialize)]
+pub(super) struct TmdbImagesRaw {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) logos: Vec<TmdbImageEntryRaw>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TmdbImageEntryRaw {
+    pub(super) file_path: Option<String>,
+    pub(super) iso_639_1: Option<String>,
+    pub(super) vote_average: Option<f64>,
+    pub(super) vote_count: Option<i32>,
+}
+
+/// Selects the best raster (non-SVG) clearlogo URL from TMDB `images.logos`, ranking
+/// preferred language > English > language-neutral > other, then PNG over other raster formats,
+/// then vote average and vote count.
+pub(super) fn select_best_tmdb_logo(
+    images: Option<&TmdbImagesRaw>,
+    preferred_lang: &str,
+) -> Option<String> {
+    let logos = &images?.logos;
+    let pref2 = preferred_lang
+        .split(['-', '_'])
+        .next()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut best: Option<(u8, u8, i64, i32, &str)> = None;
+    for entry in logos {
+        let Some(fp) = entry
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let lower_fp = fp.to_ascii_lowercase();
+        if lower_fp.ends_with(".svg") {
+            continue;
+        }
+        let is_png = u8::from(lower_fp.ends_with(".png"));
+        let lang_rank = match entry
+            .iso_639_1
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(l) if pref2.as_deref().is_some_and(|p| l.eq_ignore_ascii_case(p)) => 4,
+            Some(l) if l.eq_ignore_ascii_case("en") => 3,
+            None => 2,
+            Some(_) => 1,
+        };
+        let score_key = entry
+            .vote_average
+            .filter(|v| v.is_finite())
+            .map(|v| (v * 100.0) as i64)
+            .unwrap_or(0);
+        let votes = entry.vote_count.unwrap_or(0);
+        let key = (lang_rank, is_png, score_key, votes);
+        let replace = match best {
+            None => true,
+            Some((bl, bp, bs, bv, _)) => key > (bl, bp, bs, bv),
+        };
+        if replace {
+            best = Some((lang_rank, is_png, score_key, votes, fp));
+        }
+    }
+    best.and_then(|(_, _, _, _, fp)| super::image_url(super::TMDB_IMAGE_BASE, Some(fp.to_string())))
+}
+
 #[derive(Deserialize)]
 pub(super) struct TmdbMovieDetailRaw {
     pub(super) id: i32,
@@ -621,6 +696,8 @@ pub(super) struct TmdbMovieDetailRaw {
     pub(super) belongs_to_collection: Option<TmdbCollectionRaw>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) credits: TmdbMovieCreditsRaw,
+    #[serde(default)]
+    pub(super) images: Option<TmdbImagesRaw>,
 }
 
 #[derive(Default, Deserialize)]
@@ -690,6 +767,8 @@ pub(super) struct TmdbTvDetailRaw {
     pub(super) aggregate_credits: TmdbTvAggregateCreditsRaw,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) credits: TmdbMovieCreditsRaw,
+    #[serde(default)]
+    pub(super) images: Option<TmdbImagesRaw>,
 }
 
 #[derive(Deserialize)]

@@ -150,6 +150,7 @@ impl ReadModelService {
                             media_type: mt,
                             title: item.title.clone(),
                             poster_url: item.poster_url.clone(),
+                            poster_rev: None,
                             episode_id: Some(EpisodeId::new(ep.id)),
                             season_number: Some(ep.season_number),
                             episode_number: Some(ep.episode_number),
@@ -193,6 +194,7 @@ impl ReadModelService {
                             media_type: MediaType::Movie,
                             title: item.title.clone(),
                             poster_url: item.poster_url.clone(),
+                            poster_rev: None,
                             episode_id: None,
                             season_number: None,
                             episode_number: None,
@@ -212,6 +214,15 @@ impl ReadModelService {
                 .then_with(|| a.season_number.cmp(&b.season_number))
                 .then_with(|| a.episode_number.cmp(&b.episode_number))
         });
+
+        let media_ids: Vec<i64> = entries.iter().map(|e| e.media_item_id.as_i64()).collect();
+        if let Ok(revs) = crate::artwork::load_media_artwork_revs_conn(conn, &media_ids).await {
+            for entry in &mut entries {
+                entry.poster_rev = revs
+                    .get(&entry.media_item_id.as_i64())
+                    .and_then(|r| r.poster_rev.clone());
+            }
+        }
 
         Ok(entries)
     }

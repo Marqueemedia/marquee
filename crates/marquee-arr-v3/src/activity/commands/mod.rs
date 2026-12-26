@@ -1,0 +1,539 @@
+//! Arr v3 `/command` dispatcher, status polling, and visibility scoping.
+//!
+//! Owns command allowlisting, pre-body/per-command RBAC, scope sanitization, and job-list
+//! visibility filtering across `search`, `library`, and `downloaded_scan` submodules.
+//! Does *not* execute jobs or query SeaORM (`marquee-core::jobs`).
+//! Invariants: `Backup` forces `config_json` for non-admin callers (H-2); `GET /command*` requires
+//! `library.view || queue.view || system.settings` and checks per-job visibility (H-3).
+
+mod downloaded_scan;
+mod library;
+mod search;
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use serde_json::{Map, Value, json};
+
+use marquee_core::jobs::{
+    DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_RSS_SYNC, is_library_job_kind,
+    is_queue_job_kind, library_scan_dedup_key,
+};
+use marquee_core::{
+    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
+    JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_RSS_SYNC, JobView, PageRequest,
+};
+use marquee_domain::{JobId, JobState, LibraryId, QueueClass};
+
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrRequireAnyCommandPermission, ArrScope, ArrScopeExt,
+    resolve_scope_media_types,
+};
+
+use self::downloaded_scan::handle_downloaded_scan_command;
+use self::library::{
+    handle_clear_blocklist_command, handle_rename_command, handle_targeted_refresh_or_rescan,
+};
+use self::search::{handle_sweep_command, handle_targeted_search_command};
+
+const MAX_COMMAND_NAME_LEN: usize = 128;
+const MAX_COMMAND_LIST_RESULTS: usize = 50;
+const MAX_COMMAND_SCAN_PAGES: u64 = 5;
+
+const ALLOWED_ARR_COMMAND_FIELDS: &[&str] = &[
+    "name",
+    "movieId",
+    "movieIds",
+    "seriesId",
+    "seriesIds",
+    "seasonNumber",
+    "episodeIds",
+    "sendUpdatesToClient",
+    "isTypeExclusive",
+    "files",
+    "path",
+    "downloadClientId",
+    "importMode",
+];
+
+const DOWNLOADED_SCAN_ONLY_FIELDS: &[&str] = &["path", "downloadClientId", "importMode"];
+
+fn require_command_read_permission(principal: &AuthPrincipal) -> Result<(), ArrError> {
+    if principal.has_permission("library.view")
+        || principal.has_permission("queue.view")
+        || principal.has_permission("system.settings")
+    {
+        Ok(())
+    } else {
+        Err(ArrError::forbidden(
+            "Missing required permission (library.view, queue.view, or system.settings)",
+        ))
+    }
+}
+
+fn job_visible_to_principal(job: &JobView, principal: &AuthPrincipal) -> bool {
+    if principal.has_permission("system.settings") {
+        return true;
+    }
+    if is_library_job_kind(&job.kind) {
+        return principal.has_permission("library.view");
+    }
+    if is_queue_job_kind(&job.kind) {
+        return principal.has_permission("queue.view");
+    }
+    false
+}
+
+fn job_visible_in_scope(job: &JobView, scope: ArrScope) -> bool {
+    match scope {
+        ArrScope::Unified => true,
+        ArrScope::Library(lib_id) => {
+            job.payload.get("library_id").and_then(Value::as_i64) == Some(lib_id.as_i64())
+                || job.payload.get("arr_scope").and_then(Value::as_str)
+                    == Some(scope.scope_tag().as_str())
+        }
+        ArrScope::Radarr => {
+            job.payload.get("arr_scope").and_then(Value::as_str) == Some("radarr")
+        }
+        ArrScope::Sonarr => {
+            job.payload.get("arr_scope").and_then(Value::as_str) == Some("sonarr")
+        }
+    }
+}
+
+fn job_state_to_arr_status(state: JobState) -> &'static str {
+    match state {
+        JobState::Queued => "queued",
+        JobState::Running => "started",
+        JobState::Succeeded => "completed",
+        JobState::Failed => "failed",
+        JobState::Cancelled => "aborted",
+    }
+}
+
+pub(super) fn job_to_arr_command(job: &JobView) -> Value {
+    let arr_name = job
+        .payload
+        .get("arr_command")
+        .and_then(Value::as_str)
+        .unwrap_or(&job.kind);
+    json!({
+        "id": job.id.as_i64(),
+        "name": arr_name,
+        "commandName": arr_name,
+        "message": job.progress_message.clone().or_else(|| job.error_message.clone()),
+        "body": job.payload,
+        "priority": "normal",
+        "status": job_state_to_arr_status(job.state),
+        "result": if job.state == JobState::Succeeded { "successful" } else if job.state == JobState::Failed { "unsuccessful" } else { "unknown" },
+        "queued": job.created_at,
+        "started": job.started_at,
+        "ended": job.finished_at,
+        "trigger": "manual",
+    })
+}
+
+pub(super) fn collect_body_i64_ids(
+    body_obj: &Map<String, Value>,
+    single_key: &str,
+    multi_key: &str,
+) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(id) = body_obj
+        .get(single_key)
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        && seen.insert(id)
+    {
+        ids.push(id);
+    }
+    if let Some(arr) = body_obj.get(multi_key).and_then(Value::as_array) {
+        for val in arr {
+            if let Some(id) = val.as_i64().filter(|v| *v > 0)
+                && seen.insert(id)
+            {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+pub(super) fn ensure_target_in_scoped_library(
+    target_library_id: LibraryId,
+    scoped_library_id: Option<i64>,
+    label: &str,
+    tid: i64,
+) -> Result<(), ArrError> {
+    if let Some(req_lib) = scoped_library_id
+        && target_library_id.as_i64() != req_lib
+    {
+        return Err(ArrError::not_found(format!("{label} {tid} not found")));
+    }
+    Ok(())
+}
+
+pub(super) async fn enqueue_arr_command_job(
+    runtime: &AppRuntime,
+    principal: &AuthPrincipal,
+    kind: &str,
+    queue_class: QueueClass,
+    dedup_key: Option<String>,
+    payload: Value,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    let enqueued = runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: kind.to_string(),
+            queue_class,
+            dedup_key,
+            priority: 5,
+            payload,
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    let job = runtime.jobs.get(enqueued.job_id).await?;
+    Ok((StatusCode::CREATED, Json(job_to_arr_command(&job))))
+}
+
+fn canonical_arr_command_name(raw: &str) -> Option<&'static str> {
+    const KNOWN: &[&str] = &[
+        "Backup",
+        "DownloadedMoviesScan",
+        "DownloadedEpisodesScan",
+        "RefreshMonitoredDownloads",
+        "RssSync",
+        "MoviesSearch",
+        "SeriesSearch",
+        "SeasonSearch",
+        "EpisodeSearch",
+        "MissingMoviesSearch",
+        "MissingEpisodeSearch",
+        "CutoffUnmetMoviesSearch",
+        "CutoffUnmetEpisodeSearch",
+        "RefreshMovie",
+        "RescanMovie",
+        "RefreshSeries",
+        "RescanSeries",
+        "RescanFolders",
+        "RenameFiles",
+        "RenameMovie",
+        "ClearBlocklist",
+    ];
+    KNOWN
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(raw))
+}
+
+fn require_command_permission(name: &str, principal: &AuthPrincipal) -> Result<(), ArrError> {
+    match name {
+        "Backup" => principal.require_permission("system.settings")?,
+        "DownloadedMoviesScan"
+        | "DownloadedEpisodesScan"
+        | "RefreshMonitoredDownloads"
+        | "RssSync"
+        | "MoviesSearch"
+        | "SeriesSearch"
+        | "SeasonSearch"
+        | "EpisodeSearch"
+        | "MissingMoviesSearch"
+        | "MissingEpisodeSearch"
+        | "CutoffUnmetMoviesSearch"
+        | "CutoffUnmetEpisodeSearch"
+        | "ClearBlocklist" => {
+            principal.require_permission("queue.manage")?;
+        }
+        "RefreshMovie"
+        | "RescanMovie"
+        | "RefreshSeries"
+        | "RescanSeries"
+        | "RescanFolders"
+        | "RenameFiles"
+        | "RenameMovie" => {
+            principal.require_permission("library.manage")?;
+        }
+        _ => unreachable!("canonical_arr_command_name only returns known commands"),
+    }
+    Ok(())
+}
+
+async fn build_sanitized_command_payload(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    name: &str,
+    body_obj: &Map<String, Value>,
+) -> Result<(Map<String, Value>, Option<i64>), ArrError> {
+    let is_downloaded_scan = matches!(name, "DownloadedMoviesScan" | "DownloadedEpisodesScan");
+    if !is_downloaded_scan {
+        for field in DOWNLOADED_SCAN_ONLY_FIELDS {
+            if body_obj.contains_key(*field) {
+                return Err(ArrError::bad_request(format!(
+                    "Field '{field}' is only supported for DownloadedMoviesScan and DownloadedEpisodesScan"
+                )));
+            }
+        }
+    }
+
+    let mut base_payload = Map::new();
+    for key in ALLOWED_ARR_COMMAND_FIELDS {
+        if let Some(val) = body_obj.get(*key) {
+            base_payload.insert((*key).to_string(), val.clone());
+        }
+    }
+    base_payload.insert("arr_command".to_string(), json!(name));
+    base_payload.insert("arr_scope".to_string(), json!(scope.scope_tag()));
+
+    let req_lib_opt = body_obj
+        .get("libraryId")
+        .or_else(|| body_obj.get("library_id"))
+        .and_then(Value::as_i64);
+
+    if let Some(lib_id) = scope.library_id() {
+        if let Some(req_lib) = req_lib_opt
+            && req_lib != lib_id.as_i64()
+        {
+            return Err(ArrError::bad_request(
+                "Requested libraryId does not match this library-scoped Arr endpoint",
+            ));
+        }
+        base_payload.insert("library_id".to_string(), json!(lib_id.as_i64()));
+    } else if let Some(req_lib) = req_lib_opt {
+        if req_lib <= 0 {
+            return Err(ArrError::bad_request("Invalid libraryId"));
+        }
+        let lib = runtime.libraries.get(LibraryId::new(req_lib)).await?;
+        if !scope.allows_library(lib.id, lib.media_type) {
+            return Err(ArrError::bad_request(
+                "Requested libraryId is outside this Arr scope",
+            ));
+        }
+        base_payload.insert("library_id".to_string(), json!(lib.id.as_i64()));
+    }
+
+    let scoped_library_id = base_payload.get("library_id").and_then(Value::as_i64);
+    Ok((base_payload, scoped_library_id))
+}
+
+async fn inject_scope_media_types(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    scoped_library_id: Option<i64>,
+    payload: &mut Map<String, Value>,
+) -> Result<(), ArrError> {
+    if scoped_library_id.is_none()
+        && let Some(mts) = resolve_scope_media_types(runtime, scope).await?
+    {
+        let arr: Vec<String> = mts.into_iter().map(|m| m.as_str().to_string()).collect();
+        payload.insert("media_types".to_string(), json!(arr));
+    }
+    Ok(())
+}
+
+pub async fn run_command(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireAnyCommandPermission(principal): ArrRequireAnyCommandPermission,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    let Some(body_obj) = body.as_object() else {
+        return Err(ArrError::bad_request("Command body must be a JSON object"));
+    };
+    let raw_name = body_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ArrError::bad_request("Command 'name' is required"))?;
+    if raw_name.chars().count() > MAX_COMMAND_NAME_LEN || raw_name.chars().any(char::is_control) {
+        return Err(ArrError::bad_request("Invalid command 'name'"));
+    }
+    let Some(name) = canonical_arr_command_name(raw_name) else {
+        return Err(ArrError::bad_request(format!(
+            "Unsupported Arr v3 command '{raw_name}'"
+        )));
+    };
+
+    // Check RBAC BEFORE validating command arguments so unauthorized callers always get 403.
+    require_command_permission(name, &principal)?;
+
+    let (mut base_payload, scoped_library_id) =
+        build_sanitized_command_payload(&runtime, scope, name, body_obj).await?;
+
+    match name {
+        "ClearBlocklist" => handle_clear_blocklist_command(&runtime, scope, scoped_library_id).await,
+        "RenameFiles" | "RenameMovie" => {
+            handle_rename_command(&runtime, scope, &principal, name, body_obj, scoped_library_id)
+                .await
+        }
+        "MoviesSearch" | "SeriesSearch" | "SeasonSearch" | "EpisodeSearch" => {
+            handle_targeted_search_command(
+                &runtime,
+                scope,
+                &principal,
+                name,
+                body_obj,
+                base_payload,
+                scoped_library_id,
+            )
+            .await
+        }
+        "MissingMoviesSearch"
+        | "CutoffUnmetMoviesSearch"
+        | "MissingEpisodeSearch"
+        | "CutoffUnmetEpisodeSearch" => {
+            handle_sweep_command(&runtime, scope, &principal, name, base_payload).await
+        }
+        "RefreshMovie" | "RescanMovie" | "RefreshSeries" | "RescanSeries" => {
+            if let Some(res) = handle_targeted_refresh_or_rescan(
+                &runtime,
+                scope,
+                &principal,
+                name,
+                body_obj,
+                &base_payload,
+                scoped_library_id,
+            )
+            .await?
+            {
+                return Ok(res);
+            }
+            if matches!(name, "RefreshMovie" | "RefreshSeries") {
+                base_payload.insert("refresh_metadata".to_string(), json!(true));
+            }
+            inject_scope_media_types(&runtime, scope, scoped_library_id, &mut base_payload).await?;
+            let dedup_key = Some(
+                scoped_library_id
+                    .map(library_scan_dedup_key)
+                    .unwrap_or_else(|| DEDUP_LIBRARY_SCAN_ALL.to_string()),
+            );
+            enqueue_arr_command_job(
+                &runtime,
+                &principal,
+                JOB_LIBRARY_RESCAN,
+                QueueClass::DiskIo,
+                dedup_key,
+                Value::Object(base_payload),
+            )
+            .await
+        }
+        "DownloadedMoviesScan" | "DownloadedEpisodesScan" => {
+            handle_downloaded_scan_command(
+                &runtime,
+                scope,
+                &principal,
+                name,
+                body_obj,
+                base_payload,
+                scoped_library_id,
+            )
+            .await
+        }
+        "RescanFolders" | "RefreshMonitoredDownloads" | "RssSync" | "Backup" => {
+            let (job_kind, queue_class, dedup_key) = match name {
+                "RescanFolders" => {
+                    inject_scope_media_types(&runtime, scope, scoped_library_id, &mut base_payload)
+                        .await?;
+                    (
+                        JOB_LIBRARY_RESCAN,
+                        QueueClass::DiskIo,
+                        Some(
+                            scoped_library_id
+                                .map(library_scan_dedup_key)
+                                .unwrap_or_else(|| DEDUP_LIBRARY_SCAN_ALL.to_string()),
+                        ),
+                    )
+                }
+                "RefreshMonitoredDownloads" => (
+                    JOB_COMPLETED_DOWNLOAD_HANDLING,
+                    QueueClass::DiskIo,
+                    Some(DEDUP_CDH.to_string()),
+                ),
+                "RssSync" => (
+                    JOB_RSS_SYNC,
+                    QueueClass::ExternalApi,
+                    Some(DEDUP_RSS_SYNC.to_string()),
+                ),
+                "Backup" => {
+                    // H-2: Non-admin callers with `system.settings` are restricted to config_json
+                    // backups so Arr commands cannot trigger full SQLite/PG dumps containing IAM secrets.
+                    let can_full_backup = principal.is_effective_admin()
+                        && principal.has_permission("system.settings")
+                        && principal.has_permission("system.users");
+                    let dedup = if !can_full_backup {
+                        base_payload.insert("kind".to_string(), json!("config_json"));
+                        "config_backup:config_json".to_string()
+                    } else {
+                        DEDUP_CONFIG_BACKUP.to_string()
+                    };
+                    (JOB_CONFIG_BACKUP, QueueClass::DiskIo, Some(dedup))
+                }
+                _ => unreachable!(),
+            };
+            enqueue_arr_command_job(
+                &runtime,
+                &principal,
+                job_kind,
+                queue_class,
+                dedup_key,
+                Value::Object(base_payload),
+            )
+            .await
+        }
+        _ => Err(ArrError::bad_request(format!(
+            "Unsupported Arr v3 command '{name}'"
+        ))),
+    }
+}
+
+pub async fn list_commands(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    require_command_read_permission(&principal)?;
+    let mut out = Vec::new();
+    for page_num in 1..=MAX_COMMAND_SCAN_PAGES {
+        let page = runtime
+            .jobs
+            .list(
+                PageRequest {
+                    page: Some(page_num),
+                    page_size: Some(100),
+                },
+                None,
+                None,
+            )
+            .await?;
+        for job in &page.items {
+            if job_visible_in_scope(job, scope) && job_visible_to_principal(job, &principal) {
+                out.push(job_to_arr_command(job));
+                if out.len() >= MAX_COMMAND_LIST_RESULTS {
+                    return Ok(Json(Value::Array(out)));
+                }
+            }
+        }
+        if !page.has_more {
+            break;
+        }
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn get_command(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    require_command_read_permission(&principal)?;
+    let job = runtime.jobs.get(JobId::new(id)).await?;
+    if !job_visible_in_scope(&job, scope) || !job_visible_to_principal(&job, &principal) {
+        return Err(ArrError::not_found(format!("Command {id} not found")));
+    }
+    Ok(Json(job_to_arr_command(&job)))
+}

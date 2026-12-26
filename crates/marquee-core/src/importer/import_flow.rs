@@ -239,6 +239,7 @@ impl ImportService {
             .as_ref()
             .map(|r| r.new_folder_path.clone())
             .unwrap_or_else(|| old_folder_path.clone());
+        let dest_folder_rel_for_sidecar = dest_folder_rel.clone();
 
         let superseded_entries =
             collect_superseded_entries(&ctx, &ep_ids_raw, req.replace_existing);
@@ -314,6 +315,11 @@ impl ImportService {
             .map(|r| r.replace_sibling_files.clone())
             .unwrap_or_default();
 
+        let effective_folder_path = prepared
+            .updated_standalone_folder_path
+            .clone()
+            .unwrap_or(dest_folder_rel_for_sidecar);
+
         let commit_input = ImportCommitInput {
             target_id: ctx.target.id,
             media_item_id: ctx.media_item.id,
@@ -384,6 +390,21 @@ impl ImportService {
 
         if cfg.metadata_nfo_enabled && !cfg.read_only_mode {
             write_import_nfo_sidecars(&cfg, &ctx, &matched_episodes, &root_path, &prepared.dest_abs)
+                .await;
+        }
+        if cfg.metadata_artwork_enabled
+            && !cfg.read_only_mode
+            && let Some(ref artwork) = self.artwork
+        {
+            artwork
+                .export_import_sidecars(
+                    &cfg,
+                    ctx.media_item.id,
+                    &ctx.media_item.media_type,
+                    &root_path,
+                    &effective_folder_path,
+                    Some(&prepared.dest_abs),
+                )
                 .await;
         }
 
@@ -676,7 +697,7 @@ impl ImportService {
 
                     if let Some(ref old_path_str) = input.old_refresh_path_str {
                         let old_dedup = hash_dedup_key("ms_refresh:delete", old_path_str);
-                        OutboxDispatcher::enqueue_in_tx(
+                        OutboxDispatcher::enqueue_in_tx_debounced(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -689,11 +710,12 @@ impl ImportService {
                                     "path": old_path_str,
                                 }),
                             },
+                            crate::outbox::MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
                         )
                         .await?;
                     }
 
-                    OutboxDispatcher::enqueue_in_tx(
+                    OutboxDispatcher::enqueue_in_tx_debounced(
                         tx,
                         OutboxEventInput {
                             topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -706,6 +728,7 @@ impl ImportService {
                                 "path": input.dest_parent_str,
                             }),
                         },
+                        crate::outbox::MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
                     )
                     .await?;
 

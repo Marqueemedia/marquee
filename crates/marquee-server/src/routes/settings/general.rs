@@ -312,7 +312,7 @@ async fn get_proxy_diagnostics(
 ) -> Result<Json<ProxyDiagnosticsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let general = state.runtime.settings.get_general().await?;
-    let auth = state.runtime.settings.get_auth().await?;
+    let auth_settings = state.runtime.settings.get_auth_public().await?;
 
     let observed_headers = ObservedProxyHeadersDto {
         host: header_str(&headers, "host"),
@@ -322,7 +322,7 @@ async fn get_proxy_diagnostics(
         cf_connecting_ip: header_str(&headers, "cf-connecting-ip"),
     };
 
-    let (fa_user, fa_email, fa_groups, _) = auth.settings.forward_auth.effective_headers();
+    let (fa_user, fa_email, fa_groups, _) = auth_settings.forward_auth.effective_headers();
     let mut detected_forward_auth_headers = BTreeMap::new();
     for hname in [
         fa_user,
@@ -371,7 +371,7 @@ async fn get_proxy_diagnostics(
                 .to_string(),
         );
     }
-    if auth.settings.forward_auth.enabled && !ctx.is_trusted_proxy {
+    if auth_settings.forward_auth.enabled && !ctx.is_trusted_proxy {
         suggestions.push(
             "Forward-Auth is enabled, but this request did not come from a trusted proxy. Forward-Auth headers are ignored for untrusted peers."
                 .to_string(),

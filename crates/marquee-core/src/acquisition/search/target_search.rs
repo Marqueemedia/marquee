@@ -24,7 +24,7 @@ use marquee_domain::{
     DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, QualityProfileId,
     TagId, VersionTargetId,
 };
-use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
+use marquee_integrations::http::{redact_secrets_in_text, redact_url_secrets};
 use marquee_integrations::indexers::{
     IndexerClient, RawRelease, SearchQueryParams, sanitize_indexer_search_query,
 };
@@ -648,7 +648,7 @@ impl AcquisitionService {
                         c.with_capabilities(cached_caps)
                     }
                     Err(err) => {
-                        let msg = redact_urls_in_text(&err.to_string());
+                        let msg = redact_secrets_in_text(&err.to_string());
                         self.record_indexer_outcome(
                             idx_row.id,
                             false,
@@ -696,7 +696,7 @@ impl AcquisitionService {
                         let latency =
                             i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
                         let (retry_after, is_local) = classify_indexer_error(&err);
-                        let msg = redact_urls_in_text(&err.to_string());
+                        let msg = redact_secrets_in_text(&err.to_string());
                         self.record_indexer_outcome(
                             idx_row.id,
                             false,
@@ -878,7 +878,7 @@ impl AcquisitionService {
             title: rel.title,
             download_url: rel.download_url,
             download_url_redacted,
-            info_url: rel.info_url,
+            info_url: rel.info_url.as_deref().map(redact_url_secrets),
             protocol: rel.protocol,
             size_bytes: rel.size_bytes,
             seeders: rel.seeders,

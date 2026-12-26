@@ -17,13 +17,17 @@ use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AppRuntime, EnqueueJobRequest, JOB_TARGET_SEARCH,
     PageRequest,
 };
-use marquee_domain::{ActivityEventType, ActivityHistoryId, MediaType, QueueClass, VersionTargetId};
+use marquee_domain::{
+    ActivityEventType, ActivityHistoryId, EpisodeId, MediaType, QueueClass, VersionTargetId,
+};
 
 use crate::media::{
     arr_quality_payload, format_single_episode_arr, load_scoped_target_and_item,
     load_target_detail_and_item_map, movie_to_arr_json, series_to_arr_json,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope, ArrScopeExt,
+};
 
 use super::{
     EmbedOptions, arr_page_response, load_target_scope_map_for_ids, scope_media_types,
@@ -146,6 +150,10 @@ async fn format_history_records(
     } else {
         HashMap::new()
     };
+    let cover_ctx = crate::media::MediaCoverCtx {
+        scope,
+        cache_enabled: crate::media::mediacover_cache_enabled(runtime).await,
+    };
     let (detail_map, rf_map) = if embed.any() {
         let tids = items.iter().filter_map(|h| h.version_target_id);
         load_target_detail_and_item_map(runtime, tids).await?
@@ -197,12 +205,12 @@ async fn format_history_records(
                     && let Some((detail, item)) = detail_map.get(&tid)
                 {
                     if is_movie && embed.include_movie {
-                        map.insert("movie".to_string(), movie_to_arr_json(detail, item, &rf_map));
+                        map.insert("movie".to_string(), movie_to_arr_json(detail, item, &rf_map, cover_ctx));
                     }
                     if !is_movie && embed.include_series {
                         map.insert(
                             "series".to_string(),
-                            series_to_arr_json(detail, item, &rf_map),
+                            series_to_arr_json(detail, item, &rf_map, cover_ctx),
                         );
                     }
                     if !is_movie
@@ -317,6 +325,11 @@ pub async fn list_history(
 
     let base_filter = ActivityHistoryFilter {
         version_target_id,
+        episode_id: episode_ids
+            .as_ref()
+            .filter(|s| s.len() == 1)
+            .and_then(|s| s.iter().next().copied())
+            .map(EpisodeId::new),
         event_type: (event_types.len() == 1).then(|| *event_types.iter().next().unwrap()),
         library_id: scope.library_id(),
         media_types,
@@ -324,7 +337,7 @@ pub async fn list_history(
     };
 
     let embed = EmbedOptions::from_query(&q);
-    let needs_in_memory_filter = episode_ids.is_some()
+    let needs_in_memory_filter = episode_ids.as_ref().is_some_and(|s| s.len() > 1)
         || event_types.len() > 1
         || (!raw_events.is_empty() && event_types.is_empty());
 
@@ -406,6 +419,7 @@ pub async fn list_history_since(
         ActivityHistoryFilter {
             library_id: scope.library_id(),
             media_types: scope_media_types(scope),
+            since: Some(since),
             ..Default::default()
         },
         None,
@@ -513,35 +527,24 @@ pub async fn list_history_series(
 pub async fn mark_history_failed(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(principal): ArrRequireQueueManage,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("queue.manage")?;
+    let entry = runtime
+        .acquisition
+        .get_activity_history_entry(ActivityHistoryId::new(id))
+        .await?
+        .ok_or_else(|| ArrError::not_found(format!("History entry {id} not found")))?;
     if scope != ArrScope::Unified {
-        let mut visible = false;
-        for page_num in 1..=MAX_HISTORY_FILTER_SCAN_PAGES {
-            let page = runtime
-                .acquisition
-                .list_activity_history(
-                    ActivityHistoryFilter {
-                        library_id: scope.library_id(),
-                        media_types: scope_media_types(scope),
-                        ..Default::default()
-                    },
-                    PageRequest {
-                        page: Some(page_num),
-                        page_size: Some(200),
-                    },
-                )
-                .await?;
-            if page.items.iter().any(|h| h.id.as_i64() == id) {
-                visible = true;
-                break;
-            }
-            if !page.has_more {
-                break;
-            }
-        }
+        let Some(tid) = entry.version_target_id else {
+            return Err(ArrError::not_found(format!(
+                "History entry {id} not found"
+            )));
+        };
+        let scope_map = load_target_scope_map_for_ids(&runtime, std::iter::once(tid)).await?;
+        let visible = scope_map
+            .get(&tid.as_i64())
+            .is_some_and(|&(lib_id, mt)| scope.allows_library(lib_id, mt));
         if !visible {
             return Err(ArrError::not_found(format!(
                 "History entry {id} not found"

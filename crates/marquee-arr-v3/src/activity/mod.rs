@@ -12,11 +12,11 @@ mod manual_import;
 mod queue;
 mod releases;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, CoreError};
+use marquee_core::AppRuntime;
 use marquee_domain::{LibraryId, MediaType, VersionTargetId};
 
 use crate::{ArrError, ArrQuery, ArrScope};
@@ -70,27 +70,36 @@ pub(super) async fn load_target_scope_map_for_ids(
     runtime: &AppRuntime,
     target_ids: impl IntoIterator<Item = VersionTargetId>,
 ) -> Result<HashMap<i64, (LibraryId, MediaType)>, ArrError> {
-    let unique_ids: HashSet<VersionTargetId> = target_ids.into_iter().collect();
-    if unique_ids.is_empty() {
+    let ids: Vec<VersionTargetId> = target_ids.into_iter().collect();
+    if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let libs = runtime.libraries.list().await?;
-    let lib_media_types: HashMap<LibraryId, MediaType> =
-        libs.into_iter().map(|l| (l.id, l.media_type)).collect();
+    let batch = runtime.targets.get_target_scope_infos_batch(&ids).await?;
+    Ok(batch
+        .into_iter()
+        .map(|(tid, (_, lib_id, mt))| (tid.as_i64(), (lib_id, mt)))
+        .collect())
+}
 
-    let mut out = HashMap::with_capacity(unique_ids.len());
-    for tid in unique_ids {
-        match runtime.targets.get_target(tid).await {
-            Ok(detail) => {
-                if let Some(&mt) = lib_media_types.get(&detail.summary.library_id) {
-                    out.insert(tid.as_i64(), (detail.summary.library_id, mt));
-                }
-            }
-            Err(CoreError::NotFound(_)) => continue,
-            Err(err) => return Err(err.into()),
-        }
+fn sanitize_sort_key<'a>(raw: Option<&'a str>, default: &'a str) -> &'a str {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64) else {
+        return default;
+    };
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        s
+    } else {
+        default
     }
-    Ok(out)
+}
+
+fn sanitize_sort_direction<'a>(raw: Option<&'a str>, default: &'a str) -> &'a str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ascending" | "asc") => "ascending",
+        Some("descending" | "desc") => "descending",
+        _ => default,
+    }
 }
 
 pub(super) fn arr_page_response(
@@ -102,11 +111,13 @@ pub(super) fn arr_page_response(
     total_records: u64,
     records: Vec<Value>,
 ) -> Value {
+    let sort_key = q.sort_key();
+    let sort_dir = q.sort_direction();
     json!({
         "page": page,
         "pageSize": page_size,
-        "sortKey": q.sort_key().unwrap_or_else(|| default_sort_key.to_string()),
-        "sortDirection": q.sort_direction().unwrap_or_else(|| default_sort_direction.to_string()),
+        "sortKey": sanitize_sort_key(sort_key.as_deref(), default_sort_key),
+        "sortDirection": sanitize_sort_direction(sort_dir.as_deref(), default_sort_direction),
         "totalRecords": total_records,
         "records": records,
     })

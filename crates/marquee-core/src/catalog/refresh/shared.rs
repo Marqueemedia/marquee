@@ -215,6 +215,8 @@ pub(in crate::catalog::refresh) struct RefreshedMediaFields {
     pub(in crate::catalog::refresh) status: String,
     pub(in crate::catalog::refresh) poster_url: Option<String>,
     pub(in crate::catalog::refresh) backdrop_url: Option<String>,
+    pub(in crate::catalog::refresh) banner_url: Option<String>,
+    pub(in crate::catalog::refresh) clearlogo_url: Option<String>,
     pub(in crate::catalog::refresh) runtime_mins: Option<i32>,
     pub(in crate::catalog::refresh) content_rating: Option<String>,
     pub(in crate::catalog::refresh) tmdb_rating: Option<f64>,
@@ -272,7 +274,24 @@ pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
     am.last_metadata_sync_at = Set(Some(now));
     am.metadata_refresh_failed_at = Set(None);
     am.updated_at = Set(now);
-    am.update(tx).await?;
+    let updated = am.update(tx).await?;
+    let _ = crate::artwork::sync_media_item_artwork_in_tx(
+        tx,
+        id.as_i64(),
+        updated.poster_url.as_deref(),
+        updated.backdrop_url.as_deref(),
+        now,
+    )
+    .await?;
+    let _ = crate::artwork::sync_media_item_extra_artwork_in_tx(
+        tx,
+        id.as_i64(),
+        fields.banner_url.as_deref(),
+        fields.clearlogo_url.as_deref(),
+        is_rematch,
+        now,
+    )
+    .await?;
     Ok(current_collection_id)
 }
 

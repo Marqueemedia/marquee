@@ -22,7 +22,9 @@ use crate::media::{
     arr_quality_payload, format_single_episode_arr, load_target_detail_and_item_map,
     movie_to_arr_json, series_to_arr_json,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope, ArrScopeExt,
+};
 
 use super::{EmbedOptions, arr_page_response, load_target_scope_map_for_ids};
 
@@ -145,6 +147,7 @@ fn queue_entry_to_arr(
     embed: EmbedOptions,
     detail_map: &HashMap<i64, (marquee_core::VersionTargetDetail, marquee_core::MediaItemDetail)>,
     rf_map: &HashMap<i64, String>,
+    cover_ctx: crate::media::MediaCoverCtx,
 ) -> Value {
     let td = entry.tracked_download.as_ref();
     let total = entry.item.size_bytes;
@@ -209,10 +212,10 @@ fn queue_entry_to_arr(
             && let Some((detail, item)) = detail_map.get(&tid)
         {
             if movie_id.is_some() && embed.include_movie {
-                map.insert("movie".to_string(), movie_to_arr_json(detail, item, rf_map));
+                map.insert("movie".to_string(), movie_to_arr_json(detail, item, rf_map, cover_ctx));
             }
             if series_id.is_some() && embed.include_series {
-                map.insert("series".to_string(), series_to_arr_json(detail, item, rf_map));
+                map.insert("series".to_string(), series_to_arr_json(detail, item, rf_map, cover_ctx));
             }
             if series_id.is_some()
                 && embed.include_episode
@@ -302,9 +305,13 @@ pub async fn list_queue(
     } else {
         (HashMap::new(), HashMap::new())
     };
+    let cover_ctx = crate::media::MediaCoverCtx {
+        scope,
+        cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
+    };
     let records: Vec<Value> = page_slice
         .into_iter()
-        .map(|(entry, mt)| queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map))
+        .map(|(entry, mt)| queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, cover_ctx))
         .collect();
     Ok(Json(arr_page_response(
         &q,
@@ -320,11 +327,10 @@ pub async fn list_queue(
 pub async fn delete_queue_item(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
     ArrId(id): ArrId,
     q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("queue.manage")?;
     let remove_from_client = q.get_bool("removeFromClient").unwrap_or(true);
     let blocklist = q.get_bool("blocklist").unwrap_or(false);
     let all = runtime.acquisition.list_queue().await?;
@@ -358,11 +364,10 @@ pub async fn delete_queue_item(
 pub async fn delete_queue_bulk(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
     q: ArrQuery,
     Json(body): Json<ArrQueueBulkDeleteBody>,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("queue.manage")?;
     let remove_from_client = q.get_bool("removeFromClient").unwrap_or(true);
     let blocklist = q.get_bool("blocklist").unwrap_or(false);
     if body.ids.len() > 200 {
@@ -453,10 +458,14 @@ pub async fn queue_details(
     } else {
         (HashMap::new(), HashMap::new())
     };
+    let cover_ctx = crate::media::MediaCoverCtx {
+        scope,
+        cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
+    };
     Ok(Json(Value::Array(
         scoped
             .into_iter()
-            .map(|(entry, mt)| queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map))
+            .map(|(entry, mt)| queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, cover_ctx))
             .collect(),
     )))
 }

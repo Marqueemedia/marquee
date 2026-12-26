@@ -136,6 +136,10 @@ pub fn redact_urls_in_text(raw: &str) -> String {
         "https://",
         "http://",
         "magnet:",
+        "smtps://",
+        "smtp://",
+        "wss://",
+        "ws://",
         "socks5h://",
         "socks5://",
         "socks4a://",
@@ -239,12 +243,110 @@ fn redact_cookie_pairs(raw_value: &str) -> String {
         .join(";")
 }
 
+fn redact_json_secret_fields(input: &str) -> String {
+    const JSON_SECRET_KEYS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "session_token",
+        "password",
+        "client_secret",
+        "api_key",
+        "apikey",
+        "passkey",
+        "webhook_secret",
+        "token",
+        "secret",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-plex-token",
+        "x-emby-token",
+        "x-mediabrowser-token",
+        "x-gotify-key",
+        "x-auth-token",
+        "trakt-api-key",
+    ];
+
+    if !input.contains('"') || !input.contains(':') {
+        return input.to_string();
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let key_start = i + 1;
+            let mut j = key_start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let key = &input[key_start..j];
+                let is_secret_key = JSON_SECRET_KEYS
+                    .iter()
+                    .any(|k| key.eq_ignore_ascii_case(k));
+                if is_secret_key {
+                    let mut k = j + 1;
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b':' {
+                        k += 1;
+                        while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'"' {
+                            let val_start = k + 1;
+                            let mut v = val_start;
+                            while v < bytes.len() {
+                                if bytes[v] == b'\\' && v + 1 < bytes.len() {
+                                    v += 2;
+                                    continue;
+                                }
+                                if bytes[v] == b'"' {
+                                    break;
+                                }
+                                v += 1;
+                            }
+                            if v < bytes.len() && bytes[v] == b'"' {
+                                out.push_str(&input[i..val_start]);
+                                if v > val_start {
+                                    out.push_str("REDACTED");
+                                }
+                                out.push('"');
+                                i = v + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Redact embedded URL secrets as well as common auth headers, cookies, bearer/basic tokens,
-/// webhook signatures, and sensitive key=value secrets inside free-form log/error text.
+/// webhook signatures, JSON secret fields, and sensitive key=value secrets inside free-form log/error text.
 pub fn redact_secrets_in_text(raw: &str) -> String {
     let url_redacted = redact_urls_in_text(raw);
-    let mut out = String::with_capacity(url_redacted.len());
-    let bytes = url_redacted.as_bytes();
+    let json_redacted = redact_json_secret_fields(&url_redacted);
+    let mut out = String::with_capacity(json_redacted.len());
+    let bytes = json_redacted.as_bytes();
     let mut i = 0;
 
     // Prefixes followed by a single secret token value up to whitespace or delimiter.
@@ -254,7 +356,9 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         "x-api-key:",
         "x-plex-token:",
         "x-emby-token:",
+        "x-mediabrowser-token:",
         "x-gotify-key:",
+        "x-auth-token:",
         "x-marquee-signature-256:",
         "trakt-api-key:",
         "marquee_v2_session=",
@@ -262,17 +366,24 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         "api_key=",
         "passkey=",
         "client_secret=",
+        "webhook_secret=",
         "refresh_token=",
         "access_token=",
+        "id_token=",
+        "auth_token=",
+        "session_token=",
+        "token=",
+        "secret=",
         "password=",
     ];
 
     while i < bytes.len() {
-        let rest = &url_redacted[i..];
+        let rest = &json_redacted[i..];
 
         // 1. Authorization header: preserve `Bearer`/`Basic` scheme label via the token prefix
-        //    matcher on the next iteration, and redact any other scheme/raw value completely.
-        if let Some(plen) = match_case_insensitive_prefix(&url_redacted, bytes, i, "authorization:")
+        //    matcher on the next iteration, and redact any other scheme/raw value completely
+        //    (including multi-parameter Jellyfin/Emby headers like `MediaBrowser Client="...", Token="..."`).
+        if let Some(plen) = match_case_insensitive_prefix(&json_redacted, bytes, i, "authorization:")
         {
             out.push_str(&rest[..plen]);
             i += plen;
@@ -280,7 +391,7 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 out.push(bytes[i] as char);
                 i += 1;
             }
-            let after = &url_redacted[i..];
+            let after = &json_redacted[i..];
             let starts_with_known_scheme = (after.len() >= 7
                 && after.is_char_boundary(7)
                 && after[..7].eq_ignore_ascii_case("bearer "))
@@ -290,11 +401,36 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
             if starts_with_known_scheme {
                 continue;
             }
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+            let starts_with_mediabrowser = (after.len() >= 13
+                && after.is_char_boundary(13)
+                && after[..13].eq_ignore_ascii_case("mediabrowser "))
+                || (after.len() >= 5
+                    && after.is_char_boundary(5)
+                    && after[..5].eq_ignore_ascii_case("emby "));
+            if starts_with_mediabrowser {
+                let tok_start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n' | b';' | b'}' | b']') {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != b'"' && !matches!(bytes[i], b'\r' | b'\n')
+                        {
+                            i += 1;
+                        }
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i > tok_start {
+                    out.push_str("REDACTED");
+                }
+            } else if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
                 let quote = bytes[i];
                 out.push(quote as char);
                 i += 1;
-                let after_q = &url_redacted[i..];
+                let after_q = &json_redacted[i..];
                 if (after_q.len() >= 7
                     && after_q.is_char_boundary(7)
                     && after_q[..7].eq_ignore_ascii_case("bearer "))
@@ -333,7 +469,7 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         }
 
         // 2. Set-Cookie header: redact the cookie value before attributes (`; Path=/; HttpOnly`).
-        if let Some(plen) = match_case_insensitive_prefix(&url_redacted, bytes, i, "set-cookie:") {
+        if let Some(plen) = match_case_insensitive_prefix(&json_redacted, bytes, i, "set-cookie:") {
             out.push_str(&rest[..plen]);
             i += plen;
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
@@ -356,7 +492,7 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
             {
                 i += 1;
             }
-            let seg = &url_redacted[tok_start..i];
+            let seg = &json_redacted[tok_start..i];
             if let Some((name, val)) = seg.split_once('=') {
                 out.push_str(name);
                 out.push('=');
@@ -377,7 +513,7 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         }
 
         // 3. Cookie header: redact all cookie values in the header.
-        if let Some(plen) = match_case_insensitive_prefix(&url_redacted, bytes, i, "cookie:") {
+        if let Some(plen) = match_case_insensitive_prefix(&json_redacted, bytes, i, "cookie:") {
             out.push_str(&rest[..plen]);
             i += plen;
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
@@ -392,7 +528,7 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 while i < bytes.len() && bytes[i] != q && !matches!(bytes[i], b'\r' | b'\n') {
                     i += 1;
                 }
-                out.push_str(&redact_cookie_pairs(&url_redacted[tok_start..i]));
+                out.push_str(&redact_cookie_pairs(&json_redacted[tok_start..i]));
                 if i < bytes.len() && bytes[i] == q {
                     out.push(q as char);
                     i += 1;
@@ -407,14 +543,14 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 {
                     i += 1;
                 }
-                out.push_str(&redact_cookie_pairs(&url_redacted[tok_start..i]));
+                out.push_str(&redact_cookie_pairs(&json_redacted[tok_start..i]));
             }
             continue;
         }
 
         let matched_prefix = TOKEN_PREFIXES
             .iter()
-            .find_map(|prefix| match_case_insensitive_prefix(&url_redacted, bytes, i, prefix));
+            .find_map(|prefix| match_case_insensitive_prefix(&json_redacted, bytes, i, prefix));
 
         if let Some(plen) = matched_prefix {
             out.push_str(&rest[..plen]);
@@ -462,4 +598,37 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_scrubs_json_fields_jellyfin_mediabrowser_and_new_schemes() {
+        let json_line = r#"{"level":"ERROR","access_token":"tok_abc","password":"pw\"quoted","api_key":"k123","client_secret":"cs99","msg":"ok"}"#;
+        let out = redact_secrets_in_text(json_line);
+        assert!(!out.contains("tok_abc"), "{out}");
+        assert!(!out.contains("quoted"), "{out}");
+        assert!(!out.contains("k123"), "{out}");
+        assert!(!out.contains("cs99"), "{out}");
+        assert!(out.contains(r#""access_token":"REDACTED""#), "{out}");
+        assert!(out.contains(r#""msg":"ok""#), "{out}");
+
+        let jellyfin = r#"Authorization: MediaBrowser Client="Marquee", Device="Server", Token="jf_secret_token""#;
+        let jf_out = redact_secrets_in_text(jellyfin);
+        assert!(!jf_out.contains("jf_secret_token"), "{jf_out}");
+        assert!(jf_out.contains("Authorization: REDACTED"), "{jf_out}");
+
+        let urls = "dial smtp://alice:s3cr3t@mail.local:587 and wss://bob:ws_pw@stream.local/ws";
+        let url_out = redact_secrets_in_text(urls);
+        assert!(!url_out.contains("s3cr3t"), "{url_out}");
+        assert!(!url_out.contains("ws_pw"), "{url_out}");
+
+        let kv = "token=abc webhook_secret=whs x-auth-token: xat x-mediabrowser-token: mbt";
+        let kv_out = redact_secrets_in_text(kv);
+        for leaked in ["abc", "whs", "xat", "mbt"] {
+            assert!(!kv_out.contains(leaked), "leaked {leaked}: {kv_out}");
+        }
+    }
 }

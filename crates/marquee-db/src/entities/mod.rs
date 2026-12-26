@@ -30,6 +30,7 @@ pub mod library_routing_rule_profiles;
 pub mod library_routing_rule_tags;
 pub mod library_routing_rules;
 pub mod media_aliases;
+pub mod media_artwork;
 pub mod media_external_ids;
 pub mod media_file_episodes;
 pub mod media_files;

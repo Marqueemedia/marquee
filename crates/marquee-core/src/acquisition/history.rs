@@ -33,6 +33,26 @@ use super::validation::{
 };
 
 impl AcquisitionService {
+    pub async fn get_blocklist_entry(
+        &self,
+        id: BlocklistId,
+    ) -> Result<Option<BlocklistEntryView>, CoreError> {
+        let row = download_blocklist::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?;
+        Ok(row.map(model_to_blocklist_view))
+    }
+
+    pub async fn get_activity_history_entry(
+        &self,
+        id: ActivityHistoryId,
+    ) -> Result<Option<ActivityHistoryView>, CoreError> {
+        let row = activity_history::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?;
+        Ok(row.map(model_to_history_view))
+    }
+
     pub async fn list_blocklist(
         &self,
         media_item_id: Option<MediaItemId>,

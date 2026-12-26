@@ -1,5 +1,55 @@
 [
   {
+    "version": "2.0.0-rc.19",
+    "date": "2026-12-26",
+    "title": "System, Backups, Jobs, SSE & Arr v3 Hardening",
+    "new": [],
+    "improved": [
+      "Hardened System, Backups, DB Restore, Key Rotation, ConfigStore & Settings with cohesive module splits (settings/metadata/, system/backups/{archive,config_restore,db_restore/,validation/}, system/{health,topology}), atomic restore/key-rotation validation, and stricter settings/backup registry safety",
+      "Hardened Jobs Engine, Outbox Dispatcher & Real-Time SSE with cohesive splits (bootstrap/, jobs/{housekeeping,scheduler}, outbox/), attempt-scoped cancellation, batched ReadDb housekeeping, PII masking on dead letters, and resilient SSE auth reconnection",
+      "Hardened the Arr v3 compatibility bridge with module splits (lib/auth/extractors/router, media/{formatting,mappers,scope_queries,series/}, activity/commands/), pre-body RBAC extractors, full ArrScope isolation across quality definitions/profiles/delay & release profiles/collections/commands, and batched ReadDb loaders eliminating N+1 scans"
+    ],
+    "fixed": [
+      "Fixed a race condition in clear_all_cache_files where background artwork writes could trigger ENOTEMPTY during cache clearing by atomically renaming cache buckets before deletion",
+      "Fixed Arr v3 Backup privilege scoping (downgrading non-admin system.settings callers to config_json), GET /command* per-job visibility, custom-format Round-Trip mapping for ReleaseType/Year/AudioChannels, quality profile language/group/MB-per-min preservation, series monitored/preset handling, applyTags defaulting to add, and strict notification/indexer/release/manual-import validation"
+    ]
+  },
+  {
+    "version": "2.0.0-rc.18",
+    "date": "2026-12-26",
+    "title": "Media-Folder Sidecar Artwork Export",
+    "new": [
+      "Added optional Kodi/Jellyfin/Emby media-folder artwork sidecar export (poster.jpg, fanart.jpg, banner.jpg, clearlogo.png, season-specials-poster.jpg, seasonXX-poster.jpg, and stem-prefixed standalone movie files) copied directly from the local media_cover/ cache on import, artwork cache completion, and Artwork Sync backfill",
+      "Added Local Artwork Sidecars controls (master toggle, Movies, TV Series, Season Posters, Overwrite existing files, and Sync Existing Library Artwork trigger) in Media Management → Importing & Safety"
+    ],
+    "improved": [],
+    "fixed": []
+  },
+  {
+    "version": "2.0.0-rc.17",
+    "date": "2026-12-26",
+    "title": "Artwork Banners, Clearlogos & Signed MediaCoverProxy",
+    "new": [
+      "Added local banner (banner.jpg / banner-70.jpg) and alpha-preserving PNG clearlogo (clearlogo.png) extraction and caching from TheTVDB v4 extended metadata (direct & relay) and TMDB direct-mode images responses",
+      "Added authenticated, domain-separated HMAC-SHA256 /MediaCoverProxy/{token}/{filename} routes (and Arr-scoped /radarr, /sonarr, /arr/library/{id} aliases) restricted to allowlisted HTTPS artwork CDNs with bounded in-memory caching and key-rotation support",
+      "Rendered cached transparent PNG clearlogos in the Media Detail hero header with automatic fallback to the text title"
+    ],
+    "improved": [],
+    "fixed": []
+  },
+  {
+    "version": "2.0.0-rc.16",
+    "date": "2026-12-26",
+    "title": "Local Artwork Cache (MediaCover) & Arr v3 Parity",
+    "new": [
+      "Added local JPEG artwork caching under media_cover/ for movie/series posters, backdrops/fanart, TV season posters, and collection artwork, decoded and resized purely in Rust (JPEG/PNG/WebP input -> JPEG variants) with SSRF-safe fetching, decompression limits, and automatic orphan cleanup",
+      "Added authenticated /api/v1/artwork/* endpoints and scoped Radarr/Sonarr v3 /MediaCover/* and /api/v3/mediacover/* aliases with ETag/304 validation, immutable revisioned Cache-Control headers, ArrScope isolation, and single-flight cache-miss prefetching outside HTTP GET DB transactions",
+      "Added Local Artwork Cache controls in Metadata Settings (enable toggle, season poster toggle, soft MB cap, live cache stats, manual Sync Missing job trigger, and interactive Admin-only Clear & Rebuild Cache)"
+    ],
+    "improved": [],
+    "fixed": []
+  },
+  {
     "version": "2.0.0-rc.15",
     "date": "2026-12-26",
     "title": "Auth, IAM, External Auth & Security Middleware Hardening",

@@ -2,20 +2,31 @@
 //!
 //! Owns [`KeyRotationSummary`] and [`rotate_database_secret_key`], re-encrypting every
 //! ChaCha20-Poly1305 ciphertext column across all 11 encrypted tables in a single write transaction.
-//! Does *not* own JSON config backups (`backups/mod.rs`) or key-file loading (`crypto.rs`).
+//! Does *not* own JSON config backups (`backups/archive.rs`) or key-file loading (`crypto.rs`).
+//! Invariants: serializes concurrent writers on PostgreSQL via dedicated advisory lock +
+//! `FOR UPDATE` row locks ordered deterministically by primary key; reuses canonical AAD constants.
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
-use marquee_db::DbPools;
 use marquee_db::entities::{
     download_clients, import_lists, indexers, media_servers, notification_channels,
     pending_delayed_grabs, settings, user_calendar_tokens, user_identities, user_invites,
     user_watchlist_links,
 };
+use marquee_db::{DbPools, PgLockExt, acquire_tx_advisory_lock_key};
 
 use crate::error::CoreError;
+use crate::external_auth::discovery::{
+    LEGACY_PLEX_DISCOVERY_TOKEN_AAD, PLEX_DISCOVERY_TOKEN_SETTING_KEY,
+};
+use crate::media_servers::MEDIA_SERVER_TOKEN_AAD;
+use crate::notifications::NOTIFICATION_SECRET_AAD;
+
+/// Deterministic 64-bit PostgreSQL transaction advisory lock key (`"MQ_KEYRO"`) serializing
+/// secret-key rotation against concurrent rotation runs.
+const PG_KEY_ROTATION_LOCK_KEY: i64 = 0x4d51_5f4b_4559_524f;
 
 /// Summary of rows re-encrypted by [`rotate_database_secret_key`].
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -55,17 +66,17 @@ fn decrypt_any_aad(
     primary_aad: &[u8],
     fallback_aads: &[&[u8]],
 ) -> Result<secrecy::SecretString, CoreError> {
-    if let Ok(plain) = reader_key.decrypt_with_aad(ciphertext, primary_aad) {
-        return Ok(plain);
-    }
-    for aad in fallback_aads {
-        if let Ok(plain) = reader_key.decrypt_with_aad(ciphertext, aad) {
-            return Ok(plain);
+    match reader_key.decrypt_with_aad(ciphertext, primary_aad) {
+        Ok(plain) => Ok(plain),
+        Err(primary_err) => {
+            for aad in fallback_aads {
+                if let Ok(plain) = reader_key.decrypt_with_aad(ciphertext, aad) {
+                    return Ok(plain);
+                }
+            }
+            Err(CoreError::from(primary_err))
         }
     }
-    reader_key
-        .decrypt_with_aad(ciphertext, primary_aad)
-        .map_err(CoreError::from)
 }
 
 /// Atomically re-encrypts every AEAD-encrypted database column from `old_key` (or already-rotated
@@ -82,18 +93,21 @@ pub async fn rotate_database_secret_key(
         let reader_key = reader_key.clone();
         let new_key = new_key_owned.clone();
         Box::pin(async move {
+            acquire_tx_advisory_lock_key(tx, PG_KEY_ROTATION_LOCK_KEY).await?;
             let mut summary = KeyRotationSummary::default();
 
             // 1. settings (encrypted = true)
             let enc_settings = settings::Entity::find()
                 .filter(settings::Column::Encrypted.eq(true))
+                .order_by_asc(settings::Column::Key)
+                .lock_exclusive_pg(tx)
                 .all(tx)
                 .await?;
             for row in enc_settings {
                 let aad = format!("setting:{}", row.key).into_bytes();
                 let mut fallbacks: Vec<&[u8]> = vec![b""];
-                if row.key == crate::external_auth::discovery::PLEX_DISCOVERY_TOKEN_SETTING_KEY {
-                    fallbacks.push(crate::external_auth::discovery::LEGACY_PLEX_DISCOVERY_TOKEN_AAD);
+                if row.key == PLEX_DISCOVERY_TOKEN_SETTING_KEY {
+                    fallbacks.push(LEGACY_PLEX_DISCOVERY_TOKEN_AAD);
                 }
                 let plain = decrypt_any_aad(&reader_key, &row.value_text, &aad, &fallbacks)?;
                 let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
@@ -104,16 +118,22 @@ pub async fn rotate_database_secret_key(
             }
 
             // 2. indexers (api_key_enc, plus enc:-prefixed base_url and additional_params)
-            for row in indexers::Entity::find().all(tx).await? {
+            let idx_rows = indexers::Entity::find()
+                .order_by_asc(indexers::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in idx_rows {
                 let row_id = row.id;
                 let mut changed = false;
                 let mut am: indexers::ActiveModel = row.clone().into();
                 if let Some(ref ct) = row.api_key_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("indexers:api_key_enc:{row_id}").into_bytes();
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
-                    am.api_key_enc = Set(Some(new_key.encrypt_with_aad(plain.expose_secret(), &aad)?));
+                    am.api_key_enc =
+                        Set(Some(new_key.encrypt_with_aad(plain.expose_secret(), &aad)?));
                     changed = true;
                 }
                 if let Some(ct) = row.base_url.strip_prefix("enc:") {
@@ -143,9 +163,15 @@ pub async fn rotate_database_secret_key(
             }
 
             // 3. download_clients (secret_enc)
-            for row in download_clients::Entity::find().all(tx).await? {
+            let dc_rows = download_clients::Entity::find()
+                .filter(download_clients::Column::SecretEnc.is_not_null())
+                .order_by_asc(download_clients::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in dc_rows {
                 if let Some(ref ct) = row.secret_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("download_clients:secret_enc:{}", row.id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
@@ -158,8 +184,13 @@ pub async fn rotate_database_secret_key(
             }
 
             // 4. pending_delayed_grabs (download_url_enc)
-            for row in pending_delayed_grabs::Entity::find().all(tx).await? {
-                if !row.download_url_enc.is_empty() {
+            let pdg_rows = pending_delayed_grabs::Entity::find()
+                .order_by_asc(pending_delayed_grabs::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in pdg_rows {
+                if !row.download_url_enc.trim().is_empty() {
                     let aad =
                         format!("pending_delayed_grabs:download_url_enc:{}", row.id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, &row.download_url_enc, &aad, &[])?;
@@ -171,18 +202,20 @@ pub async fn rotate_database_secret_key(
                 }
             }
 
-            // 5. media_servers (api_token_enc)
-            for row in media_servers::Entity::find().all(tx).await? {
+            // 5. media_servers (api_token_enc) — reuse canonical legacy AAD constant!
+            let ms_rows = media_servers::Entity::find()
+                .filter(media_servers::Column::ApiTokenEnc.is_not_null())
+                .order_by_asc(media_servers::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in ms_rows {
                 if let Some(ref ct) = row.api_token_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("media_servers:{}:api_token", row.id).into_bytes();
-                    let plain = decrypt_any_aad(
-                        &reader_key,
-                        ct,
-                        &aad,
-                        &[b"marquee:media_server:api_token"],
-                    )?;
+                    let plain =
+                        decrypt_any_aad(&reader_key, ct, &aad, &[MEDIA_SERVER_TOKEN_AAD])?;
                     let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
                     let mut am: media_servers::ActiveModel = row.into();
                     am.api_token_enc = Set(Some(reenc));
@@ -192,42 +225,54 @@ pub async fn rotate_database_secret_key(
             }
 
             // 6. notification_channels (secret_config_enc + enc:-prefixed config_json.url)
-            for row in notification_channels::Entity::find().all(tx).await? {
+            let nc_rows = notification_channels::Entity::find()
+                .order_by_asc(notification_channels::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in nc_rows {
                 let row_id = row.id;
                 let mut changed = false;
                 let mut am: notification_channels::ActiveModel = row.clone().into();
                 if let Some(ref ct) = row.secret_config_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("notification_channels:{row_id}:secret_config").into_bytes();
-                    let plain = decrypt_any_aad(
-                        &reader_key,
-                        ct,
-                        &aad,
-                        &[b"marquee:notification_channel:secret_config"],
-                    )?;
+                    let plain =
+                        decrypt_any_aad(&reader_key, ct, &aad, &[NOTIFICATION_SECRET_AAD])?;
                     am.secret_config_enc =
                         Set(Some(new_key.encrypt_with_aad(plain.expose_secret(), &aad)?));
                     changed = true;
                 }
-                if let Ok(mut cfg) = serde_json::from_str::<
+                match serde_json::from_str::<
                     marquee_integrations::notifications::ChannelPublicConfig,
                 >(&row.config_json)
-                    && let Some(ref u) = cfg.url
-                    && let Some(ct) = u.strip_prefix("enc:")
                 {
-                    let aad = format!("notification_channels:{row_id}:config_url").into_bytes();
-                    let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
-                    cfg.url = Some(format!(
-                        "enc:{}",
-                        new_key.encrypt_with_aad(plain.expose_secret(), &aad)?
-                    ));
-                    am.config_json = Set(serde_json::to_string(&cfg).map_err(|e| {
-                        CoreError::Internal(anyhow::anyhow!(
-                            "Failed re-serializing notification config: {e}"
-                        ))
-                    })?);
-                    changed = true;
+                    Ok(mut cfg) => {
+                        if let Some(ref u) = cfg.url
+                            && let Some(ct) = u.strip_prefix("enc:")
+                        {
+                            let aad =
+                                format!("notification_channels:{row_id}:config_url").into_bytes();
+                            let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
+                            cfg.url = Some(format!(
+                                "enc:{}",
+                                new_key.encrypt_with_aad(plain.expose_secret(), &aad)?
+                            ));
+                            am.config_json = Set(serde_json::to_string(&cfg).map_err(|e| {
+                                CoreError::Internal(anyhow::anyhow!(
+                                    "Failed re-serializing notification config: {e}"
+                                ))
+                            })?);
+                            changed = true;
+                        }
+                    }
+                    Err(err) if row.config_json.contains("enc:") => {
+                        return Err(CoreError::Internal(anyhow::anyhow!(
+                            "Notification channel {row_id} contains 'enc:' ciphertext in unparseable config_json; aborting key rotation: {err}"
+                        )));
+                    }
+                    Err(_) => {}
                 }
                 if changed {
                     am.update(tx).await?;
@@ -236,9 +281,15 @@ pub async fn rotate_database_secret_key(
             }
 
             // 7. user_identities (access_token_enc)
-            for row in user_identities::Entity::find().all(tx).await? {
+            let ui_rows = user_identities::Entity::find()
+                .filter(user_identities::Column::AccessTokenEnc.is_not_null())
+                .order_by_asc(user_identities::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in ui_rows {
                 if let Some(ref ct) = row.access_token_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("user_identities:{}:access_token", row.id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
@@ -251,8 +302,13 @@ pub async fn rotate_database_secret_key(
             }
 
             // 8. user_watchlist_links (api_key_enc)
-            for row in user_watchlist_links::Entity::find().all(tx).await? {
-                if !row.api_key_enc.is_empty() {
+            let wl_rows = user_watchlist_links::Entity::find()
+                .order_by_asc(user_watchlist_links::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in wl_rows {
+                if !row.api_key_enc.trim().is_empty() {
                     let aad = if row.provider == "trakt" {
                         format!("user_watchlist_links:{}:trakt:oauth_token", row.user_id)
                             .into_bytes()
@@ -275,9 +331,15 @@ pub async fn rotate_database_secret_key(
             }
 
             // 9. user_invites (code_enc)
-            for row in user_invites::Entity::find().all(tx).await? {
+            let inv_rows = user_invites::Entity::find()
+                .filter(user_invites::Column::CodeEnc.is_not_null())
+                .order_by_asc(user_invites::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in inv_rows {
                 if let Some(ref ct) = row.code_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("user_invites:{}:code", row.id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
@@ -290,9 +352,15 @@ pub async fn rotate_database_secret_key(
             }
 
             // 10. import_lists (secret_enc)
-            for row in import_lists::Entity::find().all(tx).await? {
+            let il_rows = import_lists::Entity::find()
+                .filter(import_lists::Column::SecretEnc.is_not_null())
+                .order_by_asc(import_lists::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in il_rows {
                 if let Some(ref ct) = row.secret_enc
-                    && !ct.is_empty()
+                    && !ct.trim().is_empty()
                 {
                     let aad = format!("import_list:{}:secret", row.id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
@@ -305,8 +373,13 @@ pub async fn rotate_database_secret_key(
             }
 
             // 11. user_calendar_tokens (token_enc)
-            for row in user_calendar_tokens::Entity::find().all(tx).await? {
-                if !row.token_enc.is_empty() {
+            let cal_rows = user_calendar_tokens::Entity::find()
+                .order_by_asc(user_calendar_tokens::Column::UserId)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            for row in cal_rows {
+                if !row.token_enc.trim().is_empty() {
                     let aad = format!("user_calendar_tokens:{}", row.user_id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, &row.token_enc, &aad, &[])?;
                     let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
@@ -321,4 +394,90 @@ pub async fn rotate_database_secret_key(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::crypto::{SecretKey, SecretKeySource};
+
+    #[tokio::test]
+    async fn rotate_key_handles_legacy_media_server_aad_and_aborts_on_malformed_enc_config_json() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("rotate_legacy.sqlite");
+        let url = marquee_db::pools::sqlite_url_for_path(&db_path);
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
+        let old_key = SecretKey::from_bytes([0x33; 32], SecretKeySource::EnvVar);
+        let new_key = SecretKey::from_bytes([0x44; 32], SecretKeySource::EnvVar);
+        let now = Utc::now().fixed_offset();
+
+        let ms_id = pools
+            .write_tx(|tx| {
+                let legacy_ct = old_key
+                    .encrypt_with_aad("legacy-plex-token", MEDIA_SERVER_TOKEN_AAD)
+                    .unwrap();
+                Box::pin(async move {
+                    let m = media_servers::ActiveModel {
+                        name: Set("Legacy Plex".to_string()),
+                        server_type: Set("plex".to_string()),
+                        base_url: Set("http://127.0.0.1:32400".to_string()),
+                        api_token_enc: Set(Some(legacy_ct)),
+                        enabled: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<i64, CoreError>(m.id)
+                })
+            })
+            .await
+            .unwrap();
+
+        let summary = rotate_database_secret_key(&pools, &old_key, &new_key)
+            .await
+            .unwrap();
+        assert_eq!(summary.media_servers, 1);
+        let row = media_servers::Entity::find_by_id(ms_id)
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let new_aad = format!("media_servers:{ms_id}:api_token").into_bytes();
+        assert_eq!(
+            new_key
+                .decrypt_with_aad(row.api_token_enc.as_deref().unwrap(), &new_aad)
+                .unwrap()
+                .expose_secret(),
+            "legacy-plex-token"
+        );
+
+        // Insert malformed notification config_json containing "enc:" -> rotation must abort.
+        pools
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    notification_channels::ActiveModel {
+                        name: Set("Broken Webhook".to_string()),
+                        channel_type: Set("webhook".to_string()),
+                        config_json: Set("{not-json-enc:v2:abc".to_string()),
+                        enabled: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+        assert!(rotate_database_secret_key(&pools, &new_key, &old_key).await.is_err());
+
+        pools.close_gracefully().await;
+    }
 }

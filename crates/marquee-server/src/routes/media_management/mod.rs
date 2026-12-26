@@ -215,6 +215,7 @@ async fn update_config(
                 "read_only_mode": saved.read_only_mode,
                 "rename_movies": saved.rename_movies,
                 "rename_episodes": saved.rename_episodes,
+                "metadata_artwork_enabled": saved.metadata_artwork_enabled,
                 "recycle_bin_path": saved.recycle_bin_path,
             }),
         )

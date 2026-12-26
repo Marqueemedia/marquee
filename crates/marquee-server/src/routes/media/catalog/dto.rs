@@ -184,6 +184,8 @@ pub struct SeasonWithEpisodesResponse {
     pub name: Option<String>,
     pub overview: Option<String>,
     pub poster_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
     pub air_date: Option<String>,
     pub episodes: Vec<EpisodeResponse>,
 }
@@ -196,6 +198,7 @@ impl From<SeasonWithEpisodesView> for SeasonWithEpisodesResponse {
             name: v.name,
             overview: v.overview,
             poster_url: v.poster_url,
+            poster_rev: v.poster_rev,
             air_date: v.air_date,
             episodes: v.episodes.into_iter().map(Into::into).collect(),
         }
@@ -212,6 +215,10 @@ pub struct MediaItemSummaryResponse {
     pub status: String,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_rev: Option<String>,
     pub tmdb_rating: Option<f64>,
     pub tmdb_votes: Option<i32>,
     pub imdb_rating: Option<f64>,
@@ -232,6 +239,8 @@ impl From<MediaItemSummary> for MediaItemSummaryResponse {
             status: v.status,
             poster_url: v.poster_url,
             backdrop_url: v.backdrop_url,
+            poster_rev: v.poster_rev,
+            backdrop_rev: v.backdrop_rev,
             tmdb_rating: v.tmdb_rating,
             tmdb_votes: v.tmdb_votes,
             imdb_rating: v.imdb_rating,
@@ -277,6 +286,18 @@ pub struct MediaItemDetailResponse {
     pub status: String,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearlogo_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearlogo_rev: Option<String>,
     pub runtime_mins: Option<i32>,
     pub content_rating: Option<String>,
     pub tmdb_rating: Option<f64>,
@@ -311,6 +332,12 @@ impl From<MediaItemDetail> for MediaItemDetailResponse {
             status: v.status,
             poster_url: v.poster_url,
             backdrop_url: v.backdrop_url,
+            banner_url: v.banner_url,
+            clearlogo_url: v.clearlogo_url,
+            poster_rev: v.poster_rev,
+            backdrop_rev: v.backdrop_rev,
+            banner_rev: v.banner_rev,
+            clearlogo_rev: v.clearlogo_rev,
             runtime_mins: v.runtime_mins,
             content_rating: v.content_rating,
             tmdb_rating: v.tmdb_rating,

@@ -7,6 +7,7 @@
 //! concurrency load shedding; mounts SSE outside the 120s HTTP request timeout layer.
 
 mod layers;
+mod mediacover;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -238,11 +239,13 @@ fn build_router_with_concurrency_semaphore(
         runtime: runtime.clone(),
         proxy: proxy_handle.clone(),
         sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+        sse_admin_semaphore: Arc::new(Semaphore::new(crate::middleware::MAX_SSE_ADMIN_OVERFLOW)),
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
         api_key_failure_limiter,
         cookie_failure_limiter,
         security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
+        ops_rate_limiter: Arc::new(SecurityAuditLimiter::new(10, 5)),
         security_audit_semaphore: Arc::new(Semaphore::new(MAX_PENDING_SECURITY_AUDITS)),
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
@@ -312,6 +315,7 @@ fn build_router_with_concurrency_semaphore(
             get(marquee_arr_v3::api_version_info),
         )
         .nest("/api/v1", api_v1)
+        .merge(mediacover::mediacover_routes(state.clone()).layer(arr_timeout))
         .nest(
             "/api/v3",
             marquee_arr_v3::router_with_limiter(

@@ -246,7 +246,7 @@ mod tests {
                     tmdb_base_url: server.uri(),
                     ..Default::default()
                 },
-                tmdb_api_key: Some("test-key".to_string()),
+                tmdb_api_key: Some(secrecy::SecretString::from("test-key".to_string())),
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,
@@ -432,7 +432,7 @@ mod tests {
                     tmdb_base_url: server.uri(),
                     ..Default::default()
                 },
-                tmdb_api_key: Some("test-key".to_string()),
+                tmdb_api_key: Some(secrecy::SecretString::from("test-key".to_string())),
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,

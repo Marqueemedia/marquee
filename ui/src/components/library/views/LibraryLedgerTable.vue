@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { RouterLink } from 'vue-router';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { formatBytes } from '@/lib/format';
 import { cardProgress, cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
@@ -64,8 +65,8 @@ const emit = defineEmits<{
             <td class="px-3.5 py-2 max-w-xs">
               <div class="flex items-center gap-2.5 min-w-0">
                 <img
-                  v-if="card.poster_url"
-                  :src="card.poster_url"
+                  v-if="mediaPosterUrl(card, 250)"
+                  :src="mediaPosterUrl(card, 250)!"
                   :alt="card.title"
                   loading="lazy"
                   decoding="async"

@@ -59,6 +59,12 @@ pub(super) fn validate_profile_input(
         ));
     }
 
+    if input.qualities.len() > 64 {
+        return Err(CoreError::validation("qualities cannot exceed 64 entries", Some("qualities")));
+    }
+    if input.format_scores.len() > 500 {
+        return Err(CoreError::validation("format_scores cannot exceed 500 entries", Some("format_scores")));
+    }
     let mut seen_tiers = BTreeSet::new();
     let mut clean_qualities = Vec::with_capacity(input.qualities.len());
     for mut tier in input.qualities {
@@ -382,9 +388,9 @@ pub(super) fn validate_custom_format_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if input.conditions.is_empty() {
+    if input.conditions.is_empty() || input.conditions.len() > 64 {
         return Err(CoreError::validation(
-            "Custom format must define at least one condition",
+            "Custom format must define between 1 and 64 conditions",
             Some("conditions"),
         ));
     }
@@ -414,50 +420,41 @@ pub(super) fn validate_custom_format_input(
                 Some("conditions"),
             ));
         }
-        let kind = marquee_domain::quality::compiled::ConditionKind::from_str_lossy(
-            &cond.condition_type,
-        );
+        use marquee_domain::quality::compiled::{
+            CompiledPattern, ConditionKind, parse_release_type_spec, parse_size_spec,
+            parse_year_spec,
+        };
+        let kind = ConditionKind::from_str_lossy(&cond.condition_type);
         match kind {
-            marquee_domain::quality::compiled::ConditionKind::Other(unknown) => {
+            ConditionKind::Other(unknown) => {
                 return Err(CoreError::validation(
                     format!("Unsupported custom format condition_type '{unknown}'"),
                     Some("conditions"),
                 ));
             }
-            marquee_domain::quality::compiled::ConditionKind::Size => {
-                if marquee_domain::quality::compiled::parse_size_spec(&cond.pattern).is_none() {
-                    return Err(CoreError::validation(
-                        format!("Invalid size specification pattern '{}'", cond.pattern),
-                        Some("conditions"),
-                    ));
-                }
+            ConditionKind::Size if parse_size_spec(&cond.pattern).is_none() => {
+                return Err(CoreError::validation(
+                    format!("Invalid size specification pattern '{}'", cond.pattern),
+                    Some("conditions"),
+                ));
             }
-            marquee_domain::quality::compiled::ConditionKind::Year => {
-                if marquee_domain::quality::compiled::parse_year_spec(&cond.pattern).is_none() {
-                    return Err(CoreError::validation(
-                        format!("Invalid year specification pattern '{}'", cond.pattern),
-                        Some("conditions"),
-                    ));
-                }
+            ConditionKind::Year if parse_year_spec(&cond.pattern).is_none() => {
+                return Err(CoreError::validation(
+                    format!("Invalid year specification pattern '{}'", cond.pattern),
+                    Some("conditions"),
+                ));
             }
-            marquee_domain::quality::compiled::ConditionKind::ReleaseType => {
-                if marquee_domain::quality::compiled::parse_release_type_spec(&cond.pattern)
-                    .is_none()
-                {
-                    return Err(CoreError::validation(
-                        format!(
-                            "Invalid release_type specification pattern '{}' (expected single_episode, multi_episode, or season_pack)",
-                            cond.pattern
-                        ),
-                        Some("conditions"),
-                    ));
-                }
+            ConditionKind::ReleaseType if parse_release_type_spec(&cond.pattern).is_none() => {
+                return Err(CoreError::validation(
+                    format!(
+                        "Invalid release_type specification pattern '{}' (expected single_episode, multi_episode, or season_pack)",
+                        cond.pattern
+                    ),
+                    Some("conditions"),
+                ));
             }
             _ if kind.uses_regex() => {
-                let compiled =
-                    marquee_domain::quality::compiled::CompiledPattern::compile_case_insensitive(
-                        &cond.pattern,
-                    );
+                let compiled = CompiledPattern::compile_case_insensitive(&cond.pattern);
                 if let Some(err) = compiled.error() {
                     return Err(CoreError::validation(
                         format!("Invalid custom format regex pattern: {err}"),
@@ -483,6 +480,9 @@ pub(super) fn validate_release_profile_input(
     }
     input.required = rp_domain::normalize_terms(&input.required);
     input.ignored = rp_domain::normalize_terms(&input.ignored);
+    if input.required.len() > 128 || input.ignored.len() > 128 {
+        return Err(CoreError::validation("Release profile terms cannot exceed 128 entries", Some("required")));
+    }
     for term in &input.required {
         rp_domain::validate_term(term)
             .map_err(|msg| CoreError::validation(msg, Some("required")))?;
@@ -492,6 +492,9 @@ pub(super) fn validate_release_profile_input(
             .map_err(|msg| CoreError::validation(msg, Some("ignored")))?;
     }
     input.tag_ids = dedup_tag_ids(input.tag_ids);
+    if input.tag_ids.len() > 128 {
+        return Err(CoreError::validation("tag_ids cannot exceed 128 entries", Some("tag_ids")));
+    }
     Ok(input)
 }
 
@@ -534,6 +537,9 @@ pub(super) fn validate_delay_profile_input(
         ));
     }
     input.tag_ids = dedup_tag_ids(input.tag_ids);
+    if input.tag_ids.len() > 128 {
+        return Err(CoreError::validation("tag_ids cannot exceed 128 entries", Some("tag_ids")));
+    }
     if input.is_default {
         if input.media_type == marquee_domain::RuleMediaScope::Any && !input.enabled {
             return Err(CoreError::validation(

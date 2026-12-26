@@ -267,6 +267,13 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  /** Updates the active principal from a live `/auth/me` refresh without tearing down session state. */
+  function syncPrincipal(fresh: PrincipalResponse): void {
+    if (demoPreview.value) return;
+    principal.value = fresh;
+    applyPrincipalRuntimeFlags(fresh);
+  }
+
   /** Called when any API call returns 401 (expired/revoked session). */
   function handleSessionExpired(): void {
     if (!principal.value || demoPreview.value) return;
@@ -302,6 +309,7 @@ export const useAuthStore = defineStore('auth', () => {
     bootstrap,
     login,
     adoptPrincipal,
+    syncPrincipal,
     setup,
     logout,
     handleSessionExpired,

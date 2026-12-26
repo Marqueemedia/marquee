@@ -161,7 +161,7 @@ pub async fn list_diskspace(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let disks = runtime.system.diskspace().await?;
-    let filtered = if principal.has_permission("system.settings") {
+    let filtered = if matches!(scope, ArrScope::Unified) && principal.has_permission("system.settings") {
         disks
     } else {
         let libs = runtime.libraries.list().await?;
@@ -269,7 +269,7 @@ pub async fn parse_release(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let title = q
-        .get_str("title")
+        .get_non_empty_str("title")
         .ok_or_else(|| ArrError::bad_request("Query parameter 'title' is required"))?;
     if title.len() > MAX_PARSE_TITLE_LEN {
         return Err(ArrError::bad_request(format!(

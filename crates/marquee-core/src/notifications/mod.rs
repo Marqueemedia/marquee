@@ -18,6 +18,7 @@ mod validation;
 
 pub use email_outbox::EmailOutboxHandler;
 pub use outbox::NotificationOutboxHandler;
+pub(crate) use service::NOTIFICATION_SECRET_AAD;
 pub use service::NotificationService;
 pub use types::{
     NotificationChannelView, NotificationDispatchOutcome, SaveNotificationChannelInput,

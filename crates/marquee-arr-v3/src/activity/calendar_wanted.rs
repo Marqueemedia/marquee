@@ -15,8 +15,9 @@ use marquee_core::{AppRuntime, AuthPrincipal, WantedFilter};
 use marquee_domain::MediaType;
 
 use crate::media::{
-    format_arr_utc_datetime, format_single_episode_arr, load_target_detail_and_item_map,
-    movie_to_arr_json, series_to_arr_json,
+    MediaCoverCtx, format_arr_utc_datetime, format_single_episode_arr,
+    load_target_detail_and_item_map, mediacover_cache_enabled, movie_to_arr_json,
+    series_to_arr_json,
 };
 use crate::{ArrError, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
 
@@ -61,6 +62,10 @@ pub async fn list_calendar(
         .filter(|e| scope.allows_library(e.library_id, e.media_type))
         .collect();
 
+    let cover_ctx = MediaCoverCtx {
+        scope,
+        cache_enabled: mediacover_cache_enabled(&runtime).await,
+    };
     let (detail_map, rf_map) = load_target_detail_and_item_map(
         &runtime,
         entries.iter().map(|e| e.version_target_id),
@@ -75,7 +80,7 @@ pub async fn list_calendar(
             let tid = e.version_target_id.as_i64();
             if e.media_type == MediaType::Movie {
                 if let Some((detail, item)) = detail_map.get(&tid) {
-                    let mut movie_json = movie_to_arr_json(detail, item, &rf_map);
+                    let mut movie_json = movie_to_arr_json(detail, item, &rf_map, cover_ctx);
                     if let Some(map) = movie_json.as_object_mut()
                         && !map.contains_key("digitalRelease")
                         && !map.contains_key("physicalRelease")
@@ -136,7 +141,7 @@ pub async fn list_calendar(
                             Some(&rf_map),
                         )
                         .unwrap_or_else(fallback_ep);
-                        (ep, series_to_arr_json(detail, item, &rf_map))
+                        (ep, series_to_arr_json(detail, item, &rf_map, cover_ctx))
                     } else {
                         (
                             fallback_ep(),
@@ -167,10 +172,15 @@ pub async fn list_calendar(
 
 async fn format_wanted_records(
     runtime: &AppRuntime,
+    scope: ArrScope,
     items: Vec<marquee_core::WantedItemView>,
     is_missing: bool,
     embed: EmbedOptions,
 ) -> Result<Vec<Value>, ArrError> {
+    let cover_ctx = MediaCoverCtx {
+        scope,
+        cache_enabled: mediacover_cache_enabled(runtime).await,
+    };
     let has_file = !is_missing;
     let (detail_map, rf_map) = load_target_detail_and_item_map(
         runtime,
@@ -184,7 +194,7 @@ async fn format_wanted_records(
             let tid = w.version_target_id.as_i64();
             if w.media_type == MediaType::Movie {
                 if let Some((detail, item)) = detail_map.get(&tid) {
-                    movie_to_arr_json(detail, item, &rf_map)
+                    movie_to_arr_json(detail, item, &rf_map, cover_ctx)
                 } else {
                     json!({
                         "id": tid,
@@ -228,7 +238,7 @@ async fn format_wanted_records(
                             Some(&rf_map),
                         )
                         .unwrap_or_else(fallback_ep);
-                        (ep, Some(series_to_arr_json(detail, item, &rf_map)))
+                        (ep, Some(series_to_arr_json(detail, item, &rf_map, cover_ctx)))
                     } else {
                         (fallback_ep(), None)
                     };
@@ -275,7 +285,7 @@ async fn list_wanted_inner(
         runtime.read_models.wanted_cutoff(filter).await?
     };
     let records =
-        format_wanted_records(runtime, res.items, is_missing, EmbedOptions::from_query(&q)).await?;
+        format_wanted_records(runtime, scope, res.items, is_missing, EmbedOptions::from_query(&q)).await?;
     Ok(Json(arr_page_response(
         &q,
         res.page,

@@ -346,6 +346,13 @@ impl CatalogService {
                 .or_else(|| tmdb_details.as_ref().and_then(|d| d.backdrop_url.clone())),
             MAX_IMAGE_URL_CHARS,
         );
+        let banner_url = clean_opt_len(ext.banner_url.clone(), MAX_IMAGE_URL_CHARS);
+        let clearlogo_url = clean_opt_len(
+            ext.clearlogo_url
+                .clone()
+                .or_else(|| tmdb_details.as_ref().and_then(|d| d.clearlogo_url.clone())),
+            MAX_IMAGE_URL_CHARS,
+        );
         let content_rating = clean_opt_len(
             ext.content_rating
                 .clone()
@@ -467,6 +474,8 @@ impl CatalogService {
                 status,
                 poster_url,
                 backdrop_url,
+                banner_url,
+                clearlogo_url,
                 runtime_mins,
                 content_rating,
                 tmdb_rating,

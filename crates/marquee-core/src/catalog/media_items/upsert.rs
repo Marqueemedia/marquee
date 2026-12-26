@@ -110,8 +110,8 @@ impl CatalogService {
                             active.year = Set(eff_year);
                             active.overview = Set(eff_overview);
                             active.status = Set(eff_status);
-                            active.poster_url = Set(eff_poster);
-                            active.backdrop_url = Set(eff_backdrop);
+                            active.poster_url = Set(eff_poster.clone());
+                            active.backdrop_url = Set(eff_backdrop.clone());
                             active.runtime_mins = Set(eff_runtime);
                             active.content_rating = Set(eff_rating);
                             active.original_language = Set(eff_lang);
@@ -123,6 +123,14 @@ impl CatalogService {
                             }
                             active.updated_at = Set(now);
                             active.update(tx).await.map_err(map_catalog_db_err)?;
+                            let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                                tx,
+                                eid,
+                                eff_poster.as_deref(),
+                                eff_backdrop.as_deref(),
+                                now,
+                            )
+                            .await?;
                             (eid, false, eff_col)
                         } else {
                             let inserted = media_items::ActiveModel {
@@ -132,8 +140,8 @@ impl CatalogService {
                                 year: Set(input.year),
                                 overview: Set(overview),
                                 status: Set(status),
-                                poster_url: Set(poster_url),
-                                backdrop_url: Set(backdrop_url),
+                                poster_url: Set(poster_url.clone()),
+                                backdrop_url: Set(backdrop_url.clone()),
                                 runtime_mins: Set(runtime_mins),
                                 content_rating: Set(content_rating),
                                 original_language: Set(original_language),
@@ -146,6 +154,14 @@ impl CatalogService {
                             .insert(tx)
                             .await
                             .map_err(map_catalog_db_err)?;
+                            let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                                tx,
+                                inserted.id,
+                                poster_url.as_deref(),
+                                backdrop_url.as_deref(),
+                                now,
+                            )
+                            .await?;
                             (inserted.id, true, requested_collection_id)
                         };
 
@@ -223,6 +239,7 @@ impl CatalogService {
             })
             .await?;
 
+        self.notify_artwork_pending();
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: MediaItemId::new(item_id),
             reason: if was_created {
@@ -334,8 +351,8 @@ impl CatalogService {
                         active.year = Set(eff_year);
                         active.overview = Set(eff_overview);
                         active.status = Set(eff_status);
-                        active.poster_url = Set(eff_poster);
-                        active.backdrop_url = Set(eff_backdrop);
+                        active.poster_url = Set(eff_poster.clone());
+                        active.backdrop_url = Set(eff_backdrop.clone());
                         active.runtime_mins = Set(eff_runtime);
                         active.content_rating = Set(eff_rating);
                         active.original_language = Set(eff_lang);
@@ -344,6 +361,14 @@ impl CatalogService {
                         }
                         active.updated_at = Set(now);
                         active.update(tx).await.map_err(map_catalog_db_err)?;
+                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                            tx,
+                            eid,
+                            eff_poster.as_deref(),
+                            eff_backdrop.as_deref(),
+                            now,
+                        )
+                        .await?;
                         (eid, false)
                     } else {
                         let inserted = media_items::ActiveModel {
@@ -353,8 +378,8 @@ impl CatalogService {
                             year: Set(input.year),
                             overview: Set(overview),
                             status: Set(status),
-                            poster_url: Set(poster_url),
-                            backdrop_url: Set(backdrop_url),
+                            poster_url: Set(poster_url.clone()),
+                            backdrop_url: Set(backdrop_url.clone()),
                             runtime_mins: Set(runtime_mins),
                             content_rating: Set(content_rating),
                             original_language: Set(original_language),
@@ -367,6 +392,14 @@ impl CatalogService {
                         .insert(tx)
                         .await
                         .map_err(map_catalog_db_err)?;
+                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                            tx,
+                            inserted.id,
+                            poster_url.as_deref(),
+                            backdrop_url.as_deref(),
+                            now,
+                        )
+                        .await?;
                         (inserted.id, true)
                     };
 
@@ -423,6 +456,7 @@ impl CatalogService {
             })
             .await?;
 
+        self.notify_artwork_pending();
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: MediaItemId::new(item_id),
             reason: if was_created {

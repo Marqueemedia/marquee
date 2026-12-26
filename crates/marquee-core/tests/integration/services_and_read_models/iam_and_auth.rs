@@ -173,7 +173,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
         .settings
         .update_auth(UpdateAuthSettingsInput {
             settings: auth_cfg,
-            oidc_client_secret: Some("oidc-secret".to_string()),
+            oidc_client_secret: Some(secrecy::SecretString::from("oidc-secret".to_string())),
         })
         .await
         .expect("update auth settings");
@@ -506,9 +506,9 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
                 tvdb_base_url: mock.uri(),
                 ..Default::default()
             },
-            tmdb_api_key: Some("stored-tmdb-secret".to_string()),
-            tvdb_api_key: Some("stored-tvdb-secret".to_string()),
-            tvdb_pin: Some("1234-pin".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("stored-tmdb-secret".to_string())),
+            tvdb_api_key: Some(secrecy::SecretString::from("stored-tvdb-secret".to_string())),
+            tvdb_pin: Some(secrecy::SecretString::from("1234-pin".to_string())),
             mdblist_api_key: None,
             trakt_client_secret: None,
         })
@@ -1293,7 +1293,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
         .settings
         .update_auth(UpdateAuthSettingsInput {
             settings: auth_cfg.clone(),
-            oidc_client_secret: Some("oidc-super-secret".to_string()),
+            oidc_client_secret: Some(secrecy::SecretString::from("oidc-super-secret".to_string())),
         })
         .await
         .unwrap();
@@ -1328,7 +1328,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
         .settings
         .update_auth(UpdateAuthSettingsInput {
             settings: no_issuer,
-            oidc_client_secret: Some("orphan-secret".to_string()),
+            oidc_client_secret: Some(secrecy::SecretString::from("orphan-secret".to_string())),
         })
         .await
         .unwrap();
@@ -1354,7 +1354,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
         .settings
         .update_automation_with_secrets(UpdateAutomationSettingsInput {
             settings: auto.clone(),
-            cross_seed_api_key: Some("cs-secret-1".to_string()),
+            cross_seed_api_key: Some(secrecy::SecretString::from("cs-secret-1".to_string())),
         })
         .await
         .unwrap();
@@ -2335,7 +2335,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
         "{:?}",
         UpdateAutomationSettingsInput {
             settings: AutomationSettings::default(),
-            cross_seed_api_key: Some("SUPER_SECRET_CROSS_SEED".to_string()),
+            cross_seed_api_key: Some(secrecy::SecretString::from("SUPER_SECRET_CROSS_SEED".to_string())),
         }
     );
     assert!(!dbg_auto.contains("SUPER_SECRET_CROSS_SEED"));
@@ -2695,7 +2695,7 @@ async fn oidc_userinfo_fails_closed_when_group_claim_absent_from_id_token() {
         .settings
         .update_auth(UpdateAuthSettingsInput {
             settings: cfg,
-            oidc_client_secret: Some("oidc-sec".to_string()),
+            oidc_client_secret: Some(secrecy::SecretString::from("oidc-sec".to_string())),
         })
         .await
         .unwrap();

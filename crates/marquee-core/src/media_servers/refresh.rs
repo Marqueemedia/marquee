@@ -13,7 +13,7 @@ use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use marquee_db::entities::{media_servers, version_target_tags, version_targets};
 use marquee_domain::MediaServerId;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::media_servers::MediaServerEvent;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::Value;
@@ -188,7 +188,7 @@ impl MediaServerService {
                         server_id,
                         server_name: row.name.clone(),
                         ok: false,
-                        message: redact_urls_in_text(&err.to_string()),
+                        message: redact_secrets_in_text(&err.to_string()),
                     },
                     persist_status: false,
                     permanent: false,
@@ -199,7 +199,7 @@ impl MediaServerService {
         let client = match self.build_client(row, client_id) {
             Ok(c) => c,
             Err(err) => {
-                let safe_err = redact_urls_in_text(&err.to_string());
+                let safe_err = redact_secrets_in_text(&err.to_string());
                 return DetailedRefreshOutcome {
                     outcome: MediaServerRefreshOutcome {
                         server_id,
@@ -249,7 +249,7 @@ impl MediaServerService {
                     server_id,
                     server_name: row.name.clone(),
                     ok: true,
-                    message: redact_urls_in_text(&msg),
+                    message: redact_secrets_in_text(&msg),
                 },
                 persist_status: true,
                 permanent: false,
@@ -262,7 +262,7 @@ impl MediaServerService {
                         server_id,
                         server_name: row.name.clone(),
                         ok: false,
-                        message: redact_urls_in_text(&err.to_string()),
+                        message: redact_secrets_in_text(&err.to_string()),
                     },
                     persist_status: true,
                     permanent,
@@ -423,10 +423,21 @@ impl OutboxHandler for MediaServerOutboxHandler {
         // On partial failure, enqueue targeted per-server retries for transiently failed
         // servers and record dead-letter rows for permanently failed servers so nothing is dropped.
         if succeeded > 0 {
-            let transient_failed_ids: Vec<i64> = failed
+            // Skip targeted retry enqueues if our lease was lost or shutdown cancelled us.
+            if cancel.is_cancelled() {
+                return Err(OutboxDispatchError::transient(
+                    "Media server refresh cancelled during partial fan-out",
+                    None,
+                )
+                .into());
+            }
+            let transient_failed: Vec<(i64, u64)> = failed
                 .iter()
                 .filter(|d| !d.permanent)
-                .map(|d| d.outcome.server_id.as_i64())
+                .map(|d| {
+                    let delay_secs = d.retry_after.map(|ra| ra.as_secs()).unwrap_or(15);
+                    (d.outcome.server_id.as_i64(), delay_secs)
+                })
                 .collect();
             let permanent_failed: Vec<(i64, String)> = failed
                 .iter()
@@ -434,35 +445,37 @@ impl OutboxHandler for MediaServerOutboxHandler {
                 .map(|d| {
                     (
                         d.outcome.server_id.as_i64(),
-                        marquee_integrations::http::redact_secrets_in_text(&format!(
+                        redact_secrets_in_text(&format!(
                             "{}: {}",
                             d.outcome.server_name, d.outcome.message
                         )),
                     )
                 })
                 .collect();
-            if !transient_failed_ids.is_empty() || !permanent_failed.is_empty() {
+            if !transient_failed.is_empty() || !permanent_failed.is_empty() {
                 let base_payload = payload.clone();
                 let now = Utc::now().fixed_offset();
                 self.service
                     .db
-                    .write_tx(|tx| {
-                        let failed_ids = transient_failed_ids.clone();
+                    .write_tx_retry(|tx| {
+                        let failed_targets = transient_failed.clone();
                         let perm_failed = permanent_failed.clone();
                         let base_payload = base_payload.clone();
                         Box::pin(async move {
-                            for sid in failed_ids {
+                            for (sid, delay_secs) in failed_targets {
                                 let mut targeted = base_payload.clone();
                                 if let Some(obj) = targeted.as_object_mut() {
                                     obj.insert("server_id".to_string(), Value::from(sid));
                                 }
-                                crate::outbox::OutboxDispatcher::enqueue_in_tx(
+                                crate::outbox::OutboxDispatcher::enqueue_retry_in_tx(
                                     tx,
                                     crate::outbox::OutboxEventInput {
                                         topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
                                         dedup_key: None,
                                         payload: targeted,
                                     },
+                                    delay_secs,
+                                    1,
                                 )
                                 .await?;
                             }

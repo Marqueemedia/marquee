@@ -570,3 +570,46 @@
             "partial final page (<20 items) must terminate at page_num instead of overestimating"
         );
     }
+
+    #[tokio::test]
+    async fn direct_mode_requests_images_and_picks_best_raster_clearlogo() {
+        use wiremock::matchers::query_param;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/movie/27205"))
+            .and(query_param(
+                "append_to_response",
+                "alternative_titles,credits,external_ids,images,release_dates",
+            ))
+            .and(query_param("include_image_language", "en,null"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 27205,
+                "title": "Inception",
+                "status": "Released",
+                "images": {
+                    "logos": [
+                        { "file_path": "/vector.svg", "iso_639_1": "en", "vote_average": 10.0, "vote_count": 99 },
+                        { "file_path": "/low.png", "iso_639_1": "en", "vote_average": 3.0, "vote_count": 2 },
+                        { "file_path": "/best.png", "iso_639_1": "en", "vote_average": 8.5, "vote_count": 12 },
+                        { "file_path": "/neutral.png", "iso_639_1": null, "vote_average": 9.9, "vote_count": 50 }
+                    ]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = TmdbClient::new(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            "test-v3-key",
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+        let details = client.movie_details(27205).await.unwrap();
+        assert_eq!(
+            details.clearlogo_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/best.png")
+        );
+    }

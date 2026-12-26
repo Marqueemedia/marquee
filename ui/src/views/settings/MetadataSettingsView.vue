@@ -13,6 +13,7 @@ import {
   Film,
   FlaskConical,
   Globe,
+  Image,
   Loader2,
   Pencil,
   Power,
@@ -20,22 +21,40 @@ import {
   Save,
   Sparkles,
   Star,
+  Trash2,
   Tv,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import TmdbConfigModal from '@/components/settings/metadata/TmdbConfigModal.vue';
 import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
+import {
+  clearArtworkCache,
+  getArtworkCacheStats,
+  triggerArtworkSync,
+  type ArtworkCacheStatsResponse,
+} from '@/api/system';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
+import { ApiClientError } from '@/lib/api';
+import { formatBytes, formatNumber } from '@/lib/format';
 import {
   METADATA_LANGUAGE_OPTIONS as LANGUAGE_OPTIONS,
   METADATA_REGION_OPTIONS as REGION_OPTIONS,
 } from '@/lib/metadataOptions';
+import { useAuthStore } from '@/stores/auth';
 
+const auth = useAuthStore();
 const tmdbModalOpen = ref(false);
 const tvdbModalOpen = ref(false);
 const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | null>(null);
 const clearSecretError = ref<string | null>(null);
+const artworkStats = ref<ArtworkCacheStatsResponse | null>(null);
+const artworkBusy = ref<'sync' | 'clear' | null>(null);
+const clearArtworkOpen = ref(false);
+const clearArtworkError = ref<string | null>(null);
+const canClearArtwork = computed(
+  () => Boolean(auth.principal?.roles.includes('Admin')) && auth.canWrite,
+);
 
 const {
   loading,
@@ -193,7 +212,58 @@ async function confirmClearSecret(): Promise<void> {
   }
 }
 
-onMounted(() => void load());
+async function loadArtworkStats(): Promise<void> {
+  try {
+    artworkStats.value = await getArtworkCacheStats();
+  } catch {
+    // Non-blocking: stats card degrades cleanly if unavailable.
+  }
+}
+
+async function handleSaveArtwork(): Promise<void> {
+  const ok = await saveSection('artwork');
+  if (ok) {
+    await loadArtworkStats();
+  }
+}
+
+async function handleSyncArtwork(): Promise<void> {
+  artworkBusy.value = 'sync';
+  error.value = '';
+  feedback.value = '';
+  try {
+    const res = await triggerArtworkSync();
+    feedback.value = `Artwork cache sync queued (job #${res.job_id}).`;
+    await loadArtworkStats();
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Artwork cache sync failed.';
+  } finally {
+    artworkBusy.value = null;
+  }
+}
+
+async function confirmClearArtwork(): Promise<void> {
+  artworkBusy.value = 'clear';
+  clearArtworkError.value = null;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const res = await clearArtworkCache();
+    clearArtworkOpen.value = false;
+    feedback.value = `Cleared ${res.cleared_rows} cached artwork entries and queued rebuild.`;
+    await loadArtworkStats();
+  } catch (err) {
+    clearArtworkError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to clear artwork cache.';
+  } finally {
+    artworkBusy.value = null;
+  }
+}
+
+onMounted(() => {
+  void load();
+  void loadArtworkStats();
+});
 </script>
 
 <template>
@@ -581,6 +651,120 @@ onMounted(() => void load());
           </button>
         </footer>
       </form>
+
+      <!-- Local Artwork Cache (MediaCover) -->
+      <form class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="handleSaveArtwork">
+        <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
+          <span class="micro-label inline-flex items-center gap-1.5">
+            <Image class="h-3.5 w-3.5 shrink-0 text-accent" />
+            <span>LOCAL ARTWORK CACHE</span>
+          </span>
+          <span
+            class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip"
+            :class="form.artwork_cache_enabled ? 'bg-ok-soft text-ok' : 'bg-card text-muted border border-border'"
+          >
+            {{ form.artwork_cache_enabled ? 'Enabled' : 'Disabled' }}
+          </span>
+        </header>
+
+        <div class="p-4 space-y-4">
+          <p class="text-xs text-muted">
+            Caches posters, backdrops, banners, clearlogos, season posters, and collection artwork locally under <span class="font-mono text-fg">media_cover/</span> (JPEG &amp; alpha-preserving PNG) for fast offline UI loading and Radarr/Sonarr v3 <span class="font-mono text-fg">MediaCover</span> / <span class="font-mono text-fg">MediaCoverProxy</span> parity.
+          </p>
+
+          <div v-if="artworkStats" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div class="rounded-ui border border-border bg-bg p-3 min-w-0">
+              <div class="micro-label">CACHED</div>
+              <div class="mt-0.5 font-mono text-base font-semibold text-fg tabular-nums">
+                {{ formatNumber(artworkStats.cached_items) }}
+              </div>
+            </div>
+            <div class="rounded-ui border border-border bg-bg p-3 min-w-0">
+              <div class="micro-label">PENDING</div>
+              <div class="mt-0.5 font-mono text-base font-semibold text-fg tabular-nums">
+                {{ formatNumber(artworkStats.pending_items) }}
+              </div>
+            </div>
+            <div class="rounded-ui border border-border bg-bg p-3 min-w-0">
+              <div class="micro-label">FAILED</div>
+              <div
+                class="mt-0.5 font-mono text-base font-semibold tabular-nums"
+                :class="artworkStats.failed_items > 0 ? 'text-warn' : 'text-fg'"
+              >
+                {{ formatNumber(artworkStats.failed_items) }}
+              </div>
+            </div>
+            <div class="rounded-ui border border-border bg-bg p-3 min-w-0">
+              <div class="micro-label">DISK USAGE</div>
+              <div class="mt-0.5 font-mono text-base font-semibold text-fg tabular-nums">
+                {{ formatBytes(artworkStats.total_bytes) }}
+              </div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap gap-4 pt-1">
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="form.artwork_cache_enabled" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Enable Local Artwork Cache (MediaCover)</span>
+            </label>
+            <label
+              class="inline-flex items-center gap-2 text-xs"
+              :class="form.artwork_cache_enabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
+            >
+              <input
+                v-model="form.artwork_cache_season_posters"
+                type="checkbox"
+                class="accent-[var(--accent)]"
+                :disabled="!form.artwork_cache_enabled"
+              />
+              <span>Cache TV Season Posters</span>
+            </label>
+          </div>
+
+          <label class="block max-w-xs space-y-1">
+            <span class="micro-label">Soft Cache Cap (MB, 0 = Unlimited)</span>
+            <input
+              v-model.number="form.artwork_cache_max_mb"
+              type="number"
+              min="0"
+              max="1048576"
+              step="1"
+              class="field font-mono text-base sm:text-sm"
+            />
+          </label>
+        </div>
+
+        <footer class="border-t border-border bg-obi px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="saving || Boolean(artworkBusy)"
+              @click="handleSyncArtwork"
+            >
+              <Loader2 v-if="artworkBusy === 'sync'" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              <span>Sync Missing</span>
+            </button>
+            <button
+              v-if="canClearArtwork"
+              type="button"
+              class="btn btn-sm text-err hover:border-err/60"
+              :disabled="saving || Boolean(artworkBusy)"
+              @click="clearArtworkError = null; clearArtworkOpen = true"
+            >
+              <Loader2 v-if="artworkBusy === 'clear'" class="h-3.5 w-3.5 animate-spin" />
+              <Trash2 v-else class="h-3.5 w-3.5" />
+              <span>Clear &amp; Rebuild Cache</span>
+            </button>
+          </div>
+          <button type="submit" class="btn btn-primary" :disabled="saving || Boolean(artworkBusy)">
+            <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
+            <Save v-else class="h-3.5 w-3.5" />
+            <span>Save Artwork Settings</span>
+          </button>
+        </footer>
+      </form>
     </template>
 
     <DataAttributionsCard />
@@ -622,6 +806,18 @@ onMounted(() => void load());
       :error="clearSecretError"
       @close="closeClearModal"
       @confirm="confirmClearSecret"
+    />
+
+    <ConfirmModal
+      :open="clearArtworkOpen"
+      title="Clear & Rebuild Artwork Cache?"
+      message="Delete all locally cached JPEG files under media_cover/ and reset every artwork entry to pending so the background worker re-downloads them from upstream?"
+      confirm-label="Clear & Rebuild"
+      danger
+      :busy="artworkBusy === 'clear'"
+      :error="clearArtworkError"
+      @close="clearArtworkOpen = false; clearArtworkError = null"
+      @confirm="confirmClearArtwork"
     />
   </div>
 </template>

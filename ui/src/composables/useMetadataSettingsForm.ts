@@ -48,6 +48,9 @@ export function useMetadataSettingsForm() {
     mdblist_ratings_ttl_days: 14,
     trakt_base_url: '',
     trakt_client_id: '',
+    artwork_cache_enabled: true,
+    artwork_cache_season_posters: true,
+    artwork_cache_max_mb: 0,
   });
 
   const form = reactive({
@@ -65,6 +68,9 @@ export function useMetadataSettingsForm() {
     tvmaze_enabled: true,
     tmdb_base_url: '',
     tvdb_base_url: '',
+    artwork_cache_enabled: true,
+    artwork_cache_season_posters: true,
+    artwork_cache_max_mb: 0,
   });
 
   async function load(): Promise<void> {
@@ -89,6 +95,9 @@ export function useMetadataSettingsForm() {
       form.tvmaze_enabled = m.tvmaze_enabled;
       form.tmdb_base_url = m.tmdb_base_url;
       form.tvdb_base_url = m.tvdb_base_url;
+      form.artwork_cache_enabled = m.artwork_cache_enabled ?? true;
+      form.artwork_cache_season_posters = m.artwork_cache_season_posters ?? true;
+      form.artwork_cache_max_mb = m.artwork_cache_max_mb ?? 0;
       savedBaseline.value = {
         use_marquee_relay: m.use_marquee_relay ?? true,
         language: m.language,
@@ -107,6 +116,9 @@ export function useMetadataSettingsForm() {
         mdblist_ratings_ttl_days: m.mdblist_ratings_ttl_days ?? 14,
         trakt_base_url: m.trakt_base_url ?? '',
         trakt_client_id: m.trakt_client_id ?? '',
+        artwork_cache_enabled: m.artwork_cache_enabled ?? true,
+        artwork_cache_season_posters: m.artwork_cache_season_posters ?? true,
+        artwork_cache_max_mb: m.artwork_cache_max_mb ?? 0,
       };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
@@ -141,6 +153,9 @@ export function useMetadataSettingsForm() {
         tvmaze_enabled: form.tvmaze_enabled,
         tmdb_base_url: form.tmdb_base_url.trim(),
         tvdb_base_url: form.tvdb_base_url.trim(),
+        artwork_cache_enabled: form.artwork_cache_enabled,
+        artwork_cache_season_posters: form.artwork_cache_season_posters,
+        artwork_cache_max_mb: Math.max(0, Math.min(1_048_576, Math.trunc(Number(form.artwork_cache_max_mb) || 0))),
         tmdb_api_key: overrides?.clear_tmdb_key ? '' : form.tmdb_api_key.trim() || undefined,
         tvdb_api_key: overrides?.clear_tvdb_key ? '' : form.tvdb_api_key.trim() || undefined,
         tvdb_pin: overrides?.clear_tvdb_pin ? '' : form.tvdb_pin.trim() || undefined,
@@ -185,16 +200,21 @@ export function useMetadataSettingsForm() {
       mdblist_ratings_ttl_days: saved.mdblist_ratings_ttl_days ?? 14,
       trakt_base_url: saved.trakt_base_url ?? '',
       trakt_client_id: saved.trakt_client_id ?? '',
+      artwork_cache_enabled: saved.artwork_cache_enabled ?? true,
+      artwork_cache_season_posters: saved.artwork_cache_season_posters ?? true,
+      artwork_cache_max_mb: saved.artwork_cache_max_mb ?? 0,
     };
   }
 
   async function saveSection(
-    section: 'tmdb' | 'tvdb' | 'preferences' | 'toggle',
+    section: 'tmdb' | 'tvdb' | 'preferences' | 'artwork' | 'toggle',
     toggleField?:
       | 'use_marquee_relay'
       | 'tvmaze_enabled'
       | 'anime_mapping_sync_enabled'
-      | 'imdb_ratings_sync_enabled',
+      | 'imdb_ratings_sync_enabled'
+      | 'artwork_cache_enabled'
+      | 'artwork_cache_season_posters',
   ): Promise<boolean> {
     saving.value = true;
     error.value = '';
@@ -216,6 +236,13 @@ export function useMetadataSettingsForm() {
         payload.prefer_english_titles = form.prefer_english_titles;
         payload.include_adult = form.include_adult;
         payload.default_episode_ordering = form.default_episode_ordering;
+      } else if (section === 'artwork') {
+        payload.artwork_cache_enabled = form.artwork_cache_enabled;
+        payload.artwork_cache_season_posters = form.artwork_cache_season_posters;
+        payload.artwork_cache_max_mb = Math.max(
+          0,
+          Math.min(1_048_576, Math.trunc(Number(form.artwork_cache_max_mb) || 0)),
+        );
       } else if (section === 'toggle' && toggleField) {
         payload[toggleField] = form[toggleField];
       }
@@ -227,6 +254,10 @@ export function useMetadataSettingsForm() {
       } else if (section === 'tvdb') {
         form.tvdb_api_key = '';
         form.tvdb_pin = '';
+      } else if (section === 'artwork') {
+        form.artwork_cache_enabled = saved.artwork_cache_enabled ?? true;
+        form.artwork_cache_season_posters = saved.artwork_cache_season_posters ?? true;
+        form.artwork_cache_max_mb = saved.artwork_cache_max_mb ?? 0;
       } else if (section === 'toggle' && toggleField === 'use_marquee_relay') {
         form.use_marquee_relay = saved.use_marquee_relay ?? true;
       }

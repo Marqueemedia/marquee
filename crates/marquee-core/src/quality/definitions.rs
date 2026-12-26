@@ -15,6 +15,64 @@ use super::types::{QualityDefinitionView, UpdateQualityDefinitionInput};
 use super::QualityService;
 use crate::error::CoreError;
 
+pub const MAX_MB_PER_MIN: f64 = 10_000.0;
+
+fn validate_definition_input(input: &UpdateQualityDefinitionInput) -> Result<Option<String>, CoreError> {
+    if !input.min_mb_per_min.is_finite() || !(0.0..=MAX_MB_PER_MIN).contains(&input.min_mb_per_min) {
+        return Err(CoreError::validation(
+            format!("min_mb_per_min must be a finite number between 0 and {MAX_MB_PER_MIN}"),
+            Some("min_mb_per_min"),
+        ));
+    }
+    if let Some(max) = input.max_mb_per_min
+        && (!max.is_finite()
+            || !(0.0..=MAX_MB_PER_MIN).contains(&max)
+            || max < input.min_mb_per_min)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "max_mb_per_min must be finite, between min_mb_per_min and {MAX_MB_PER_MIN}"
+            ),
+            Some("max_mb_per_min"),
+        ));
+    }
+    if let Some(pref) = input.preferred_mb_per_min {
+        if !pref.is_finite() || !(input.min_mb_per_min..=MAX_MB_PER_MIN).contains(&pref) {
+            return Err(CoreError::validation(
+                format!(
+                    "preferred_mb_per_min must be finite, between min_mb_per_min and {MAX_MB_PER_MIN}"
+                ),
+                Some("preferred_mb_per_min"),
+            ));
+        }
+        if let Some(max) = input.max_mb_per_min
+            && pref > max
+        {
+            return Err(CoreError::validation(
+                "preferred_mb_per_min must not exceed max_mb_per_min",
+                Some("preferred_mb_per_min"),
+            ));
+        }
+    }
+
+    input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.len() > 64 {
+                Err(CoreError::validation(
+                    "Quality definition title must not exceed 64 characters",
+                    Some("title"),
+                ))
+            } else {
+                Ok(s.to_string())
+            }
+        })
+        .transpose()
+}
+
 fn parse_definition_media_type(raw: &str) -> Result<&'static str, CoreError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "movie" | "movies" => Ok("movie"),
@@ -62,82 +120,57 @@ impl QualityService {
         id: QualityDefinitionId,
         input: UpdateQualityDefinitionInput,
     ) -> Result<QualityDefinitionView, CoreError> {
-        if !input.min_mb_per_min.is_finite() || input.min_mb_per_min < 0.0 {
-            return Err(CoreError::validation(
-                "min_mb_per_min must be a finite non-negative number",
-                Some("min_mb_per_min"),
-            ));
+        let mut updated = self
+            .bulk_update_quality_definitions(vec![(id, input)])
+            .await?;
+        Ok(updated.remove(0))
+    }
+
+    /// Atomically updates one or more quality definitions inside a single `write_tx_retry`.
+    pub async fn bulk_update_quality_definitions(
+        &self,
+        updates: Vec<(QualityDefinitionId, UpdateQualityDefinitionInput)>,
+    ) -> Result<Vec<QualityDefinitionView>, CoreError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
         }
-        if let Some(max) = input.max_mb_per_min
-            && (!max.is_finite() || max < 0.0 || max < input.min_mb_per_min)
-        {
-            return Err(CoreError::validation(
-                "max_mb_per_min must be finite and >= min_mb_per_min",
-                Some("max_mb_per_min"),
-            ));
-        }
-        if let Some(pref) = input.preferred_mb_per_min {
-            if !pref.is_finite() || pref < input.min_mb_per_min {
-                return Err(CoreError::validation(
-                    "preferred_mb_per_min must be finite and >= min_mb_per_min",
-                    Some("preferred_mb_per_min"),
-                ));
-            }
-            if let Some(max) = input.max_mb_per_min
-                && pref > max
-            {
-                return Err(CoreError::validation(
-                    "preferred_mb_per_min must not exceed max_mb_per_min",
-                    Some("preferred_mb_per_min"),
-                ));
-            }
+        let mut validated = Vec::with_capacity(updates.len());
+        for (id, input) in updates {
+            let clean_title = validate_definition_input(&input)?;
+            validated.push((id, input, clean_title));
         }
 
-        let clean_title = input
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.len() > 64 {
-                    Err(CoreError::validation(
-                        "Quality definition title must not exceed 64 characters",
-                        Some("title"),
-                    ))
-                } else {
-                    Ok(s.to_string())
-                }
-            })
-            .transpose()?;
-
-        let updated = self
+        let rows = self
             .db
-            .write_tx(|tx| {
-                let clean_title = clean_title.clone();
+            .write_tx_retry(|tx| {
+                let validated = validated.clone();
                 Box::pin(async move {
-                    let Some(existing) = quality_definitions::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Quality definition {} not found",
-                            id.as_i64()
-                        )));
-                    };
-                    let mut active: quality_definitions::ActiveModel = existing.into();
-                    if let Some(title) = clean_title {
-                        active.title = Set(title);
+                    let mut out = Vec::with_capacity(validated.len());
+                    for (id, input, clean_title) in validated {
+                        let Some(existing) = quality_definitions::Entity::find_by_id(id.as_i64())
+                            .one(tx)
+                            .await?
+                        else {
+                            return Err(CoreError::NotFound(format!(
+                                "Quality definition {} not found",
+                                id.as_i64()
+                            )));
+                        };
+                        let mut active: quality_definitions::ActiveModel = existing.into();
+                        if let Some(title) = clean_title {
+                            active.title = Set(title);
+                        }
+                        active.min_mb_per_min = Set(input.min_mb_per_min);
+                        active.max_mb_per_min = Set(input.max_mb_per_min);
+                        active.preferred_mb_per_min = Set(input.preferred_mb_per_min);
+                        out.push(active.update(tx).await?);
                     }
-                    active.min_mb_per_min = Set(input.min_mb_per_min);
-                    active.max_mb_per_min = Set(input.max_mb_per_min);
-                    active.preferred_mb_per_min = Set(input.preferred_mb_per_min);
-                    let saved = active.update(tx).await?;
-                    Ok::<_, CoreError>(saved)
+                    Ok::<_, CoreError>(out)
                 })
             })
             .await?;
 
-        Ok(model_to_definition_view(updated))
+        Ok(rows.into_iter().map(model_to_definition_view).collect())
     }
 
     pub async fn apply_size_limit_preset(

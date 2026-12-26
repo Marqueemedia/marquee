@@ -33,8 +33,7 @@ use marquee_domain::QueueClass;
 use super::safe_attachment_disposition;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
-    AdminSessionSystemSettingsAndUsers, AdminSessionUser, AuthUser, RequireSystemSettings,
-    ServerState,
+    AdminSessionSystemSettingsAndUsers, AuthUser, RequireSystemSettings, ServerState,
 };
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -147,15 +146,24 @@ pub(super) async fn trigger_backup(
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
     let body_inner = body.and_then(|Json(opt)| opt);
-    let kind = body_inner.as_ref().and_then(|b| b.kind);
-    if kind == Some(BackupKindDto::SqliteDatabase)
-        && state.runtime.db.engine() != DbEngine::Sqlite
-    {
-        return Err(ApiError::validation(
-            "kind",
-            "Online SQLite snapshots are only available on SQLite backends; use pg_dump for PostgreSQL",
-        ));
+    let requested_kind = body_inner.as_ref().and_then(|b| b.kind);
+    if requested_kind == Some(BackupKindDto::SqliteDatabase) {
+        require_sqlite_backup_admin(&principal, "", Some(BackupKind::SqliteDatabase))?;
+        if state.runtime.db.engine() != DbEngine::Sqlite {
+            return Err(ApiError::validation(
+                "kind",
+                "Online SQLite snapshots are only available on SQLite backends; use pg_dump for PostgreSQL",
+            ));
+        }
     }
+    // Non-Admin `system.settings` users cannot trigger or prune full SQLite DB backups.
+    let is_sqlite_admin = principal.is_effective_admin()
+        && principal.has_permission("system.settings")
+        && principal.has_permission("system.users");
+    let kind = match requested_kind {
+        None if !is_sqlite_admin => Some(BackupKindDto::ConfigJson),
+        other => other,
+    };
     let label = body_inner
         .and_then(|b| b.label)
         .map(|raw| {
@@ -208,8 +216,7 @@ pub(super) async fn trigger_backup(
 
 
 
-pub(super) async fn reload_runtime_after_restore(state: &ServerState) {
-    let _reload_guard = state.general_settings_lock.lock().await;
+async fn reload_runtime_after_restore_locked(state: &ServerState) {
     if let Ok(Some(general)) = state.runtime.settings.get_general_saved().await {
         state.proxy.reload_from_general(&general);
         if !crate::logging::is_rust_log_overridden() {
@@ -235,19 +242,25 @@ pub(super) async fn reload_runtime_after_restore(state: &ServerState) {
 pub(super) async fn restore_backup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AdminSessionUser(principal): AdminSessionUser,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
     Path(filename): Path<String>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if filename.trim().ends_with(".sqlite") {
+    if filename.trim().to_ascii_lowercase().ends_with(".sqlite") {
         return Err(ApiError::validation(
             "filename",
             "SQLite database snapshots cannot be live-restored via this endpoint; use POST /api/v1/system/backups/{filename}/stage-db-restore to stage a safe restore on next restart",
         ));
     }
-    let res = state.runtime.system.restore_backup(&filename).await?;
-    reload_runtime_after_restore(&state).await;
+    let _reload_guard = state.general_settings_lock.lock().await;
+    let res = state
+        .runtime
+        .system
+        .restore_backup_for_actor(&filename, Some(principal.user_id))
+        .await?;
+    reload_runtime_after_restore_locked(&state).await;
+    drop(_reload_guard);
     state
         .record_audit(
             Some(principal.user_id),
@@ -260,10 +273,19 @@ pub(super) async fn restore_backup(
     Ok(Json(res.into()))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct RestoreBackupUploadBody {
     pub filename: String,
     pub content: String,
+}
+
+impl std::fmt::Debug for RestoreBackupUploadBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreBackupUploadBody")
+            .field("filename", &self.filename)
+            .field("content", &format!("[REDACTED; {} bytes]", self.content.len()))
+            .finish()
+    }
 }
 
 fn require_sqlite_backup_admin(
@@ -353,12 +375,18 @@ pub(super) async fn restore_backup_upload(
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
     let size_bytes = body.content.len();
+    let _reload_guard = state.general_settings_lock.lock().await;
     let res = state
         .runtime
         .system
-        .restore_backup_bytes(&body.filename, body.content.as_bytes())
+        .restore_backup_bytes_for_actor(
+            &body.filename,
+            body.content.as_bytes(),
+            Some(principal.user_id),
+        )
         .await?;
-    reload_runtime_after_restore(&state).await;
+    reload_runtime_after_restore_locked(&state).await;
+    drop(_reload_guard);
     state
         .record_audit(
             Some(principal.user_id),

@@ -43,15 +43,146 @@ impl CatalogService {
             .all(conn)
             .await?;
 
+        let col_ids: Vec<i64> = rows.iter().map(|c| c.id).collect();
+        let revs_map = crate::artwork::load_collection_artwork_revs_conn(conn, &col_ids)
+            .await
+            .unwrap_or_default();
         let mut parts_by_col = load_enriched_collection_parts_map(conn, &rows).await?;
         let items = rows
             .into_iter()
             .map(|c| {
                 let parts = parts_by_col.remove(&c.id).unwrap_or_default();
-                build_collection_summary(c, parts)
+                let revs = revs_map.get(&c.id);
+                build_collection_summary(c, parts, revs)
             })
             .collect();
         Ok(Paginated::new(items, norm, total))
+    }
+
+    /// Returns `true` when `collection_id` is explicitly assigned to `library_id` OR has at
+    /// least one part whose `media_item_id` owns a `version_targets` row inside `library_id`.
+    pub async fn collection_visible_in_library(
+        &self,
+        collection_id: CollectionId,
+        library_id: LibraryId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(col) = collections::Entity::find_by_id(collection_id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if col.library_id == Some(library_id.as_i64()) {
+            return Ok(true);
+        }
+        let part_media_ids: Vec<i64> = collection_parts::Entity::find()
+            .select_only()
+            .column(collection_parts::Column::MediaItemId)
+            .filter(collection_parts::Column::CollectionId.eq(collection_id.as_i64()))
+            .filter(collection_parts::Column::MediaItemId.is_not_null())
+            .into_tuple::<Option<i64>>()
+            .all(conn)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        if part_media_ids.is_empty() {
+            return Ok(false);
+        }
+        for chunk in part_media_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            let hit = version_targets::Entity::find()
+                .select_only()
+                .column(version_targets::Column::Id)
+                .filter(version_targets::Column::LibraryId.eq(library_id.as_i64()))
+                .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
+                .limit(1)
+                .into_tuple::<i64>()
+                .one(conn)
+                .await?;
+            if hit.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lists all collections visible in `library_id` (or all when `None`), optionally filtered by
+    /// `tmdb_id`, without silent 200-row pagination truncation.
+    pub async fn list_collections_for_library(
+        &self,
+        library_id: Option<LibraryId>,
+        tmdb_id: Option<i64>,
+    ) -> Result<Vec<CollectionSummary>, CoreError> {
+        let conn = self.db.read().conn();
+        let mut q = collections::Entity::find()
+            .order_by_asc(collections::Column::Title)
+            .order_by_asc(collections::Column::Id);
+        if let Some(tid) = tmdb_id {
+            let Ok(tid32) = i32::try_from(tid) else {
+                return Ok(Vec::new());
+            };
+            q = q.filter(collections::Column::TmdbId.eq(tid32));
+        }
+        let rows = q.all(conn).await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filtered_rows = if let Some(lib_id) = library_id {
+            let col_ids: Vec<i64> = rows.iter().map(|c| c.id).collect();
+            let mut part_to_cols: HashMap<i64, Vec<i64>> = HashMap::new();
+            for chunk in col_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                let parts = collection_parts::Entity::find()
+                    .filter(collection_parts::Column::CollectionId.is_in(chunk.to_vec()))
+                    .filter(collection_parts::Column::MediaItemId.is_not_null())
+                    .all(conn)
+                    .await?;
+                for p in parts {
+                    if let Some(mid) = p.media_item_id {
+                        part_to_cols.entry(mid).or_default().push(p.collection_id);
+                    }
+                }
+            }
+            let mut visible_cols: BTreeSet<i64> = rows
+                .iter()
+                .filter(|c| c.library_id == Some(lib_id.as_i64()))
+                .map(|c| c.id)
+                .collect();
+            let media_ids: Vec<i64> = part_to_cols.keys().copied().collect();
+            for chunk in media_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                let hits: Vec<i64> = version_targets::Entity::find()
+                    .select_only()
+                    .column(version_targets::Column::MediaItemId)
+                    .filter(version_targets::Column::LibraryId.eq(lib_id.as_i64()))
+                    .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
+                    .into_tuple()
+                    .all(conn)
+                    .await?;
+                for mid in hits {
+                    if let Some(cids) = part_to_cols.get(&mid) {
+                        visible_cols.extend(cids.iter().copied());
+                    }
+                }
+            }
+            rows.into_iter()
+                .filter(|c| visible_cols.contains(&c.id))
+                .collect()
+        } else {
+            rows
+        };
+        let col_ids: Vec<i64> = filtered_rows.iter().map(|c| c.id).collect();
+        let revs_map = crate::artwork::load_collection_artwork_revs_conn(conn, &col_ids)
+            .await
+            .unwrap_or_default();
+        let mut parts_by_col = load_enriched_collection_parts_map(conn, &filtered_rows).await?;
+        Ok(filtered_rows
+            .into_iter()
+            .map(|c| {
+                let parts = parts_by_col.remove(&c.id).unwrap_or_default();
+                let revs = revs_map.get(&c.id);
+                build_collection_summary(c, parts, revs)
+            })
+            .collect())
     }
 
     pub async fn get_collection(&self, id: CollectionId) -> Result<CollectionDetail, CoreError> {
@@ -65,10 +196,13 @@ impl CatalogService {
                 id.as_i64()
             )));
         };
+        let revs_map = crate::artwork::load_collection_artwork_revs_conn(conn, &[row.id])
+            .await
+            .unwrap_or_default();
         let mut parts_by_col =
             load_enriched_collection_parts_map(conn, std::slice::from_ref(&row)).await?;
         let parts = parts_by_col.remove(&row.id).unwrap_or_default();
-        let summary = build_collection_summary(row, parts.clone());
+        let summary = build_collection_summary(row.clone(), parts.clone(), revs_map.get(&row.id));
         Ok(CollectionDetail { summary, parts })
     }
 
@@ -281,6 +415,7 @@ pub(super) async fn load_enriched_collection_parts_map(
 pub(super) fn build_collection_summary(
     row: collections::Model,
     parts: Vec<CollectionPartView>,
+    revs: Option<&crate::artwork::MediaArtworkRevs>,
 ) -> CollectionSummary {
     let part_count = parts.len();
     let available_count = parts.iter().filter(|p| p.media_item_id.is_some()).count();
@@ -289,6 +424,7 @@ pub(super) fn build_collection_summary(
         .iter()
         .filter(|p| p.media_item_id.is_none() && !p.excluded)
         .count();
+    let artwork_updated_at = revs.and_then(|r| r.poster_updated_at.max(r.backdrop_updated_at));
     CollectionSummary {
         id: CollectionId::new(row.id),
         tmdb_id: row.tmdb_id,
@@ -296,6 +432,9 @@ pub(super) fn build_collection_summary(
         overview: row.overview,
         poster_url: row.poster_url,
         backdrop_url: row.backdrop_url,
+        poster_rev: revs.and_then(|r| r.poster_rev.clone()),
+        backdrop_rev: revs.and_then(|r| r.backdrop_rev.clone()),
+        artwork_updated_at,
         monitored: row.monitored,
         library_id: row.library_id.map(LibraryId::new),
         root_folder_id: row.root_folder_id.map(RootFolderId::new),

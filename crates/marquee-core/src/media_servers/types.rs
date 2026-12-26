@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-const MEDIA_SERVER_TOKEN_AAD: &[u8] = b"marquee:media_server:token";
+pub(crate) const MEDIA_SERVER_TOKEN_AAD: &[u8] = b"marquee:media_server:token";
 const MAX_PATH_MAPPINGS: usize = 64;
 
 pub(crate) fn media_server_row_aad(id: i64) -> Vec<u8> {

@@ -14,7 +14,7 @@ use super::dto::{
     TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeGroupsResponse, TmdbEpisodeSummary,
     TmdbMovieCreditsRaw, TmdbPagedTv, TmdbSearchResult, TmdbSeasonDetailRaw, TmdbSeasonSummary,
     TmdbTvAggregateCreditsRaw, TmdbTvCreatorRaw, TmdbTvDetailRaw, TmdbTvDetails,
-    collect_tmdb_alternative_titles, episode_group_type_label,
+    collect_tmdb_alternative_titles, episode_group_type_label, select_best_tmdb_logo,
 };
 use super::{
     MAX_STORED_CAST, TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient,
@@ -104,13 +104,26 @@ impl TmdbClient {
             bail!("Invalid TMDB TV ID {tmdb_id}");
         }
         let path = format!("/tv/{tmdb_id}");
-        let params = [
-            (
-                "append_to_response",
-                "aggregate_credits,alternative_titles,content_ratings,external_ids",
-            ),
-            ("language", self.preferences.language.as_str()),
-        ];
+        let img_lang = self.include_image_language_param();
+        let params: Vec<(&str, &str)> = if self.is_relay() {
+            // Keep relay query string canonical so edge allowlists & Tier-0 caching stay untouched.
+            vec![
+                (
+                    "append_to_response",
+                    "aggregate_credits,alternative_titles,content_ratings,external_ids",
+                ),
+                ("language", self.preferences.language.as_str()),
+            ]
+        } else {
+            vec![
+                (
+                    "append_to_response",
+                    "aggregate_credits,alternative_titles,content_ratings,external_ids,images",
+                ),
+                ("include_image_language", img_lang.as_str()),
+                ("language", self.preferences.language.as_str()),
+            ]
+        };
         let raw_fetch: ConditionalFetch<TmdbTvDetailRaw> = self
             .get_json_conditional(&path, &params, if_none_match, "TMDB TV details failed")
             .await?;
@@ -154,6 +167,7 @@ impl TmdbClient {
             &raw.name,
         );
 
+        let clearlogo_url = select_best_tmdb_logo(raw.images.as_ref(), &self.preferences.language);
         Ok(ConditionalFetch::Modified {
             value: TmdbTvDetails {
                 tmdb_id: raw.id,
@@ -166,6 +180,7 @@ impl TmdbClient {
                 status: normalize_status(raw.status.as_deref()),
                 poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
+                clearlogo_url,
                 runtime_mins: raw
                     .episode_run_time
                     .into_iter()

@@ -20,6 +20,7 @@ futures.workspace = true
 governor.workspace = true
 hex.workspace = true
 hmac.workspace = true
+image.workspace = true
 lettre.workspace = true
 moka.workspace = true
 quick-xml.workspace = true

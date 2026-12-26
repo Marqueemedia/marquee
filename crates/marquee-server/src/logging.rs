@@ -51,8 +51,33 @@ impl<W: Write> RedactingWriter<W> {
             self.buf.drain(..end);
         }
         if self.buf.len() >= MAX_REDACT_LINE_BYTES {
-            Self::flush_slice(&mut self.inner, &self.buf)?;
-            self.buf.clear();
+            // Walk back up to 3 bytes so a multi-byte UTF-8 codepoint is never split across flushes.
+            let mut cut = self.buf.len();
+            let min_cut = cut.saturating_sub(3);
+            while cut > min_cut && (self.buf[cut - 1] & 0b1100_0000) == 0b1000_0000 {
+                cut -= 1;
+            }
+            if cut > min_cut && (self.buf[cut - 1] & 0b1100_0000) == 0b1100_0000 {
+                let lead = self.buf[cut - 1];
+                let expected_len = if lead & 0b1111_1000 == 0b1111_0000 {
+                    4
+                } else if lead & 0b1111_0000 == 0b1110_0000 {
+                    3
+                } else {
+                    2
+                };
+                if self.buf.len() - (cut - 1) < expected_len {
+                    cut -= 1;
+                } else {
+                    cut = self.buf.len();
+                }
+            } else {
+                cut = self.buf.len();
+            }
+            if cut > 0 {
+                Self::flush_slice(&mut self.inner, &self.buf[..cut])?;
+                self.buf.drain(..cut);
+            }
         }
         Ok(())
     }
@@ -407,6 +432,30 @@ mod tests {
         assert!(!msg.contains("tok_999"));
         assert!(msg.contains("postgresql://db.local/marquee"));
         assert!(msg.contains("Bearer REDACTED"));
+    }
+
+    #[test]
+    fn redacting_writer_preserves_utf8_boundary_across_64kib_flush() {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = RedactingWriter::new(SharedBuf(out.clone()));
+        let mut payload = vec![b'a'; MAX_REDACT_LINE_BYTES - 1];
+        let euro = "€".as_bytes(); // 3-byte UTF-8 sequence split at 64 KiB boundary
+        payload.extend_from_slice(&euro[..2]);
+        writer.write_all(&payload).unwrap();
+        writer.write_all(&euro[2..]).unwrap();
+        writer.flush().unwrap();
+        let text = String::from_utf8(out.lock().unwrap().clone()).expect("must stay valid UTF-8");
+        assert!(text.ends_with('€'));
     }
 
     // Ensure our Registry type satisfies Subscriber at compile time.

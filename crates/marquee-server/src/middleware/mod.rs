@@ -40,6 +40,7 @@ pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "Marquee";
 pub const API_KEY_HEADER_NAME: &str = "x-api-key";
 pub const MAX_SSE_CONNECTIONS: usize = 256;
+pub const MAX_SSE_ADMIN_OVERFLOW: usize = 32;
 pub const MAX_SSE_CONNECTIONS_PER_USER: usize = 16;
 pub const MAX_PENDING_SECURITY_AUDITS: usize = 16;
 
@@ -48,16 +49,32 @@ pub struct ServerState {
     pub runtime: Arc<AppRuntime>,
     pub proxy: ProxyConfigHandle,
     pub sse_semaphore: Arc<Semaphore>,
+    pub sse_admin_semaphore: Arc<Semaphore>,
     pub sse_user_counts: Arc<Mutex<HashMap<UserId, usize>>>,
     pub auth_rate_limiter: Arc<AuthRateLimiter>,
     pub api_key_failure_limiter: Arc<AuthRateLimiter>,
     pub cookie_failure_limiter: Arc<AuthRateLimiter>,
     pub security_audit_limiter: Arc<SecurityAuditLimiter>,
+    pub ops_rate_limiter: Arc<SecurityAuditLimiter>,
     pub security_audit_semaphore: Arc<Semaphore>,
     pub general_settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ServerState {
+    /// Checks the per-(operation, user) rate limit for expensive outbound/I/O endpoints
+    /// (connectivity tests, forced update refreshes, full log downloads).
+    pub async fn check_ops_rate_limit(
+        &self,
+        op: &str,
+        user_id: UserId,
+    ) -> Result<(), crate::error::ApiError> {
+        if !self.ops_rate_limiter.allow(op, &user_id.to_string()).await {
+            return Err(crate::error::ApiError::TooManyRequests(
+                "Too many requests for this operation; please wait and try again".to_string(),
+            ));
+        }
+        Ok(())
+    }
     /// Best-effort audit recording for mutating route handlers (never fails the HTTP response).
     pub async fn record_audit(
         &self,
@@ -150,11 +167,13 @@ mod tests {
             runtime: runtime.clone(),
             proxy: ProxyConfigHandle::new(crate::proxy::ProxyConfig::default()),
             sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+            sse_admin_semaphore: Arc::new(Semaphore::new(MAX_SSE_ADMIN_OVERFLOW)),
             sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new(20, 10)),
             api_key_failure_limiter: Arc::new(AuthRateLimiter::new(20, 10)),
             cookie_failure_limiter: Arc::new(AuthRateLimiter::new(60, 20)),
             security_audit_limiter: Arc::new(SecurityAuditLimiter::new(20, 10)),
+            ops_rate_limiter: Arc::new(SecurityAuditLimiter::new(10, 5)),
             security_audit_semaphore: Arc::new(Semaphore::new(2)),
             general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
         };

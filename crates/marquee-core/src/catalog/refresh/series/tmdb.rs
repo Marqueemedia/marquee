@@ -154,6 +154,7 @@ impl CatalogService {
         let overview = clean_opt_text(details.overview.clone());
         let poster_url = clean_opt_len(details.poster_url.clone(), MAX_IMAGE_URL_CHARS);
         let backdrop_url = clean_opt_len(details.backdrop_url.clone(), MAX_IMAGE_URL_CHARS);
+        let clearlogo_url = clean_opt_len(details.clearlogo_url.clone(), MAX_IMAGE_URL_CHARS);
         let content_rating =
             clean_opt_len(details.content_rating.clone(), MAX_CONTENT_RATING_CHARS);
         let original_language =
@@ -220,6 +221,8 @@ impl CatalogService {
                 status,
                 poster_url,
                 backdrop_url,
+                banner_url: None,
+                clearlogo_url,
                 runtime_mins,
                 content_rating,
                 tmdb_rating: details.vote_average,

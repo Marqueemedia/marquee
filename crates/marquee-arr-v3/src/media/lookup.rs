@@ -16,13 +16,25 @@ use marquee_core::{AppRuntime, LookupResultView, TargetListFilter};
 use marquee_domain::MediaType;
 
 use super::{
-    arr_images_json, arr_original_language, list_targets_with_filter, make_clean_title,
-    make_title_slug, movie_to_arr_json, normalize_sonarr_status, root_folder_path_map,
-    series_to_arr_json,
+    arr_lookup_images_json, arr_original_language, list_targets_with_filter, make_clean_title,
+    make_title_slug, mediacover_cache_enabled, movie_to_arr_json, normalize_sonarr_status,
+    root_folder_path_map, series_to_arr_json,
 };
 use crate::{ArrError, ArrPrincipal, ArrScope, ArrScopeExt};
 
 const LOOKUP_TMDB_DETAIL_TIMEOUT_SECS: u64 = 5;
+const MAX_LOOKUP_TERM_LEN: usize = 256;
+
+fn validate_lookup_term(raw: Option<&str>) -> Result<Option<&str>, ArrError> {
+    if let Some(t) = raw
+        && t.len() > MAX_LOOKUP_TERM_LEN
+    {
+        return Err(ArrError::bad_request(format!(
+            "Lookup 'term' must not exceed {MAX_LOOKUP_TERM_LEN} characters"
+        )));
+    }
+    Ok(raw)
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedLookupTerm {
@@ -116,16 +128,33 @@ async fn try_enrich_local_hit(
     };
     let detail = runtime.targets.get_target(summary.id).await?;
     let item = runtime.catalog.get_item(item_id).await?;
+    let cover_ctx = crate::media::MediaCoverCtx {
+        scope,
+        cache_enabled: crate::media::mediacover_cache_enabled(runtime).await,
+    };
     let json_val = if expect_movie {
-        movie_to_arr_json(&detail, &item, rf_map)
+        movie_to_arr_json(&detail, &item, rf_map, cover_ctx)
     } else {
-        series_to_arr_json(&detail, &item, rf_map)
+        series_to_arr_json(&detail, &item, rf_map, cover_ctx)
     };
     Ok(Some(json_val))
 }
 
-fn unadded_movie_lookup_json(h: LookupResultView, fallback_tmdb: Option<i32>, fallback_imdb: Option<&str>) -> Value {
-    let images = arr_images_json(h.poster_url.as_deref(), None);
+fn unadded_movie_lookup_json(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    cache_enabled: bool,
+    h: LookupResultView,
+    fallback_tmdb: Option<i32>,
+    fallback_imdb: Option<&str>,
+) -> Value {
+    let images = arr_lookup_images_json(
+        runtime,
+        scope,
+        cache_enabled,
+        h.poster_url.as_deref(),
+        None,
+    );
     json!({
         "title": h.title,
         "originalTitle": h.title,
@@ -165,7 +194,7 @@ pub async fn lookup_movies(
     q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let parsed = parse_lookup_term(q.get_str("term"));
+    let parsed = parse_lookup_term(validate_lookup_term(q.get_str("term"))?);
     let hits = runtime
         .read_models
         .lookup_movies(
@@ -183,6 +212,7 @@ pub async fn lookup_movies(
         .map(|l| l.id.as_i64())
         .collect();
 
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
         if let Some(enriched) =
@@ -190,7 +220,14 @@ pub async fn lookup_movies(
         {
             out.push(enriched);
         } else {
-            out.push(unadded_movie_lookup_json(h, None, None));
+            out.push(unadded_movie_lookup_json(
+                &runtime,
+                scope,
+                cache_enabled,
+                h,
+                None,
+                None,
+            ));
         }
     }
     Ok(Json(Value::Array(out)))
@@ -229,7 +266,15 @@ pub async fn lookup_movie_by_tmdb(
     {
         return Ok(Json(enriched));
     }
-    Ok(Json(unadded_movie_lookup_json(first, Some(tid), None)))
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    Ok(Json(unadded_movie_lookup_json(
+        &runtime,
+        scope,
+        cache_enabled,
+        first,
+        Some(tid),
+        None,
+    )))
 }
 
 pub async fn lookup_movie_by_imdb(
@@ -264,7 +309,15 @@ pub async fn lookup_movie_by_imdb(
     {
         return Ok(Json(enriched));
     }
-    Ok(Json(unadded_movie_lookup_json(first, None, Some(imdb))))
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    Ok(Json(unadded_movie_lookup_json(
+        &runtime,
+        scope,
+        cache_enabled,
+        first,
+        None,
+        Some(imdb),
+    )))
 }
 
 pub async fn lookup_series(
@@ -274,7 +327,7 @@ pub async fn lookup_series(
     q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let parsed = parse_lookup_term(q.get_str("term"));
+    let parsed = parse_lookup_term(validate_lookup_term(q.get_str("term"))?);
     let req_tvdb = q.get_i32("tvdbId").filter(|v| *v > 0).or(parsed.tvdb_id);
     let req_tmdb = q.get_i32("tmdbId").filter(|v| *v > 0).or(parsed.tmdb_id);
     let req_imdb = q.get_non_empty_str("imdbId").or(parsed.imdb_id.as_deref());
@@ -297,6 +350,7 @@ pub async fn lookup_series(
         .collect();
 
     let enrich_tmdb_details = is_id_lookup || hits.len() == 1;
+    let cache_enabled = mediacover_cache_enabled(&runtime).await;
 
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
@@ -373,7 +427,13 @@ pub async fn lookup_series(
                 .collect();
         }
 
-        let images = arr_images_json(h.poster_url.as_deref(), None);
+        let images = arr_lookup_images_json(
+            &runtime,
+            scope,
+            cache_enabled,
+            h.poster_url.as_deref(),
+            None,
+        );
 
         out.push(json!({
             "title": h.title,

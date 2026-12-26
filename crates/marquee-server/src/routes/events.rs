@@ -16,7 +16,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderName, HeaderValue, header},
     response::{
-        IntoResponse,
+        IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
 };
@@ -102,6 +102,34 @@ pub struct SseEventsQuery {
     pub events: Option<String>,
 }
 
+fn sse_too_many_requests(message: &str) -> Response {
+    (
+        [(header::RETRY_AFTER, HeaderValue::from_static("5"))],
+        ApiError::TooManyRequests(message.to_string()).into_response(),
+    )
+        .into_response()
+}
+
+fn sanitize_event_for_principal(
+    event: &DomainEvent,
+    can_manage_library: bool,
+    can_view_system: bool,
+) -> Option<DomainEvent> {
+    if can_manage_library || can_view_system {
+        return None;
+    }
+    match event {
+        DomainEvent::JobFailed {
+            job_id, kind, ..
+        } if is_library_job_kind(kind) => Some(DomainEvent::JobFailed {
+            job_id: *job_id,
+            kind: kind.clone(),
+            error: "Job failed".to_string(),
+        }),
+        _ => None,
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/events",
@@ -111,7 +139,7 @@ pub struct SseEventsQuery {
     responses(
         (status = 200, description = "Server-Sent Events stream for real-time domain updates"),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing library.view permission", body = ErrorEnvelope),
+        (status = 403, description = "Missing permission to subscribe to real-time events", body = ErrorEnvelope),
         (status = 429, description = "Too many concurrent SSE streams", body = ErrorEnvelope)
     )
 )]
@@ -119,20 +147,30 @@ pub async fn sse_events(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
     Query(q): Query<SseEventsQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let can_view_library = principal.has_permission("library.view");
-    let can_create_requests = principal.has_permission("requests.create");
-    let can_manage_requests = principal.has_permission("requests.manage");
-    if !can_view_library && !can_create_requests && !can_manage_requests {
-        principal.require_permission("library.view")?;
-    }
-    let principal_user_id = principal.user_id;
-    let is_interactive_session = matches!(principal.auth_method, AuthMethod::Session);
-    let principal_session_hash = principal.session_token_hash.clone();
-    let principal_api_key_id = principal.api_key_id;
+    let can_manage_library = principal.has_permission("library.manage");
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
+    let can_create_requests = principal.has_permission("requests.create");
+    let can_manage_requests = principal.has_permission("requests.manage");
     let can_manage_personal_lists = principal.has_permission("lists.personal");
+    let is_interactive_session = matches!(principal.auth_method, AuthMethod::Session);
+    if !(can_view_library
+        || can_view_system
+        || can_view_queue
+        || can_create_requests
+        || can_manage_requests
+        || (is_interactive_session && can_manage_personal_lists))
+    {
+        return Err(ApiError::Forbidden(
+            "Missing permission to subscribe to real-time events".to_string(),
+        ));
+    }
+    let principal_user_id = principal.user_id;
+    let is_admin = principal.is_effective_admin();
+    let principal_session_hash = principal.session_token_hash.clone();
+    let principal_api_key_id = principal.api_key_id;
     let allowed_names: Arc<Option<HashSet<String>>> = Arc::new(q.events.and_then(|raw| {
         let set: HashSet<String> = raw
             .split(',')
@@ -151,8 +189,8 @@ pub async fn sse_events(
             .unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(principal.user_id).or_insert(0);
         if *entry >= MAX_SSE_CONNECTIONS_PER_USER {
-            return Err(ApiError::TooManyRequests(
-                "Too many active real-time event connections for user".to_string(),
+            return Ok(sse_too_many_requests(
+                "Too many active real-time event connections for user",
             ));
         }
         *entry += 1;
@@ -162,9 +200,24 @@ pub async fn sse_events(
         }
     };
 
-    let permit = state.sse_semaphore.clone().try_acquire_owned().map_err(|_| {
-        ApiError::TooManyRequests("Too many active real-time event connections".to_string())
-    })?;
+    let permit = match state.sse_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) if is_admin || can_view_system => {
+            match state.sse_admin_semaphore.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(sse_too_many_requests(
+                        "Too many active real-time event connections",
+                    ));
+                }
+            }
+        }
+        Err(_) => {
+            return Ok(sse_too_many_requests(
+                "Too many active real-time event connections",
+            ));
+        }
+    };
 
     let keep_guards = Arc::new((permit, user_guard));
     let event_seq = Arc::new(AtomicU64::new(1));
@@ -267,8 +320,14 @@ pub async fn sse_events(
                                 return future::ready(None);
                             }
                             let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
+                            let sanitized = sanitize_event_for_principal(
+                                &event,
+                                can_manage_library,
+                                can_view_system,
+                            );
+                            let emitted = sanitized.as_ref().unwrap_or(&event);
                             let payload =
-                                serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                                serde_json::to_string(emitted).unwrap_or_else(|_| "{}".to_string());
                             Some(Ok(Event::default().id(id).event(name).data(payload)))
                         }
                         Ok(_) => None,
@@ -295,7 +354,7 @@ pub async fn sse_events(
             HeaderValue::from_static("no-cache, no-store"),
         ),
     ];
-    Ok((headers, sse))
+    Ok((headers, sse).into_response())
 }
 
 #[cfg(test)]

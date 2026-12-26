@@ -235,8 +235,8 @@ async fn settings_and_system_backups_and_logs() {
         .settings
         .update_metadata(UpdateMetadataSettingsInput {
             settings: Default::default(),
-            tmdb_api_key: Some("tmdb-secret-key".to_string()),
-            tvdb_api_key: Some("tvdb-secret-key".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-secret-key".to_string())),
+            tvdb_api_key: Some(secrecy::SecretString::from("tvdb-secret-key".to_string())),
             tvdb_pin: None,
             mdblist_api_key: None,
             trakt_client_secret: None,
@@ -375,7 +375,7 @@ async fn system_and_settings_stage1c_hardening() {
         .settings
         .update_auth(UpdateAuthSettingsInput {
             settings: auth.clone(),
-            oidc_client_secret: Some("top-secret-oidc".to_string()),
+            oidc_client_secret: Some(secrecy::SecretString::from("top-secret-oidc".to_string())),
         })
         .await
         .expect("save auth");
@@ -1227,11 +1227,11 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
                 trakt_client_id: "trakt-backup-cid-1".to_string(),
                 ..Default::default()
             },
-            tmdb_api_key: Some("tmdb-backup-key-1".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-backup-key-1".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
-            mdblist_api_key: Some("mdblist-backup-key-1".to_string()),
-            trakt_client_secret: Some("trakt-backup-secret-1".to_string()),
+            mdblist_api_key: Some(secrecy::SecretString::from("mdblist-backup-key-1".to_string())),
+            trakt_client_secret: Some(secrecy::SecretString::from("trakt-backup-secret-1".to_string())),
         })
         .await
         .expect("metadata");
@@ -1503,7 +1503,7 @@ async fn plex_discovery_aad_rotation_and_backup_previous_key_reencryption() {
         .settings
         .update_metadata(UpdateMetadataSettingsInput {
             settings: MetadataSettings::default(),
-            tmdb_api_key: Some("tmdb-key-before-rotation".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-key-before-rotation".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,

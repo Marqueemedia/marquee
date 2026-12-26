@@ -33,6 +33,7 @@ import {
   putAutomationSettings,
   type AutomationSettingsDto,
 } from '@/api/settings';
+import { triggerArtworkSync } from '@/api/system';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt } from '@/lib/formUtils';
 import { useAuthStore } from '@/stores/auth';
@@ -69,6 +70,7 @@ const libraries = ref<LibraryResponse[]>([]);
 const confirmCleanupOpen = ref(false);
 const cleaningRecycleBin = ref(false);
 const cleanupError = ref<string | null>(null);
+const syncingArtworkSidecars = ref(false);
 
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let namingPreviewSeq = 0;
@@ -225,6 +227,23 @@ async function handleCleanupRecycleBin(): Promise<void> {
   }
 }
 
+async function handleSyncArtworkSidecars(): Promise<void> {
+  if (syncingArtworkSidecars.value || isReadOnlyEffective.value) return;
+  syncingArtworkSidecars.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    await triggerArtworkSync();
+    feedback.value = 'Artwork sidecar sync queued.';
+    await jobsStore.hydrateRunning();
+  } catch (err) {
+    error.value =
+      err instanceof ApiClientError ? err.message : 'Failed to queue artwork sidecar sync.';
+  } finally {
+    syncingArtworkSidecars.value = false;
+  }
+}
+
 watch(
   () => {
     const c = config.value;
@@ -320,8 +339,10 @@ onBeforeUnmount(() => {
       :is-dirty="isImportingDirty"
       :saving="saving"
       :cleaning-recycle-bin="cleaningRecycleBin"
+      :syncing-artwork-sidecars="syncingArtworkSidecars"
       @save="saveConfig"
       @request-cleanup="cleanupError = null; confirmCleanupOpen = true"
+      @request-artwork-sync="handleSyncArtworkSidecars"
     />
 
     <BulkOrganizeTab

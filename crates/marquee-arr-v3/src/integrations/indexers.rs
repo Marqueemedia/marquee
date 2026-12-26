@@ -1,6 +1,16 @@
-//! Arr v3 `/indexer` compatibility handlers (Prowlarr / Radarr / Sonarr).
+//! Arr v3 `/indexer` compatibility handlers for Prowlarr, Radarr, and Sonarr.
+//!
+//! Owns translating Torznab/Newznab/TorrentRSS indexer payloads and `/indexer/test` requests
+//! into `AcquisitionService` calls. Does *not* own indexer HTTP probing (`marquee-integrations`)
+//! or DB persistence (`marquee-core::acquisition`).
+//! Invariants: requires pre-body `ArrRequireSystemSettings`, caps `categories` (500) and
+//! `tag_ids` (100), and preserves Marquee-only fields (`allow_insecure_tls`, rate limits) on PUT/test.
 
 use super::*;
+use crate::ArrRequireSystemSettings;
+
+const MAX_INDEXER_CATEGORIES: usize = 500;
+const MAX_TAG_IDS: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Indexers (/indexer) — Prowlarr & Arr v3 compatibility
@@ -98,6 +108,17 @@ fn parse_arr_indexer_input(body: &Value) -> Result<SaveIndexerInput, ArrError> {
             categories.push(c);
         }
     }
+    if categories.len() > MAX_INDEXER_CATEGORIES {
+        return Err(ArrError::bad_request(format!(
+            "Too many categories (max {MAX_INDEXER_CATEGORIES})"
+        )));
+    }
+    let tag_ids = body_tags(obj);
+    if tag_ids.len() > MAX_TAG_IDS {
+        return Err(ArrError::bad_request(format!(
+            "Too many tags (max {MAX_TAG_IDS})"
+        )));
+    }
 
     let enable_rss = obj
         .get("enableRss")
@@ -146,15 +167,14 @@ fn parse_arr_indexer_input(body: &Value) -> Result<SaveIndexerInput, ArrError> {
         season_pack_seed_time_mins: field_i32(obj, "seedCriteria.seasonPackSeedTime"),
         freeleech_mode: FreeleechMode::None,
         skip_stalled_strikes: false,
-        tag_ids: body_tags(obj),
+        tag_ids,
     })
 }
 
 pub async fn list_indexers(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let rows = runtime.acquisition.list_indexers().await?;
     Ok(Json(Value::Array(
         rows.iter().map(indexer_to_arr_json).collect(),
@@ -163,20 +183,18 @@ pub async fn list_indexers(
 
 pub async fn get_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let row = runtime.acquisition.get_indexer(IndexerId::new(id)).await?;
     Ok(Json(indexer_to_arr_json(&row)))
 }
 
 pub async fn create_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("system.settings")?;
     let input = parse_arr_indexer_input(&body)?;
     let saved = runtime.acquisition.create_indexer(input).await?;
     Ok((StatusCode::CREATED, Json(indexer_to_arr_json(&saved))))
@@ -184,11 +202,10 @@ pub async fn create_indexer(
 
 pub async fn update_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let existing = runtime.acquisition.get_indexer(IndexerId::new(id)).await?;
     let mut input = parse_arr_indexer_input(&body)?;
     // Preserve Marquee-specific indexer settings not represented in the Arr v3 payload.
@@ -222,10 +239,9 @@ pub async fn update_indexer(
 
 pub async fn delete_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("system.settings")?;
     runtime
         .acquisition
         .delete_indexer(IndexerId::new(id))
@@ -235,42 +251,47 @@ pub async fn delete_indexer(
 
 pub async fn test_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let existing_id = body
         .get("id")
         .and_then(Value::as_i64)
         .filter(|&id| id > 0)
         .map(IndexerId::new);
-    let input = parse_arr_indexer_input(&body)?;
+    let mut input = parse_arr_indexer_input(&body)?;
     if let Some(id) = existing_id
-        && input.api_key.is_none()
+        && let Ok(existing) = runtime.acquisition.get_indexer(id).await
     {
-        let _ = runtime.acquisition.test_indexer(id).await?;
-    } else {
-        let _ = runtime
-            .acquisition
-            .test_indexer_config(
-                existing_id,
-                input.protocol,
-                &input.base_url,
-                input.api_path,
-                input.api_key,
-                input.allow_insecure_tls,
-                input.additional_params,
-                None,
-            )
-            .await?;
+        input.allow_insecure_tls = existing.allow_insecure_tls;
+        if let Some(obj) = body.as_object() {
+            if !has_arr_field(obj, "additionalParameters") {
+                input.additional_params = existing.additional_params;
+            }
+            if !has_arr_field(obj, "apiPath") {
+                input.api_path = Some(existing.api_path);
+            }
+        }
     }
+    let _ = runtime
+        .acquisition
+        .test_indexer_config(
+            existing_id,
+            input.protocol,
+            &input.base_url,
+            input.api_path,
+            input.api_key,
+            input.allow_insecure_tls,
+            input.additional_params,
+            None,
+        )
+        .await?;
     Ok(Json(json!({})))
 }
 
 pub async fn indexer_schema(
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     Ok(Json(json!([
         {
             "implementation": "Torznab",

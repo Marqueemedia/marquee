@@ -140,8 +140,8 @@ async fn refresh_supports_episode_group_tvdb_aired_tvdb_resolution_and_rematch_c
                 tvmaze_enabled: false,
                 ..Default::default()
             },
-            tmdb_api_key: Some("tmdb-key".to_string()),
-            tvdb_api_key: Some("tvdb-key".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-key".to_string())),
+            tvdb_api_key: Some(secrecy::SecretString::from("tvdb-key".to_string())),
             tvdb_pin: None,
             mdblist_api_key: None,
             trakt_client_secret: None,

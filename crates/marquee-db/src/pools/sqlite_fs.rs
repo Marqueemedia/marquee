@@ -204,8 +204,9 @@ fn percent_decode_path(raw: &str) -> String {
 /// Extracts the filesystem path from a file-backed `sqlite:` / `sqlite://` URL,
 /// returning `None` for non-SQLite URLs or in-memory SQLite databases (`:memory:` / `mode=memory`).
 pub fn sqlite_path_from_url(url: &str) -> Option<String> {
-    let without_scheme = strip_ascii_prefix(url, "sqlite://")
-        .or_else(|| strip_ascii_prefix(url, "sqlite:"))?;
+    let trimmed = url.trim();
+    let without_scheme = strip_ascii_prefix(trimmed, "sqlite://")
+        .or_else(|| strip_ascii_prefix(trimmed, "sqlite:"))?;
     let without_file = strip_ascii_prefix(without_scheme, "file:").unwrap_or(without_scheme);
     let (before_query, query_part) = match without_file.split_once('?') {
         Some((p, q)) => (p, Some(q)),

@@ -91,7 +91,7 @@ pub const SETTING_DESCRIPTORS: &[SettingDescriptor] = &[
         key: CONFIG_KEY_METADATA,
         encrypted: false,
         backup_policy: BackupPolicy::Include,
-        triggers_schedule_resync: true,
+        triggers_schedule_resync: false,
     },
     SettingDescriptor {
         key: CONFIG_KEY_METADATA_SECRETS,
@@ -243,5 +243,5 @@ pub(super) fn is_secret_setting_key(key: &str) -> bool {
 }
 
 pub(super) fn is_allowed_setting_key(key: &str) -> bool {
-    find_setting_descriptor(key).is_some()
+    find_setting_descriptor(key).is_some_and(|d| d.backup_policy == BackupPolicy::Include)
 }

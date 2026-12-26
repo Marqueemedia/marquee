@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -439,9 +439,7 @@ async fn update_auth(
                     jellyfin: body.jellyfin.into(),
                     forward_auth: body.forward_auth.into(),
                 },
-                oidc_client_secret: body
-                    .oidc_client_secret
-                    .map(|s| s.expose_secret().to_string()),
+                oidc_client_secret: body.oidc_client_secret,
             },
             Some(principal.user_id),
             Some(&principal.permissions),

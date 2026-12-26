@@ -2,7 +2,9 @@
 //!
 //! Exposes `AsyncJobAcceptedResponse` for `202 Accepted` handlers across the server and delegates
 //! job listing, cancellation, and manual schedule runs to `marquee-core::jobs`.
-//! Invariants: all endpoints require `AuthUser` with `system.settings` and audit cancellations/triggers.
+//! Invariants: `GET /jobs*` allows `library.view` for library job kinds (or `system.settings` for
+//! all jobs); `POST /jobs/{id}/cancel` requires `library.manage` (library) or `system.settings`
+//! (system); schedule routes require `system.settings`. Mutations audit only effective transitions.
 
 use std::sync::Arc;
 
@@ -252,16 +254,22 @@ async fn cancel_job(
             "Cancelling non-library system jobs requires system.settings permission".to_string(),
         ));
     }
-    let job = state.runtime.jobs.cancel(JobId::new(id)).await?;
-    state
-        .record_audit(
-            Some(principal.user_id),
-            "jobs.cancelled",
-            None,
-            &ctx,
-            json!({ "job_id": id, "kind": job.kind }),
-        )
-        .await;
+    let (job, cancelled_now) = state
+        .runtime
+        .jobs
+        .cancel_with_outcome(JobId::new(id))
+        .await?;
+    if cancelled_now {
+        state
+            .record_audit(
+                Some(principal.user_id),
+                "jobs.cancelled",
+                None,
+                &ctx,
+                json!({ "job_id": id, "kind": job.kind }),
+            )
+            .await;
+    }
     Ok(Json(job.into()))
 }
 
@@ -312,7 +320,7 @@ async fn run_schedule_now(
             "schedules.triggered",
             None,
             &ctx,
-            json!({ "task_key": task_key, "job_id": res.job_id.as_i64() }),
+            json!({ "task_key": res.kind, "job_id": res.job_id.as_i64() }),
         )
         .await;
     Ok((StatusCode::ACCEPTED, Json(res.into())))

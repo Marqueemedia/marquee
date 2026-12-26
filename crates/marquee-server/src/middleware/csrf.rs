@@ -219,6 +219,7 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/settings/email"
             | "/system/backups/restore-upload"
             | "/system/backups/staged-db-restore"
+            | "/system/artwork/cache"
     ) || path.starts_with("/auth/invites/")
         || path.starts_with("/iam/")
         || path == "/invites"
@@ -229,6 +230,7 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
         || path.starts_with("/media-servers/plex/pin/")
         || path.starts_with("/settings/auth/")
         || path.starts_with("/settings/email/")
+        || path.starts_with("/system/outbox/dead")
         || (path.starts_with("/import-lists/providers/")
             && (path.ends_with("/oauth/start") || path.ends_with("/oauth/poll")))
         || (path.starts_with("/system/backups/")

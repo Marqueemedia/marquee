@@ -140,7 +140,7 @@ impl JobHandler for LibraryScanJobHandler {
                 ctx.report_progress(
                     current,
                     total,
-                    Some(format!("Rescanning '{}'", target.folder_path)),
+                    Some(format!("Rescanning target {}/{}", idx + 1, total)),
                 )
                 .await?;
                 let report = ctx
@@ -204,14 +204,54 @@ impl JobHandler for LibraryScanJobHandler {
             })));
         }
 
+        let refresh_metadata = ctx
+            .payload
+            .get("refresh_metadata")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let media_type_filter: Option<Vec<String>> = ctx
+            .payload
+            .get("media_types")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty());
+
         let enabled_libs = {
             let conn = ctx.runtime.db.read().conn();
-            libraries::Entity::find()
+            let mut q = libraries::Entity::find()
                 .filter(libraries::Column::Enabled.eq(true))
-                .order_by_asc(libraries::Column::Id)
-                .all(conn)
-                .await?
+                .order_by_asc(libraries::Column::Id);
+            if let Some(ref mts) = media_type_filter {
+                q = q.filter(libraries::Column::MediaType.is_in(mts.clone()));
+            }
+            q.all(conn).await?
         };
+        if refresh_metadata
+            && let Some(mids) = ctx.payload.get("media_item_ids").and_then(Value::as_array)
+        {
+            for mid_val in mids {
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("Library scan job cancelled");
+                }
+                if let Some(mid) = mid_val.as_i64() {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        ctx.runtime.catalog.refresh_media_metadata(
+                            marquee_domain::MediaItemId::new(mid),
+                            Some(&ctx.runtime.quality),
+                            &ctx.runtime.settings,
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         const PROGRESS_SLICE: i32 = 1_000;
         let total = i32::try_from(enabled_libs.len()).unwrap_or(i32::MAX);
         let grand_total = total.max(1).saturating_mul(PROGRESS_SLICE);

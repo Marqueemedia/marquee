@@ -12,13 +12,17 @@ use axum::{Json, extract::State, http::StatusCode};
 use serde_json::Value;
 
 use marquee_core::AppRuntime;
-use marquee_domain::{MediaFileId, MediaType, VersionTargetId};
+use marquee_domain::{EpisodeId, MediaFileId, MediaType, VersionTargetId};
 
 use super::{
     episode_file_to_arr_json, join_abs_path, list_scoped_targets, load_scoped_target_and_item,
     movie_file_to_arr_json, root_folder_path_map,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrScopeExt};
+use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrScopeExt};
+
+fn not_found_media_file(id: i64) -> ArrError {
+    ArrError::not_found(format!("Media file {id} not found"))
+}
 
 pub async fn list_movie_files(
     State(runtime): State<Arc<AppRuntime>>,
@@ -101,15 +105,17 @@ pub async fn get_movie_file(
     let file = runtime
         .targets
         .get_media_file(MediaFileId::new(id))
-        .await?;
+        .await
+        .map_err(|_| not_found_media_file(id))?;
     let (target, _) = load_scoped_target_and_item(
         &runtime,
         scope,
         file.version_target_id,
         true,
-        "Movie file",
+        "Media file",
     )
-    .await?;
+    .await
+    .map_err(|_| not_found_media_file(id))?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     let root = rf_map
@@ -127,22 +133,23 @@ pub async fn get_movie_file(
 pub async fn delete_movie_file(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.delete")?;
     let file = runtime
         .targets
         .get_media_file(MediaFileId::new(id))
-        .await?;
+        .await
+        .map_err(|_| not_found_media_file(id))?;
     let _ = load_scoped_target_and_item(
         &runtime,
         scope,
         file.version_target_id,
         true,
-        "Movie file",
+        "Media file",
     )
-    .await?;
+    .await
+    .map_err(|_| not_found_media_file(id))?;
     runtime
         .targets
         .remove_media_file(MediaFileId::new(id))
@@ -219,43 +226,40 @@ pub async fn list_episode_files(
             .collect();
         let tids: Vec<VersionTargetId> = summaries.iter().map(|s| s.id).collect();
         let files_map = runtime.targets.list_media_files_for_targets(&tids).await?;
+        let mut first_ep_ids: Vec<EpisodeId> = Vec::new();
+        for s in &summaries {
+            if let Some(files) = files_map.get(&s.id) {
+                for f in files {
+                    if file_id_filter
+                        .as_ref()
+                        .is_none_or(|allow| allow.contains(&f.id.as_i64()))
+                        && let Some(&eid) = f.episode_ids.first()
+                    {
+                        first_ep_ids.push(eid);
+                    }
+                }
+            }
+        }
+        let ep_season_map = runtime.targets.episode_seasons_batch(&first_ep_ids).await?;
         for s in summaries {
             let Some(files) = files_map.get(&s.id) else {
                 continue;
             };
-            let matching_files: Vec<_> = files
-                .iter()
-                .filter(|f| {
-                    file_id_filter
-                        .as_ref()
-                        .is_none_or(|allow| allow.contains(&f.id.as_i64()))
-                })
-                .collect();
-            if matching_files.is_empty() {
-                continue;
-            }
-            let ep_season: HashMap<i64, i32> = runtime
-                .targets
-                .get_target(s.id)
-                .await
-                .map(|detail| {
-                    detail
-                        .episodes
-                        .into_iter()
-                        .map(|e| (e.episode_id.as_i64(), e.season_number))
-                        .collect()
-                })
-                .unwrap_or_default();
             let root = rf_map
                 .get(&s.root_folder_id.as_i64())
                 .cloned()
                 .unwrap_or_default();
             let folder_abs = join_abs_path(&root, &s.folder_path);
-            for f in matching_files {
+            for f in files {
+                if let Some(ref allow) = file_id_filter
+                    && !allow.contains(&f.id.as_i64())
+                {
+                    continue;
+                }
                 let season_num = f
                     .episode_ids
                     .first()
-                    .and_then(|eid| ep_season.get(&eid.as_i64()).copied())
+                    .and_then(|eid| ep_season_map.get(eid).copied())
                     .unwrap_or(1);
                 out.push(episode_file_to_arr_json(
                     f,
@@ -279,15 +283,17 @@ pub async fn get_episode_file(
     let file = runtime
         .targets
         .get_media_file(MediaFileId::new(id))
-        .await?;
+        .await
+        .map_err(|_| not_found_media_file(id))?;
     let (target, _) = load_scoped_target_and_item(
         &runtime,
         scope,
         file.version_target_id,
         false,
-        "Episode file",
+        "Media file",
     )
-    .await?;
+    .await
+    .map_err(|_| not_found_media_file(id))?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     let root = rf_map
@@ -317,22 +323,23 @@ pub async fn get_episode_file(
 pub async fn delete_episode_file(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.delete")?;
     let file = runtime
         .targets
         .get_media_file(MediaFileId::new(id))
-        .await?;
+        .await
+        .map_err(|_| not_found_media_file(id))?;
     let _ = load_scoped_target_and_item(
         &runtime,
         scope,
         file.version_target_id,
         false,
-        "Episode file",
+        "Media file",
     )
-    .await?;
+    .await
+    .map_err(|_| not_found_media_file(id))?;
     runtime
         .targets
         .remove_media_file(MediaFileId::new(id))

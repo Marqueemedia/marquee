@@ -226,6 +226,7 @@ pub struct ImportService {
     pub(super) events: EventBus,
     pub(super) prober: MediaInfoProber,
     pub(super) routing: Option<RoutingService>,
+    pub(super) artwork: Option<crate::artwork::ArtworkService>,
     pub(super) data_dir: Option<PathBuf>,
     pub(super) target_locks: Arc<crate::targets::TargetLockRegistry>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
@@ -246,6 +247,7 @@ impl ImportService {
             events,
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
             routing: None,
+            artwork: None,
             data_dir: None,
             target_locks: Arc::new(crate::targets::TargetLockRegistry::new()),
             target_hooks: Vec::new(),
@@ -254,6 +256,11 @@ impl ImportService {
 
     pub fn with_routing(mut self, routing: RoutingService) -> Self {
         self.routing = Some(routing);
+        self
+    }
+
+    pub fn with_artwork(mut self, artwork: crate::artwork::ArtworkService) -> Self {
+        self.artwork = Some(artwork);
         self
     }
 

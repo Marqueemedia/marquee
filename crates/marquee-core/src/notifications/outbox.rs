@@ -146,10 +146,21 @@ impl OutboxHandler for NotificationOutboxHandler {
         }
 
         if succeeded > 0 {
-            let transient_failed_ids: Vec<i64> = failed
+            // Skip targeted retry enqueues if our lease was lost or shutdown cancelled us.
+            if cancel.is_cancelled() {
+                return Err(OutboxDispatchError::transient(
+                    "Notification dispatch cancelled during partial fan-out",
+                    None,
+                )
+                .into());
+            }
+            let transient_failed: Vec<(i64, u64)> = failed
                 .iter()
                 .filter(|d| !d.permanent)
-                .map(|d| d.outcome.channel_id.as_i64())
+                .map(|d| {
+                    let delay_secs = d.retry_after.map(|ra| ra.as_secs()).unwrap_or(15);
+                    (d.outcome.channel_id.as_i64(), delay_secs)
+                })
                 .collect();
             let permanent_failed: Vec<(i64, String)> = failed
                 .iter()
@@ -165,28 +176,30 @@ impl OutboxHandler for NotificationOutboxHandler {
                     )
                 })
                 .collect();
-            if !transient_failed_ids.is_empty() || !permanent_failed.is_empty() {
+            if !transient_failed.is_empty() || !permanent_failed.is_empty() {
                 let base_payload = payload.clone();
                 let now = Utc::now().fixed_offset();
                 self.service
                     .db
-                    .write_tx(|tx| {
-                        let failed_ids = transient_failed_ids.clone();
+                    .write_tx_retry(|tx| {
+                        let failed_targets = transient_failed.clone();
                         let perm_failed = permanent_failed.clone();
                         let base_payload = base_payload.clone();
                         Box::pin(async move {
-                            for cid in failed_ids {
+                            for (cid, delay_secs) in failed_targets {
                                 let mut targeted = base_payload.clone();
                                 if let Some(obj) = targeted.as_object_mut() {
                                     obj.insert("channel_id".to_string(), Value::from(cid));
                                 }
-                                crate::outbox::OutboxDispatcher::enqueue_in_tx(
+                                crate::outbox::OutboxDispatcher::enqueue_retry_in_tx(
                                     tx,
                                     crate::outbox::OutboxEventInput {
                                         topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
                                         dedup_key: None,
                                         payload: targeted,
                                     },
+                                    delay_secs,
+                                    1,
                                 )
                                 .await?;
                             }

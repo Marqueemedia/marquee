@@ -16,7 +16,9 @@ use marquee_core::{AppRuntime, BlocklistEntryView, PageRequest, TargetListFilter
 use marquee_domain::{BlocklistId, DownloadProtocol, LibraryId, MediaItemId, MediaType};
 
 use crate::media::{arr_quality_payload, list_targets_with_filter};
-use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope, ArrScopeExt,
+};
 
 use super::arr_page_response;
 use super::queue::ArrQueueBulkDeleteBody;
@@ -160,14 +162,38 @@ pub async fn list_blocklist(
 pub async fn delete_blocklist_item(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("queue.manage")?;
-    let scoped = load_scoped_blocklist_entries(&runtime, scope).await?;
-    let found = scoped.iter().any(|(e, _, _)| e.id.as_i64() == id);
-    if !found {
-        return Err(ArrError::not_found(format!("Blocklist item {id} not found")));
+    let entry = runtime
+        .acquisition
+        .get_blocklist_entry(BlocklistId::new(id))
+        .await?
+        .ok_or_else(|| ArrError::not_found(format!("Blocklist item {id} not found")))?;
+    if scope != ArrScope::Unified {
+        let Some(mid) = entry.media_item_id else {
+            return Err(ArrError::not_found(format!("Blocklist item {id} not found")));
+        };
+        let libs = runtime.libraries.list().await?;
+        let lib_media_types: HashMap<LibraryId, MediaType> =
+            libs.into_iter().map(|l| (l.id, l.media_type)).collect();
+        let summaries = list_targets_with_filter(
+            &runtime,
+            TargetListFilter {
+                library_id: scope.library_id(),
+                media_item_id: Some(mid),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let visible = summaries.into_iter().any(|s| {
+            lib_media_types
+                .get(&s.library_id)
+                .is_some_and(|&mt| scope.allows_library(s.library_id, mt))
+        });
+        if !visible {
+            return Err(ArrError::not_found(format!("Blocklist item {id} not found")));
+        }
     }
     runtime
         .acquisition
@@ -179,10 +205,9 @@ pub async fn delete_blocklist_item(
 pub async fn delete_blocklist_bulk(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
     Json(body): Json<ArrQueueBulkDeleteBody>,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("queue.manage")?;
     if body.ids.len() > 200 {
         return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
     }

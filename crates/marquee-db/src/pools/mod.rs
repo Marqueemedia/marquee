@@ -17,6 +17,8 @@ use sea_orm::{
     IsolationLevel, SqliteTransactionMode, SqlxPostgresConnector, SqlxSqliteConnector, Statement,
     TransactionOptions, TransactionTrait,
     sqlx::ConnectOptions as SqlxConnectOptions,
+    sqlx::Connection as _,
+    sqlx::SqliteConnection,
     sqlx::postgres::{PgConnectOptions, PgPoolOptions},
     sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
@@ -79,6 +81,7 @@ pub struct DbPools {
     writer: DatabaseConnection,
     engine: DbEngine,
     is_in_memory_sqlite: bool,
+    sqlite_url: Option<String>,
     sqlite_network_fs_type: Option<String>,
     sqlite_network_fs_warning: Option<String>,
 }
@@ -90,6 +93,11 @@ impl DbPools {
 
     pub fn read(&self) -> ReadDb<'_> {
         ReadDb(&self.reader)
+    }
+
+    /// Returns `true` when backed by an in-memory SQLite database (`:memory:` / `mode=memory`).
+    pub fn is_in_memory_sqlite(&self) -> bool {
+        self.is_in_memory_sqlite
     }
 
     /// Returns the detected network/remote filesystem type (e.g. `"nfs4"`, `"cifs"`) when
@@ -106,6 +114,8 @@ impl DbPools {
     /// Creates a consistent, defragmented online snapshot of a SQLite database using
     /// `VACUUM INTO ?` without interrupting concurrent readers or copying live `-wal`/`-shm` files.
     ///
+    /// For file-backed SQLite databases this opens a short-lived dedicated WAL-snapshot connection
+    /// so large backups never stall or starve the single-connection writer pool.
     /// Returns an error on PostgreSQL backends (operators should use `pg_dump`) or if `dest_path`
     /// already exists (SQLite requires `VACUUM INTO` targets to be new files).
     pub async fn vacuum_into_sqlite(&self, dest_path: &Path) -> Result<()> {
@@ -123,6 +133,27 @@ impl DbPools {
             .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             bail!("SQLite backup path must not contain parent-directory ('..') components");
+        }
+        if !self.is_in_memory_sqlite
+            && let Some(ref url) = self.sqlite_url
+        {
+            let mut opts = SqliteConnectOptions::from_str(url)
+                .context("Invalid SQLite database URL for VACUUM INTO snapshot")?
+                .read_only(false)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(30));
+            opts = SqlxConnectOptions::disable_statement_logging(opts);
+            let mut conn = SqliteConnection::connect_with(&opts)
+                .await
+                .context("Failed to open dedicated SQLite snapshot connection for VACUUM INTO")?;
+            let res = sea_orm::sqlx::query("VACUUM INTO ?")
+                .bind(dest_str)
+                .execute(&mut conn)
+                .await
+                .with_context(|| format!("SQLite VACUUM INTO '{}' failed", dest_path.display()));
+            let _ = conn.close().await;
+            res?;
+            return Ok(());
         }
         self.writer
             .execute_raw(Statement::from_sql_and_values(
@@ -251,6 +282,7 @@ impl DbPools {
                 writer,
                 engine: DbEngine::Sqlite,
                 is_in_memory_sqlite: is_memory,
+                sqlite_url: (!is_memory).then_some(effective_url),
                 sqlite_network_fs_type,
                 sqlite_network_fs_warning,
             };
@@ -339,6 +371,7 @@ impl DbPools {
                     writer,
                     engine: DbEngine::Postgres,
                     is_in_memory_sqlite: false,
+                    sqlite_url: None,
                     sqlite_network_fs_type: None,
                     sqlite_network_fs_warning: None,
                 };

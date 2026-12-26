@@ -35,6 +35,7 @@ impl CatalogService {
         input: SeriesRefreshPersistInput,
     ) -> Result<MediaItemId, CoreError> {
         let target_hooks = self.target_hooks.clone();
+        let original_id = input.id;
         let (surviving_id, hook_events) = self
             .db
             .write_tx(move |tx| {
@@ -251,6 +252,12 @@ impl CatalogService {
         for ev in hook_events {
             self.events.publish(ev);
         }
+        if surviving_id != original_id
+            && let Some(ref art) = self.artwork
+        {
+            art.remove_media_dir(original_id.as_i64()).await;
+        }
+        self.notify_artwork_pending();
         Ok(surviving_id)
     }
 }

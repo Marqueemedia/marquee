@@ -389,6 +389,10 @@ async fn query_browse_page(
     let rows = BrowsePageRow::find_by_statement(backend.build(&page_stmt))
         .all(conn)
         .await?;
+    let media_ids: Vec<i64> = rows.iter().map(|r| r.media_item_id).collect();
+    let revs = crate::artwork::load_media_artwork_revs_conn(conn, &media_ids)
+        .await
+        .unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|r| BrowseTargetCard {
@@ -406,6 +410,7 @@ async fn query_browse_page(
             imdb_votes: r.imdb_votes,
             status: r.status,
             poster_url: r.poster_url,
+            poster_rev: revs.get(&r.media_item_id).and_then(|rv| rv.poster_rev.clone()),
             label: r.label,
             monitored: r.monitored,
             quality_profile_id: r.quality_profile_id.map(QualityProfileId::new),

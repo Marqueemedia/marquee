@@ -107,7 +107,9 @@ pub async fn security_audit_middleware(
                 )
                 .await;
         }
-    } else if res.status() == StatusCode::TOO_MANY_REQUESTS && path.contains("/api/v3/") {
+    } else if res.status() == StatusCode::TOO_MANY_REQUESTS
+        && (path == "/api/v3" || path.contains("/api/v3/"))
+    {
         let ip_str = req_ctx.as_ref().and_then(RequestContext::client_ip_string);
         let ua = req_ctx.and_then(|c| c.user_agent);
         state

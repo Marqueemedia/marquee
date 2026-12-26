@@ -145,9 +145,13 @@ impl AuthService {
                 else {
                     return Ok(false);
                 };
-                if let Some(exp) = key_row.expires_at
-                    && exp.with_timezone(&Utc) <= now
+                let live_exp = key_row.expires_at.map(|ts| ts.with_timezone(&Utc));
+                if let Some(exp) = live_exp
+                    && exp <= now
                 {
+                    return Ok(false);
+                }
+                if live_exp != principal.credential_expires_at {
                     return Ok(false);
                 }
                 if let Some(scopes_raw) = key_row.scopes_json.as_deref() {

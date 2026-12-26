@@ -1300,7 +1300,7 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
-            trakt_client_secret: Some("trakt-sec-e2e".to_string()),
+            trakt_client_secret: Some(secrecy::SecretString::from("trakt-sec-e2e".to_string())),
         })
         .await
         .expect("save trakt metadata settings");
@@ -1781,7 +1781,7 @@ async fn import_lists_expansion_crud_tvdb_sync_and_anti_exfiltration_guards() {
                 tmdb_base_url: tmdb_srv.uri(),
                 ..MetadataSettings::default()
             },
-            tmdb_api_key: Some("tmdb-key-test".to_string()),
+            tmdb_api_key: Some(secrecy::SecretString::from("tmdb-key-test".to_string())),
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
@@ -2606,7 +2606,7 @@ async fn import_lists_w5_audit_remediation_guards() {
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
-            trakt_client_secret: Some("trakt-csec".to_string()),
+            trakt_client_secret: Some(secrecy::SecretString::from("trakt-csec".to_string())),
         })
         .await
         .unwrap();

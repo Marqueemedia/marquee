@@ -1,0 +1,449 @@
+//! Arr v3 `POST /series` creation handler.
+//!
+//! Owns validating scope and root folder before catalog upsert, resolving TVDB→TMDB IDs,
+//! triggering bounded initial metadata sync, preserving `seasons[]` monitoring overrides, and
+//! optionally enqueueing `JOB_TARGET_SEARCH`. Does *not* own listing/updating (`crud.rs`) or bulk
+//! edits (`editor.rs`).
+//! Invariant: requires pre-body `ArrRequireLibraryManage` (plus `queue.manage` for search options).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{Json, extract::State, http::StatusCode};
+use serde_json::{Value, json};
+
+use marquee_core::jobs::target_search_dedup_key;
+use marquee_core::{
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH, UpsertSeriesInput,
+};
+use marquee_domain::{
+    ExternalIdProvider, MediaType, MinimumAvailability, MonitorNewItems, MonitorPreset,
+    QualityProfileId, QueueClass, SeriesType, SourceKind, TagId,
+};
+
+use super::METADATA_SYNC_TIMEOUT_SECS;
+use super::super::{
+    MediaCoverCtx, derive_root_and_folder_from_path, ext_id_int, mediacover_cache_enabled,
+    resolve_routed_target_placement, resolve_scoped_root_folder, series_to_arr_json,
+};
+use crate::{ArrError, ArrRequireLibraryManage, ArrScopeExt};
+
+pub async fn add_series(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    let search_for_missing = body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForMissingEpisodes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let search_for_cutoff = body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForCutoffUnmetEpisodes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if search_for_missing || search_for_cutoff {
+        principal.require_permission("queue.manage")?;
+    }
+    if !scope.allows_media_type(MediaType::Series) {
+        return Err(ArrError::bad_request(
+            "This Arr endpoint is not a Sonarr/series scope",
+        ));
+    }
+
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ArrError::bad_request("Series 'title' is required"))?
+        .to_string();
+    let year = body
+        .get("year")
+        .and_then(Value::as_i64)
+        .filter(|y| *y > 0)
+        .and_then(|y| i32::try_from(y).ok());
+
+    let series_type = match body
+        .get("seriesType")
+        .and_then(Value::as_str)
+        .unwrap_or("standard")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "anime" => SeriesType::Anime,
+        "daily" => SeriesType::Daily,
+        _ => SeriesType::Standard,
+    };
+    let requested_media_type = if series_type == SeriesType::Anime {
+        MediaType::Anime
+    } else {
+        MediaType::Series
+    };
+    let raw_req_root = body
+        .get("rootFolderPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (pre_lib_id, _, _) = resolve_scoped_root_folder(
+        &runtime,
+        scope,
+        requested_media_type,
+        raw_req_root.as_deref(),
+    )
+    .await?;
+    let media_type = runtime
+        .libraries
+        .list()
+        .await?
+        .into_iter()
+        .find(|l| l.id == pre_lib_id)
+        .map(|l| l.media_type)
+        .unwrap_or(requested_media_type);
+
+    let tvdb_id = body
+        .get("tvdbId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let mut tmdb_id = body
+        .get("tmdbId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let imdb_id = body
+        .get("imdbId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if tmdb_id.is_none()
+        && let Some(tvdb) = tvdb_id
+    {
+        if let Ok(Some(local)) = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
+            .await
+        {
+            tmdb_id = ext_id_int(&local, ExternalIdProvider::TmdbTv).filter(|v| *v > 0);
+        }
+        if tmdb_id.is_none()
+            && let Ok(Ok(Some(resolved))) = tokio::time::timeout(
+                Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
+                runtime
+                    .catalog
+                    .resolve_tv_tmdb_by_tvdb(tvdb, &runtime.settings),
+            )
+            .await
+        {
+            tmdb_id = Some(resolved);
+        }
+    }
+
+    let mut external_ids = Vec::new();
+    if let Some(tvdb) = tvdb_id {
+        external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
+    }
+    if let Some(tmdb) = tmdb_id {
+        external_ids.push((ExternalIdProvider::TmdbTv, tmdb.to_string()));
+    }
+    if let Some(imdb) = imdb_id {
+        external_ids.push((ExternalIdProvider::Imdb, imdb));
+    }
+
+    let mut item = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type,
+            title: title.clone(),
+            year,
+            overview: body
+                .get("overview")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            status: body
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: body
+                .get("runtime")
+                .and_then(Value::as_i64)
+                .filter(|r| *r > 0)
+                .and_then(|r| i32::try_from(r).ok()),
+            content_rating: None,
+            original_language: None,
+            series_type,
+            broadcast_type: None,
+            network_name: body
+                .get("network")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            episode_ordering: runtime.settings.default_episode_ordering().await,
+            tmdb_episode_group_id: None,
+            external_ids,
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await?;
+
+    // Sync TVDB/TMDB seasons & episodes BEFORE creating the target and applying `body.seasons`
+    // monitoring so `set_season_monitoring` sees real episodes and 201 Created returns populated seasons.
+    if item.last_metadata_sync_at.is_none()
+        && (ext_id_int(&item, ExternalIdProvider::Tvdb).is_some()
+            || ext_id_int(&item, ExternalIdProvider::TmdbTv).is_some())
+    {
+        match tokio::time::timeout(
+            Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
+            runtime.catalog.refresh_media_metadata(
+                item.id,
+                Some(&runtime.quality),
+                &runtime.settings,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(refreshed)) => item = refreshed,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    media_item_id = %item.id,
+                    error = %err,
+                    "arr_v3 add_series metadata sync failed; continuing with local payload"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    media_item_id = %item.id,
+                    "arr_v3 add_series metadata sync timed out; continuing with local payload"
+                );
+            }
+        }
+    }
+
+    let raw_path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
+        if raw_req_root.is_none() {
+            match derive_root_and_folder_from_path(&runtime, scope, media_type, path_str).await? {
+                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
+                None => (None, None),
+            }
+        } else {
+            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
+            let rel = path_str
+                .trim_end_matches('/')
+                .strip_prefix(root_norm)
+                .and_then(|s| s.strip_prefix('/'))
+                .map(|s| s.trim_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            (None, rel)
+        }
+    } else {
+        (None, None)
+    };
+
+    let effective_root = raw_req_root.or(derived_root);
+    let req_root = effective_root.as_deref();
+
+    let folder_name = body
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(derived_folder)
+        .unwrap_or_else(|| title.clone());
+
+    let quality_profile_id = body
+        .get("qualityProfileId")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .map(QualityProfileId::new);
+    let monitored = body
+        .get("monitored")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let use_season_folders = body
+        .get("seasonFolder")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let tag_ids: Vec<TagId> = body
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .map(TagId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let explicit_monitor_preset = body
+        .get("addOptions")
+        .and_then(|o| o.get("monitor"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+    let has_explicit_seasons = body
+        .get("seasons")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
+    // H-9: When callers specify explicit `seasons[]` overrides without `addOptions.monitor`,
+    // keep the preset as `All` (or `None` when the parent is unmonitored) and then apply each
+    // season flag without clobbering `monitored: false`.
+    let monitor_preset = match explicit_monitor_preset.as_deref() {
+        Some("future") => MonitorPreset::Future,
+        Some("missing") => MonitorPreset::Missing,
+        Some("existing") => MonitorPreset::Existing,
+        Some("firstseason" | "first_season") => MonitorPreset::FirstSeason,
+        Some("latestseason" | "latest_season") => MonitorPreset::LatestSeason,
+        Some("pilot") => MonitorPreset::Pilot,
+        Some("none") => MonitorPreset::None,
+        Some(_) => MonitorPreset::All,
+        None if has_explicit_seasons && !monitored => MonitorPreset::None,
+        None => MonitorPreset::All,
+    };
+
+    let (lib_id, rf_id, root_path, target_label, routing_mode, routed_by_rule_id) =
+        resolve_routed_target_placement(
+            &runtime,
+            scope,
+            media_type,
+            &item,
+            req_root,
+            &folder_name,
+            quality_profile_id,
+            &tag_ids,
+        )
+        .await?;
+
+    let monitor_new_items = match body
+        .get("monitorNewItems")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "none" => MonitorNewItems::None,
+        _ => MonitorNewItems::All,
+    };
+
+    let mut detail = runtime
+        .targets
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib_id,
+                root_folder_id: rf_id,
+                label: target_label,
+                folder_path: folder_name,
+                quality_profile_id,
+                monitored,
+                monitor_preset,
+                monitor_new_items,
+                edition: None,
+                preferred_language: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders,
+                source_kind: SourceKind::ArrApi,
+                tag_ids,
+                inherit_library_defaults: quality_profile_id.is_none(),
+            },
+            routing_mode,
+            routed_by_rule_id,
+        )
+        .await?;
+
+    if let Some(seasons_arr) = body.get("seasons").and_then(Value::as_array) {
+        let allow_enable_target = monitored;
+        let mode = explicit_monitor_preset.as_deref();
+        if mode != Some("none") {
+            let selective_preset = matches!(
+                mode,
+                Some(
+                    "future"
+                        | "missing"
+                        | "existing"
+                        | "firstseason"
+                        | "first_season"
+                        | "latestseason"
+                        | "latest_season"
+                        | "pilot"
+                )
+            );
+            for s_val in seasons_arr {
+                if let (Some(sn), Some(s_mon)) = (
+                    s_val
+                        .get("seasonNumber")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok()),
+                    s_val.get("monitored").and_then(Value::as_bool),
+                ) {
+                    // Preserve selective `addOptions.monitor` presets by only applying explicit
+                    // `monitored: false` exclusions from `/series/lookup` `seasons[]` payloads.
+                    if selective_preset && s_mon {
+                        continue;
+                    }
+                    if let Ok(updated) = runtime
+                        .targets
+                        .set_season_monitoring_with_parent_flag(
+                            detail.summary.id,
+                            sn,
+                            s_mon,
+                            allow_enable_target,
+                        )
+                        .await
+                    {
+                        detail = updated;
+                    }
+                }
+            }
+        }
+    }
+
+    if search_for_missing || search_for_cutoff {
+        let _ = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_TARGET_SEARCH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(target_search_dedup_key(detail.summary.id.as_i64())),
+                priority: 5,
+                payload: json!({
+                    "arr_command": "SeriesSearch",
+                    "arr_scope": scope.scope_tag(),
+                    "library_id": lib_id.as_i64(),
+                    "version_target_id": detail.summary.id.as_i64(),
+                }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
+
+    let mut rf_map = HashMap::new();
+    rf_map.insert(rf_id.as_i64(), root_path);
+    Ok((
+        StatusCode::CREATED,
+        Json(series_to_arr_json(
+            &detail,
+            &item,
+            &rf_map,
+            MediaCoverCtx {
+                scope,
+                cache_enabled: mediacover_cache_enabled(&runtime).await,
+            },
+        )),
+    ))
+}

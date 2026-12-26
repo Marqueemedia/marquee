@@ -180,12 +180,34 @@ pub fn validate_smtp_host(raw: &str) -> Result<String, SmtpError> {
             "Blocked cloud metadata SMTP host '{unbracketed}'"
         ))));
     }
-    if let Ok(ip) = unbracketed.parse::<IpAddr>()
-        && is_blocked_metadata_ip(ip)
-    {
-        return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
-            "Blocked metadata/link-local SMTP IP '{ip}'"
-        ))));
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(SmtpError::SsrfBlocked(SsrfBlockedError(format!(
+                "Blocked metadata/link-local SMTP IP '{ip}'"
+            ))));
+        }
+        return Ok(unbracketed.to_string());
+    }
+    if unbracketed.len() > 253 {
+        return Err(SmtpError::InvalidConfig(
+            "SMTP host must be at most 253 characters".to_string(),
+        ));
+    }
+    let valid_hostname = !unbracketed.starts_with('.')
+        && !unbracketed.ends_with('.')
+        && unbracketed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !valid_hostname {
+        return Err(SmtpError::InvalidConfig(
+            "SMTP host must be a valid hostname or IP address".to_string(),
+        ));
     }
     Ok(unbracketed.to_string())
 }
@@ -477,6 +499,18 @@ mod tests {
         ));
         assert!(matches!(
             validate_smtp_host("https://smtp.example.com"),
+            Err(SmtpError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("smtp.example.com:587"),
+            Err(SmtpError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host("-bad.example.com"),
+            Err(SmtpError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_smtp_host(&"a".repeat(254)),
             Err(SmtpError::InvalidConfig(_))
         ));
     }

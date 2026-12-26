@@ -2,6 +2,7 @@
 import LibraryQuickInspector from '@/components/library/LibraryQuickInspector.vue';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import type { QualityProfileResponse } from '@/api/quality';
+import { mediaPosterUrl } from '@/lib/artwork';
 import { formatBytes } from '@/lib/format';
 import { cardProgress, cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
@@ -66,8 +67,8 @@ const emit = defineEmits<{
           @change="emit('toggleSelect', String(card.version_target_id))"
         />
         <img
-          v-if="card.poster_url"
-          :src="card.poster_url"
+          v-if="mediaPosterUrl(card, 250)"
+          :src="mediaPosterUrl(card, 250)!"
           :alt="card.title"
           loading="lazy"
           decoding="async"

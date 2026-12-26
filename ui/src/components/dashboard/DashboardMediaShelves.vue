@@ -7,6 +7,7 @@ import type { DiscoverEntryResponse } from '@/api/dashboard';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import type { WatchlistItemResponse } from '@/api/watchlist';
 import { browseCardTone } from '@/api/search';
+import { mediaPosterUrl } from '@/lib/artwork';
 
 defineProps<{
   kind: 'recent' | 'discover' | 'watchlist';
@@ -69,7 +70,7 @@ function scrollRail(direction: -1 | 1): void {
           <ObiPosterPlate
             :title="item.title"
             :year="item.year"
-            :poster-url="item.poster_url"
+            :poster-url="mediaPosterUrl(item, 250)"
             :media-type="item.media_type"
             :status="browseCardTone(item)"
             :monitored="item.monitored"

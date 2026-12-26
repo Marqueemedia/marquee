@@ -438,6 +438,42 @@ impl TargetService {
         Ok(Paginated::new(items, norm, total))
     }
 
+    /// Lightweight `ReadDb` lookup returning `(media_item_id, library_id, media_type)` for
+    /// Arr v3 `MediaCover` scope enforcement without loading episodes or files.
+    pub async fn get_target_scope_info(
+        &self,
+        id: VersionTargetId,
+    ) -> Result<Option<(marquee_domain::MediaItemId, marquee_domain::LibraryId, marquee_domain::MediaType)>, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(target) = version_targets::Entity::find_by_id(id.as_i64())
+            .select_only()
+            .column(version_targets::Column::MediaItemId)
+            .column(version_targets::Column::LibraryId)
+            .into_tuple::<(i64, i64)>()
+            .one(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(media_type_str) = media_items::Entity::find_by_id(target.0)
+            .select_only()
+            .column(media_items::Column::MediaType)
+            .into_tuple::<String>()
+            .one(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let media_type = media_type_str
+            .parse::<marquee_domain::MediaType>()
+            .unwrap_or(marquee_domain::MediaType::Movie);
+        Ok(Some((
+            marquee_domain::MediaItemId::new(target.0),
+            marquee_domain::LibraryId::new(target.1),
+            media_type,
+        )))
+    }
+
 }
 
 pub(super) async fn seed_target_episodes_in_tx(

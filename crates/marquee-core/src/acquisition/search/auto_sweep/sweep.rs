@@ -14,7 +14,7 @@ use marquee_db::entities::{
     movie_details, series_details, tracked_downloads, version_target_episodes, version_targets,
 };
 use marquee_domain::{DownloadProtocol, EpisodeId, EpisodeTitleRequired, VersionTargetId};
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::sea_query::NullOrdering;
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder,
@@ -411,7 +411,7 @@ impl AcquisitionService {
                         summary.errors.push(format!(
                             "Target {}: {}",
                             target.id,
-                            redact_urls_in_text(&e.to_string())
+                            redact_secrets_in_text(&e.to_string())
                         ));
                         continue;
                     }
@@ -535,7 +535,7 @@ impl AcquisitionService {
                             summary.errors.push(format!(
                                 "Target {}: {}",
                                 target.id,
-                                redact_urls_in_text(&e.to_string())
+                                redact_secrets_in_text(&e.to_string())
                             ));
                         }
                     }

@@ -381,11 +381,24 @@ async fn run_recover_admin(username: &str, password_stdin: bool) -> Result<()> {
     Ok(())
 }
 
+fn ensure_no_pending_db_restore(config_dir: &Path) -> Result<()> {
+    let pending_restore_path = config_dir.join(marquee_core::PENDING_DB_RESTORE_FILENAME);
+    if std::fs::symlink_metadata(&pending_restore_path).is_ok() {
+        bail!(
+            "A staged SQLite database restore ({}) is pending in '{}'. Start `marquee serve` to apply it or remove/cancel the staged restore before running `marquee rotate-key`.",
+            marquee_core::PENDING_DB_RESTORE_FILENAME,
+            config_dir.display()
+        );
+    }
+    Ok(())
+}
+
 async fn run_rotate_key() -> Result<()> {
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./config"));
     let _instance_lock = InstanceLockGuard::acquire(&config_dir, "marquee rotate-key")?;
+    ensure_no_pending_db_restore(&config_dir)?;
     let database_url = match non_empty_env("DATABASE_URL") {
         Some(url) => url,
         None => {
@@ -581,6 +594,7 @@ async fn run_server() -> Result<()> {
     }
     JobEngine::spawn_workers(runtime.clone());
     OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
+    marquee_core::ArtworkService::spawn_worker(runtime.clone());
 
     let proxy = ProxyConfig::from_env_and_general(persisted_general.as_ref());
     let app = build_router(runtime.clone(), proxy);
@@ -634,12 +648,14 @@ async fn run_server() -> Result<()> {
                     );
                 }
             }
-            background_drained = tasks_res.is_ok();
-            if !background_drained {
+            if !tasks_res.is_ok() {
                 tracing::warn!(
                     "graceful shutdown drain timeout (12s) elapsed with active background tasks"
                 );
             }
+            // Do not run a second 10s drain after the 12s signal drain; stay inside Docker's
+            // 20s stop_grace_period so SQLite WAL TRUNCATE runs before SIGKILL.
+            background_drained = true;
         }
     }
 
@@ -764,5 +780,17 @@ mod tests {
         let second = InstanceLockGuard::acquire(dir.path(), "marquee rotate-key")
             .expect("lock acquire after drop should succeed");
         assert!(second.is_some());
+    }
+
+    #[test]
+    fn ensure_no_pending_db_restore_blocks_key_rotation_when_pending_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_no_pending_db_restore(dir.path()).is_ok());
+
+        let pending = dir.path().join(marquee_core::PENDING_DB_RESTORE_FILENAME);
+        std::fs::write(&pending, b"SQLite format 3\0").unwrap();
+        let err = ensure_no_pending_db_restore(dir.path())
+            .expect_err("rotate-key must refuse when staged restore is pending");
+        assert!(err.to_string().contains("staged SQLite database restore"));
     }
 }
