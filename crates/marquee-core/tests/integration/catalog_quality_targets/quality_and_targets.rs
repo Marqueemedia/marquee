@@ -232,13 +232,34 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             min_usenet_age_mins: 0,
             bypass_if_highest_quality: true,
             bypass_if_above_cf_score: Some(1000),
-            tag_ids: vec![t_anime.id],
+            tag_ids: vec![],
         })
         .await
         .unwrap();
     assert!(promoted_dp.is_default);
     let old_dp_reloaded = rt.quality.get_delay_profile(default_dp.id).await.unwrap();
     assert!(!old_dp_reloaded.is_default);
+
+    rt.quality
+        .create_delay_profile(SaveDelayProfileInput {
+            name: "Anime Tagged Delay".to_string(),
+            priority: 20,
+            enabled: true,
+            is_default: false,
+            media_type: marquee_domain::RuleMediaScope::Any,
+            enable_usenet: true,
+            enable_torrent: true,
+            preferred_protocol: PreferredProtocol::Torrent,
+            usenet_delay_mins: 0,
+            torrent_delay_mins: 0,
+            fallback_protocol_delay_mins: 0,
+            min_usenet_age_mins: 0,
+            bypass_if_highest_quality: true,
+            bypass_if_above_cf_score: None,
+            tag_ids: vec![t_anime.id],
+        })
+        .await
+        .unwrap();
 
     let tag_usages = rt
         .tags
@@ -292,6 +313,7 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             external_slug: None,
             name: "TRaSH UHD".to_string(),
             media_type: "movies".to_string(),
+            language: None,
             upgrade_allowed: true,
             cutoff_quality: "Bluray-2160p".to_string(),
             min_format_score: 0,

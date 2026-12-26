@@ -492,3 +492,87 @@ fn parses_pre_1920_years_and_rejects_impossible_air_dates() {
         Some("2024-02-29")
     );
 }
+
+#[test]
+fn audit_phase1_slash_titles_ts_and_compound_groups() {
+    let dv = parse_release_name("Dune.2021.2160p.WEB-DL.DV/HDR10.HEVC-GRP");
+    assert_eq!(dv.title, "Dune");
+    assert_eq!(dv.hdr_format.as_deref(), Some("DV HDR10"));
+    assert_eq!(dv.release_group.as_deref(), Some("GRP"));
+
+    let fate = parse_release_name("[SubsPlease] Fate/Zero - 01 (1080p) [ABCDEF01].mkv");
+    assert_eq!(fate.title, "Fate/Zero");
+    assert_eq!(fate.absolute_episode, Some(1));
+
+    let face_off = parse_release_name("Face/Off (1997) 1080p BluRay x264-GRP");
+    assert_eq!(face_off.title, "Face/Off");
+    assert_eq!(face_off.year, Some(1997));
+
+    let ts = parse_release_name("Movie.2024.1080p.TS.x264-GRP");
+    assert_eq!(ts.quality_source.as_deref(), Some("Telesync"));
+    assert_eq!(ts.release_group.as_deref(), Some("GRP"));
+
+    let no_group = parse_release_name("Movie.2024.1080p.WEB-DL");
+    assert_eq!(no_group.release_group, None);
+    assert_eq!(no_group.quality_source.as_deref(), Some("WEB-DL"));
+
+    let obf = parse_release_name("Movie.2024.1080p.WEB-DL.H.264-FLUX-Obfuscated");
+    assert_eq!(obf.release_group.as_deref(), Some("FLUX"));
+
+    let remaster_4k = parse_release_name("Movie.2024.4K.Remastered.1080p.BluRay.x264-GRP");
+    assert_eq!(remaster_4k.resolution.as_deref(), Some("1080p"));
+    assert!(remaster_4k.edition.as_deref().is_some_and(|e| e.contains("Remaster")));
+}
+
+#[test]
+fn audit_phase1_tech_languages_revisions_and_episodes() {
+    let hdr10p = parse_release_name("Movie.2024.2160p.WEB-DL.HDR10P.FLAC2.0.HEVC-HONE-HDR");
+    assert_eq!(hdr10p.hdr_format.as_deref(), Some("HDR10+"));
+    assert_eq!(hdr10p.audio_codec.as_deref(), Some("FLAC"));
+    assert_eq!(hdr10p.audio_channels.as_deref(), Some("2.0"));
+
+    let mob = parse_release_name("Mob Psycho 100 - 01 (1080p).mkv");
+    assert_eq!(mob.title, "Mob Psycho 100");
+    assert_eq!(mob.absolute_episode, Some(1));
+
+    let m1917 = parse_release_name("1917.2019.1080p.BluRay.x264-GRP");
+    assert_eq!(m1917.title, "1917");
+    assert_eq!(m1917.year, Some(2019));
+
+    let pack = parse_release_name("Show.S01-S05.1080p.BluRay.x264-GRP");
+    assert_eq!(pack.season, Some(1));
+    assert!(pack.is_batch);
+
+    let dot_ep = parse_release_name("Show.S01.E05.1080p.WEB-DL.x264-GRP");
+    assert_eq!(dot_ep.season, Some(1));
+    assert_eq!(dot_ep.episodes, vec![5]);
+
+    let word_ep = parse_release_name("Show Season 1 Episode 05 1080p WEB-DL x264-GRP");
+    assert_eq!(word_ep.season, Some(1));
+    assert_eq!(word_ep.episodes, vec![5]);
+
+    let friends_fr = parse_release_name("Friends.S01E01.French.1080p.WEB-DL.x264-GRP");
+    assert_eq!(friends_fr.title, "Friends");
+    assert!(friends_fr.languages.iter().any(|l| l == "French"));
+
+    let dual = parse_release_name("Anime.01.1080p.DUAL_AUDIO.x265-GRP.mkv");
+    assert!(dual.dual_audio);
+    let indiv = parse_release_name("Show.S01E01.Individual.Audio.1080p.WEB-DL.x264-GRP");
+    assert!(!indiv.dual_audio);
+
+    let v2 = parse_release_name("Show - 01 v2 (1080p).mkv");
+    assert_eq!(v2.absolute_episode, Some(1));
+    assert_eq!(v2.revision.version, 2);
+
+    let dd51 = parse_release_name("Show.S01E01-5.1.1080p.WEB-DL.x264-GRP");
+    assert_eq!(dd51.episodes, vec![1]);
+
+    let terms = build_target_search_terms(Some("Portuguese (Brazil)"), None);
+    assert_eq!(terms.as_deref(), Some("Dublado"));
+    let es_terms = build_target_search_terms(Some("Spanish (Latino)"), None);
+    assert_eq!(es_terms.as_deref(), Some("Latino"));
+
+    // Pathological unclosed delimiter input completes without O(N^2) slowdown.
+    let pathological = format!("{} (1080p)", "[a".repeat(2000));
+    let _ = parse_release_name(&pathological);
+}

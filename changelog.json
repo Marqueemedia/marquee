@@ -1,5 +1,21 @@
 [
   {
+    "version": "2.0.0-rc.12",
+    "date": "2026-12-25",
+    "title": "Release Parser, Quality Scorer & TRaSH/Profilarr/SeaDex Sync Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized parser and quality modules into focused submodules (metadata/{mod,tech,language,edition}, episodes/{mod,standard,anime}, simple/{mod,catalog,rules}, scorer/{mod,tests}, quality/sync/{mod,sources,bad_groups,catalog,job}, and quality/simple_clone) with updated docs/CODEBASE_MAP.md",
+      "Optimized release parsing and scoring with O(1) tech/language token scans, O(N) unclosed-delimiter tracking, pre-parsed CompiledSpec conditions, cost-sorted CF evaluation with optional-group short-circuiting, zero-clone score_parsed_release_owned, skip_unscored_cfs across evaluation/upgrade/rollup paths, spawn_blocking CF compilation, and chunked DB is_in/insert_many operations",
+      "Added per-URL ETag caching and partial-fetch guards for community bad-group feeds, content-hashed <= 4 KiB chunked regexes for Simple-to-Advanced profile cloning, PostgreSQL advisory locks on sync and default delay-profile writes, and URL redaction in sync job errors"
+    ],
+    "fixed": [
+      "Fixed Profilarr regex_patterns/*.yml lookup resolution, TRaSH IndexerFlagSpecification divergence between Sonarr v4 and Radarr v5, exceptLanguage negation handling, promoted BR-DISK/Raw-HD tier ordering in merge_tier_entry, deterministic non-ASCII slugify hashing, inverted year/size bounds failing closed, and SeaDex infoHash validation and tie-breaking",
+      "Fixed release parser edge cases including slash titles (DV/HDR10, Fate/Zero, Face/Off), .TS Telesync tags, Usenet re-tag and revision stripping (-Obfuscated, PROPER2/v2, .REPACK after -GROUP), compound-token group guards, single-episode anime ReleaseType::SingleEpisode matching, S01-S05/S01.E05/Season N Episode M parsing, subtitle-only exclusion from audio languages, and Dublado/Latino search terms",
+      "Fixed non-inverted global size-limit clamping, custom SeaDex bonus cutoff propagation, tightened profile/custom-format/delay-profile validation (canonical tier names, enabled global 'any' default, tagless defaults), and simulator runtime_mins handling"
+    ]
+  },
+  {
     "version": "2.0.0-rc.11",
     "date": "2026-12-25",
     "title": "Importer, Organize/Rename, MediaFS, MediaInfo & Naming Hardening",

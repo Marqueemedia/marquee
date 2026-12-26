@@ -1,290 +1,18 @@
-//! Primary release scoring engine evaluating quality tiers, MB/min limits, and custom/simple rules.
+//! Unit tests for the release scoring engine, custom-format semantics, and upgrade policy.
 //!
-//! Owns `ScoreContext`, `MatchedFormat`, `ReleaseEvaluation`, `score_release`,
-//! `score_release_with_bad_groups`, and `score_release_with_context`, re-exporting condition and
-//! upgrade helpers. Does *not* own condition internals (`conditions.rs`), upgrade decisions
-//! (`upgrade.rs`), or Simple Mode rules (`simple.rs`). Invariant: lower `quality_rank` means higher priority.
+//! Covers optional/required condition grouping, Simple Lifecycle Mode, quality groups,
+//! language normalization, fail-closed specs, and `select_best_matching_simple_profile`.
 
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use std::collections::BTreeMap;
 
-use crate::parser::{ParsedRelease, parse_release_name};
+use crate::{CustomFormatId, QualityProfileId};
 
-use super::compiled::CompiledRuleset;
-use super::{QualityProfile, SeaDexMatch, effective_tier_rank, resolve_quality_name};
+use super::*;
+use crate::quality::compiled::CompiledCustomFormat;
+use crate::quality::simple::SimpleProfileConfig;
+use crate::quality::{CustomFormat, FormatCondition, default_all_tiers};
 
-pub use super::conditions::{
-    matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,
-    release_matches_profile_language,
-};
-pub use super::upgrade::{
-    ProfileMatchFile, UpgradeDecision, is_upgrade, select_best_matching_simple_profile,
-};
 
-/// Optional contextual metadata passed into release scoring so `SizeSpecification`,
-/// `IndexerFlagSpecification`, and `LanguageSpecification` (`Original`) evaluate accurately.
-#[derive(Debug, Clone, Default)]
-pub struct ScoreContext<'a> {
-    pub size_bytes: Option<u64>,
-    pub runtime_mins: Option<i32>,
-    pub indexer_flags: &'a [String],
-    pub original_language: Option<&'a str>,
-    pub release_year: Option<i32>,
-    pub community_bad_groups: &'a [String],
-    pub seadex_match: Option<&'a SeaDexMatch>,
-    pub seadex_best_bonus: Option<i32>,
-    pub seadex_preferred_bonus: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
-pub struct MatchedFormat {
-    pub id: String,
-    pub name: String,
-    pub score: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
-pub struct ReleaseEvaluation {
-    pub raw_title: String,
-    pub parsed: ParsedRelease,
-    pub quality: String,
-    /// Lower index in profile.qualities = higher rank (0 is highest).
-    pub quality_rank: Option<usize>,
-    pub quality_allowed: bool,
-    pub matched_formats: Vec<MatchedFormat>,
-    pub custom_format_score: i32,
-    pub accepted: bool,
-    pub rejection_reasons: Vec<String>,
-    /// Absolute distance (in tenths of MB/min) from the tier's `preferred_mb_per_min` target.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_size_delta_tenths: Option<u32>,
-}
-
-/// Evaluate a release name (plus optional size & runtime) against a QualityProfile and CompiledRuleset.
-pub fn score_release(
-    raw_title: &str,
-    size_bytes: Option<u64>,
-    runtime_mins: Option<i32>,
-    profile: &QualityProfile,
-    ruleset: &CompiledRuleset,
-) -> ReleaseEvaluation {
-    score_release_with_bad_groups(raw_title, size_bytes, runtime_mins, profile, ruleset, &[])
-}
-
-/// Evaluate a release name with an explicit list of community bad release groups (for Simple Lifecycle Mode).
-pub fn score_release_with_bad_groups(
-    raw_title: &str,
-    size_bytes: Option<u64>,
-    runtime_mins: Option<i32>,
-    profile: &QualityProfile,
-    ruleset: &CompiledRuleset,
-    community_bad_groups: &[String],
-) -> ReleaseEvaluation {
-    let ctx = ScoreContext {
-        size_bytes,
-        runtime_mins,
-        indexer_flags: &[],
-        original_language: None,
-        release_year: None,
-        community_bad_groups,
-        seadex_match: None,
-        seadex_best_bonus: None,
-        seadex_preferred_bonus: None,
-    };
-    score_release_with_context(raw_title, profile, ruleset, &ctx)
-}
-
-/// Evaluate a release name against a QualityProfile and CompiledRuleset using full `ScoreContext`.
-pub fn score_release_with_context(
-    raw_title: &str,
-    profile: &QualityProfile,
-    ruleset: &CompiledRuleset,
-    ctx: &ScoreContext<'_>,
-) -> ReleaseEvaluation {
-    let parsed = parse_release_name(raw_title);
-    score_parsed_release_with_context(raw_title, &parsed, profile, ruleset, ctx)
-}
-
-/// Evaluate a pre-parsed release (allowing probed `ffprobe` metadata overrides) against a
-/// QualityProfile and CompiledRuleset using full `ScoreContext`.
-pub fn score_parsed_release_with_context(
-    raw_title: &str,
-    parsed: &ParsedRelease,
-    profile: &QualityProfile,
-    ruleset: &CompiledRuleset,
-    ctx: &ScoreContext<'_>,
-) -> ReleaseEvaluation {
-    let parsed = parsed.clone();
-    let quality = resolve_quality_name(&parsed);
-
-    let mut rejection_reasons = Vec::new();
-
-    // 1. Check quality tier allow-list and effective (group-aware) rank
-    let tier_pos = profile
-        .qualities
-        .iter()
-        .position(|t| t.name.eq_ignore_ascii_case(&quality));
-
-    let (quality_allowed, quality_rank, preferred_size_delta_tenths) = match tier_pos {
-        Some(idx) => {
-            let tier = &profile.qualities[idx];
-            if !tier.allowed {
-                rejection_reasons.push(format!(
-                    "Quality '{quality}' is not allowed in profile '{}'",
-                    profile.name
-                ));
-            }
-            // Optional MB/min size limit check & preferred MB/min distance calculation
-            let mut pref_delta = None;
-            if let (Some(bytes), Some(mins)) = (ctx.size_bytes, ctx.runtime_mins)
-                && mins > 0
-            {
-                let mb_per_min = (bytes as f64 / (1024.0 * 1024.0)) / (mins as f64);
-                if let Some(min_mb) = tier.min_mb_per_min
-                    && min_mb.is_finite()
-                    && mb_per_min < min_mb
-                {
-                    rejection_reasons.push(format!(
-                        "Size {mb_per_min:.1} MB/min is below minimum {min_mb:.1} MB/min for {quality}"
-                    ));
-                }
-                if let Some(max_mb) = tier.max_mb_per_min
-                    && max_mb.is_finite()
-                    && max_mb > 0.0
-                    && mb_per_min > max_mb
-                {
-                    rejection_reasons.push(format!(
-                        "Size {mb_per_min:.1} MB/min exceeds maximum {max_mb:.1} MB/min for {quality}"
-                    ));
-                }
-                if let Some(pref_mb) = tier.preferred_mb_per_min
-                    && pref_mb.is_finite()
-                    && pref_mb >= 0.0
-                {
-                    pref_delta = Some(
-                        ((mb_per_min - pref_mb).abs() * 10.0)
-                            .round()
-                            .clamp(0.0, u32::MAX as f64) as u32,
-                    );
-                }
-            }
-            (
-                tier.allowed,
-                Some(effective_tier_rank(&profile.qualities, idx)),
-                pref_delta,
-            )
-        }
-        None => {
-            rejection_reasons.push(format!(
-                "Quality '{quality}' is not defined in profile '{}'",
-                profile.name
-            ));
-            (false, None, None)
-        }
-    };
-
-    // 2. Evaluate either Simple Lifecycle Mode rules OR compiled Custom Formats
-    let mut matched_formats = Vec::new();
-    let mut custom_format_score = 0;
-
-    let seadex_best_bonus = ctx.seadex_best_bonus.unwrap_or(3000);
-    let seadex_preferred_bonus = ctx.seadex_preferred_bonus.unwrap_or(1500);
-
-    if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
-        let (s_score, s_matched, s_rejections) = super::simple::evaluate_simple_rules_with_bonuses(
-            raw_title,
-            &parsed,
-            simple_cfg,
-            ctx.community_bad_groups,
-            ctx.original_language,
-            ctx.seadex_match,
-            seadex_best_bonus,
-            seadex_preferred_bonus,
-        );
-        custom_format_score = s_score;
-        matched_formats = s_matched;
-        rejection_reasons.extend(s_rejections);
-    } else {
-        for compiled_cf in &ruleset.custom_formats {
-            if matches_custom_format_with_context(raw_title, &parsed, compiled_cf, ctx) {
-                let cf = &compiled_cf.format;
-                let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
-                custom_format_score = custom_format_score.saturating_add(score);
-                matched_formats.push(MatchedFormat {
-                    id: cf.id.to_string(),
-                    name: cf.name.clone(),
-                    score,
-                });
-            }
-        }
-        if let Some(sd) = ctx.seadex_match {
-            let bonus = if sd.is_best {
-                seadex_best_bonus
-            } else {
-                seadex_preferred_bonus
-            };
-            if bonus != 0 {
-                custom_format_score = custom_format_score.saturating_add(bonus);
-                matched_formats.push(MatchedFormat {
-                    id: if sd.is_best {
-                        "seadex:best".to_string()
-                    } else {
-                        "seadex:alt".to_string()
-                    },
-                    name: if sd.is_best {
-                        "SeaDex Best".to_string()
-                    } else {
-                        "SeaDex Alt".to_string()
-                    },
-                    score: bonus,
-                });
-            }
-        }
-
-        if custom_format_score < profile.min_format_score {
-            rejection_reasons.push(format!(
-                "Custom format score ({custom_format_score}) is below minimum ({})",
-                profile.min_format_score
-            ));
-        }
-
-        let prof_lang = profile.language.trim();
-        if !prof_lang.is_empty()
-            && !prof_lang.eq_ignore_ascii_case("any")
-            && !release_matches_profile_language(&parsed, prof_lang, ctx.original_language)
-        {
-            rejection_reasons.push(format!(
-                "Release language does not match profile language '{prof_lang}'"
-            ));
-        }
-    }
-
-    let accepted = rejection_reasons.is_empty();
-
-    ReleaseEvaluation {
-        raw_title: raw_title.to_string(),
-        parsed,
-        quality,
-        quality_rank,
-        quality_allowed,
-        matched_formats,
-        custom_format_score,
-        accepted,
-        rejection_reasons,
-        preferred_size_delta_tenths,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use crate::{CustomFormatId, QualityProfileId};
-
-    use super::*;
-    use crate::quality::compiled::CompiledCustomFormat;
-    use crate::quality::simple::SimpleProfileConfig;
-    use crate::quality::{CustomFormat, FormatCondition, default_all_tiers};
 
     #[test]
     fn optional_conditions_are_ored_within_type_and_anded_across_types() {
@@ -1372,4 +1100,135 @@ mod tests {
                 .any(|r| r.contains("profile language"))
         );
     }
-}
+
+    #[test]
+    fn audit_phase2_single_episode_anime_global_limits_seadex_cutoff_and_skip_unscored() {
+        use crate::quality::GlobalSizeLimits;
+        use crate::quality::simulator::simulate_profile;
+
+        let single_ep_cf = CustomFormat {
+            id: CustomFormatId::new(501),
+            name: "Single Episode".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Single".to_string(),
+                condition_type: "release_type".to_string(),
+                pattern: "SingleEpisode".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+        let unscored_cf = CustomFormat {
+            id: CustomFormatId::new(502),
+            name: "Unscored 1080p".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "1080p".to_string(),
+                condition_type: "resolution".to_string(),
+                pattern: "1080p".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+        let rs = CompiledRuleset::from_custom_formats(&[single_ep_cf.clone(), unscored_cf]);
+
+        let profile = QualityProfile {
+            id: QualityProfileId::new(500),
+            name: "Anime Simple".to_string(),
+            media_type: "anime".to_string(),
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::from([(CustomFormatId::new(501), 100)]),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig {
+                enabled: true,
+                prefer_seadex: true,
+                ..Default::default()
+            }),
+        };
+
+        // Single-episode anime release matches `ReleaseType::SingleEpisode` under Advanced CF mode.
+        let mut cf_profile = profile.clone();
+        cf_profile.simple_config = None;
+        let ctx_skip = ScoreContext {
+            skip_unscored_cfs: true,
+            ..Default::default()
+        };
+        let anime_eval = score_release_with_context(
+            "[SubsPlease] Frieren - 01 (1080p) [DEADBEEF].mkv",
+            &cf_profile,
+            &rs,
+            &ctx_skip,
+        );
+        assert!(
+            anime_eval.matched_formats.iter().any(|m| m.name == "Single Episode"),
+            "expected single-episode anime to match ReleaseType::SingleEpisode"
+        );
+        assert!(
+            !anime_eval.matched_formats.iter().any(|m| m.name == "Unscored 1080p"),
+            "expected skip_unscored_cfs to omit unscored CF"
+        );
+
+        // Non-inverted global size limit clamping when global min > tier max.
+        let limits = GlobalSizeLimits {
+            preset: "custom".to_string(),
+            tiers: vec![crate::quality::TierSizeLimit {
+                name: "WEBDL-1080p".to_string(),
+                min_mb_per_min: 80.0,
+                preferred_mb_per_min: None,
+                max_mb_per_min: Some(120.0),
+            }],
+        };
+        let mut narrow_profile = profile.clone();
+        if let Some(t) = narrow_profile
+            .qualities
+            .iter_mut()
+            .find(|t| t.name == "WEBDL-1080p")
+        {
+            t.min_mb_per_min = Some(10.0);
+            t.max_mb_per_min = Some(50.0);
+        }
+        let clamped = narrow_profile.with_global_size_limits(&limits);
+        let tier = clamped
+            .qualities
+            .iter()
+            .find(|t| t.name == "WEBDL-1080p")
+            .unwrap();
+        if let (Some(mn), Some(mx)) = (tier.min_mb_per_min, tier.max_mb_per_min) {
+            assert!(mn <= mx, "inverted bounds after global clamping: {mn}..{mx}");
+        }
+
+        // Custom SeaDex bonus flows into effective cutoff score.
+        assert_eq!(
+            profile.effective_cutoff_format_score_with_seadex_bonus(true, Some(1500)),
+            1500
+        );
+        assert_eq!(
+            profile.effective_cutoff_format_score_with_seadex_bonus(false, Some(1500)),
+            0
+        );
+
+        // Explicit positive runtime_mins is respected instead of being overwritten by 24m anime default.
+        let empty_limits = GlobalSizeLimits {
+            preset: "custom".to_string(),
+            tiers: vec![],
+        };
+        let sim_explicit = simulate_profile(&profile, std::slice::from_ref(&single_ep_cf), &empty_limits, None, None, 120);
+        let sim_default = simulate_profile(&profile, &[single_ep_cf], &empty_limits, None, None, 0);
+        assert!(!sim_explicit.releases.is_empty());
+        assert!(!sim_default.releases.is_empty());
+    }

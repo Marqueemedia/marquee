@@ -30,7 +30,6 @@ pub(super) struct SyncDeltaPlan {
     pub(super) unchanged_cf_count: usize,
     pub(super) profile_delta: Vec<SyncedQualityProfile>,
     pub(super) unchanged_profile_count: usize,
-    pub(super) ext_id_to_cf_id: HashMap<String, i64>,
     pub(super) warnings: Vec<String>,
 }
 
@@ -55,6 +54,7 @@ fn tiers_match_models(
             && m.allowed == q.allowed
             && opt_f64_eq(m.min_mb_per_min, q.min_mb_per_min)
             && opt_f64_eq(m.max_mb_per_min, q.max_mb_per_min)
+            && opt_f64_eq(m.preferred_mb_per_min, q.preferred_mb_per_min)
     })
 }
 
@@ -63,7 +63,10 @@ pub(super) async fn prefilter_sync_bundle_on_read(
     bundle: &QualitySyncResult,
     sync_policy: &str,
 ) -> Result<SyncDeltaPlan, CoreError> {
-    let existing_cfs = custom_formats::Entity::find().all(read_conn).await?;
+    let existing_cfs = custom_formats::Entity::find()
+        .order_by_asc(custom_formats::Column::Id)
+        .all(read_conn)
+        .await?;
     let mut ext_id_to_cf_id: HashMap<String, i64> = HashMap::new();
     let mut cf_by_source_ext: HashMap<(String, String), custom_formats::Model> = HashMap::new();
     let mut cf_by_source_name: HashMap<(String, String), custom_formats::Model> = HashMap::new();
@@ -199,14 +202,16 @@ pub(super) async fn prefilter_sync_bundle_on_read(
             unchanged_cf_count,
             profile_delta: Vec::new(),
             unchanged_profile_count: 0,
-            ext_id_to_cf_id,
             warnings: plan_warnings,
         });
     }
 
     let preserve_local_scores = sync_policy.eq_ignore_ascii_case("preserve_local_scores");
 
-    let existing_profiles = quality_profiles::Entity::find().all(read_conn).await?;
+    let existing_profiles = quality_profiles::Entity::find()
+        .order_by_asc(quality_profiles::Column::Id)
+        .all(read_conn)
+        .await?;
     let existing_items = quality_profile_items::Entity::find()
         .order_by_asc(quality_profile_items::Column::QualityProfileId)
         .order_by_asc(quality_profile_items::Column::Position)
@@ -308,9 +313,17 @@ pub(super) async fn prefilter_sync_bundle_on_read(
             let scores_unchanged = preserve_local_scores
                 || (!references_pending_new_cf && *existing_score_map == clean_scores);
 
+            let incoming_lang = prof
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, 64))
+                .unwrap_or_else(|| "any".to_string());
             let is_unchanged = existing.id != 0
                 && existing.name == effective_name
                 && existing.media_type == norm_media.as_str()
+                && existing.language == incoming_lang
                 && existing.mode == ProfileMode::Advanced.as_str()
                 && existing.upgrade_allowed == prof.upgrade_allowed
                 && existing.cutoff_quality == cutoff_quality
@@ -407,7 +420,6 @@ pub(super) async fn prefilter_sync_bundle_on_read(
         unchanged_cf_count,
         profile_delta,
         unchanged_profile_count,
-        ext_id_to_cf_id,
         warnings: plan_warnings,
     })
 }

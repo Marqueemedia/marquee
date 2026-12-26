@@ -114,35 +114,116 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Strip a leading path and trailing media/archive extension if present, without truncating
-/// dotted scene release titles like `Movie.2024.2160p.BluRay.REMUX-FraMeSToR`.
+/// Strip a leading filesystem path (when `raw_name` looks like a path) and trailing media/archive
+/// extension if present, without truncating `/` inside release titles (`Fate/Zero`, `DV/HDR10`,
+/// `EN/JP`, `Face/Off`) or uppercase Telesync `.TS` tags on bare release names.
 pub fn strip_known_extension(raw_name: &str) -> &str {
     let trimmed = raw_name.trim();
-    let basename = trimmed
-        .rsplit_once(['/', '\\'])
-        .map(|(_, tail)| tail)
-        .unwrap_or(trimmed);
+    let (basename, is_path) = if is_likely_filepath(trimmed) {
+        match trimmed.rsplit_once(['/', '\\']) {
+            Some((_, tail)) => (tail, true),
+            None => (trimmed, true),
+        }
+    } else {
+        (trimmed, false)
+    };
     if let Some((head, ext)) = basename.rsplit_once('.')
         && !head.is_empty()
-        && (VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(ext))
-            || matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "nzb"
-                    | "torrent"
-                    | "rar"
-                    | "zip"
-                    | "srt"
-                    | "ass"
-                    | "ssa"
-                    | "sub"
-                    | "idx"
-                    | "vtt"
-                    | "nfo"
-            ))
+        && is_strippable_extension(ext, is_path)
     {
         return head.trim();
     }
     basename
+}
+
+fn is_strippable_extension(ext: &str, is_path: bool) -> bool {
+    // Uppercase `.TS` on a non-path release title is a Telesync source tag (e.g. `Movie.2024.1080p.TS`).
+    if ext == "TS" && !is_path {
+        return false;
+    }
+    VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(ext))
+        || matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "nzb"
+                | "torrent"
+                | "rar"
+                | "zip"
+                | "srt"
+                | "ass"
+                | "ssa"
+                | "sub"
+                | "idx"
+                | "vtt"
+                | "nfo"
+        )
+}
+
+fn is_likely_filepath(s: &str) -> bool {
+    if s.contains('\\')
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        return true;
+    }
+    // Relative POSIX path (e.g. `Season 01/Show.S01E01.mkv`): require a known extension on the
+    // final segment, balanced brackets/parens before the last `/`, and no fansub/tag slash pattern.
+    let Some((dir_part, tail)) = s.rsplit_once('/') else {
+        return false;
+    };
+    if dir_part.is_empty() || dir_part.starts_with('[') || tail.is_empty() {
+        return false;
+    }
+    let has_ext = tail
+        .rsplit_once('.')
+        .is_some_and(|(h, e)| !h.is_empty() && is_strippable_extension(e, true));
+    if !has_ext {
+        return false;
+    }
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for b in dir_part.bytes() {
+        match b {
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if bracket_depth != 0 || paren_depth != 0 {
+        return false;
+    }
+    // Guard inline tags like `DV/HDR10`, `EN/JP`, `SUB/DUB` immediately preceding `/`.
+    let prev_tok = dir_part
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    !matches!(
+        prev_tok.as_str(),
+        "DV" | "HDR" | "HDR10" | "EN" | "ENG" | "JP" | "JPN" | "SUB" | "DUB" | "2160P" | "1080P"
+            | "720P" | "WEB" | "BD"
+    )
 }
 
 pub fn make_sort_title(title: &str) -> String {
@@ -186,79 +267,4 @@ pub(super) fn tokenize_alnum(s: &str) -> Vec<TokenSpan<'_>> {
 #[inline]
 pub(super) fn tokens_has(tokens: &[TokenSpan<'_>], needle: &str) -> bool {
     tokens.iter().any(|t| t.text == needle)
-}
-
-#[inline]
-pub(super) fn tokens_has_since(tokens: &[TokenSpan<'_>], min_start: usize, needle: &str) -> bool {
-    tokens
-        .iter()
-        .any(|t| t.start >= min_start && t.text == needle)
-}
-
-#[inline]
-pub(super) fn tokens_has_seq(tokens: &[TokenSpan<'_>], seq: &[&str]) -> bool {
-    if seq.is_empty() || tokens.len() < seq.len() {
-        return false;
-    }
-    tokens
-        .windows(seq.len())
-        .any(|w| w.iter().zip(seq.iter()).all(|(a, b)| a.text == *b))
-}
-
-#[inline]
-pub(super) fn tokens_has_seq_since(
-    tokens: &[TokenSpan<'_>],
-    min_start: usize,
-    seq: &[&str],
-) -> bool {
-    if seq.is_empty() || tokens.len() < seq.len() {
-        return false;
-    }
-    tokens.windows(seq.len()).any(|w| {
-        w[0].start >= min_start && w.iter().zip(seq.iter()).all(|(a, b)| a.text == *b)
-    })
-}
-
-/// Match audio codec token with optional 1-digit (`DD5`, `DDP5`, `AAC2`) or 2-digit
-/// (`DDP51`, `DD51`, `DDP20`, `AAC20`) channel suffix.
-#[inline]
-pub(super) fn tokens_has_chan_since(
-    tokens: &[TokenSpan<'_>],
-    min_start: usize,
-    prefix: &str,
-) -> bool {
-    tokens.iter().any(|t| {
-        if t.start < min_start {
-            return false;
-        }
-        if t.text == prefix {
-            return true;
-        }
-        if let Some(rest) = t.text.strip_prefix(prefix) {
-            let b = rest.as_bytes();
-            return (b.len() == 1 && matches!(b[0], b'1' | b'2' | b'5' | b'6' | b'7' | b'8'))
-                || matches!(rest, "10" | "20" | "21" | "50" | "51" | "61" | "71");
-        }
-        false
-    })
-}
-
-pub(super) fn has_bounded_pattern(upper: &str, pat: &str) -> bool {
-    if pat.is_empty() {
-        return false;
-    }
-    let bytes = upper.as_bytes();
-    let step = pat.chars().next().map_or(1, char::len_utf8);
-    let mut offset = 0usize;
-    while let Some(rel) = upper[offset..].find(pat) {
-        let start = offset + rel;
-        let end = start + pat.len();
-        let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + step;
-    }
-    false
 }

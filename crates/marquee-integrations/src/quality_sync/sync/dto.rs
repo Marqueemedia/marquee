@@ -66,6 +66,9 @@ pub struct SyncedQualityProfile {
     pub external_slug: Option<String>,
     pub name: String,
     pub media_type: String,
+    /// Optional profile-level language requirement (`"any"`, `"original"`, `"English"`, etc.).
+    #[serde(default)]
+    pub language: Option<String>,
     pub upgrade_allowed: bool,
     pub cutoff_quality: String,
     pub min_format_score: i32,
@@ -106,6 +109,8 @@ pub(super) struct ManifestIndex {
     pub(super) custom_formats: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) profiles: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) regex_patterns: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +129,43 @@ pub(super) struct GitHubCommitHead {
 // ============================================================================
 // Profilarr / Dictionarry YAML Models (deserialized via serde-saphyr)
 // ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProfilarrRegexPattern {
+    pub(super) name: String,
+    #[serde(default, alias = "regex")]
+    pub(super) pattern: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ProfilarrLanguage {
+    Name(String),
+    Obj {
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+impl ProfilarrLanguage {
+    pub(super) fn normalized(&self) -> Option<String> {
+        let raw = match self {
+            Self::Name(s) => s.as_str(),
+            Self::Obj { name } => name.as_deref()?,
+        }
+        .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let low = raw.to_ascii_lowercase();
+        let norm = match low.as_str() {
+            "any" | "prefer_original" => "any",
+            "original" | "must_original" => "original",
+            _ => marquee_domain::quality::normalize_language_code_or_name(raw).unwrap_or(raw),
+        };
+        Some(norm.to_string())
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ProfilarrCustomFormat {
@@ -158,6 +200,8 @@ pub(super) struct ProfilarrCondition {
     pub(super) except_language: bool,
     #[serde(default, alias = "indexer_flag", alias = "indexerFlag")]
     pub(super) flag: Option<String>,
+    #[serde(default, alias = "releaseType")]
+    pub(super) release_type: Option<String>,
     #[serde(default)]
     pub(super) min: Option<f64>,
     #[serde(default)]
@@ -206,6 +250,8 @@ impl ProfilarrCutoff {
 #[derive(Debug, Deserialize)]
 pub(super) struct ProfilarrQualityProfile {
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) language: Option<ProfilarrLanguage>,
     #[serde(
         alias = "upgradesAllowed",
         alias = "upgrades_allowed",
@@ -323,6 +369,8 @@ pub(super) struct TrashSpecification {
 pub(super) struct TrashQualityProfile {
     pub(super) trash_id: String,
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) language: Option<String>,
     #[serde(rename = "upgradeAllowed", default = "default_true")]
     pub(super) upgrade_allowed: bool,
     #[serde(default)]
@@ -359,6 +407,7 @@ pub(super) enum SourceListing {
         etag: Option<String>,
         cf_urls: Vec<String>,
         profile_urls: Vec<String>,
+        regex_pattern_urls: Vec<String>,
         warnings: Vec<String>,
     },
 }

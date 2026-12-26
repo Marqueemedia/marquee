@@ -26,6 +26,7 @@ impl QualityService {
         let conn = self.db.read().conn();
         let rows = release_profiles::Entity::find()
             .order_by_asc(release_profiles::Column::Name)
+            .order_by_asc(release_profiles::Column::Id)
             .all(conn)
             .await?;
         hydrate_release_profiles(conn, rows).await
@@ -233,10 +234,15 @@ pub(super) async fn hydrate_release_profiles(
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let tag_rows = release_profile_tags::Entity::find()
-        .filter(release_profile_tags::Column::ReleaseProfileId.is_in(ids))
-        .all(conn)
-        .await?;
+    let mut tag_rows = Vec::new();
+    for chunk in ids.chunks(500) {
+        tag_rows.extend(
+            release_profile_tags::Entity::find()
+                .filter(release_profile_tags::Column::ReleaseProfileId.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?,
+        );
+    }
     let mut tag_map: HashMap<i64, Vec<TagId>> = HashMap::new();
     for tr in tag_rows {
         tag_map
@@ -245,28 +251,47 @@ pub(super) async fn hydrate_release_profiles(
             .push(TagId::new(tr.tag_id));
     }
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut tag_ids = tag_map.remove(&row.id).unwrap_or_default();
-        tag_ids.sort_by_key(|t| t.as_i64());
-        let created_at = row.created_at.with_timezone(&Utc);
-        let updated_at = row.updated_at.with_timezone(&Utc);
-        let domain_rule = model_to_domain_release_profile(row, tag_ids);
-        let compiled = CompiledRuleset::from_release_profiles(std::slice::from_ref(&domain_rule));
-        out.push(ReleaseProfileView {
-            id: domain_rule.id,
-            name: domain_rule.name,
-            enabled: domain_rule.enabled,
-            required: domain_rule.required,
-            ignored: domain_rule.ignored,
-            indexer_id: domain_rule.indexer_id,
-            media_type: domain_rule.media_type,
-            tag_ids: domain_rule.tag_ids,
-            compile_warnings: compiled.warnings,
-            created_at,
-            updated_at,
-        });
+    let items: Vec<(ReleaseProfileRule, chrono::DateTime<Utc>, chrono::DateTime<Utc>)> = rows
+        .into_iter()
+        .map(|row| {
+            let mut tag_ids = tag_map.remove(&row.id).unwrap_or_default();
+            tag_ids.sort_by_key(|t| t.as_i64());
+            let created_at = row.created_at.with_timezone(&Utc);
+            let updated_at = row.updated_at.with_timezone(&Utc);
+            let domain_rule = model_to_domain_release_profile(row, tag_ids);
+            (domain_rule, created_at, updated_at)
+        })
+        .collect();
+
+    let build_views =
+        move |items: Vec<(ReleaseProfileRule, chrono::DateTime<Utc>, chrono::DateTime<Utc>)>| {
+            let mut out = Vec::with_capacity(items.len());
+            for (domain_rule, created_at, updated_at) in items {
+                let compiled =
+                    CompiledRuleset::from_release_profiles(std::slice::from_ref(&domain_rule));
+                out.push(ReleaseProfileView {
+                    id: domain_rule.id,
+                    name: domain_rule.name,
+                    enabled: domain_rule.enabled,
+                    required: domain_rule.required,
+                    ignored: domain_rule.ignored,
+                    indexer_id: domain_rule.indexer_id,
+                    media_type: domain_rule.media_type,
+                    tag_ids: domain_rule.tag_ids,
+                    compile_warnings: compiled.warnings,
+                    created_at,
+                    updated_at,
+                });
+            }
+            out
+        };
+
+    if items.len() >= 16 {
+        tokio::task::spawn_blocking(move || build_views(items))
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Release profile compile panicked: {e}")))
+    } else {
+        Ok(build_views(items))
     }
-    Ok(out)
 }
 

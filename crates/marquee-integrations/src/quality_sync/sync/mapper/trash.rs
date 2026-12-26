@@ -32,9 +32,18 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
             if min.is_some() || max.is_some() {
                 let pattern = match (min, max) {
                     (Some(a), Some(b)) if b >= a => format!("{a}..{b}"),
+                    (Some(a), Some(b)) => {
+                        if spec.required {
+                            return Err(format!(
+                                "Skipped TRaSH CF '{}': required YearSpecification '{}' has inverted bounds ({a}..{b})",
+                                cf.name, spec.name
+                            ));
+                        }
+                        continue;
+                    }
                     (Some(a), None) => format!("{a}.."),
                     (None, Some(b)) => format!("..{b}"),
-                    _ => continue,
+                    (None, None) => unreachable!(),
                 };
                 conditions.push(FormatCondition {
                     name: spec.name.clone(),
@@ -64,6 +73,15 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
                 let min_v = min.unwrap_or(0.0);
                 let pattern = match max {
                     Some(max_v) if max_v > 0.0 && max_v >= min_v => format!("{min_v}..{max_v}"),
+                    Some(max_v) if max_v > 0.0 && max_v < min_v => {
+                        if spec.required {
+                            return Err(format!(
+                                "Skipped TRaSH CF '{}': required SizeSpecification '{}' has inverted bounds ({min_v}..{max_v})",
+                                cf.name, spec.name
+                            ));
+                        }
+                        continue;
+                    }
                     _ => format!("{min_v}.."),
                 };
                 conditions.push(FormatCondition {
@@ -78,10 +96,12 @@ pub(in crate::quality_sync::sync) fn convert_trash_cf(
         }
 
         let mapped = match spec.fields.get("value") {
-            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some((
-                map_trash_implementation(&spec.implementation).to_string(),
-                s.clone(),
-            )),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                map_trash_implementation_strict(&spec.implementation).map(|ct| {
+                    let pat = normalize_string_spec_value(ct, s);
+                    (ct.to_string(), pat)
+                })
+            }
             Some(serde_json::Value::Number(n)) => {
                 resolve_trash_numeric_spec(&spec.implementation, n, is_sonarr)
             }
@@ -225,14 +245,26 @@ pub(in crate::quality_sync::sync) fn convert_trash_profile(
                     .and_then(|k| cf_trash_scores.get(k))
             });
             if let Some(map) = scores_map
-                && let Some(&score) = map.get(score_set).or_else(|| map.get("default"))
+                && let Some(&score) = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(score_set))
+                    .map(|(_, v)| v)
+                    .or_else(|| {
+                        map.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("default"))
+                            .map(|(_, v)| v)
+                    })
             {
                 format_scores.insert(key, score);
             }
         }
     }
     for (cf_name, score) in &prof.format_scores {
-        if let Some(tid) = prof.format_items.get(cf_name) {
+        if let Some((_, tid)) = prof
+            .format_items
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(cf_name))
+        {
             let key = trash_id_to_ext_id
                 .get(tid)
                 .cloned()
@@ -248,11 +280,30 @@ pub(in crate::quality_sync::sync) fn convert_trash_profile(
         format_scores.insert(key, *score);
     }
 
+    let language = prof
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let low = raw.to_ascii_lowercase();
+            if low == "any" {
+                "any".to_string()
+            } else if low == "original" {
+                "original".to_string()
+            } else {
+                marquee_domain::quality::normalize_language_code_or_name(raw)
+                    .unwrap_or(raw)
+                    .to_string()
+            }
+        });
+
     SyncedQualityProfile {
         external_id: format!("trash:{}", prof.trash_id),
         external_slug,
         name: prof.name.clone(),
         media_type: media_type.to_string(),
+        language,
         upgrade_allowed: prof.upgrade_allowed,
         cutoff_quality: cutoff,
         min_format_score: prof.min_format_score,
@@ -266,34 +317,64 @@ pub(in crate::quality_sync::sync) fn convert_trash_profile(
     }
 }
 
+fn normalize_string_spec_value(cond_type: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if cond_type == "resolution" && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{trimmed}p");
+    }
+    if cond_type == "audio_channels"
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+        && let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+        && f > 0.0
+        && f <= 32.0
+    {
+        let formatted = if f.fract() == 0.0 {
+            format!("{f:.1}")
+        } else {
+            format!("{f}")
+        };
+        return format!("^{}$", formatted.replace('.', r"\."));
+    }
+    raw.to_string()
+}
+
+fn map_trash_implementation_strict(impl_name: &str) -> Option<&'static str> {
+    match impl_name.trim().to_ascii_lowercase().as_str() {
+        "releasetitlespecification" => Some("release_title"),
+        "releasegroupspecification" => Some("release_group"),
+        "resolutionspecification" => Some("resolution"),
+        "sourcespecification" => Some("source"),
+        "qualitymodifierspecification" => Some("quality_modifier"),
+        "editionspecification" => Some("edition"),
+        "languagespecification" => Some("language"),
+        "indexerflagspecification" => Some("indexer_flag"),
+        "releasetypespecification" => Some("release_type"),
+        "yearspecification" => Some("year"),
+        "audiochannelsspecification" => Some("audio_channels"),
+        "sizespecification" => Some("size"),
+        _ => None,
+    }
+}
+
 /// Maps a TRaSH Guides / Arr specification implementation class name to Marquee's condition type.
 pub fn map_trash_implementation(impl_name: &str) -> &'static str {
-    match impl_name {
-        "ReleaseGroupSpecification" => "release_group",
-        "ResolutionSpecification" => "resolution",
-        "SourceSpecification" => "source",
-        "QualityModifierSpecification" => "quality_modifier",
-        "EditionSpecification" => "edition",
-        "LanguageSpecification" => "language",
-        "IndexerFlagSpecification" => "indexer_flag",
-        "ReleaseTypeSpecification" => "release_type",
-        "YearSpecification" => "year",
-        "AudioChannelsSpecification" => "audio_channels",
-        "SizeSpecification" => "size",
-        _ => "release_title",
-    }
+    map_trash_implementation_strict(impl_name).unwrap_or("release_title")
 }
 
 /// Maps Radarr or Sonarr v3 numeric specification field values to canonical regex patterns.
 ///
-/// Radarr and Sonarr use different integer enums for `SourceSpecification` and `LanguageSpecification`
-/// IDs >= 26.
+/// Radarr v5 and Sonarr v4 use different integer enums for `SourceSpecification`,
+/// `IndexerFlagSpecification` (>= 8), and `LanguageSpecification` (>= 26).
 pub fn map_arr_numeric_field(
     impl_name: &str,
     n: &serde_json::Number,
     is_sonarr: bool,
 ) -> Option<String> {
-    if impl_name == "AudioChannelsSpecification" {
+    let impl_low = impl_name.trim().to_ascii_lowercase();
+    if impl_low == "audiochannelsspecification" {
         let f = n.as_f64()?;
         if !f.is_finite() || f <= 0.0 || f > 32.0 {
             return None;
@@ -306,15 +387,15 @@ pub fn map_arr_numeric_field(
         return Some(format!("^{}$", formatted.replace('.', r"\.")));
     }
     let v = n.as_i64()?;
-    match impl_name {
-        "ResolutionSpecification" => Some(format!("{v}p")),
-        "ReleaseTypeSpecification" => match v {
+    match impl_low.as_str() {
+        "resolutionspecification" => Some(format!("{v}p")),
+        "releasetypespecification" => match v {
             1 => Some("single_episode".to_string()),
             2 => Some("multi_episode".to_string()),
             3 => Some("season_pack".to_string()),
             _ => None,
         },
-        "SourceSpecification" => {
+        "sourcespecification" => {
             if is_sonarr {
                 match v {
                     1 => Some("HDTV".to_string()),
@@ -341,7 +422,7 @@ pub fn map_arr_numeric_field(
                 }
             }
         }
-        "QualityModifierSpecification" => match v {
+        "qualitymodifierspecification" => match v {
             1 => Some("REGIONAL".to_string()),
             2 => Some("SCREENER".to_string()),
             3 => Some("RAW-?HD".to_string()),
@@ -349,7 +430,7 @@ pub fn map_arr_numeric_field(
             5 => Some("REMUX".to_string()),
             _ => None,
         },
-        "LanguageSpecification" => match v {
+        "languagespecification" => match v {
             -2 => Some("Original".to_string()),
             -1 => Some("Any".to_string()),
             0 => Some("Unknown".to_string()),
@@ -442,20 +523,37 @@ pub fn map_arr_numeric_field(
                 _ => None,
             },
         },
-        "IndexerFlagSpecification" => match v {
-            1 => Some("G_Freeleech".to_string()),
-            2 => Some("G_Halfleech".to_string()),
-            4 => Some("G_DoubleUpload".to_string()),
-            8 => Some("PTP_Golden".to_string()),
-            16 => Some("PTP_Approved".to_string()),
-            32 => Some("G_Internal".to_string()),
-            64 => Some("G_Scene".to_string()),
-            128 => Some("G_Freeleech75".to_string()),
-            256 => Some("G_Freeleech25".to_string()),
-            512 => Some("G_Nuked".to_string()),
-            _ => Some(v.to_string()),
-        },
-        _ => Some(v.to_string()),
+        "indexerflagspecification" => {
+            if is_sonarr {
+                // Sonarr v4 IndexerFlags enum differs from Radarr v5 for values >= 8.
+                match v {
+                    1 => Some("G_Freeleech".to_string()),
+                    2 => Some("G_Halfleech".to_string()),
+                    4 => Some("G_DoubleUpload".to_string()),
+                    8 => Some("G_Internal".to_string()),
+                    16 => Some("G_Scene".to_string()),
+                    32 => Some("G_Freeleech75".to_string()),
+                    64 => Some("G_Freeleech25".to_string()),
+                    128 => Some("G_Nuked".to_string()),
+                    _ => None,
+                }
+            } else {
+                match v {
+                    1 => Some("G_Freeleech".to_string()),
+                    2 => Some("G_Halfleech".to_string()),
+                    4 => Some("G_DoubleUpload".to_string()),
+                    8 => Some("PTP_Golden".to_string()),
+                    16 => Some("PTP_Approved".to_string()),
+                    32 => Some("G_Internal".to_string()),
+                    64 => Some("G_Scene".to_string()),
+                    128 => Some("G_Freeleech75".to_string()),
+                    256 => Some("G_Freeleech25".to_string()),
+                    512 => Some("G_Nuked".to_string()),
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
     }
 }
 
@@ -464,10 +562,12 @@ fn resolve_trash_numeric_spec(
     n: &serde_json::Number,
     is_sonarr: bool,
 ) -> Option<(String, String)> {
+    let impl_low = impl_name.trim().to_ascii_lowercase();
+    let cond_type = map_trash_implementation_strict(&impl_low)?;
     if let Some(v) = n.as_i64() {
-        if impl_name == "SourceSpecification" {
+        if impl_low == "sourcespecification" {
             if is_sonarr && matches!(v, 2 | 7) {
-                return map_arr_numeric_field(impl_name, n, is_sonarr)
+                return map_arr_numeric_field(&impl_low, n, is_sonarr)
                     .map(|pat| ("quality_modifier".to_string(), pat));
             }
             if !is_sonarr {
@@ -477,15 +577,14 @@ fn resolve_trash_numeric_spec(
                     _ => {}
                 }
             }
-        } else if impl_name == "QualityModifierSpecification" && v == 2 {
+        } else if impl_low == "qualitymodifierspecification" && v == 2 {
             return Some((
                 "release_title".to_string(),
                 r"\b(?:SCREENER|SCR|DVDSCR|BDSCR)\b".to_string(),
             ));
         }
     }
-    map_arr_numeric_field(impl_name, n, is_sonarr)
-        .map(|pat| (map_trash_implementation(impl_name).to_string(), pat))
+    map_arr_numeric_field(&impl_low, n, is_sonarr).map(|pat| (cond_type.to_string(), pat))
 }
 
 #[cfg(test)]

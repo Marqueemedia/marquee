@@ -7,7 +7,10 @@
 
 use crate::parser::ParsedRelease;
 
-use super::compiled::{CompiledCondition, CompiledCustomFormat, ConditionKind};
+use super::compiled::{
+    CompiledCondition, CompiledCustomFormat, CompiledLanguageTarget, CompiledSpec, ConditionKind,
+    ReleaseTypeTarget, canonicalize_flag_token,
+};
 use super::scorer::ScoreContext;
 
 /// Evaluate all conditions of a pre-compiled Custom Format using exact Radarr/Sonarr v3 semantics:
@@ -46,15 +49,21 @@ pub fn matches_custom_format_with_context(
         if cond.condition.required {
             continue;
         }
-        let passed = evaluate_condition(raw_title, parsed, cond, ctx);
+        // Short-circuit optional conditions once another condition of the same type already matched.
         if let Some(idx) = cond.kind.group_index() {
-            let slot = &mut builtin_groups[idx];
-            *slot = Some(slot.unwrap_or(false) || passed);
+            if builtin_groups[idx] == Some(true) {
+                continue;
+            }
+            let passed = evaluate_condition(raw_title, parsed, cond, ctx);
+            builtin_groups[idx] = Some(passed);
         } else {
             let key = cond.kind.group_key();
             if let Some((_, val)) = other_groups.iter_mut().find(|(k, _)| *k == key) {
-                *val |= passed;
+                if !*val {
+                    *val = evaluate_condition(raw_title, parsed, cond, ctx);
+                }
             } else {
+                let passed = evaluate_condition(raw_title, parsed, cond, ctx);
                 other_groups.push((key, passed));
             }
         }
@@ -145,100 +154,6 @@ pub fn normalize_language_code_or_name(raw: &str) -> Option<&'static str> {
     None
 }
 
-fn parse_non_neg_finite_f64(raw: &str) -> Option<f64> {
-    let val = raw.trim().parse::<f64>().ok()?;
-    (val.is_finite() && val >= 0.0).then_some(val)
-}
-
-/// Evaluate a `SizeSpecification` condition.
-///
-/// Returns `None` if `pattern` itself is malformed (empty, non-numeric, negative, NaN/Inf, or
-/// inverted range `min > max`) so callers fail closed even when `negate == true`.
-/// Returns `Some(false)` when the pattern is valid but `size_bytes` is unavailable.
-fn evaluate_size_condition(pattern: &str, size_bytes: Option<u64>) -> Option<bool> {
-    let trimmed = pattern.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let gb = size_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
-
-    if let Some((min_s, max_s)) = trimmed.split_once("..") {
-        let min_clean = min_s.trim();
-        let max_clean = max_s.trim();
-        if min_clean.is_empty() && max_clean.is_empty() {
-            return None;
-        }
-        let min_gb = if min_clean.is_empty() {
-            0.0
-        } else {
-            parse_non_neg_finite_f64(min_clean)?
-        };
-        let max_gb = if max_clean.is_empty() {
-            f64::INFINITY
-        } else {
-            parse_non_neg_finite_f64(max_clean)?
-        };
-        if min_gb > max_gb {
-            return None;
-        }
-        return Some(gb.is_some_and(|v| v >= min_gb && v <= max_gb));
-    }
-    if let Some(rest) = trimmed.strip_prefix(">=") {
-        let min_gb = parse_non_neg_finite_f64(rest)?;
-        return Some(gb.is_some_and(|v| v >= min_gb));
-    }
-    if let Some(rest) = trimmed.strip_prefix("<=") {
-        let max_gb = parse_non_neg_finite_f64(rest)?;
-        return Some(gb.is_some_and(|v| v <= max_gb));
-    }
-    if let Some(rest) = trimmed.strip_prefix('>') {
-        let min_gb = parse_non_neg_finite_f64(rest)?;
-        return Some(gb.is_some_and(|v| v > min_gb));
-    }
-    if let Some(rest) = trimmed.strip_prefix('<') {
-        let max_gb = parse_non_neg_finite_f64(rest)?;
-        return Some(gb.is_some_and(|v| v < max_gb));
-    }
-    let min_gb = parse_non_neg_finite_f64(trimmed)?;
-    Some(gb.is_some_and(|v| v >= min_gb))
-}
-
-fn canonicalize_flag_token(raw: &str) -> String {
-    let clean = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    match clean.as_str() {
-        "1" | "freeleech" | "g_freeleech" => "freeleech".to_string(),
-        "2" | "halfleech" | "g_halfleech" => "halfleech".to_string(),
-        "4" | "doubleupload" | "double_upload" | "g_doubleupload" => "doubleupload".to_string(),
-        "8" | "ptp_golden" => "ptp_golden".to_string(),
-        "16" | "ptp_approved" => "ptp_approved".to_string(),
-        "32" | "internal" | "g_internal" => "internal".to_string(),
-        "64" | "scene" | "g_scene" => "scene".to_string(),
-        "128" | "freeleech75" | "g_freeleech75" => "freeleech75".to_string(),
-        "256" | "freeleech25" | "g_freeleech25" => "freeleech25".to_string(),
-        "512" | "nuked" | "g_nuked" => "nuked".to_string(),
-        other => other.strip_prefix("g_").unwrap_or(other).to_string(),
-    }
-}
-
-/// Evaluate an `IndexerFlagSpecification` condition.
-///
-/// Returns `None` if `pattern` canonicalizes to empty so callers fail closed even when `negate == true`.
-fn evaluate_indexer_flag_condition(pattern: &str, indexer_flags: &[String]) -> Option<bool> {
-    let expected = canonicalize_flag_token(pattern);
-    if expected.is_empty() {
-        return None;
-    }
-    if indexer_flags.is_empty() {
-        return Some(false);
-    }
-    Some(
-        indexer_flags
-            .iter()
-            .any(|flag| canonicalize_flag_token(flag) == expected),
-    )
-}
-
 /// Returns `true` when `parsed` satisfies a required profile-level language filter
 /// (`"any"`, `"original"`, canonical language name, or regional variant).
 pub fn release_matches_profile_language(
@@ -294,150 +209,115 @@ pub(crate) fn language_token_matches(actual: &str, expected: &str) -> bool {
     false
 }
 
-fn parse_year_i32(raw: &str) -> Option<i32> {
-    let val = raw.trim().parse::<i32>().ok()?;
-    (1800..=2200).contains(&val).then_some(val)
-}
-
-/// Evaluate a `YearSpecification` condition against a release/item year.
-/// Returns `None` on malformed or inverted patterns so callers fail closed even when negated.
-fn evaluate_year_condition(pattern: &str, year: Option<i32>) -> Option<bool> {
-    let trimmed = pattern.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some((min_s, max_s)) = trimmed.split_once("..") {
-        let min_clean = min_s.trim();
-        let max_clean = max_s.trim();
-        if min_clean.is_empty() && max_clean.is_empty() {
-            return None;
-        }
-        let min_y = if min_clean.is_empty() {
-            i32::MIN
-        } else {
-            parse_year_i32(min_clean)?
-        };
-        let max_y = if max_clean.is_empty() {
-            i32::MAX
-        } else {
-            parse_year_i32(max_clean)?
-        };
-        if min_y > max_y {
-            return None;
-        }
-        return Some(year.is_some_and(|y| y >= min_y && y <= max_y));
-    }
-    if let Some(rest) = trimmed.strip_prefix(">=") {
-        let min_y = parse_year_i32(rest)?;
-        return Some(year.is_some_and(|y| y >= min_y));
-    }
-    if let Some(rest) = trimmed.strip_prefix("<=") {
-        let max_y = parse_year_i32(rest)?;
-        return Some(year.is_some_and(|y| y <= max_y));
-    }
-    if let Some(rest) = trimmed.strip_prefix('>') {
-        let min_y = parse_year_i32(rest)?;
-        return Some(year.is_some_and(|y| y > min_y));
-    }
-    if let Some(rest) = trimmed.strip_prefix('<') {
-        let max_y = parse_year_i32(rest)?;
-        return Some(year.is_some_and(|y| y < max_y));
-    }
-    let exact = parse_year_i32(trimmed)?;
-    Some(year == Some(exact))
-}
-
 fn evaluate_condition(
     raw_title: &str,
     parsed: &ParsedRelease,
     cond: &CompiledCondition,
     ctx: &ScoreContext<'_>,
 ) -> bool {
-    match &cond.kind {
-        ConditionKind::Size => {
-            let Some(matched) = evaluate_size_condition(&cond.condition.pattern, ctx.size_bytes)
-            else {
+    match &cond.spec {
+        CompiledSpec::Size(spec_opt) => {
+            let Some(spec) = spec_opt else {
                 return false;
             };
+            let matched = spec.matches(ctx.size_bytes);
             if cond.condition.negate { !matched } else { matched }
         }
-        ConditionKind::IndexerFlag => {
-            let Some(matched) =
-                evaluate_indexer_flag_condition(&cond.condition.pattern, ctx.indexer_flags)
-            else {
+        CompiledSpec::IndexerFlag(expected_opt) => {
+            let Some(expected) = expected_opt else {
                 return false;
             };
+            let matched = !ctx.indexer_flags.is_empty()
+                && ctx
+                    .indexer_flags
+                    .iter()
+                    .any(|flag| canonicalize_flag_token(flag) == *expected);
             if cond.condition.negate { !matched } else { matched }
         }
-        ConditionKind::Year => {
+        CompiledSpec::Year(spec_opt) => {
+            let Some(spec) = spec_opt else {
+                return false;
+            };
             let effective_year = parsed.year.or(ctx.release_year);
-            let Some(matched) = evaluate_year_condition(&cond.condition.pattern, effective_year)
-            else {
-                return false;
+            let matched = spec.matches(effective_year);
+            if cond.condition.negate { !matched } else { matched }
+        }
+        CompiledSpec::Language(target) => {
+            let matched = match target {
+                CompiledLanguageTarget::Any => true,
+                CompiledLanguageTarget::Original => {
+                    release_matches_profile_language(parsed, "original", ctx.original_language)
+                }
+                CompiledLanguageTarget::Known(expected) => {
+                    !parsed.languages.is_empty()
+                        && parsed
+                            .languages
+                            .iter()
+                            .any(|l| language_token_matches(l, expected))
+                }
+                CompiledLanguageTarget::Raw(pat) => {
+                    if parsed.languages.is_empty() {
+                        false
+                    } else if parsed
+                        .languages
+                        .iter()
+                        .any(|l| language_token_matches(l, pat))
+                    {
+                        true
+                    } else if !cond.compiled_pattern.is_valid() {
+                        return false;
+                    } else {
+                        let joined = parsed.languages.join(" ");
+                        let Some(hit) = cond.compiled_pattern.is_match_checked(&joined) else {
+                            return false;
+                        };
+                        hit
+                    }
+                }
             };
             if cond.condition.negate { !matched } else { matched }
         }
-        ConditionKind::Language => {
-            let pat_trimmed = cond.condition.pattern.trim();
-            let pat_low = pat_trimmed.to_ascii_lowercase();
-            let matched = if pat_low == "any" || pat_low == "-1" {
-                true
-            } else if pat_low == "original" || pat_low == "-2" {
-                release_matches_profile_language(parsed, "original", ctx.original_language)
-            } else if parsed.languages.is_empty() {
-                false
-            } else if parsed
-                .languages
-                .iter()
-                .any(|l| language_token_matches(l, pat_trimmed))
-            {
-                true
-            } else if !cond.compiled_pattern.is_valid() {
-                return false;
-            } else {
-                let joined = parsed.languages.join(" ");
-                let Some(hit) = cond.compiled_pattern.is_match_checked(&joined) else {
-                    return false;
-                };
-                hit
+        CompiledSpec::LanguageExcept(target) => {
+            let matched = match target {
+                CompiledLanguageTarget::Any => false,
+                CompiledLanguageTarget::Original => {
+                    let expected_lang =
+                        match ctx.original_language.map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
+                            None => "English",
+                        };
+                    parsed
+                        .languages
+                        .iter()
+                        .any(|l| !language_token_matches(l, expected_lang))
+                }
+                CompiledLanguageTarget::Known(expected_norm) => {
+                    !parsed.languages.is_empty()
+                        && parsed
+                            .languages
+                            .iter()
+                            .any(|l| !language_token_matches(l, expected_norm))
+                }
+                CompiledLanguageTarget::Raw(_) => {
+                    if parsed.languages.is_empty() {
+                        false
+                    } else if !cond.compiled_pattern.is_valid() {
+                        return false;
+                    } else {
+                        parsed.languages.iter().any(|l| {
+                            cond.compiled_pattern
+                                .is_match_checked(l)
+                                .is_some_and(|hit| !hit)
+                        })
+                    }
+                }
             };
             if cond.condition.negate { !matched } else { matched }
         }
-        ConditionKind::LanguageExcept => {
-            let pat_trimmed = cond.condition.pattern.trim();
-            let pat_low = pat_trimmed.to_ascii_lowercase();
-            let matched = if pat_low == "any" || pat_low == "-1" {
-                false
-            } else if pat_low == "original" || pat_low == "-2" {
-                let expected_lang = match ctx.original_language.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
-                    None => "English",
-                };
-                parsed
-                    .languages
-                    .iter()
-                    .any(|l| !language_token_matches(l, expected_lang))
-            } else if parsed.languages.is_empty() {
-                false
-            } else if let Some(expected_norm) = normalize_language_code_or_name(pat_trimmed) {
-                parsed
-                    .languages
-                    .iter()
-                    .any(|l| !language_token_matches(l, expected_norm))
-            } else if !cond.compiled_pattern.is_valid() {
+        CompiledSpec::ReleaseType(target_opt) => {
+            let Some(target) = target_opt else {
                 return false;
-            } else {
-                parsed.languages.iter().any(|l| {
-                    cond.compiled_pattern
-                        .is_match_checked(l)
-                        .is_some_and(|hit| !hit)
-                })
             };
-            if cond.condition.negate { !matched } else { matched }
-        }
-        ConditionKind::ReleaseType => {
-            let pat_low = cond.condition.pattern.trim().to_ascii_lowercase();
             let is_season_pack = parsed.is_batch
                 || (parsed.season.is_some()
                     && parsed.episode.is_none()
@@ -445,22 +325,24 @@ fn evaluate_condition(
             let is_multi_ep = parsed.episodes.len() > 1;
             let is_single_ep = !is_season_pack
                 && !is_multi_ep
-                && (parsed.episode.is_some() || parsed.episodes.len() == 1);
-            let matched = match pat_low.replace([' ', '-', '_'], "").as_str() {
-                "seasonpack" | "3" => is_season_pack,
-                "multiepisode" | "2" => is_multi_ep,
-                "singleepisode" | "1" => is_single_ep,
-                _ => return false,
+                && (parsed.episode.is_some()
+                    || parsed.episodes.len() == 1
+                    || (parsed.absolute_episode.is_some()
+                        && parsed.absolute_episode_end.is_none()));
+            let matched = match target {
+                ReleaseTypeTarget::SeasonPack => is_season_pack,
+                ReleaseTypeTarget::MultiEpisode => is_multi_ep,
+                ReleaseTypeTarget::SingleEpisode => is_single_ep,
             };
             if cond.condition.negate { !matched } else { matched }
         }
-        ConditionKind::Other(_) => false,
-        kind => {
+        CompiledSpec::Unsupported => false,
+        CompiledSpec::Regex => {
             if !cond.compiled_pattern.is_valid() {
                 return false;
             }
-            let is_source = kind.is_source_like();
-            let target = match kind {
+            let is_source = cond.kind.is_source_like();
+            let target = match &cond.kind {
                 ConditionKind::ReleaseTitle => Some(raw_title),
                 ConditionKind::ReleaseGroup => parsed.release_group.as_deref(),
                 ConditionKind::Resolution => parsed.resolution.as_deref(),
@@ -477,9 +359,7 @@ fn evaluate_condition(
                 | ConditionKind::IndexerFlag
                 | ConditionKind::ReleaseType
                 | ConditionKind::Year
-                | ConditionKind::Other(_) => {
-                    unreachable!()
-                }
+                | ConditionKind::Other(_) => unreachable!(),
             };
 
             let matched = match target {
@@ -488,7 +368,6 @@ fn evaluate_condition(
                         return false;
                     };
                     if !direct && is_source && text.contains('-') {
-                        // Allow patterns like "WEBDL" (from TRaSH guides) to match normalized "WEB-DL".
                         let Some(alt) = cond
                             .compiled_pattern
                             .is_match_checked(&text.replace('-', ""))

@@ -445,6 +445,7 @@ impl AcquisitionService {
             seadex_match: seadex_match.as_ref(),
             seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
             seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
+            skip_unscored_cfs: true,
         };
         let cand_eval = marquee_domain::quality::score_release_with_context(
             &row.release_title,

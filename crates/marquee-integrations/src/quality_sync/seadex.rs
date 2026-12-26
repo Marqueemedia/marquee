@@ -191,7 +191,7 @@ impl SeaDexClient {
                         info_hash: t
                             .info_hash
                             .map(|h| h.trim().to_ascii_lowercase())
-                            .filter(|h| !h.is_empty()),
+                            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())),
                         url: t.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
                         is_best: t.is_best,
                         dual_audio: t.dual_audio,
@@ -221,8 +221,10 @@ pub fn match_release_to_seadex(
     info_hash: Option<&str>,
     parsed: &ParsedRelease,
 ) -> Option<SeaDexMatch> {
-    if let Some(hash) = info_hash.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = hash.to_ascii_lowercase();
+    let cand_hash = info_hash
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Some(ref lower) = cand_hash {
         let best_hash = entry
             .releases
             .iter()
@@ -245,12 +247,22 @@ pub fn match_release_to_seadex(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        // Prefer `is_best` match if the same group appears in multiple rows
-        let best_hit = entry
+        let group_rows: Vec<&SeaDexRelease> = entry
             .releases
             .iter()
             .filter(|r| r.release_group.eq_ignore_ascii_case(group))
-            .max_by_key(|r| (r.is_best, r.dual_audio));
+            .collect();
+        // When the candidate has a verified infohash and every SeaDex entry for this group has a
+        // non-redacted infohash that mismatches, do not falsely credit a different release.
+        if cand_hash.is_some()
+            && !group_rows.is_empty()
+            && group_rows.iter().all(|r| r.info_hash.is_some())
+        {
+            return None;
+        }
+        let best_hit = group_rows
+            .into_iter()
+            .max_by_key(|r| (r.is_best, r.dual_audio == parsed.dual_audio, r.dual_audio));
         if let Some(hit) = best_hit {
             return Some(SeaDexMatch {
                 is_best: hit.is_best,

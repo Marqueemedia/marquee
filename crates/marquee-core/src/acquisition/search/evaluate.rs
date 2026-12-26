@@ -92,6 +92,7 @@ pub(super) fn evaluate_release_for_target(
             seadex_match: seadex_match.as_ref(),
             seadex_best_bonus: input.seadex_best_bonus,
             seadex_preferred_bonus: input.seadex_preferred_bonus,
+            skip_unscored_cfs: true,
         };
         let mut e =
             score_release_with_context(input.release_title, eff_prof.as_ref(), input.ruleset, &score_ctx);

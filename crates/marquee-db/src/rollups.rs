@@ -219,6 +219,7 @@ fn compute_file_cf_score(
         original_language,
         indexer_flags: &stored_flags,
         community_bad_groups,
+        skip_unscored_cfs: true,
         ..Default::default()
     };
     score_release_with_context(source_name, profile, ruleset, &ctx).custom_format_score

@@ -182,7 +182,7 @@ async fn search_scoring_release_profile_filtering_and_rss_sync() {
         .await
         .unwrap();
 
-    // Disable default delay profile so RSS sync grabs immediately
+    // Zero out default delay profile so RSS sync grabs immediately (global 'any' default must stay enabled)
     let dps = rt.quality.list_delay_profiles().await.unwrap();
     let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
     rt.quality
@@ -191,7 +191,7 @@ async fn search_scoring_release_profile_filtering_and_rss_sync() {
             SaveDelayProfileInput {
                 name: default_dp.name,
                 priority: default_dp.priority,
-                enabled: false,
+                enabled: true,
                 is_default: true,
                 media_type: marquee_domain::RuleMediaScope::Any,
                 enable_usenet: true,
@@ -422,7 +422,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
                 },
                 QualityTierConfig {
                     preferred_mb_per_min: None,
-                    name: "Bluray-480p".to_string(),
+                    name: "SD".to_string(),
                     allowed: true,
                     min_mb_per_min: None,
                     max_mb_per_min: None,

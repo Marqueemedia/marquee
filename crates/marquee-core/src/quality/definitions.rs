@@ -183,39 +183,45 @@ impl QualityService {
                 Box::pin(async move {
                     for (mt, tiers) in batches {
                         for tier in tiers {
-                            if let Some(existing) = quality_definitions::Entity::find()
+                            let existing_pref = quality_definitions::Entity::find()
                                 .filter(quality_definitions::Column::MediaType.eq(mt))
                                 .filter(quality_definitions::Column::QualityName.eq(&tier.name))
                                 .one(tx)
                                 .await?
-                            {
-                                let clamped_pref = tier
-                                    .preferred_mb_per_min
-                                    .or(existing.preferred_mb_per_min)
-                                    .filter(|v| v.is_finite())
-                                    .map(|v| {
-                                        let lower_clamped = v.max(tier.min_mb_per_min);
-                                        tier.max_mb_per_min
-                                            .map_or(lower_clamped, |max| lower_clamped.min(max))
-                                    });
-                                let mut active: quality_definitions::ActiveModel = existing.into();
-                                active.min_mb_per_min = Set(tier.min_mb_per_min);
-                                active.max_mb_per_min = Set(tier.max_mb_per_min);
-                                active.preferred_mb_per_min = Set(clamped_pref);
-                                active.update(tx).await?;
-                            } else {
-                                quality_definitions::ActiveModel {
-                                    media_type: Set(mt.to_string()),
-                                    quality_name: Set(tier.name.clone()),
-                                    title: Set(tier.name),
-                                    min_mb_per_min: Set(tier.min_mb_per_min),
-                                    max_mb_per_min: Set(tier.max_mb_per_min),
-                                    preferred_mb_per_min: Set(tier.preferred_mb_per_min),
-                                    ..Default::default()
-                                }
-                                .insert(tx)
+                                .and_then(|e| e.preferred_mb_per_min);
+                            let clamped_pref = tier
+                                .preferred_mb_per_min
+                                .or(existing_pref)
+                                .filter(|v| v.is_finite())
+                                .map(|v| {
+                                    let lower_clamped = v.max(tier.min_mb_per_min);
+                                    tier.max_mb_per_min
+                                        .map_or(lower_clamped, |max| lower_clamped.min(max))
+                                });
+                            let model = quality_definitions::ActiveModel {
+                                media_type: Set(mt.to_string()),
+                                quality_name: Set(tier.name.clone()),
+                                title: Set(tier.name),
+                                min_mb_per_min: Set(tier.min_mb_per_min),
+                                max_mb_per_min: Set(tier.max_mb_per_min),
+                                preferred_mb_per_min: Set(clamped_pref),
+                                ..Default::default()
+                            };
+                            quality_definitions::Entity::insert(model)
+                                .on_conflict(
+                                    sea_orm::sea_query::OnConflict::columns([
+                                        quality_definitions::Column::MediaType,
+                                        quality_definitions::Column::QualityName,
+                                    ])
+                                    .update_columns([
+                                        quality_definitions::Column::MinMbPerMin,
+                                        quality_definitions::Column::MaxMbPerMin,
+                                        quality_definitions::Column::PreferredMbPerMin,
+                                    ])
+                                    .to_owned(),
+                                )
+                                .exec(tx)
                                 .await?;
-                            }
                         }
                     }
                     Ok::<_, CoreError>(())

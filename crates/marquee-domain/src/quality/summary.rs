@@ -189,15 +189,17 @@ pub fn build_profile_summary(
                     .unwrap_or_else(|| quality_display_label(&q.name))
             })
             .unwrap_or_else(|| highest.clone());
+        let highest_rank = effective_quality_rank(&profile.qualities, &allowed[0].name);
         let entry_rank = effective_quality_rank(&profile.qualities, &allowed[allowed.len() - 1].name);
         let target_rank = effective_cutoff_rank(&profile.qualities, &profile.cutoff_quality);
         let single_stage = entry == target || (entry_rank.is_some() && entry_rank == target_rank);
+        let all_same_rank = highest_rank.is_some() && highest_rank == entry_rank;
 
         if single_stage && is_simple && eff_cf_cutoff <= 0 {
             format!(
                 "Grabs {target}. Your preferences rank competing releases during search/grab; once {target} is met, only PROPER/REPACK upgrades fire."
             )
-        } else if single_stage && allowed.len() > 1 && !is_simple && eff_cf_cutoff > 0 {
+        } else if all_same_rank && allowed.len() > 1 && !is_simple && eff_cf_cutoff > 0 {
             format!(
                 "Score-driven upgrades: accepts releases up to {highest} and automatically upgrades whenever a better-matching release appears."
             )

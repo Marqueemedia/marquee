@@ -14,13 +14,10 @@ use marquee_domain::quality::{
     simple_stage_group_for_tier,
 };
 use marquee_domain::{CustomFormatId, ProfileMode, TagId};
-use marquee_integrations::http::validate_base_url;
-use marquee_integrations::quality_sync::CatalogKind;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter};
 
 use super::types::{
-    SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
-    SaveQualityProfileInput, SaveReleaseProfileInput,
+    SaveCustomFormatInput, SaveDelayProfileInput, SaveQualityProfileInput, SaveReleaseProfileInput,
 };
 use super::MAX_DELAY_MINS;
 use crate::error::CoreError;
@@ -66,9 +63,18 @@ pub(super) fn validate_profile_input(
     let mut clean_qualities = Vec::with_capacity(input.qualities.len());
     for mut tier in input.qualities {
         tier.name = tier.name.trim().to_string();
-        if tier.name.is_empty() || tier.name.len() > 64 {
+        if tier.name.is_empty() || tier.name.len() > 64 || tier.name.chars().any(char::is_control) {
             return Err(CoreError::validation(
-                "Quality tier name must be between 1 and 64 characters",
+                "Quality tier name must be between 1 and 64 characters without control characters",
+                Some("qualities"),
+            ));
+        }
+        if !CANONICAL_QUALITIES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&tier.name))
+        {
+            return Err(CoreError::validation(
+                format!("Unknown quality tier '{}'", tier.name),
                 Some("qualities"),
             ));
         }
@@ -132,9 +138,9 @@ pub(super) fn validate_profile_input(
             .map(str::trim)
             .filter(|g| !g.is_empty())
             .map(|g| {
-                if g.len() > 64 {
+                if g.len() > 64 || g.chars().any(char::is_control) {
                     Err(CoreError::validation(
-                        "Quality group name must not exceed 64 characters",
+                        "Quality group name must not exceed 64 characters or contain control characters",
                         Some("qualities"),
                     ))
                 } else {
@@ -196,7 +202,7 @@ pub(super) fn validate_profile_input(
     Ok(input)
 }
 
-fn validate_contiguous_groups(qualities: &[QualityTierConfig]) -> Result<(), CoreError> {
+pub(super) fn validate_contiguous_groups(qualities: &[QualityTierConfig]) -> Result<(), CoreError> {
     let mut closed_groups: BTreeSet<String> = BTreeSet::new();
     let mut current_group: Option<String> = None;
 
@@ -376,6 +382,13 @@ pub(super) fn validate_custom_format_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    if input.conditions.is_empty() {
+        return Err(CoreError::validation(
+            "Custom format must define at least one condition",
+            Some("conditions"),
+        ));
+    }
+
     for cond in &mut input.conditions {
         cond.name = cond.name.trim().to_string();
         cond.condition_type = cond.condition_type.trim().to_string();
@@ -404,16 +417,55 @@ pub(super) fn validate_custom_format_input(
         let kind = marquee_domain::quality::compiled::ConditionKind::from_str_lossy(
             &cond.condition_type,
         );
-        if kind.uses_regex() {
-            let compiled = marquee_domain::quality::compiled::CompiledPattern::compile_case_insensitive(
-                &cond.pattern,
-            );
-            if let Some(err) = compiled.error() {
+        match kind {
+            marquee_domain::quality::compiled::ConditionKind::Other(unknown) => {
                 return Err(CoreError::validation(
-                    format!("Invalid custom format regex pattern: {err}"),
+                    format!("Unsupported custom format condition_type '{unknown}'"),
                     Some("conditions"),
                 ));
             }
+            marquee_domain::quality::compiled::ConditionKind::Size => {
+                if marquee_domain::quality::compiled::parse_size_spec(&cond.pattern).is_none() {
+                    return Err(CoreError::validation(
+                        format!("Invalid size specification pattern '{}'", cond.pattern),
+                        Some("conditions"),
+                    ));
+                }
+            }
+            marquee_domain::quality::compiled::ConditionKind::Year => {
+                if marquee_domain::quality::compiled::parse_year_spec(&cond.pattern).is_none() {
+                    return Err(CoreError::validation(
+                        format!("Invalid year specification pattern '{}'", cond.pattern),
+                        Some("conditions"),
+                    ));
+                }
+            }
+            marquee_domain::quality::compiled::ConditionKind::ReleaseType => {
+                if marquee_domain::quality::compiled::parse_release_type_spec(&cond.pattern)
+                    .is_none()
+                {
+                    return Err(CoreError::validation(
+                        format!(
+                            "Invalid release_type specification pattern '{}' (expected single_episode, multi_episode, or season_pack)",
+                            cond.pattern
+                        ),
+                        Some("conditions"),
+                    ));
+                }
+            }
+            _ if kind.uses_regex() => {
+                let compiled =
+                    marquee_domain::quality::compiled::CompiledPattern::compile_case_insensitive(
+                        &cond.pattern,
+                    );
+                if let Some(err) = compiled.error() {
+                    return Err(CoreError::validation(
+                        format!("Invalid custom format regex pattern: {err}"),
+                        Some("conditions"),
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     Ok(input)
@@ -472,153 +524,30 @@ pub(super) fn validate_delay_profile_input(
             Some("enable_usenet"),
         ));
     }
+    if (input.preferred_protocol == super::types::PreferredProtocol::Usenet && !input.enable_usenet)
+        || (input.preferred_protocol == super::types::PreferredProtocol::Torrent
+            && !input.enable_torrent)
+    {
+        return Err(CoreError::validation(
+            "preferred_protocol must be an enabled protocol",
+            Some("preferred_protocol"),
+        ));
+    }
     input.tag_ids = dedup_tag_ids(input.tag_ids);
-    Ok(input)
-}
-
-pub(super) struct ValidatedCatalogTarget {
-    pub kind: String,
-    pub repo_url: String,
-    pub branch: String,
-    pub media_type: String,
-}
-
-pub(super) fn validate_catalog_target(
-    kind: &str,
-    repo_url: &str,
-    branch: &str,
-    media_type: &str,
-) -> Result<ValidatedCatalogTarget, CoreError> {
-    let kind = CatalogKind::parse(kind)
-        .map_err(|e| CoreError::validation(e.to_string(), Some("kind")))?;
-
-    let trimmed_url = repo_url.trim();
-    if trimmed_url.is_empty() || trimmed_url.len() > 512 {
-        return Err(CoreError::validation(
-            "repo_url must be between 1 and 512 characters",
-            Some("repo_url"),
-        ));
-    }
-    let normalized_url = validate_base_url(trimmed_url, trimmed_url)
-        .map_err(|e| CoreError::validation(e.to_string(), Some("repo_url")))?;
-    if let Ok(parsed) = url::Url::parse(&normalized_url)
-        && (!parsed.username().is_empty() || parsed.password().is_some())
-    {
-        return Err(CoreError::validation(
-            "repo_url must not contain embedded credentials",
-            Some("repo_url"),
-        ));
-    }
-    if normalized_url.len() > 512 {
-        return Err(CoreError::validation(
-            "Normalized repo_url exceeds 512 characters",
-            Some("repo_url"),
-        ));
-    }
-
-    let branch = branch.trim().to_string();
-    if branch.is_empty() || branch.len() > 64 {
-        return Err(CoreError::validation(
-            "branch must be between 1 and 64 characters",
-            Some("branch"),
-        ));
-    }
-    if branch.contains('\\')
-        || branch.contains('?')
-        || branch.contains('#')
-        || branch.contains("..")
-        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
-        || branch
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(CoreError::validation(
-            "branch contains invalid reference characters",
-            Some("branch"),
-        ));
-    }
-
-    let media = match media_type.trim().to_ascii_lowercase().as_str() {
-        "movie" | "movies" => "movie",
-        "series" | "tv" => "series",
-        "anime" => "anime",
-        _ => {
+    if input.is_default {
+        if input.media_type == marquee_domain::RuleMediaScope::Any && !input.enabled {
             return Err(CoreError::validation(
-                "media_type must be 'movie', 'series', or 'anime'",
-                Some("media_type"),
+                "The global 'any' default delay profile must remain enabled",
+                Some("enabled"),
             ));
         }
-    };
-
-    Ok(ValidatedCatalogTarget {
-        kind: kind.as_str().to_string(),
-        repo_url: normalized_url,
-        branch,
-        media_type: media.to_string(),
-    })
-}
-
-pub(super) fn validate_sync_source_input(
-    mut input: SaveProfileSyncSourceInput,
-) -> Result<SaveProfileSyncSourceInput, CoreError> {
-    input.name = input.name.trim().to_string();
-    if input.name.is_empty() || input.name.len() > 128 {
-        return Err(CoreError::validation(
-            "Sync source name must be between 1 and 128 characters",
-            Some("name"),
-        ));
-    }
-    let target = validate_catalog_target(
-        &input.kind,
-        &input.repo_url,
-        &input.branch,
-        &input.media_type,
-    )?;
-    input.kind = target.kind;
-    input.repo_url = target.repo_url;
-    input.branch = target.branch;
-    input.media_type = target.media_type;
-
-    let policy = input.sync_policy.trim().to_ascii_lowercase();
-    input.sync_policy = if policy.is_empty() {
-        "overwrite".to_string()
-    } else if matches!(
-        policy.as_str(),
-        "overwrite" | "custom_formats_only" | "preserve_local_scores"
-    ) {
-        policy
-    } else {
-        return Err(CoreError::validation(
-            "sync_policy must be 'overwrite', 'custom_formats_only', or 'preserve_local_scores'",
-            Some("sync_policy"),
-        ));
-    };
-
-    let mut seen_sel = BTreeSet::new();
-    let mut clean_selected = Vec::new();
-    for entry in input.selected_profiles {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.chars().count() > 256 {
+        if !input.tag_ids.is_empty() {
             return Err(CoreError::validation(
-                "selected_profiles entries must not exceed 256 characters",
-                Some("selected_profiles"),
-            ));
-        }
-        if seen_sel.insert(trimmed.to_ascii_lowercase()) {
-            clean_selected.push(trimmed.to_string());
-        }
-        if clean_selected.len() > 200 {
-            return Err(CoreError::validation(
-                "selected_profiles must contain at most 200 entries",
-                Some("selected_profiles"),
+                "Default delay profiles cannot be scoped to tags",
+                Some("tag_ids"),
             ));
         }
     }
-    input.selected_profiles = clean_selected;
-
     Ok(input)
 }
 
@@ -636,12 +565,15 @@ pub(super) async fn verify_tags_exist(tx: &DatabaseTransaction, tag_ids: &[TagId
         return Ok(());
     }
     let raw: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
-    let count = tags::Entity::find()
-        .filter(tags::Column::Id.is_in(raw.clone()))
-        .all(tx)
-        .await?
-        .len();
-    if count != raw.len() {
+    let mut found = 0usize;
+    for chunk in raw.chunks(500) {
+        found += tags::Entity::find()
+            .filter(tags::Column::Id.is_in(chunk.to_vec()))
+            .all(tx)
+            .await?
+            .len();
+    }
+    if found != raw.len() {
         return Err(CoreError::validation(
             "One or more referenced tag IDs do not exist",
             Some("tag_ids"),
@@ -658,11 +590,14 @@ pub(super) async fn verify_custom_formats_exist(
         return Ok(());
     }
     let raw: Vec<i64> = scores.keys().map(|id| id.as_i64()).collect();
-    let found = custom_formats::Entity::find()
-        .filter(custom_formats::Column::Id.is_in(raw.clone()))
-        .all(tx)
-        .await?
-        .len();
+    let mut found = 0usize;
+    for chunk in raw.chunks(500) {
+        found += custom_formats::Entity::find()
+            .filter(custom_formats::Column::Id.is_in(chunk.to_vec()))
+            .all(tx)
+            .await?
+            .len();
+    }
     if found != raw.len() {
         return Err(CoreError::validation(
             "One or more referenced custom_format_id entries do not exist",

@@ -233,26 +233,290 @@ impl ConditionKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeSpec {
+    Range { min_gb: f64, max_gb: f64 },
+    Gt(f64),
+    Gte(f64),
+    Lt(f64),
+    Lte(f64),
+}
+
+impl SizeSpec {
+    pub fn matches(self, size_bytes: Option<u64>) -> bool {
+        let Some(bytes) = size_bytes else {
+            return false;
+        };
+        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        match self {
+            Self::Range { min_gb, max_gb } => gb >= min_gb && gb <= max_gb,
+            Self::Gt(min_gb) => gb > min_gb,
+            Self::Gte(min_gb) => gb >= min_gb,
+            Self::Lt(max_gb) => gb < max_gb,
+            Self::Lte(max_gb) => gb <= max_gb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YearSpec {
+    Range { min_y: i32, max_y: i32 },
+    Exact(i32),
+    Gt(i32),
+    Gte(i32),
+    Lt(i32),
+    Lte(i32),
+}
+
+impl YearSpec {
+    pub fn matches(self, year: Option<i32>) -> bool {
+        let Some(y) = year else {
+            return false;
+        };
+        match self {
+            Self::Range { min_y, max_y } => y >= min_y && y <= max_y,
+            Self::Exact(target) => y == target,
+            Self::Gt(min_y) => y > min_y,
+            Self::Gte(min_y) => y >= min_y,
+            Self::Lt(max_y) => y < max_y,
+            Self::Lte(max_y) => y <= max_y,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseTypeTarget {
+    SingleEpisode,
+    MultiEpisode,
+    SeasonPack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompiledLanguageTarget {
+    Any,
+    Original,
+    Known(&'static str),
+    Raw(String),
+}
+
+/// Pre-parsed specification payload computed once at `CompiledCondition::compile` time so hot
+/// release evaluation avoids per-release string allocations and number parsing.
+#[derive(Debug, Clone)]
+pub enum CompiledSpec {
+    Size(Option<SizeSpec>),
+    Year(Option<YearSpec>),
+    ReleaseType(Option<ReleaseTypeTarget>),
+    IndexerFlag(Option<String>),
+    Language(CompiledLanguageTarget),
+    LanguageExcept(CompiledLanguageTarget),
+    Regex,
+    Unsupported,
+}
+
+fn parse_non_neg_finite_f64(raw: &str) -> Option<f64> {
+    let val = raw.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
+/// Parse a `SizeSpecification` pattern (e.g. `"5..20"`, `">=10"`, `"<50"`) into a [`SizeSpec`].
+/// Returns `None` on malformed, negative, non-finite, or inverted (`min > max`) inputs.
+pub fn parse_size_spec(pattern: &str) -> Option<SizeSpec> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((min_s, max_s)) = trimmed.split_once("..") {
+        let min_clean = min_s.trim();
+        let max_clean = max_s.trim();
+        if min_clean.is_empty() && max_clean.is_empty() {
+            return None;
+        }
+        let min_gb = if min_clean.is_empty() {
+            0.0
+        } else {
+            parse_non_neg_finite_f64(min_clean)?
+        };
+        let max_gb = if max_clean.is_empty() {
+            f64::INFINITY
+        } else {
+            parse_non_neg_finite_f64(max_clean)?
+        };
+        if min_gb > max_gb {
+            return None;
+        }
+        return Some(SizeSpec::Range { min_gb, max_gb });
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        return Some(SizeSpec::Gte(parse_non_neg_finite_f64(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        return Some(SizeSpec::Lte(parse_non_neg_finite_f64(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return Some(SizeSpec::Gt(parse_non_neg_finite_f64(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        return Some(SizeSpec::Lt(parse_non_neg_finite_f64(rest)?));
+    }
+    Some(SizeSpec::Gte(parse_non_neg_finite_f64(trimmed)?))
+}
+
+fn parse_year_i32(raw: &str) -> Option<i32> {
+    let val = raw.trim().parse::<i32>().ok()?;
+    (1800..=2200).contains(&val).then_some(val)
+}
+
+/// Parse a `YearSpecification` pattern (e.g. `"2020..2025"`, `"2024"`, `">=2000"`) into a [`YearSpec`].
+/// Returns `None` on malformed, out-of-range, or inverted (`min > max`) inputs.
+pub fn parse_year_spec(pattern: &str) -> Option<YearSpec> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((min_s, max_s)) = trimmed.split_once("..") {
+        let min_clean = min_s.trim();
+        let max_clean = max_s.trim();
+        if min_clean.is_empty() && max_clean.is_empty() {
+            return None;
+        }
+        let min_y = if min_clean.is_empty() {
+            i32::MIN
+        } else {
+            parse_year_i32(min_clean)?
+        };
+        let max_y = if max_clean.is_empty() {
+            i32::MAX
+        } else {
+            parse_year_i32(max_clean)?
+        };
+        if min_y > max_y {
+            return None;
+        }
+        return Some(YearSpec::Range { min_y, max_y });
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        return Some(YearSpec::Gte(parse_year_i32(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        return Some(YearSpec::Lte(parse_year_i32(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return Some(YearSpec::Gt(parse_year_i32(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        return Some(YearSpec::Lt(parse_year_i32(rest)?));
+    }
+    Some(YearSpec::Exact(parse_year_i32(trimmed)?))
+}
+
+/// Parse a `ReleaseTypeSpecification` pattern into a [`ReleaseTypeTarget`].
+pub fn parse_release_type_spec(pattern: &str) -> Option<ReleaseTypeTarget> {
+    let compact = pattern
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "");
+    match compact.as_str() {
+        "seasonpack" | "3" => Some(ReleaseTypeTarget::SeasonPack),
+        "multiepisode" | "2" => Some(ReleaseTypeTarget::MultiEpisode),
+        "singleepisode" | "1" => Some(ReleaseTypeTarget::SingleEpisode),
+        _ => None,
+    }
+}
+
+/// Canonicalize an indexer flag token (`"G_Freeleech"`, `"1"`, `"freeleech"` -> `"freeleech"`).
+pub fn canonicalize_flag_token(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match clean.as_str() {
+        "1" | "freeleech" | "g_freeleech" => "freeleech".to_string(),
+        "2" | "halfleech" | "g_halfleech" => "halfleech".to_string(),
+        "4" | "doubleupload" | "double_upload" | "g_doubleupload" => "doubleupload".to_string(),
+        "8" | "ptp_golden" => "ptp_golden".to_string(),
+        "16" | "ptp_approved" => "ptp_approved".to_string(),
+        "32" | "internal" | "g_internal" => "internal".to_string(),
+        "64" | "scene" | "g_scene" => "scene".to_string(),
+        "128" | "freeleech75" | "g_freeleech75" => "freeleech75".to_string(),
+        "256" | "freeleech25" | "g_freeleech25" => "freeleech25".to_string(),
+        "512" | "nuked" | "g_nuked" => "nuked".to_string(),
+        other => other.strip_prefix("g_").unwrap_or(other).to_string(),
+    }
+}
+
+fn compile_language_target(pattern: &str) -> CompiledLanguageTarget {
+    let trimmed = pattern.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low == "any" || low == "-1" {
+        CompiledLanguageTarget::Any
+    } else if low == "original" || low == "-2" {
+        CompiledLanguageTarget::Original
+    } else if let Some(norm) = super::conditions::normalize_language_code_or_name(trimmed) {
+        CompiledLanguageTarget::Known(norm)
+    } else {
+        CompiledLanguageTarget::Raw(trimmed.to_string())
+    }
+}
+
+impl ConditionKind {
+    pub(super) fn eval_cost_rank(&self) -> u8 {
+        match self {
+            Self::Size
+            | Self::Year
+            | Self::ReleaseType
+            | Self::IndexerFlag
+            | Self::Resolution
+            | Self::Source
+            | Self::QualityModifier
+            | Self::VideoCodec
+            | Self::Hdr
+            | Self::AudioCodec
+            | Self::AudioChannels
+            | Self::Other(_) => 0,
+            Self::Language | Self::LanguageExcept => 1,
+            Self::Edition => 2,
+            Self::ReleaseGroup => 3,
+            Self::ReleaseTitle => 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledCondition {
     pub condition: FormatCondition,
     pub kind: ConditionKind,
+    pub spec: CompiledSpec,
     pub compiled_pattern: CompiledPattern,
 }
 
 impl CompiledCondition {
     pub fn compile(condition: FormatCondition) -> Self {
         let kind = ConditionKind::from_str_lossy(&condition.condition_type);
+        let spec = match &kind {
+            ConditionKind::Size => CompiledSpec::Size(parse_size_spec(&condition.pattern)),
+            ConditionKind::Year => CompiledSpec::Year(parse_year_spec(&condition.pattern)),
+            ConditionKind::ReleaseType => {
+                CompiledSpec::ReleaseType(parse_release_type_spec(&condition.pattern))
+            }
+            ConditionKind::IndexerFlag => {
+                let canon = canonicalize_flag_token(&condition.pattern);
+                CompiledSpec::IndexerFlag((!canon.is_empty()).then_some(canon))
+            }
+            ConditionKind::Language => {
+                CompiledSpec::Language(compile_language_target(&condition.pattern))
+            }
+            ConditionKind::LanguageExcept => {
+                CompiledSpec::LanguageExcept(compile_language_target(&condition.pattern))
+            }
+            ConditionKind::Other(_) => CompiledSpec::Unsupported,
+            _ => CompiledSpec::Regex,
+        };
         let compiled_pattern = if kind.uses_regex() {
             CompiledPattern::compile_case_insensitive(&condition.pattern)
         } else {
-            // Size, IndexerFlag, and unknown spec types are evaluated by dedicated parsers,
-            // never as regexes; avoid emitting spurious regex compile warnings for them.
             CompiledPattern::Regex(regex::Regex::new("").expect("empty regex is always valid"))
         };
         Self {
             condition,
             kind,
+            spec,
             compiled_pattern,
         }
     }
@@ -266,12 +530,14 @@ pub struct CompiledCustomFormat {
 
 impl CompiledCustomFormat {
     pub fn compile(format: CustomFormat) -> Self {
-        let conditions = format
+        let mut conditions: Vec<CompiledCondition> = format
             .conditions
             .iter()
             .cloned()
             .map(CompiledCondition::compile)
             .collect();
+        // Sort cheap exact/numeric specs before expensive `ReleaseTitle` regexes.
+        conditions.sort_by_key(|c| c.kind.eval_cost_rank());
         Self { format, conditions }
     }
 }

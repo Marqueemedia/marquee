@@ -395,4 +395,36 @@ impl TargetService {
 
         Ok(updated)
     }
+
+    /// Recompute rollups in chunks for targets detached from a deleted quality profile.
+    pub async fn recompute_cutoffs_for_detached_targets(
+        &self,
+        target_ids: &[i64],
+    ) -> Result<usize, CoreError> {
+        let mut updated = 0usize;
+        for chunk in target_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let chunk_updated = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let mut count = 0usize;
+                        for tid in chunk_vec {
+                            marquee_db::rollups::recompute_target_rollups(
+                                tx,
+                                VersionTargetId::new(tid),
+                                None,
+                                None,
+                            )
+                            .await?;
+                            count += 1;
+                        }
+                        Ok::<_, CoreError>(count)
+                    })
+                })
+                .await?;
+            updated += chunk_updated;
+        }
+        Ok(updated)
+    }
 }

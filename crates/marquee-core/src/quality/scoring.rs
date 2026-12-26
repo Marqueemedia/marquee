@@ -30,7 +30,10 @@ pub(crate) struct BulkScoreCandidate {
     pub runtime_mins: Option<i32>,
     pub indexer_flags: Vec<String>,
     pub original_language: Option<String>,
+    pub release_year: Option<i32>,
     pub seadex_match: Option<SeaDexMatch>,
+    pub seadex_best_bonus: Option<i32>,
+    pub seadex_preferred_bonus: Option<i32>,
 }
 
 fn evaluate_candidates_sync(
@@ -47,9 +50,12 @@ fn evaluate_candidates_sync(
                 runtime_mins: cand.runtime_mins,
                 indexer_flags: &cand.indexer_flags,
                 original_language: cand.original_language.as_deref(),
+                release_year: cand.release_year,
                 community_bad_groups,
                 seadex_match: cand.seadex_match.as_ref(),
-                ..Default::default()
+                seadex_best_bonus: cand.seadex_best_bonus,
+                seadex_preferred_bonus: cand.seadex_preferred_bonus,
+                skip_unscored_cfs: true,
             };
             score_release_with_context(&cand.raw_title, profile, ruleset, &ctx)
         })
@@ -95,6 +101,24 @@ impl QualityService {
         Self::score_releases_with_ruleset(profile, ruleset, bad_groups, candidates).await
     }
 
+    pub(crate) async fn active_seadex_bonuses(&self) -> (Option<i32>, Option<i32>) {
+        let Some(ref store) = self.config_store else {
+            return (None, None);
+        };
+        match store
+            .get_json::<crate::settings::AutomationSettings>(
+                crate::settings::CONFIG_KEY_AUTOMATION,
+            )
+            .await
+        {
+            Ok(Some((_, auto))) => (
+                Some(auto.seadex_best_bonus),
+                Some(auto.seadex_preferred_bonus),
+            ),
+            _ => (None, None),
+        }
+    }
+
     pub async fn score_release_for_profile(
         &self,
         profile_id: QualityProfileId,
@@ -104,14 +128,28 @@ impl QualityService {
         let profile = self.get_effective_domain_profile(profile_id).await?;
         let ruleset = self.compiled_ruleset().await?;
         let loaded_bad_groups;
+        let (cfg_best, cfg_pref) =
+            if ctx.seadex_match.is_some()
+                && (ctx.seadex_best_bonus.is_none() || ctx.seadex_preferred_bonus.is_none())
+            {
+                self.active_seadex_bonuses().await
+            } else {
+                (None, None)
+            };
         let effective_ctx = if ctx.community_bad_groups.is_empty() {
             loaded_bad_groups = self.active_bad_groups().await;
             ScoreContext {
                 community_bad_groups: &loaded_bad_groups,
+                seadex_best_bonus: ctx.seadex_best_bonus.or(cfg_best),
+                seadex_preferred_bonus: ctx.seadex_preferred_bonus.or(cfg_pref),
                 ..ctx.clone()
             }
         } else {
-            ctx.clone()
+            ScoreContext {
+                seadex_best_bonus: ctx.seadex_best_bonus.or(cfg_best),
+                seadex_preferred_bonus: ctx.seadex_preferred_bonus.or(cfg_pref),
+                ..ctx.clone()
+            }
         };
         Ok(score_release_with_context(
             raw_title,
@@ -190,31 +228,21 @@ impl QualityService {
         custom_size_gb: Option<f64>,
         runtime_mins: Option<i32>,
     ) -> Result<DomainSimulationResponse, CoreError> {
-        let cf_views = self.list_custom_formats().await?;
-        let formats: Vec<CustomFormat> = cf_views
-            .into_iter()
-            .map(|cf| CustomFormat {
-                id: cf.id,
-                name: cf.name,
-                description: cf.description,
-                category: cf.category,
-                include_when_renaming: cf.include_when_renaming,
-                conditions: cf.conditions,
-                source: cf.source,
-                external_id: cf.external_id,
-            })
-            .collect();
+        // Reuse the already-cached `CompiledRuleset` instead of calling `list_custom_formats()`
+        // and recompiling all regexes on every simulation call.
         let ruleset = self.compiled_ruleset().await?;
+        let formats: Vec<CustomFormat> = ruleset
+            .custom_formats
+            .iter()
+            .map(|cf| cf.format.clone())
+            .collect();
         let global_limits = self
             .global_size_limits_for_media_type(&draft.media_type)
             .await?;
         let bad_groups = self.active_bad_groups().await;
-        let default_runtime = match draft.media_type.to_ascii_lowercase().as_str() {
-            "anime" => 24,
-            "series" | "tv" => 45,
-            _ => 120,
-        };
-        let runtime = runtime_mins.unwrap_or(default_runtime).clamp(1, 10_000);
+        // Pass `0` when caller omits runtime so `simulate_profile_with_ruleset` applies the
+        // media-type default (24m anime / 45m series / 120m movie) without hijacking explicit 120m.
+        let runtime = runtime_mins.map(|m| m.clamp(1, 10_000)).unwrap_or(0);
         let safe_size_gb = custom_size_gb
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(100_000.0));

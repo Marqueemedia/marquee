@@ -34,9 +34,9 @@ use metadata::{
     extract_quality_source, extract_resolution, extract_revision_with_tokens, extract_video_codec,
     extract_year_with_pos, is_anime_extra_with_group,
 };
-use release_group::extract_release_group;
+use release_group::extract_release_group_with_span;
 use title::extract_clean_title_fast;
-use types::{tokenize_alnum, tokens_has};
+use types::{TokenSpan, tokenize_alnum, tokens_has};
 
 struct StructuralLayout {
     first_tech_idx: Option<usize>,
@@ -71,8 +71,9 @@ fn analyze_structure(stem: &str, upper: &str) -> StructuralLayout {
         Some((idx, s, eps)) => (Some(s), eps, Some(idx)),
         None => (None, Vec::new(), None),
     };
+    let air_date_scan_end = first_tech_idx.unwrap_or(stem.len());
     let air_date_match = if season.is_none() {
-        extract_air_date_with_pos(stem)
+        extract_air_date_with_pos(stem, post_group_start, air_date_scan_end)
     } else {
         None
     };
@@ -128,6 +129,171 @@ fn analyze_structure(stem: &str, upper: &str) -> StructuralLayout {
     }
 }
 
+/// For TV episodes (`Show.S01E01.<Episode.Title>.1080p`), narrow ambiguous metadata scanning past
+/// any intervening episode-title words while keeping explicit tags like `Show.S01E01.FRENCH.1080p`.
+fn narrow_tv_metadata_start(
+    stem: &str,
+    tokens: &[TokenSpan<'_>],
+    season_idx: Option<usize>,
+    first_tech_idx: Option<usize>,
+    metadata_start: usize,
+) -> usize {
+    let (Some(s_idx), Some(t_idx)) = (season_idx, first_tech_idx) else {
+        return metadata_start;
+    };
+    if s_idx >= t_idx {
+        return metadata_start;
+    }
+    let gap_tokens: Vec<TokenSpan<'_>> = tokens
+        .iter()
+        .copied()
+        .filter(|tok| tok.start > s_idx && tok.start < t_idx)
+        .collect();
+    if gap_tokens.is_empty() {
+        return metadata_start;
+    }
+    let is_meta_tag = |up: &str| {
+        matches!(
+            up,
+            "ENGLISH"
+                | "ENG"
+                | "FRENCH"
+                | "TRUEFRENCH"
+                | "VFF"
+                | "VFQ"
+                | "VFI"
+                | "VFB"
+                | "VF2"
+                | "FRA"
+                | "FRE"
+                | "GERMAN"
+                | "DEUTSCH"
+                | "GER"
+                | "DEU"
+                | "SPANISH"
+                | "ESPANOL"
+                | "CASTELLANO"
+                | "SPA"
+                | "ESP"
+                | "ITALIAN"
+                | "ITALIANO"
+                | "ITA"
+                | "JAPANESE"
+                | "JAP"
+                | "JPN"
+                | "KOREAN"
+                | "KOR"
+                | "CHINESE"
+                | "MANDARIN"
+                | "CANTONESE"
+                | "CHI"
+                | "ZHO"
+                | "RUSSIAN"
+                | "RUS"
+                | "PORTUGUESE"
+                | "POR"
+                | "POLISH"
+                | "PLDUB"
+                | "LEKTOR"
+                | "POL"
+                | "DUTCH"
+                | "FLEMISH"
+                | "NLD"
+                | "DUT"
+                | "SWEDISH"
+                | "SWE"
+                | "NORWEGIAN"
+                | "NOR"
+                | "DANISH"
+                | "DAN"
+                | "FINNISH"
+                | "FIN"
+                | "HINDI"
+                | "HIN"
+                | "ARABIC"
+                | "ARA"
+                | "TURKISH"
+                | "TUR"
+                | "MULTI"
+                | "DUAL"
+                | "AUDIO"
+                | "DUALAUDIO"
+                | "PROPER"
+                | "PROPER2"
+                | "PROPER3"
+                | "REPACK"
+                | "REPACK2"
+                | "REPACK3"
+                | "REAL"
+                | "RERIP"
+                | "RERIP2"
+                | "V2"
+                | "V3"
+                | "V4"
+                | "V5"
+                | "V6"
+                | "V7"
+                | "V8"
+                | "V9"
+                | "INTERNAL"
+                | "EXTENDED"
+                | "UNRATED"
+                | "UNCUT"
+                | "IMAX"
+                | "REMUX"
+                | "REMASTERED"
+                | "REMASTER"
+                | "HYBRID"
+                | "HDR"
+                | "DV"
+                | "WEB"
+                | "BD"
+                | "DVD"
+                | "COMPLETE"
+                | "NF"
+                | "AMZN"
+                | "DSNP"
+                | "ATVP"
+                | "HMAX"
+                | "HULU"
+                | "PCOK"
+                | "PMTP"
+                | "MAX"
+                | "SUBFRENCH"
+                | "VOSTFR"
+        )
+    };
+    let is_all_caps_in_stem = |tok: TokenSpan<'_>| {
+        stem.get(tok.start..tok.start + tok.text.len())
+            .is_some_and(|raw| raw.bytes().all(|b| !b.is_ascii_lowercase()))
+    };
+    // Skip past the season/episode token itself when inspecting the gap.
+    let after_ep = if gap_tokens
+        .first()
+        .is_some_and(|t| t.text.starts_with('E') || t.text.bytes().all(|b| b.is_ascii_digit()))
+    {
+        &gap_tokens[1..]
+    } else {
+        &gap_tokens[..]
+    };
+    if after_ep.is_empty() {
+        return t_idx;
+    }
+    if after_ep.iter().all(|t| is_meta_tag(t.text)) {
+        return after_ep[0].start;
+    }
+    // Otherwise walk backwards from `first_tech_idx` only across contiguous ALL-CAPS scene tags.
+    let mut start = t_idx;
+    for tok in after_ep.iter().rev() {
+        if is_meta_tag(tok.text) && is_all_caps_in_stem(*tok) {
+            start = tok.start;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 /// Returns the byte offset into `raw` where release metadata begins (after the media title and
 /// any leading `[Group]` tag). Returns `raw.len()` when no structural or technical metadata marker
 /// is present so slicing `&raw[offset..]` safely yields an empty metadata region.
@@ -160,43 +326,69 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         metadata_start,
     } = analyze_structure(stem, &upper);
 
-    let release_group = extract_release_group(stem, &tokens, first_tech_idx);
-    let resolution = extract_resolution(&upper, &tokens);
-    let quality_modifier = extract_quality_modifier(&upper, &tokens);
-    let quality_source = extract_quality_source(&upper, &tokens, metadata_start);
-    let video_codec = extract_video_codec(&upper, &tokens);
-    let hdr_format = extract_hdr_format(&upper, &tokens, metadata_start, release_group.as_deref());
-    let audio_codec = extract_audio_codec(&upper, &tokens, metadata_start);
-    let audio_channels = extract_audio_channels(&upper, &tokens, metadata_start);
-    let edition = extract_edition(stem, metadata_start);
-    let languages = extract_languages_with_tokens(&upper, &tokens, metadata_start);
-    let revision = extract_revision_with_tokens(&tokens, metadata_start);
+    let (release_group, trailing_group_start) =
+        extract_release_group_with_span(stem, &tokens, first_tech_idx);
+    let metadata_end = trailing_group_start.unwrap_or(upper.len()).max(metadata_start);
+    let strict_meta_start =
+        narrow_tv_metadata_start(stem, &tokens, season_idx, first_tech_idx, metadata_start);
+    let tech_meta_start = first_tech_idx
+        .map(|t| t.min(metadata_start))
+        .unwrap_or(metadata_start)
+        .min(metadata_end);
 
-    // Handle anime episodes:
-    // - When no season/air_date is present, extract absolute episode or batch range (`01`, `01-12`).
-    // - When `S2` / `Season 2` matched with NO `E##` (`episodes.is_empty()`), still check for
-    //   fansub `S2 - 05` / `Season 2 - 03` single episodes so they aren't misclassified as batches!
+    let resolution = extract_resolution(&upper, &tokens, tech_meta_start, metadata_end);
+    let quality_modifier =
+        extract_quality_modifier(&upper, &tokens, tech_meta_start, metadata_end);
+    let quality_source =
+        extract_quality_source(&upper, &tokens, strict_meta_start, metadata_end);
+    let video_codec = extract_video_codec(&upper, &tokens, tech_meta_start, metadata_end);
+    let hdr_format = extract_hdr_format(&upper, &tokens, strict_meta_start, metadata_end);
+    let audio_codec = extract_audio_codec(&upper, &tokens, strict_meta_start, metadata_end);
+    let audio_channels = extract_audio_channels(&upper, &tokens, strict_meta_start, metadata_end);
+    let edition = extract_edition(stem, &tokens, metadata_start, metadata_end);
+    let languages = extract_languages_with_tokens(&upper, &tokens, strict_meta_start, metadata_end);
+
+    // Handle anime episodes before revision extraction so fansub `1071v2` / `01 v2` before
+    // `first_tech_idx` are recognized without false-matching title tokens like `32v8.2024`.
+    let mut strip_trailing_anime_number = false;
     let (absolute_episode, absolute_episode_end) = if season.is_none() && air_date.is_none() {
-        extract_anime_episode_or_range(stem)
+        let m = extract_anime_episode_or_range(stem, year);
+        strip_trailing_anime_number = m.matched_by_trailing_number;
+        (m.start, m.end)
     } else if season.is_some() && episodes.is_empty() {
-        match extract_anime_episode_or_range(stem) {
+        let m = extract_anime_episode_or_range(stem, year);
+        match (m.start, m.end) {
             (Some(ep_num), None) => {
                 episodes.push(ep_num);
                 (None, None)
             }
-            (Some(start), Some(end)) => (Some(start), Some(end)),
+            (Some(start), Some(end)) if end > start => {
+                let capped_end = end.min(start.saturating_add(199));
+                episodes.extend(start..=capped_end);
+                (None, None)
+            }
             _ => (None, None),
         }
     } else {
         (None, None)
     };
     let episode = episodes.first().copied();
+    let revision = extract_revision_with_tokens(
+        &tokens,
+        strict_meta_start,
+        metadata_start,
+        upper.len(),
+        release_group.as_deref().zip(trailing_group_start),
+        absolute_episode,
+    );
 
     let is_batch = absolute_episode_end.is_some()
         || tokens_has(&tokens, "BATCH")
         || (season.is_some() && episodes.is_empty());
-    let dual_audio = languages.iter().any(|l| l.eq_ignore_ascii_case("Dual Audio"));
-    let bit_depth = extract_bit_depth_with_tokens(&upper, &tokens);
+    let dual_audio = languages
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("Dual Audio"));
+    let bit_depth = extract_bit_depth_with_tokens(&upper, &tokens, tech_meta_start, metadata_end);
     let uncensored = tokens_has(&tokens, "UNCENSORED") || tokens_has(&tokens, "UNCEN");
     let crc32 = extract_crc32(stem);
     let is_extra = is_anime_extra_with_group(stem, release_group.as_deref());
@@ -207,6 +399,7 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         air_date_idx,
         first_tech_idx,
         absolute_episode.is_some() || (season.is_some() && !episodes.is_empty()),
+        strip_trailing_anime_number,
     );
 
     ParsedRelease {

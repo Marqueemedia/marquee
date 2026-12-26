@@ -184,6 +184,7 @@ impl QualitySyncClient {
             mut etag,
             mut cf_urls,
             profile_urls,
+            regex_pattern_urls,
             mut warnings,
         } = listing
         else {
@@ -234,12 +235,16 @@ impl QualitySyncClient {
             target_profile_urls.truncate(MAX_PROFILE_URLS);
         }
 
-        // When explicit profiles were requested and 0 matched, avoid downloading up to 500 unused CFs.
+        // When explicit profiles were requested and 0 matched, warn and clear ETag so future
+        // syncs don't short-circuit with `304 Not Modified` silently.
         if !selected_exact.is_empty() && target_profile_urls.is_empty() {
+            warnings.push(
+                "No remote profiles matched the selected profile URLs or slugs".to_string(),
+            );
             return Ok(QualitySyncResult {
                 kind: catalog_kind.as_str().to_string(),
                 skipped_not_modified: false,
-                etag,
+                etag: None,
                 custom_formats: Vec::new(),
                 profiles: Vec::new(),
                 warnings,
@@ -248,10 +253,40 @@ impl QualitySyncClient {
 
         let mut total_attempted = 0usize;
         let mut fetch_failures = 0usize;
+        let mut cf_fetch_failures = 0usize;
 
         total_attempted += target_profile_urls.len();
         let (custom_formats, profiles) = match catalog_kind {
             CatalogKind::Profilarr => {
+                // Fetch shared `regex_patterns/*.yml` library when present so CF conditions referencing
+                // pattern names resolve to real regexes instead of matching display names literally.
+                let mut regex_patterns = std::collections::HashMap::new();
+                if !regex_pattern_urls.is_empty() && (selected_exact.is_empty() || !target_profile_urls.is_empty()) {
+                    let mut rp_stream = self.fetch_stream(regex_pattern_urls, allow_github_auth);
+                    while let Some((url, res)) = rp_stream.next().await {
+                        let safe_url = redact_url_secrets(&url);
+                        match res {
+                            Err(err) => {
+                                cf_fetch_failures += 1;
+                                warnings.push(format!(
+                                    "Failed fetching Profilarr regex pattern {safe_url}: {err}"
+                                ));
+                            }
+                            Ok(txt) => {
+                                if let Ok(pat) = serde_saphyr::from_str::<dto::ProfilarrRegexPattern>(&txt)
+                                    && !pat.name.trim().is_empty()
+                                    && !pat.pattern.trim().is_empty()
+                                {
+                                    regex_patterns.insert(
+                                        pat.name.trim().to_ascii_lowercase(),
+                                        pat.pattern,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut parsed_profiles = Vec::new();
                 let mut needed_cf_names = BTreeSet::new();
                 let mut prof_stream = self.fetch_stream(target_profile_urls, allow_github_auth);
@@ -291,6 +326,7 @@ impl QualitySyncClient {
                         match res {
                             Err(err) => {
                                 fetch_failures += 1;
+                                cf_fetch_failures += 1;
                                 warnings
                                     .push(format!("Failed fetching Profilarr CF {safe_url}: {err}"));
                             }
@@ -303,7 +339,7 @@ impl QualitySyncClient {
                                         {
                                             let slug = slug_from_url(&url, &cf.name);
                                             let external_id = format!("profilarr:{slug}");
-                                            match convert_profilarr_cf(&cf, &external_id) {
+                                            match convert_profilarr_cf(&cf, &external_id, &regex_patterns) {
                                                 Ok(converted) => {
                                                     name_to_ext_id.insert(lower, external_id);
                                                     custom_formats.push(converted);
@@ -322,21 +358,31 @@ impl QualitySyncClient {
                     }
                 }
 
-                let profiles = parsed_profiles
-                    .into_iter()
-                    .map(|(url, prof)| {
-                        let slug = slug_from_url(&url, &prof.name);
-                        let external_id = format!("profilarr:{slug}");
-                        convert_profilarr_profile(
-                            &prof,
-                            media_type,
-                            is_sonarr,
-                            &external_id,
-                            Some(slug),
-                            &name_to_ext_id,
-                        )
-                    })
-                    .collect();
+                // Refuse to emit incomplete profiles when CF/regex-pattern fetches failed so
+                // `apply_sync_bundle` never wipes existing `-10000` blockers on transient errors.
+                let profiles = if cf_fetch_failures > 0 && !parsed_profiles.is_empty() {
+                    warnings.push(
+                        "Skipped updating profiles because one or more custom formats or regex patterns failed to fetch"
+                            .to_string(),
+                    );
+                    Vec::new()
+                } else {
+                    parsed_profiles
+                        .into_iter()
+                        .map(|(url, prof)| {
+                            let slug = slug_from_url(&url, &prof.name);
+                            let external_id = format!("profilarr:{slug}");
+                            convert_profilarr_profile(
+                                &prof,
+                                media_type,
+                                is_sonarr,
+                                &external_id,
+                                Some(slug),
+                                &name_to_ext_id,
+                            )
+                        })
+                        .collect()
+                };
 
                 (custom_formats, profiles)
             }
@@ -387,6 +433,7 @@ impl QualitySyncClient {
                         match res {
                             Err(err) => {
                                 fetch_failures += 1;
+                                cf_fetch_failures += 1;
                                 warnings
                                     .push(format!("Failed fetching TRaSH CF {safe_url}: {err}"));
                             }
@@ -428,20 +475,28 @@ impl QualitySyncClient {
                     }
                 }
 
-                let profiles = parsed_profiles
-                    .into_iter()
-                    .map(|(url, prof)| {
-                        let slug = slug_from_url(&url, &prof.name);
-                        convert_trash_profile(
-                            &prof,
-                            media_type,
-                            Some(slug),
-                            &trash_id_to_ext_id,
-                            &name_to_ext_id,
-                            &cf_trash_scores,
-                        )
-                    })
-                    .collect();
+                let profiles = if cf_fetch_failures > 0 && !parsed_profiles.is_empty() {
+                    warnings.push(
+                        "Skipped updating profiles because one or more TRaSH custom formats failed to fetch"
+                            .to_string(),
+                    );
+                    Vec::new()
+                } else {
+                    parsed_profiles
+                        .into_iter()
+                        .map(|(url, prof)| {
+                            let slug = slug_from_url(&url, &prof.name);
+                            convert_trash_profile(
+                                &prof,
+                                media_type,
+                                Some(slug),
+                                &trash_id_to_ext_id,
+                                &name_to_ext_id,
+                                &cf_trash_scores,
+                            )
+                        })
+                        .collect()
+                };
 
                 (custom_formats, profiles)
             }
@@ -482,8 +537,8 @@ impl QualitySyncClient {
                 {
                     let slug = slugify(&cf.name);
                     let ext_id = format!("profilarr:{slug}");
-                    let converted =
-                        convert_profilarr_cf(&cf, &ext_id).map_err(anyhow::Error::msg)?;
+                    let converted = convert_profilarr_cf(&cf, &ext_id, &std::collections::HashMap::new())
+                        .map_err(anyhow::Error::msg)?;
                     return Ok(ParsedRawPayload::CustomFormat(converted));
                 }
                 if let Ok(prof) = serde_saphyr::from_str::<ProfilarrQualityProfile>(payload)
@@ -708,9 +763,9 @@ conditions:
         assert_eq!(cf.conditions[1].pattern, "BluRay");
         assert_eq!(cf.conditions[2].condition_type, "quality_modifier");
         assert_eq!(cf.conditions[2].pattern, "REMUX");
-        assert_eq!(cf.conditions[3].condition_type, "language");
+        assert_eq!(cf.conditions[3].condition_type, "language_except");
         assert_eq!(cf.conditions[3].pattern, "French");
-        assert!(cf.conditions[3].negate);
+        assert!(!cf.conditions[3].negate);
         assert_eq!(cf.conditions[4].condition_type, "indexer_flag");
         assert_eq!(cf.conditions[4].pattern, "G_Freeleech");
         assert_eq!(cf.conditions[5].condition_type, "size");
@@ -785,5 +840,85 @@ custom_formats_sonarr:
                 .format_scores
                 .contains_key("profilarr:imax-enhanced")
         );
+    }
+
+    #[test]
+    fn mapper_merge_tier_entry_repositions_promoted_alias_tiers() {
+        use std::collections::BTreeMap;
+        use super::mapper::merge_tier_entry;
+
+        let mut order = Vec::new();
+        let mut map = BTreeMap::new();
+        // Disallowed BR-DISK alias maps to Bluray-1080p first.
+        merge_tier_entry(&mut order, &mut map, "Bluray-1080p".to_string(), false, None, None, None);
+        // Remux-1080p is allowed at higher priority.
+        merge_tier_entry(&mut order, &mut map, "Remux-1080p".to_string(), true, None, None, None);
+        // Allowed Bluray-1080p appears after Remux-1080p and must be repositioned behind it.
+        merge_tier_entry(&mut order, &mut map, "Bluray-1080p".to_string(), true, Some(10.0), Some(80.0), None);
+        assert_eq!(order, vec!["Remux-1080p", "Bluray-1080p"]);
+        assert!(map["Bluray-1080p"].allowed);
+        assert_eq!(map["Bluray-1080p"].min_mb_per_min, Some(10.0));
+    }
+
+    #[test]
+    fn slugify_hashes_non_ascii_names_deterministically() {
+        use super::mapper::slugify;
+
+        let s1 = slugify("日本語プロファイル");
+        let s2 = slugify("日本語プロファイル");
+        let s3 = slugify("한국어 프로필");
+        assert!(s1.starts_with("u-"));
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn trash_indexer_flag_branches_between_radarr_and_sonarr() {
+        let cf_json = r#"{
+            "trash_id": "flag-freeleech",
+            "name": "Freeleech Flag",
+            "includeCustomFormatWhenRenaming": false,
+            "specifications": [
+                {
+                    "name": "Flag 8",
+                    "implementation": "IndexerFlagSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": { "value": 8 }
+                }
+            ]
+        }"#;
+        let movie = QualitySyncClient::parse_raw_payload("trash", "movie", cf_json).unwrap();
+        let tv = QualitySyncClient::parse_raw_payload("trash", "series", cf_json).unwrap();
+        let ParsedRawPayload::CustomFormat(mcf) = movie else { panic!("expected cf") };
+        let ParsedRawPayload::CustomFormat(tcf) = tv else { panic!("expected cf") };
+        assert_eq!(mcf.conditions[0].condition_type, "indexer_flag");
+        assert_eq!(tcf.conditions[0].condition_type, "indexer_flag");
+        assert_eq!(mcf.conditions[0].pattern, "PTP_Golden");
+        assert_eq!(tcf.conditions[0].pattern, "G_Internal");
+    }
+
+    #[test]
+    fn profilarr_regex_patterns_lookup_resolves_logical_name() {
+        use std::collections::HashMap;
+        use super::dto::ProfilarrCustomFormat;
+        use super::mapper::convert_profilarr_cf;
+
+        let cf: ProfilarrCustomFormat = serde_saphyr::from_str(
+            r#"
+name: Resolved Pattern CF
+conditions:
+  - name: Tier 1
+    type: release_group
+    pattern: my_logical_group
+    negate: false
+    required: true
+"#,
+        )
+        .unwrap();
+        let patterns = HashMap::from([("my_logical_group".to_string(), "^(?:NTb|FLUX)$".to_string())]);
+        let converted = convert_profilarr_cf(&cf, "profilarr:test", &patterns).unwrap();
+        assert_eq!(converted.conditions.len(), 1);
+        assert_eq!(converted.conditions[0].pattern, "^(?:NTb|FLUX)$");
     }
 }

@@ -163,13 +163,24 @@ pub fn is_upgrade_with_policy(
             };
         }
 
+        let seadex_best_bonus = current
+            .matched_formats
+            .iter()
+            .chain(candidate.matched_formats.iter())
+            .find(|m| m.id == "simple:seadex_best" || m.id == "seadex:best")
+            .map(|m| m.score);
         let seadex_active = current
             .matched_formats
             .iter()
             .chain(candidate.matched_formats.iter())
-            .any(|m| m.id == "simple:seadex_best" || m.id == "simple:seadex_alt");
-        let effective_cf_cutoff =
-            profile.effective_cutoff_format_score_with_seadex(seadex_active);
+            .any(|m| {
+                matches!(
+                    m.id.as_str(),
+                    "simple:seadex_best" | "simple:seadex_alt" | "seadex:best" | "seadex:alt"
+                )
+            });
+        let effective_cf_cutoff = profile
+            .effective_cutoff_format_score_with_seadex_bonus(seadex_active, seadex_best_bonus);
         if current.custom_format_score >= effective_cf_cutoff {
             return UpgradeDecision {
                 should_upgrade: false,

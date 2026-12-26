@@ -10,19 +10,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use marquee_db::entities::{
-    custom_formats, quality_profile_format_scores, quality_profile_items, quality_profiles,
-    version_targets,
+    quality_profile_format_scores, quality_profile_items, quality_profiles, version_targets,
 };
 use marquee_db::rollups::recompute_target_rollups;
-use marquee_domain::quality::{
-    FormatCondition, QualityProfile, QualityTierConfig, SimpleProfileConfig,
-};
+use marquee_domain::quality::{QualityProfile, QualityTierConfig, SimpleProfileConfig};
 use marquee_domain::{
     CustomFormatId, ProfileMode, QualityProfileId, VersionTargetId, VirtualMediaType,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
 use super::types::{QualityProfileView, SaveQualityProfileInput};
@@ -205,12 +202,15 @@ impl QualityService {
             .await?;
 
         self.invalidate_ruleset();
-        let _ = self.enqueue_profile_cutoff_recompute(id).await;
+        if let Err(err) = self.enqueue_profile_cutoff_recompute(id).await {
+            tracing::warn!(profile_id = %id, error = %err, "Failed enqueuing profile cutoff recompute after update");
+        }
         self.get_profile(id).await
     }
 
     pub async fn delete_profile(&self, id: QualityProfileId) -> Result<(), CoreError> {
-        self.db
+        let detached_target_ids = self
+            .db
             .write_tx(|tx| {
                 Box::pin(async move {
                     let affected_rule_ids: Vec<i64> =
@@ -224,9 +224,33 @@ impl QualityService {
                             .into_iter()
                             .map(|r| r.rule_id)
                             .collect();
-                    let referencing_targets = version_targets::Entity::find()
+                    let target_ids: Vec<i64> = version_targets::Entity::find()
+                        .select_only()
+                        .column(version_targets::Column::Id)
                         .filter(version_targets::Column::QualityProfileId.eq(id.as_i64()))
+                        .into_tuple()
                         .all(tx)
+                        .await?;
+                    // Reset `libraries` using `explicit` mode before `ON DELETE SET NULL` leaves
+                    // them with `scan_quality_profile_mode = 'explicit'` and a NULL profile ID.
+                    marquee_db::entities::libraries::Entity::update_many()
+                        .col_expr(
+                            marquee_db::entities::libraries::Column::ScanQualityProfileMode,
+                            sea_orm::sea_query::Expr::value("none"),
+                        )
+                        .col_expr(
+                            marquee_db::entities::libraries::Column::ScanQualityProfileId,
+                            sea_orm::sea_query::Expr::value(Option::<i64>::None),
+                        )
+                        .filter(
+                            marquee_db::entities::libraries::Column::ScanQualityProfileId
+                                .eq(id.as_i64()),
+                        )
+                        .filter(
+                            marquee_db::entities::libraries::Column::ScanQualityProfileMode
+                                .eq("explicit"),
+                        )
+                        .exec(tx)
                         .await?;
                     let res = quality_profiles::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
@@ -234,7 +258,7 @@ impl QualityService {
                         .map_err(|e| {
                             if crate::error::is_foreign_key_violation(&e) {
                                 CoreError::Conflict(
-                                    "Cannot delete quality profile because it is referenced by existing media requests"
+                                    "Cannot delete quality profile because it is referenced by existing records"
                                         .to_string(),
                                 )
                             } else {
@@ -249,389 +273,32 @@ impl QualityService {
                     }
                     crate::routing::disable_emptied_routing_rules_tx(tx, &affected_rule_ids)
                         .await?;
-                    for target in referencing_targets {
-                        recompute_target_rollups(
-                            tx,
-                            VersionTargetId::new(target.id),
-                            None,
-                            None,
-                        )
-                        .await?;
+                    if target_ids.len() <= 50 {
+                        for tid in &target_ids {
+                            recompute_target_rollups(tx, VersionTargetId::new(*tid), None, None)
+                                .await?;
+                        }
+                        Ok::<_, CoreError>(Vec::new())
+                    } else {
+                        Ok::<_, CoreError>(target_ids)
                     }
-                    Ok::<_, CoreError>(())
                 })
             })
             .await?;
         self.invalidate_ruleset();
+        if !detached_target_ids.is_empty()
+            && let Err(err) = self
+                .enqueue_detached_targets_recompute(id, detached_target_ids)
+                .await
+        {
+            tracing::warn!(
+                profile_id = %id,
+                error = %err,
+                "Failed enqueuing detached target rollup recompute after profile deletion"
+            );
+        }
         Ok(())
     }
-
-    /// Non-destructively clone a Simple Lifecycle Mode profile into a new Advanced profile,
-    /// translating active Simple preferences (HDR, surround, codec, incompatible video, language,
-    /// junk, bad groups, preferred/avoided groups, anime Dual Audio) into real Custom Formats and
-    /// `format_scores` while preserving the original Simple profile untouched.
-    pub async fn clone_simple_to_advanced(
-        &self,
-        id: QualityProfileId,
-        requested_name: Option<String>,
-    ) -> Result<QualityProfileView, CoreError> {
-        let existing = self.get_profile(id).await?;
-        if existing.mode != ProfileMode::Simple {
-            return Err(CoreError::validation(
-                "Only Simple Lifecycle Mode profiles can be cloned to Advanced Mode",
-                Some("mode"),
-            ));
-        }
-        let simple_cfg = existing.simple_config.clone().unwrap_or_default();
-        let bad_groups = if simple_cfg.block_known_bad_groups {
-            self.active_bad_groups().await
-        } else {
-            Vec::new()
-        };
-
-        let translated_cfs = build_simple_translation_specs(&existing, &simple_cfg, &bad_groups);
-        let cutoff_format_score = if simple_cfg
-            .anime_preset
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
-        {
-            2000
-        } else {
-            0
-        };
-
-        let base_name = requested_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(128).collect::<String>())
-            .unwrap_or_else(|| {
-                let suffix = " (Advanced)";
-                let cap = 128usize.saturating_sub(suffix.chars().count());
-                format!(
-                    "{}{suffix}",
-                    existing.name.chars().take(cap).collect::<String>()
-                )
-            });
-
-        let now = Utc::now().fixed_offset();
-        let new_id = self
-            .db
-            .write_tx(|tx| {
-                let existing = existing.clone();
-                let translated_cfs = translated_cfs.clone();
-                let base_name = base_name.clone();
-                Box::pin(async move {
-                    let all_profiles = quality_profiles::Entity::find().all(tx).await?;
-                    let used_names: std::collections::HashSet<String> = all_profiles
-                        .into_iter()
-                        .map(|p| p.name.to_ascii_lowercase())
-                        .collect();
-                    let final_name = pick_unique_clone_name(&base_name, &used_names);
-
-                    let all_cfs = custom_formats::Entity::find().all(tx).await?;
-                    let mut cf_by_ext: HashMap<String, i64> = HashMap::new();
-                    let mut cf_names: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    for cf in all_cfs {
-                        cf_names.insert(cf.name.to_ascii_lowercase());
-                        if let Some(ext) = cf.external_id {
-                            cf_by_ext.insert(ext, cf.id);
-                        }
-                    }
-
-                    let mut format_scores: BTreeMap<CustomFormatId, i32> = BTreeMap::new();
-                    for spec in translated_cfs {
-                        let cf_id = if let Some(&existing_id) = cf_by_ext.get(&spec.external_id) {
-                            existing_id
-                        } else {
-                            let cf_name = pick_unique_clone_name(&spec.name, &cf_names);
-                            cf_names.insert(cf_name.to_ascii_lowercase());
-                            let cond_json = serde_json::to_string(&spec.conditions)
-                                .map_err(|e| CoreError::Internal(e.into()))?;
-                            let inserted_cf = custom_formats::ActiveModel {
-                                name: Set(cf_name),
-                                description: Set(Some(spec.description)),
-                                include_when_renaming: Set(false),
-                                conditions_json: Set(cond_json),
-                                source: Set("custom".to_string()),
-                                external_id: Set(Some(spec.external_id.clone())),
-                                created_at: Set(now),
-                                updated_at: Set(now),
-                                ..Default::default()
-                            }
-                            .insert(tx)
-                            .await?;
-                            cf_by_ext.insert(spec.external_id, inserted_cf.id);
-                            inserted_cf.id
-                        };
-                        format_scores.insert(CustomFormatId::new(cf_id), spec.score);
-                    }
-
-                    let inserted = quality_profiles::ActiveModel {
-                        name: Set(final_name),
-                        media_type: Set(existing.media_type.as_str().to_string()),
-                        language: Set(existing.language.clone()),
-                        mode: Set(ProfileMode::Advanced.as_str().to_string()),
-                        upgrade_allowed: Set(existing.upgrade_allowed),
-                        cutoff_quality: Set(existing.cutoff_quality.clone()),
-                        min_format_score: Set(0),
-                        cutoff_format_score: Set(cutoff_format_score),
-                        min_upgrade_increment: Set(existing.min_upgrade_increment.max(1)),
-                        simple_config_json: Set(None),
-                        source: Set("custom".to_string()),
-                        external_id: Set(None),
-                        external_slug: Set(None),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                        ..Default::default()
-                    }
-                    .insert(tx)
-                    .await?;
-
-                    replace_profile_children(tx, inserted.id, &existing.qualities, &format_scores)
-                        .await?;
-                    Ok::<_, CoreError>(QualityProfileId::new(inserted.id))
-                })
-            })
-            .await?;
-
-        self.invalidate_ruleset();
-        self.get_profile(new_id).await
-    }
-}
-
-#[derive(Clone)]
-struct TranslatedCfSpec {
-    external_id: String,
-    name: String,
-    description: String,
-    conditions: Vec<FormatCondition>,
-    score: i32,
-}
-
-fn escape_regex_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn group_list_regex(groups: &[String]) -> Option<String> {
-    let escaped: Vec<String> = groups
-        .iter()
-        .map(|g| g.trim())
-        .filter(|g| !g.is_empty())
-        .map(escape_regex_literal)
-        .collect();
-    if escaped.is_empty() {
-        None
-    } else {
-        Some(format!("^(?:{})$", escaped.join("|")))
-    }
-}
-
-fn pick_unique_clone_name(base: &str, used_lower: &std::collections::HashSet<String>) -> String {
-    if !used_lower.contains(&base.to_ascii_lowercase()) {
-        return base.to_string();
-    }
-    for n in 2..=999 {
-        let suffix = format!(" ({n})");
-        let cap = 128usize.saturating_sub(suffix.chars().count());
-        let candidate = format!("{}{suffix}", base.chars().take(cap).collect::<String>());
-        if !used_lower.contains(&candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-    }
-    format!(
-        "{}-copy",
-        base.chars().take(120).collect::<String>()
-    )
-}
-
-fn build_simple_translation_specs(
-    profile: &QualityProfileView,
-    cfg: &SimpleProfileConfig,
-    bad_groups: &[String],
-) -> Vec<TranslatedCfSpec> {
-    let mut specs = Vec::new();
-    let cond = |name: &str, ctype: &str, pattern: &str, negate: bool| FormatCondition {
-        name: name.to_string(),
-        condition_type: ctype.to_string(),
-        pattern: pattern.to_string(),
-        negate,
-        required: true,
-    };
-
-    if cfg.prefer_hdr {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:hdr".to_string(),
-            name: "Simple: Prefer HDR".to_string(),
-            description: "Translated from Simple Mode Prefer HDR toggle".to_string(),
-            conditions: vec![cond("HDR Format", "hdr", r"HDR|DV|Dolby|HLG", false)],
-            score: 200,
-        });
-    }
-    if cfg.prefer_surround {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:surround".to_string(),
-            name: "Simple: Prefer Surround / Atmos".to_string(),
-            description: "Translated from Simple Mode Prefer Surround / Atmos toggle".to_string(),
-            conditions: vec![cond(
-                "Surround Audio",
-                "audio_codec",
-                r"Atmos|TrueHD|DTS-HD|DTS:X|DDP|EAC3|DTS|AC3",
-                false,
-            )],
-            score: 150,
-        });
-    }
-    match cfg.codec.to_ascii_lowercase().as_str() {
-        "h264" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:h264".to_string(),
-            name: "Simple: Prefer H.264".to_string(),
-            description: "Translated from Simple Mode H.264 preference".to_string(),
-            conditions: vec![cond("H.264", "video_codec", r"264|AVC", false)],
-            score: 150,
-        }),
-        "h265" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:h265".to_string(),
-            name: "Simple: Prefer H.265 / HEVC".to_string(),
-            description: "Translated from Simple Mode H.265 preference".to_string(),
-            conditions: vec![cond("H.265 / HEVC", "video_codec", r"265|HEVC", false)],
-            score: 150,
-        }),
-        "h264_only" => {
-            specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:h264".to_string(),
-                name: "Simple: Prefer H.264".to_string(),
-                description: "Translated from Simple Mode H.264 only".to_string(),
-                conditions: vec![cond("H.264", "video_codec", r"264|AVC", false)],
-                score: 150,
-            });
-            specs.push(TranslatedCfSpec {
-                external_id: "marquee-simple:block-non-h264".to_string(),
-                name: "Simple: Block Non-H.264".to_string(),
-                description: "Translated from Simple Mode H.264 only codec block".to_string(),
-                conditions: vec![cond("Non-H.264", "video_codec", r"265|HEVC|AV1", false)],
-                score: -10_000,
-            });
-        }
-        _ => {}
-    }
-    if cfg.avoid_incompatible {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:block-av1".to_string(),
-            name: "Simple: Block AV1".to_string(),
-            description: "Translated from Simple Mode compatibility protection".to_string(),
-            conditions: vec![cond("AV1", "video_codec", r"AV1", false)],
-            score: -10_000,
-        });
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:block-dv-only".to_string(),
-            name: "Simple: Block DV Without HDR10".to_string(),
-            description: "Translated from Simple Mode compatibility protection".to_string(),
-            conditions: vec![
-                cond("Dolby Vision", "hdr", r"Dolby|DV", false),
-                cond("No HDR10 Fallback", "hdr", r"HDR10", true),
-            ],
-            score: -10_000,
-        });
-    }
-    match cfg.language.to_ascii_lowercase().as_str() {
-        "english_prefer" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:english".to_string(),
-            name: "Simple: Prefer English".to_string(),
-            description: "Translated from Simple Mode English preference".to_string(),
-            conditions: vec![cond("English", "language", "English", false)],
-            score: 100,
-        }),
-        "english_only" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:not-english".to_string(),
-            name: "Simple: Block Non-English".to_string(),
-            description: "Translated from Simple Mode English-only rule".to_string(),
-            conditions: vec![cond("Not English", "language", "English", true)],
-            score: -10_000,
-        }),
-        "original" => specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:original-lang".to_string(),
-            name: "Simple: Original Language".to_string(),
-            description: "Translated from Simple Mode Original Language preference".to_string(),
-            conditions: vec![cond("Original Language", "language", "Original", false)],
-            score: 150,
-        }),
-        _ => {}
-    }
-    if cfg.block_junk {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:block-junk".to_string(),
-            name: "Simple: Block Junk (3D / Hardsub / BR-DISK)".to_string(),
-            description: "Translated from Simple Mode Block Junk toggle".to_string(),
-            conditions: vec![cond(
-                "Junk Tokens",
-                "release_title",
-                r"\b(?:KORSUB|HARDSUB|HARDSUBS|HSBS|H-SBS|HALF-SBS|HALF-OU|3D-SBS|3D-OU|BR-?DISK|BDMV|BD-?25|BD-?50|BD66|BD100|DVD-?R|DVD5|DVD9|BD-ISO)\b",
-                false,
-            )],
-            score: -10_000,
-        });
-    }
-    if cfg.block_known_bad_groups
-        && let Some(pat) = group_list_regex(bad_groups)
-    {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:community-bad-groups".to_string(),
-            name: "Simple: Community Bad Groups".to_string(),
-            description: "Translated from Simple Mode Community Bad Groups blocklist".to_string(),
-            conditions: vec![cond("Bad Groups", "release_group", &pat, false)],
-            score: -10_000,
-        });
-    }
-    if let Some(pat) = group_list_regex(&cfg.avoid_groups) {
-        specs.push(TranslatedCfSpec {
-            external_id: format!("marquee-simple:avoid-groups:{}", profile.id.as_i64()),
-            name: format!("Simple: Avoid Groups ({})", profile.name),
-            description: "Translated from Simple Mode avoided release groups".to_string(),
-            conditions: vec![cond("Avoided Groups", "release_group", &pat, false)],
-            score: -10_000,
-        });
-    }
-    if let Some(pat) = group_list_regex(&cfg.prefer_groups) {
-        specs.push(TranslatedCfSpec {
-            external_id: format!("marquee-simple:prefer-groups:{}", profile.id.as_i64()),
-            name: format!("Simple: Preferred Groups ({})", profile.name),
-            description: "Translated from Simple Mode favorite release groups".to_string(),
-            conditions: vec![cond("Preferred Groups", "release_group", &pat, false)],
-            score: 300,
-        });
-    }
-    if cfg
-        .anime_preset
-        .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
-    {
-        specs.push(TranslatedCfSpec {
-            external_id: "marquee-simple:anime-dual-audio".to_string(),
-            name: "Simple: Anime Dual Audio".to_string(),
-            description: "Translated from Simple Mode Anime Dual Audio preset".to_string(),
-            conditions: vec![cond(
-                "Dual Audio",
-                "release_title",
-                r"\bDual[\s._-]?Audio\b",
-                false,
-            )],
-            score: 2000,
-        });
-    }
-
-    specs
 }
 
 pub fn profile_view_to_domain(view: &QualityProfileView) -> QualityProfile {
@@ -665,16 +332,27 @@ pub(super) async fn hydrate_profiles(
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let item_rows = quality_profile_items::Entity::find()
-        .filter(quality_profile_items::Column::QualityProfileId.is_in(ids.clone()))
-        .order_by_asc(quality_profile_items::Column::QualityProfileId)
-        .order_by_asc(quality_profile_items::Column::Position)
-        .all(conn)
-        .await?;
-    let score_rows = quality_profile_format_scores::Entity::find()
-        .filter(quality_profile_format_scores::Column::QualityProfileId.is_in(ids))
-        .all(conn)
-        .await?;
+    let mut item_rows = Vec::new();
+    let mut score_rows = Vec::new();
+    for chunk in ids.chunks(500) {
+        let chunk_vec = chunk.to_vec();
+        item_rows.extend(
+            quality_profile_items::Entity::find()
+                .filter(quality_profile_items::Column::QualityProfileId.is_in(chunk_vec.clone()))
+                .order_by_asc(quality_profile_items::Column::QualityProfileId)
+                .order_by_asc(quality_profile_items::Column::Position)
+                .all(conn)
+                .await?,
+        );
+        score_rows.extend(
+            quality_profile_format_scores::Entity::find()
+                .filter(
+                    quality_profile_format_scores::Column::QualityProfileId.is_in(chunk_vec),
+                )
+                .all(conn)
+                .await?,
+        );
+    }
 
     let mut items_map: HashMap<i64, Vec<QualityTierConfig>> = HashMap::new();
     for item in item_rows {
@@ -752,8 +430,10 @@ pub(super) async fn replace_profile_children(
         .filter(quality_profile_items::Column::QualityProfileId.eq(profile_id))
         .exec(tx)
         .await?;
-    for (idx, q) in qualities.iter().enumerate() {
-        quality_profile_items::ActiveModel {
+    let item_models: Vec<quality_profile_items::ActiveModel> = qualities
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| quality_profile_items::ActiveModel {
             quality_profile_id: Set(profile_id),
             position: Set(i32::try_from(idx).unwrap_or(i32::MAX)),
             quality_name: Set(q.name.clone()),
@@ -763,23 +443,30 @@ pub(super) async fn replace_profile_children(
             max_mb_per_min: Set(q.max_mb_per_min),
             preferred_mb_per_min: Set(q.preferred_mb_per_min),
             ..Default::default()
-        }
-        .insert(tx)
-        .await?;
+        })
+        .collect();
+    for chunk in item_models.chunks(500) {
+        quality_profile_items::Entity::insert_many(chunk.to_vec())
+            .exec(tx)
+            .await?;
     }
 
     quality_profile_format_scores::Entity::delete_many()
         .filter(quality_profile_format_scores::Column::QualityProfileId.eq(profile_id))
         .exec(tx)
         .await?;
-    for (cf_id, score) in scores {
-        quality_profile_format_scores::ActiveModel {
+    let score_models: Vec<quality_profile_format_scores::ActiveModel> = scores
+        .iter()
+        .map(|(cf_id, score)| quality_profile_format_scores::ActiveModel {
             quality_profile_id: Set(profile_id),
             custom_format_id: Set(cf_id.as_i64()),
             score: Set(*score),
-        }
-        .insert(tx)
-        .await?;
+        })
+        .collect();
+    for chunk in score_models.chunks(500) {
+        quality_profile_format_scores::Entity::insert_many(chunk.to_vec())
+            .exec(tx)
+            .await?;
     }
     Ok(())
 }

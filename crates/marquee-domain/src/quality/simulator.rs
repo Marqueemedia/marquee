@@ -110,12 +110,17 @@ pub fn simulate_profile_with_ruleset(
     let is_anime = profile.media_type.eq_ignore_ascii_case("anime");
     let is_series = profile.media_type.eq_ignore_ascii_case("tv")
         || profile.media_type.eq_ignore_ascii_case("series");
-    let effective_runtime = if is_anime && (runtime_mins <= 0 || runtime_mins == 120) {
-        24
-    } else if is_series && (runtime_mins <= 0 || runtime_mins == 120) {
-        45
+    // Only apply media-type default runtimes when caller omits runtime (`<= 0`).
+    let effective_runtime = if runtime_mins <= 0 {
+        if is_anime {
+            24
+        } else if is_series {
+            45
+        } else {
+            120
+        }
     } else {
-        runtime_mins.max(1)
+        runtime_mins
     };
 
     let sample_orig_lang = if is_anime { Some("ja") } else { Some("en") };
@@ -382,12 +387,15 @@ pub fn simulate_profile_with_ruleset(
     };
 
     if let Some(custom) = extra_title.map(str::trim).filter(|s| !s.is_empty()) {
+        let sanitized_size = extra_size_gb
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.min(100_000.0));
         samples.insert(
             0,
             SampleRelease {
                 label: "Your Custom Release".to_string(),
                 title: custom.to_string(),
-                size_gb: extra_size_gb.unwrap_or(if is_anime {
+                size_gb: sanitized_size.unwrap_or(if is_anime {
                     0.8
                 } else if is_series {
                     2.5
@@ -401,12 +409,15 @@ pub fn simulate_profile_with_ruleset(
     }
 
     let cutoff_rank = effective_cutoff_rank(&effective.qualities, &effective.cutoff_quality);
+    // Match `upgrade.rs` semantics uniformly across the simulation so non-SeaDex releases
+    // accurately show `meets_cutoff = false` when a SeaDex Best target is active in the profile.
+    let sim_seadex_active = samples.iter().any(|s| s.seadex_match.is_some());
 
-    let mut evaluated: Vec<(Option<usize>, SimulatedReleaseVerdict)> = samples
+    let mut evaluated: Vec<(Option<usize>, Option<u32>, SimulatedReleaseVerdict)> = samples
         .into_iter()
         .map(|sample| {
             let size_bytes = (sample.size_gb.is_finite() && sample.size_gb > 0.0)
-                .then_some((sample.size_gb * 1024.0 * 1024.0 * 1024.0) as u64);
+                .then_some((sample.size_gb.min(100_000.0) * 1024.0 * 1024.0 * 1024.0) as u64);
             let ctx = ScoreContext {
                 size_bytes,
                 runtime_mins: Some(effective_runtime),
@@ -417,9 +428,8 @@ pub fn simulate_profile_with_ruleset(
                 ..Default::default()
             };
             let eval = score_release_with_context(&sample.title, &effective, ruleset, &ctx);
-            let seadex_active = sample.seadex_match.is_some();
             let effective_cf_cutoff =
-                effective.effective_cutoff_format_score_with_seadex(seadex_active);
+                effective.effective_cutoff_format_score_with_seadex(sim_seadex_active);
             let meets_cutoff = eval.accepted
                 && (!effective.upgrade_allowed
                     || (cutoff_rank
@@ -439,22 +449,23 @@ pub fn simulate_profile_with_ruleset(
                 rank: None,
                 is_best_pick: false,
             };
-            (eval.quality_rank, verdict)
+            (eval.quality_rank, eval.preferred_size_delta_tenths, verdict)
         })
         .collect();
 
     evaluated.sort_by(|a, b| {
-        b.1.accepted
-            .cmp(&a.1.accepted)
+        b.2.accepted
+            .cmp(&a.2.accepted)
             .then_with(|| a.0.unwrap_or(usize::MAX).cmp(&b.0.unwrap_or(usize::MAX)))
-            .then_with(|| b.1.custom_format_score.cmp(&a.1.custom_format_score))
+            .then_with(|| b.2.custom_format_score.cmp(&a.2.custom_format_score))
+            .then_with(|| a.1.unwrap_or(u32::MAX).cmp(&b.1.unwrap_or(u32::MAX)))
     });
 
     let mut releases: Vec<SimulatedReleaseVerdict> = Vec::with_capacity(evaluated.len());
     let mut accepted_rank = 0usize;
     let mut best_pick = None;
 
-    for (_, mut v) in evaluated {
+    for (_, _, mut v) in evaluated {
         if v.accepted {
             accepted_rank += 1;
             v.rank = Some(accepted_rank);
@@ -506,7 +517,7 @@ mod tests {
             simple_config: SimpleProfileConfig::for_anime_preset("archival_bd"),
         };
 
-        let res = simulate_profile(&profile, &[], &preset_size_limits("trash"), None, None, 120);
+        let res = simulate_profile(&profile, &[], &preset_size_limits("trash"), None, None, 0);
         let best = res.best_pick.expect("anime simulator must select SeaDex Best Blu-ray");
         assert!(best.raw_title.contains("Judas"));
         assert!(
@@ -543,7 +554,7 @@ mod tests {
             }),
         };
 
-        let res = simulate_profile(&profile, &[], &preset_size_limits("trash"), None, None, 120);
+        let res = simulate_profile(&profile, &[], &preset_size_limits("trash"), None, None, 0);
         assert!(res.releases.iter().any(|r| r.raw_title.contains(".AV1.") && !r.accepted));
         assert!(res.releases.iter().any(|r| r.raw_title.contains("3D.HSBS") && !r.accepted));
         assert!(res.releases.iter().any(|r| r.raw_title.contains(".FRENCH.") && !r.accepted));

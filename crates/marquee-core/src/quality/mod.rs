@@ -12,6 +12,7 @@ mod delay_profiles;
 mod profiles;
 mod release_profiles;
 mod scoring;
+mod simple_clone;
 mod sync;
 mod types;
 mod validation;
@@ -103,12 +104,26 @@ impl QualityService {
     }
 
     /// Resolve the active [`RollupPolicy`] (community bad release groups + SeaDex bonus floor)
-    /// so rollup/cutoff evaluation receives policy explicitly from `marquee-core`.
+    /// honoring `AutomationSettings.{bad_groups_enabled, seadex_enabled, seadex_preferred_bonus, seadex_best_bonus}`.
     pub async fn resolve_rollup_policy(&self) -> Result<RollupPolicy, CoreError> {
-        let bad_groups = self.get_bad_groups_feed().await?.groups;
+        let bad_groups = self.active_bad_groups().await;
+        let mut seadex_min_bonus_delta = DEFAULT_SEADEX_MIN_BONUS_DELTA;
+        if let Some(ref store) = self.config_store
+            && let Ok(Some((_, auto))) = store
+                .get_json::<crate::settings::AutomationSettings>(
+                    crate::settings::CONFIG_KEY_AUTOMATION,
+                )
+                .await
+            && auto.seadex_enabled
+        {
+            seadex_min_bonus_delta = auto
+                .seadex_preferred_bonus
+                .min(auto.seadex_best_bonus)
+                .max(1);
+        }
         Ok(RollupPolicy {
             bad_groups,
-            seadex_min_bonus_delta: DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            seadex_min_bonus_delta,
         })
     }
 
@@ -131,8 +146,21 @@ impl QualityService {
 
         let epoch = self.ruleset_epoch.load(Ordering::Acquire);
         let rtx = self.db.read().conn().begin().await?;
-        let compiled = Arc::new(load_compiled_ruleset_from_db(&rtx).await?);
+        let (domain_cfs, domain_rps) = load_ruleset_domain_models_from_db(&rtx).await?;
         rtx.commit().await?;
+
+        // Offload regex compilation to `spawn_blocking` after committing the read snapshot so
+        // async worker threads and SQLite read connections are never held across large compiles.
+        let compiled = if domain_cfs.len() + domain_rps.len() >= 16 {
+            tokio::task::spawn_blocking(move || {
+                Arc::new(CompiledRuleset::compile(&domain_cfs, &domain_rps))
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Ruleset compile panicked: {e}")))?
+        } else {
+            Arc::new(CompiledRuleset::compile(&domain_cfs, &domain_rps))
+        };
+
         if self.ruleset_epoch.load(Ordering::Acquire) == epoch {
             let mut guard = self
                 .ruleset_cache
@@ -165,6 +193,31 @@ impl QualityService {
             .await?;
         Ok(Some(res.job_id))
     }
+
+    pub(super) async fn enqueue_detached_targets_recompute(
+        &self,
+        deleted_profile_id: QualityProfileId,
+        target_ids: Vec<i64>,
+    ) -> Result<Option<JobId>, CoreError> {
+        let Some(ref jobs) = self.jobs else {
+            return Ok(None);
+        };
+        let res = jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_RECOMPUTE_PROFILE_CUTOFFS.to_string(),
+                queue_class: QueueClass::Fast,
+                dedup_key: Some(format!(
+                    "recompute_detached_targets:{}",
+                    deleted_profile_id.as_i64()
+                )),
+                priority: 0,
+                payload: json!({ "detached_target_ids": target_ids }),
+                max_attempts: 1,
+                created_by_user_id: None,
+            })
+            .await?;
+        Ok(Some(res.job_id))
+    }
 }
 
 /// Registered `JobHandler` for `JOB_RECOMPUTE_PROFILE_CUTOFFS`.
@@ -173,6 +226,21 @@ pub struct RecomputeProfileCutoffsHandler;
 #[async_trait]
 impl JobHandler for RecomputeProfileCutoffsHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if let Some(arr) = ctx
+            .payload
+            .get("detached_target_ids")
+            .and_then(Value::as_array)
+        {
+            let target_ids: Vec<i64> = arr.iter().filter_map(Value::as_i64).collect();
+            let recomputed = ctx
+                .runtime
+                .targets
+                .recompute_cutoffs_for_detached_targets(&target_ids)
+                .await?;
+            return Ok(Some(json!({
+                "detached_targets_recomputed": recomputed,
+            })));
+        }
         let profile_id = ctx
             .payload
             .get("quality_profile_id")
@@ -190,9 +258,9 @@ impl JobHandler for RecomputeProfileCutoffsHandler {
     }
 }
 
-pub(crate) async fn load_compiled_ruleset_from_db<C: ConnectionTrait>(
+pub(crate) async fn load_ruleset_domain_models_from_db<C: ConnectionTrait>(
     conn: &C,
-) -> Result<CompiledRuleset, sea_orm::DbErr> {
+) -> Result<(Vec<CustomFormat>, Vec<ReleaseProfileRule>), sea_orm::DbErr> {
     let cfs = cf_entity::Entity::find()
         .order_by_asc(cf_entity::Column::Id)
         .all(conn)
@@ -223,5 +291,12 @@ pub(crate) async fn load_compiled_ruleset_from_db<C: ConnectionTrait>(
         })
         .collect();
 
+    Ok((domain_cfs, domain_rps))
+}
+
+pub(crate) async fn load_compiled_ruleset_from_db<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<CompiledRuleset, sea_orm::DbErr> {
+    let (domain_cfs, domain_rps) = load_ruleset_domain_models_from_db(conn).await?;
     Ok(CompiledRuleset::compile(&domain_cfs, &domain_rps))
 }

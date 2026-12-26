@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.11"
+    "version": "2.0.0-rc.12"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -19597,6 +19597,16 @@
           "source": {
             "type": "string",
             "description": "`trash` | `dictionarry` | `both` | `custom`"
+          },
+          "url_etags": {
+            "type": "object",
+            "description": "Per-URL ETag map enabling `304 Not Modified` revalidation for multi-URL feeds (`trash`/`both`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },

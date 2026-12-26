@@ -65,6 +65,8 @@ impl QualityService {
                 Box::pin(async move {
                     verify_tags_exist(tx, &clean.tag_ids).await?;
                     if clean.is_default {
+                        let lock_key = format!("delay_profile_default:{}", clean.media_type.as_str());
+                        marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
                         clear_default_delay_profile(tx, clean.media_type, None).await?;
                     }
                     let saved = delay_profiles::ActiveModel {
@@ -91,8 +93,8 @@ impl QualityService {
                     .map_err(|e| {
                         if is_unique_violation(&e) {
                             CoreError::Conflict(format!(
-                                "Delay profile '{}' already exists",
-                                clean.name
+                                "A default delay profile already exists for media type '{}'",
+                                clean.media_type.as_str()
                             ))
                         } else {
                             CoreError::from(e)
@@ -145,6 +147,8 @@ impl QualityService {
                     verify_tags_exist(tx, &clean.tag_ids).await?;
                     let media_type_changed = existing.media_type != clean.media_type.as_str();
                     if clean.is_default && (!existing.is_default || media_type_changed) {
+                        let lock_key = format!("delay_profile_default:{}", clean.media_type.as_str());
+                        marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
                         clear_default_delay_profile(tx, clean.media_type, Some(id.as_i64())).await?;
                     }
 
@@ -232,10 +236,15 @@ pub(super) async fn hydrate_delay_profiles(
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let tag_rows = delay_profile_tags::Entity::find()
-        .filter(delay_profile_tags::Column::DelayProfileId.is_in(ids))
-        .all(conn)
-        .await?;
+    let mut tag_rows = Vec::new();
+    for chunk in ids.chunks(500) {
+        tag_rows.extend(
+            delay_profile_tags::Entity::find()
+                .filter(delay_profile_tags::Column::DelayProfileId.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?,
+        );
+    }
     let mut tag_map: HashMap<i64, Vec<TagId>> = HashMap::new();
     for tr in tag_rows {
         tag_map

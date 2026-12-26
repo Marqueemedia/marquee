@@ -78,9 +78,10 @@ pub fn categorize_custom_format(
         || text_has_token(&text, "pcm")
         || text.contains("surround")
         || text.contains("audio")
-        || conditions
-            .iter()
-            .any(|c| c.condition_type.eq_ignore_ascii_case("audio_codec"))
+        || conditions.iter().any(|c| {
+            c.condition_type.eq_ignore_ascii_case("audio_codec")
+                || c.condition_type.eq_ignore_ascii_case("audio_channels")
+        })
     {
         return "audio";
     }
@@ -161,6 +162,7 @@ pub fn quality_display_label(canonical: &str) -> String {
         "Bluray-2160p" => "4K Blu-ray".to_string(),
         "WEBDL-2160p" => "4K WEB-DL".to_string(),
         "WEBRip-2160p" => "4K WEBRip".to_string(),
+        "HDTV-2160p" => "4K HDTV".to_string(),
         "Remux-1080p" => "1080p Remux".to_string(),
         "Bluray-1080p" => "1080p Blu-ray".to_string(),
         "WEBDL-1080p" => "1080p WEB-DL".to_string(),

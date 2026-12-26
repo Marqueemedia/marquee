@@ -35,6 +35,13 @@ pub(super) fn merge_tier_entry(
         let was_allowed = existing.allowed;
         existing.allowed |= allowed;
         if allowed && !was_allowed {
+            // Reposition tier when promoted from an earlier disallowed alias (e.g. `BR-DISK` ->
+            // `Bluray-1080p`, `Raw-HD` -> `HDTV-1080p`) so disallowed aliases never outrank
+            // `Remux-1080p` or split contiguous quality groups.
+            if let Some(pos) = order.iter().position(|n| n == &canon) {
+                order.remove(pos);
+            }
+            order.push(canon);
             if min_mb_per_min.is_some() {
                 existing.min_mb_per_min = min_mb_per_min;
             }
@@ -172,6 +179,19 @@ pub fn slugify(input: &str) -> String {
     }
     while out.ends_with('-') {
         out.pop();
+    }
+    // Non-ASCII names produce an empty ASCII slug; emit a deterministic FNV-1a hex suffix so
+    // distinct pasted/synced non-ASCII entries never collide on `"profilarr:"`.
+    if out.is_empty() {
+        let trimmed = input.trim();
+        if !trimmed.is_empty() {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in trimmed.to_lowercase().bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            return format!("u-{hash:016x}");
+        }
     }
     out
 }

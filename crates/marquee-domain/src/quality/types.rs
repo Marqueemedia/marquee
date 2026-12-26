@@ -356,17 +356,30 @@ impl QualityProfile {
     /// `+3000` SeaDex Best score to satisfy `cutoff_met`, preventing permanent cutoff-unmet
     /// sweep loops on Anime profiles.
     pub fn effective_cutoff_format_score_with_seadex(&self, seadex_active: bool) -> i32 {
+        self.effective_cutoff_format_score_with_seadex_bonus(seadex_active, None)
+    }
+
+    /// Variant of [`Self::effective_cutoff_format_score_with_seadex`] honoring an operator-configured
+    /// `seadex_best_bonus` (defaulting to `3000`).
+    pub fn effective_cutoff_format_score_with_seadex_bonus(
+        &self,
+        seadex_active: bool,
+        seadex_best_bonus: Option<i32>,
+    ) -> i32 {
+        let best_bonus = seadex_best_bonus.unwrap_or(3000);
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
             let preset = simple_cfg.anime_preset.as_deref().map(str::trim);
             if seadex_active && simple_cfg.prefer_seadex {
-                return 3000;
+                return best_bonus.max(0);
             }
             if preset.is_some_and(|p| p.eq_ignore_ascii_case("dual_audio")) {
                 return 2000;
             }
             return 0;
         }
+        let has_seadex_score = seadex_active && best_bonus > 0;
         if self.cutoff_format_score > 0
+            && !has_seadex_score
             && !self.format_scores.values().any(|&score| score > 0)
         {
             return 0;
@@ -374,8 +387,8 @@ impl QualityProfile {
         self.cutoff_format_score
     }
 
-    /// Return a copy of this profile where any tier missing an explicit min/max MB/min
-    /// inherits the global file size limit for that tier.
+    /// Return a copy of this profile where any tier missing an explicit min/max/preferred MB/min
+    /// inherits the global file size limit without producing inverted `min > max` ranges.
     pub fn with_global_size_limits(&self, global: &GlobalSizeLimits) -> Self {
         let mut cloned = self.clone();
         for tier in &mut cloned.qualities {
@@ -384,14 +397,32 @@ impl QualityProfile {
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(&tier.name))
             {
+                let explicit_min = tier.min_mb_per_min;
+                let explicit_max = tier.max_mb_per_min;
                 if tier.min_mb_per_min.is_none() {
-                    tier.min_mb_per_min = Some(g.min_mb_per_min);
+                    let inherited_min = match explicit_max {
+                        Some(max_v) if max_v.is_finite() && g.min_mb_per_min > max_v => max_v,
+                        _ => g.min_mb_per_min,
+                    };
+                    tier.min_mb_per_min = Some(inherited_min);
                 }
                 if tier.max_mb_per_min.is_none() {
-                    tier.max_mb_per_min = g.max_mb_per_min;
+                    tier.max_mb_per_min = g.max_mb_per_min.filter(|&g_max| {
+                        !explicit_min.is_some_and(|min_v| min_v.is_finite() && g_max < min_v)
+                    });
                 }
                 if tier.preferred_mb_per_min.is_none() {
-                    tier.preferred_mb_per_min = g.preferred_mb_per_min;
+                    tier.preferred_mb_per_min = g.preferred_mb_per_min.map(|mut p| {
+                        if let Some(min_v) = tier.min_mb_per_min.filter(|v| v.is_finite()) {
+                            p = p.max(min_v);
+                        }
+                        if let Some(max_v) =
+                            tier.max_mb_per_min.filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            p = p.min(max_v);
+                        }
+                        p
+                    });
                 }
             }
         }

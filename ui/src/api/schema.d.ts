@@ -4720,6 +4720,10 @@ export interface components {
             last_synced_at?: string | null;
             /** @description `trash` | `dictionarry` | `both` | `custom` */
             source?: string;
+            /** @description Per-URL ETag map enabling `304 Not Modified` revalidation for multi-URL feeds (`trash`/`both`). */
+            url_etags?: {
+                [key: string]: string;
+            };
         };
         BlocklistEntryResponse: {
             /** Format: date-time */
