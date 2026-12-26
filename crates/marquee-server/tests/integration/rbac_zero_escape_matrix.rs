@@ -277,7 +277,7 @@ async fn exhaustive_v1_route_auth_matrix_and_session_isolation() {
             CreateUserInput {
                 username: "zero_user".to_string(),
                 email: None,
-                password: Some("ZeroPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ZeroPass123!".to_string())),
                 role_ids: vec![empty_role.id],
                 disabled: false,
             },
@@ -423,7 +423,7 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
             CreateUserInput {
                 username: "matrix_viewer".to_string(),
                 email: None,
-                password: Some("ViewerPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ViewerPass123!".to_string())),
                 role_ids: vec![viewer_role.id],
                 disabled: false,
             },
@@ -1022,7 +1022,7 @@ async fn step1_hardening_regressions_subpath_csrf_fa_groups_idp_roles_import_lis
             CreateUserInput {
                 username: "Élodie".to_string(),
                 email: None,
-                password: Some("UnicodePass123!".to_string()),
+                password: Some(secrecy::SecretString::from("UnicodePass123!".to_string())),
                 role_ids: vec![viewer_role.id],
                 disabled: false,
             },
@@ -1120,7 +1120,7 @@ async fn custom_script_notification_enforces_interactive_admin_session_only() {
             CreateUserInput {
                 username: "settings_delegate".to_string(),
                 email: None,
-                password: Some("DelegatePass123!".to_string()),
+                password: Some(secrecy::SecretString::from("DelegatePass123!".to_string())),
                 role_ids: vec![settings_role.id],
                 disabled: false,
             },

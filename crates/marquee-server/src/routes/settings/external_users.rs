@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -198,11 +198,10 @@ fn validate_bounded_text(
 )]
 async fn list_plex_auth_users(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     body: Option<Json<Option<PlexAuthUsersBody>>>,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
     let (discovery_token, machine_id) = match body {
         Some(Json(Some(b))) => (b.discovery_token, b.machine_id),
         _ => (None, None),
@@ -210,11 +209,12 @@ async fn list_plex_auth_users(
     let res = state
         .runtime
         .external_auth
-        .list_plex_auth_users(
+        .list_plex_auth_users_for_actor(
             state.runtime.media_servers.plex_discovery(),
-            &principal.user_id.to_string(),
-            discovery_token.as_ref().map(|s| s.expose_secret()),
+            &principal,
+            discovery_token.as_ref(),
             machine_id.as_deref(),
+            ctx.audit_context(),
         )
         .await?;
     Ok(Json(res.into()))
@@ -230,15 +230,13 @@ async fn list_plex_auth_users(
 )]
 async fn list_jellyfin_auth_users(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(_principal): SessionSystemSettingsAndUsers,
     Query(q): Query<JellyfinAuthUsersQuery>,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
     let res = state
         .runtime
         .external_auth
-        .list_jellyfin_auth_users(q.media_server_id, &state.runtime.secret_key)
+        .list_jellyfin_auth_users(q.media_server_id)
         .await?;
     Ok(Json(res.into()))
 }

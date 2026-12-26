@@ -1,5 +1,22 @@
 [
   {
+    "version": "2.0.0-rc.15",
+    "date": "2026-12-26",
+    "title": "Auth, IAM, External Auth & Security Middleware Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized auth, IAM, external auth, and server security modules into cohesive submodules under 800 lines (auth/{mod,principal,session_store,validation,lockout,sessions,local_login,passwords}, iam/{anti_escalation,user_views,user_overrides,users}, external_auth/identity/{mod,role_sync}, external_auth/oidc/{mod,jwt}, middleware/{mod,rate_limit,csrf,headers_audit,extractors}, proxy/{mod,validation,context,tests}, and router/{mod,layers}) with synced CODEBASE_MAP.md",
+      "Unified canonical PostgreSQL row-lock ordering (Admin role -> settings(auth) -> sorted roles -> sorted users) across auth, IAM, settings, and external auth write transactions, plus advisory locks and idempotent role inserts on concurrent external identity provisioning",
+      "Added get_auth_public() to avoid decrypting OIDC secrets on hot paths, single-pass build_user_view queries, cancellation-aware batched session/audit pruning, and SecretString wrapping across SetupRequest, CreateUserInput, UpdateUserInput, OidcCallbackBody.code, PKCE verifiers, Plex PIN/discovery tokens, and Jellyfin login passwords"
+    ],
+    "fixed": [
+      "Fixed SessionStore revocation ordering so cache eviction and run_pending_tasks() complete before bumping invalidation_epoch, added get_with_epoch under invalidation_lock.read(), and collapsed >64-item batch invalidations into a single AuthInvalidation::All event",
+      "Hardened IAM & RBAC: scoped API keys with all 14 permissions are never is_effective_admin, revoking a user's last provider identity prunes orphaned IdP-synced roles while protecting the last Admin, live authorization checks run before target-state 409 conflicts, Forward-Auth settings changes atomically delete forward_auth sessions in write_tx, and role matching/fallbacks are Unicode-safe and SQLite-gated",
+      "Hardened OIDC & external auth: required non-empty matching discovery issuer cached only after validation, blocked public-to-private back-channel SSRF, failed closed on userinfo errors/SSRF when group_role_map requires userinfo groups, enforced JWK key-type/curve matching and required iat claims, serialized JWKS refreshes via session_lock, gated global Plex discovery credential persistence to effective Admins via ConfigStore with audit logs, enforced Jellyfin issuer origin checks, and prevented non-login providers from resolving in get_provider_token",
+      "Hardened proxy/CSP/SSE/middleware: strict CSP3 frame-ancestors validation and CIDR host-bit truncation, empty GeneralSettings.frame_ancestors default so explicit 'self' tightens env defaults (and requires interactive Admin session), SSE personal ImportListSynced gated to interactive sessions with lists.personal plus capped ?events= filters and resync payloads without missed counts, Arr v3 429 audit logging, per-IP failed-cookie rate limiting, constant-time OIDC state cookie comparison, and OriginalUri audit paths"
+    ]
+  },
+  {
     "version": "2.0.0-rc.14",
     "date": "2026-12-26",
     "title": "Download Clients, Grab Failover, CDH Polling & Arr v3 Client Hardening",

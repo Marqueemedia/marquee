@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_url_secrets,
-    reject_cloud_metadata_url, validate_base_url,
+    validate_base_url,
 };
 use crate::resilience::ClassifiedHttpError;
 
@@ -85,8 +85,7 @@ impl JellyfinMediaServerClient {
         if token.is_empty() {
             return Err(ClassifiedHttpError::permanent("API token is required").into());
         }
-        let base = self.config.base_url.trim().trim_end_matches('/').to_string();
-        reject_cloud_metadata_url(&base)
+        let base = validate_base_url(self.config.base_url.trim(), "")
             .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
         Ok((base, token))
     }
@@ -493,8 +492,7 @@ impl JellyfinAuthClient {
         device_id: &str,
         api_token: &str,
     ) -> std::result::Result<Vec<JellyfinDirectoryUser>, JellyfinAuthError> {
-        let base = server_url.trim().trim_end_matches('/');
-        reject_cloud_metadata_url(base)
+        let base = validate_base_url(server_url.trim(), "")
             .map_err(|e| JellyfinAuthError::External(e.to_string()))?;
         let client = self
             .http

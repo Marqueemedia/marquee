@@ -113,11 +113,11 @@ struct PendingPlexPin {
 #[derive(Clone)]
 struct DiscoveredPlexSession {
     user_id: String,
-    account_auth_token: String,
+    account_auth_token: SecretString,
     client_identifier: String,
     api_base_url: String,
     /// Map of `machine_id` -> server-specific `access_token` (or account token fallback).
-    server_tokens: HashMap<String, String>,
+    server_tokens: HashMap<String, SecretString>,
     /// Map of `machine_id` -> discovered connection URIs (used to bind token resolution to discovered origins).
     server_uris: HashMap<String, Vec<String>>,
 }
@@ -154,9 +154,12 @@ impl PlexDiscoveryStore {
             return None;
         }
         if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return session.server_tokens.get(mid).cloned();
+            return session
+                .server_tokens
+                .get(mid)
+                .map(|s| s.expose_secret().to_string());
         }
-        Some(session.account_auth_token)
+        Some(session.account_auth_token.expose_secret().to_string())
     }
 
     /// Resolves a server token along with the discovered connection URIs for `machine_id`
@@ -175,7 +178,11 @@ impl PlexDiscoveryStore {
         if session.user_id != user_id {
             return None;
         }
-        let token = session.server_tokens.get(mid)?.clone();
+        let token = session
+            .server_tokens
+            .get(mid)?
+            .expose_secret()
+            .to_string();
         let uris = session.server_uris.get(mid).cloned().unwrap_or_default();
         Some((token, uris))
     }
@@ -184,7 +191,7 @@ impl PlexDiscoveryStore {
         &self,
         user_id: &str,
         discovery_token: &str,
-    ) -> Option<(String, String, String)> {
+    ) -> Option<(SecretString, String, String)> {
         let session = self.sessions.get(discovery_token).await?;
         if session.user_id != user_id {
             return None;
@@ -684,7 +691,10 @@ pub async fn poll_discovery_pin(
             .filter(|s| !s.is_empty())
             .unwrap_or(&auth_token)
             .to_string();
-        server_tokens.insert(resource.client_identifier.clone(), effective_token);
+        server_tokens.insert(
+            resource.client_identifier.clone(),
+            SecretString::from(effective_token),
+        );
 
         let mut seen_uris = Vec::new();
         let mut connections: Vec<DiscoveredPlexConnection> = Vec::new();
@@ -757,7 +767,7 @@ pub async fn poll_discovery_pin(
             discovery_token.clone(),
             DiscoveredPlexSession {
                 user_id: user_id.to_string(),
-                account_auth_token: auth_token,
+                account_auth_token: auth_token_sec,
                 client_identifier: pending.client_identifier,
                 api_base_url: pending.api_base_url,
                 server_tokens,
@@ -826,7 +836,7 @@ pub async fn fetch_server_users(
         http,
         &api_base_url,
         &client_identifier,
-        &auth_token,
+        auth_token.expose_secret(),
         machine_id,
     )
     .await
@@ -1180,7 +1190,10 @@ mod tests {
     async fn resolve_token_does_not_fallback_to_account_token_for_unknown_machine_id() {
         let store = PlexDiscoveryStore::new();
         let mut server_tokens = HashMap::new();
-        server_tokens.insert("machine-1".to_string(), "server-scoped-token".to_string());
+        server_tokens.insert(
+            "machine-1".to_string(),
+            SecretString::from("server-scoped-token"),
+        );
         let mut server_uris = HashMap::new();
         server_uris.insert(
             "machine-1".to_string(),
@@ -1192,7 +1205,7 @@ mod tests {
                 "disc-1".to_string(),
                 DiscoveredPlexSession {
                     user_id: "user-a".to_string(),
-                    account_auth_token: "full-account-token".to_string(),
+                    account_auth_token: SecretString::from("full-account-token"),
                     client_identifier: "marquee-test".to_string(),
                     api_base_url: "https://plex.tv".to_string(),
                     server_tokens,

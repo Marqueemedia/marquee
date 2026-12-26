@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use marquee_db::PgLockExt;
 use marquee_db::entities::{job_schedules, roles, user_roles, users};
 use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 use marquee_integrations::http::{HttpClientFactory, same_url_origin, validate_base_url};
@@ -419,13 +418,18 @@ impl SettingsService {
             .unwrap_or_default())
     }
 
-    pub async fn get_auth(&self) -> Result<AuthSettingsView, CoreError> {
-        let settings = self
+    /// Loads public (non-secret) auth settings without decrypting `CONFIG_KEY_AUTH_SECRETS`.
+    pub async fn get_auth_public(&self) -> Result<AuthSettings, CoreError> {
+        Ok(self
             .config
             .get_json::<AuthSettings>(CONFIG_KEY_AUTH)
             .await?
             .map(|(_, v)| v)
-            .unwrap_or_default();
+            .unwrap_or_default())
+    }
+
+    pub async fn get_auth(&self) -> Result<AuthSettingsView, CoreError> {
+        let settings = self.get_auth_public().await?;
         let secrets = self.get_auth_secrets().await?;
         Ok(AuthSettingsView {
             settings,
@@ -454,10 +458,25 @@ impl SettingsService {
 
     pub async fn update_auth_for_actor_context(
         &self,
-        mut input: UpdateAuthSettingsInput,
+        input: UpdateAuthSettingsInput,
         actor_id: Option<UserId>,
         actor_permissions: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<AuthSettingsView, CoreError> {
+        let (view, _) = self
+            .update_auth_for_actor_context_with_revocation(input, actor_id, actor_permissions)
+            .await?;
+        Ok(view)
+    }
+
+    /// Updates auth settings atomically inside `write_tx`. Returns `(view, forward_auth_revoked)`
+    /// where `forward_auth_revoked` is `true` when existing `forward_auth` DB sessions were
+    /// deleted (caller must invalidate `SessionStore` post-commit).
+    pub async fn update_auth_for_actor_context_with_revocation(
+        &self,
+        mut input: UpdateAuthSettingsInput,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<(AuthSettingsView, bool), CoreError> {
         if input.settings.session_lifetime_days < 1 || input.settings.session_lifetime_days > 365 {
             return Err(CoreError::validation(
                 "session_lifetime_days must be between 1 and 365",
@@ -648,8 +667,9 @@ impl SettingsService {
         let config_store = self.config.clone();
 
         // Execute live actor authorization, role existence/anti-escalation, last-Admin lockout
-        // verification, OIDC secret-origin verification, and settings writes atomically in `write_tx`.
-        let (has_oidc_client_secret, secret_changed) = self
+        // verification, OIDC secret-origin verification, forward-auth revocation, and settings
+        // writes atomically in `write_tx`.
+        let (has_oidc_client_secret, secret_changed, forward_auth_revoked) = self
             .config
             .db()
             .write_tx(|tx| {
@@ -660,18 +680,15 @@ impl SettingsService {
                 let actor_perms_cap = actor_perms_cap.clone();
                 let config_store = config_store.clone();
                 Box::pin(async move {
-                    // Serialize concurrent Admin lockout mutations with `ensure_not_last_admin`
-                    // by taking an exclusive row lock on `roles(Admin)` on PostgreSQL first.
-                    let admin_role = roles::Entity::find()
-                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
-                        .lock_exclusive_pg(tx)
-                        .one(tx)
-                        .await?;
+                    // Canonical PG lock order: Admin role -> settings(auth).
+                    let admin_role = crate::iam::anti_escalation::lock_admin_role_tx(tx).await?;
+                    let _ = crate::iam::anti_escalation::lock_settings_auth_tx(tx).await?;
 
                     let live_actor = crate::iam::resolve_actor_context_tx(
                         tx,
                         actor_id,
                         actor_perms_cap.as_ref(),
+                        false,
                     )
                     .await?;
                     if let Some(ref actor) = live_actor {
@@ -807,12 +824,12 @@ impl SettingsService {
                                     "Only Admins can configure '{field}' to assign system role '{role_name}'"
                                 )));
                             }
-                            let role_perms = crate::iam::users::load_roles_effective_permissions_conn(
+                            let role_perms = crate::iam::load_roles_effective_permissions_conn(
                                 tx,
                                 &[role_row.id],
                             )
                             .await?;
-                            crate::iam::users::ensure_perms_subset(
+                            crate::iam::ensure_perms_subset(
                                 &actor.permissions,
                                 &role_perms,
                                 &format!(
@@ -865,6 +882,23 @@ impl SettingsService {
                         secret_changed = true;
                     }
 
+                    let prev_fa = &prev_auth.forward_auth;
+                    let next_fa = &next_settings.forward_auth;
+                    let forward_auth_revoked = (prev_fa.enabled && !next_fa.enabled)
+                        || (prev_fa.enabled
+                            && (prev_fa.effective_headers() != next_fa.effective_headers()
+                                || prev_fa.group_role_map != next_fa.group_role_map
+                                || prev_fa.default_role != next_fa.default_role));
+                    if forward_auth_revoked {
+                        marquee_db::entities::sessions::Entity::delete_many()
+                            .filter(
+                                marquee_db::entities::sessions::Column::AuthProvider
+                                    .eq("forward_auth"),
+                            )
+                            .exec(tx)
+                            .await?;
+                    }
+
                     config_store
                         .upsert_json_tx(tx, CONFIG_KEY_AUTH, &next_settings, SCHEMA_VERSION)
                         .await?;
@@ -882,7 +916,11 @@ impl SettingsService {
                         .oidc_client_secret
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty());
-                    Ok::<(bool, bool), CoreError>((has_secret, secret_changed))
+                    Ok::<(bool, bool, bool), CoreError>((
+                        has_secret,
+                        secret_changed,
+                        forward_auth_revoked,
+                    ))
                 })
             })
             .await?;
@@ -892,10 +930,13 @@ impl SettingsService {
             self.config.invalidate_key(CONFIG_KEY_AUTH_SECRETS).await;
         }
 
-        Ok(AuthSettingsView {
-            settings: next_settings,
-            has_oidc_client_secret,
-        })
+        Ok((
+            AuthSettingsView {
+                settings: next_settings,
+                has_oidc_client_secret,
+            },
+            forward_auth_revoked,
+        ))
     }
 
     pub async fn get_automation(&self) -> Result<AutomationSettings, CoreError> {

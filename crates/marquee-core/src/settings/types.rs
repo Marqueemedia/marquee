@@ -22,7 +22,7 @@ pub struct GeneralSettings {
     pub public_url: String,
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
-    #[serde(default = "default_frame_ancestors")]
+    #[serde(default)]
     pub frame_ancestors: String,
     #[serde(default = "default_timezone")]
     pub timezone: String,
@@ -38,9 +38,6 @@ pub struct GeneralSettings {
 
 fn default_instance_name() -> String {
     "Marquee".to_string()
-}
-fn default_frame_ancestors() -> String {
-    "'self'".to_string()
 }
 fn default_timezone() -> String {
     "UTC".to_string()
@@ -64,7 +61,7 @@ impl Default for GeneralSettings {
             instance_name: default_instance_name(),
             public_url: String::new(),
             trusted_proxies: Vec::new(),
-            frame_ancestors: default_frame_ancestors(),
+            frame_ancestors: String::new(),
             timezone: default_timezone(),
             language: default_language(),
             log_level: default_log_level(),

@@ -10,20 +10,50 @@
 //! # Security Invariants
 //! - Uses `HttpClientFactory::get_or_build_no_redirects` + `reject_cloud_metadata_url` pre-flight
 //!   on every endpoint URL (discovery, token, JWKS, userinfo).
-//! - Caps response bodies with `read_limited_json` (`DEFAULT_MAX_RESPONSE_BYTES`).
+//! - Caps response bodies with `read_limited_json` (`SMALL_MAX_RESPONSE_BYTES`).
 //! - Strips URLs from all transport errors (`e.without_url()`).
+//! - Encodes `client_secret_basic` credentials per RFC 6749 §2.3.1 (form-URL-encode before Base64).
 
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use moka::future::Cache;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_urls_in_text,
-    reject_cloud_metadata_url, validate_base_url,
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, SsrfBlockedError, read_limited_json,
+    redact_urls_in_text, reject_cloud_metadata_url, validate_base_url,
 };
+
+fn is_ssrf_blocked(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<SsrfBlockedError>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn map_reqwest_oidc_error(action: &str, err: reqwest::Error) -> OidcHttpError {
+    if is_ssrf_blocked(&err) {
+        OidcHttpError::SsrfBlocked(format!("{action} blocked by SSRF protection"))
+    } else {
+        OidcHttpError::External(format!("{action}: {}", err.without_url()))
+    }
+}
+
+fn encode_basic_auth_rfc6749(client_id: &str, client_secret: &str) -> String {
+    let enc_id: String = url::form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
+    let enc_sec: String = url::form_urlencoded::byte_serialize(client_secret.as_bytes()).collect();
+    format!(
+        "Basic {}",
+        BASE64_STANDARD.encode(format!("{enc_id}:{enc_sec}"))
+    )
+}
 
 const DEFAULT_DISCOVERY_TTL: Duration = Duration::from_secs(900);
 
@@ -106,6 +136,8 @@ pub enum OidcHttpError {
     Validation(String),
     #[error("{0}")]
     Unauthorized(String),
+    #[error("{0}")]
+    SsrfBlocked(String),
     #[error("{message}")]
     HttpStatus { status: u16, message: String },
     #[error("{0}")]
@@ -138,7 +170,22 @@ impl OidcHttpClient {
         self.discovery_cache.invalidate_all();
     }
 
-    /// Fetches and caches `{issuer}/.well-known/openid-configuration` (returns `(validated_issuer, doc)`).
+    /// Stores a discovery document in the cache only after callers validate issuer, endpoints,
+    /// HTTPS downgrade, and SSRF invariants.
+    pub async fn cache_validated_discovery(
+        &self,
+        validated_issuer: &str,
+        allow_insecure_tls: bool,
+        doc: OidcDiscoveryDoc,
+    ) {
+        self.discovery_cache
+            .insert((validated_issuer.to_string(), allow_insecure_tls), doc)
+            .await;
+    }
+
+    /// Fetches `{issuer}/.well-known/openid-configuration` (returns `(validated_issuer, doc)`).
+    /// Callers must invoke [`Self::cache_validated_discovery`] after validating the document
+    /// (and never cache when `bypass_cache` is `true`).
     pub async fn fetch_discovery(
         &self,
         issuer_url: &str,
@@ -151,8 +198,13 @@ impl OidcHttpClient {
                 "OIDC issuer_url is required".to_string(),
             ));
         }
-        let validated_issuer = validate_base_url(raw_issuer, "")
-            .map_err(|e| OidcHttpError::Validation(e.to_string()))?;
+        let validated_issuer = validate_base_url(raw_issuer, "").map_err(|e| {
+            if is_ssrf_blocked(e.as_ref()) {
+                OidcHttpError::SsrfBlocked(e.to_string())
+            } else {
+                OidcHttpError::Validation(e.to_string())
+            }
+        })?;
 
         let cache_key = (validated_issuer.clone(), allow_insecure_tls);
         if !bypass_cache && let Some(cached) = self.discovery_cache.get(&cache_key).await {
@@ -171,9 +223,7 @@ impl OidcHttpClient {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| {
-                OidcHttpError::External(format!("OIDC discovery failed: {}", e.without_url()))
-            })?;
+            .map_err(|e| map_reqwest_oidc_error("OIDC discovery failed", e))?;
 
         if !res.status().is_success() {
             return Err(OidcHttpError::HttpStatus {
@@ -181,13 +231,12 @@ impl OidcHttpClient {
                 message: format!("OIDC discovery returned HTTP {}", res.status()),
             });
         }
-        let doc: OidcDiscoveryDoc = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        let doc: OidcDiscoveryDoc = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
             .await
             .map_err(|e| {
                 OidcHttpError::External(format!("Invalid OIDC discovery document: {e}"))
             })?;
 
-        self.discovery_cache.insert(cache_key, doc.clone()).await;
         Ok((validated_issuer, doc))
     }
 
@@ -198,7 +247,7 @@ impl OidcHttpClient {
         req: OidcTokenExchangeRequest<'_>,
     ) -> std::result::Result<OidcTokenResponse, OidcHttpError> {
         reject_cloud_metadata_url(req.token_endpoint)
-            .map_err(|e| OidcHttpError::External(e.to_string()))?;
+            .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(req.allow_insecure_tls, None)
@@ -217,7 +266,10 @@ impl OidcHttpClient {
             .header("Accept", "application/json");
         match (req.auth_method, req.client_secret.filter(|s| !s.is_empty())) {
             (OidcTokenAuthMethod::ClientSecretBasic, Some(secret)) => {
-                builder = builder.basic_auth(req.client_id, Some(secret));
+                builder = builder.header(
+                    reqwest::header::AUTHORIZATION,
+                    encode_basic_auth_rfc6749(req.client_id, secret),
+                );
             }
             (_, Some(secret)) => {
                 form.push(("client_id", req.client_id));
@@ -228,18 +280,29 @@ impl OidcHttpClient {
             }
         }
 
-        let token_res = builder.form(&form).send().await.map_err(|e| {
-            OidcHttpError::External(format!("OIDC token exchange failed: {}", e.without_url()))
-        })?;
+        let token_res = builder
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_oidc_error("OIDC token exchange failed", e))?;
 
-        if !token_res.status().is_success() {
-            return Err(OidcHttpError::Unauthorized(format!(
-                "OIDC token endpoint rejected authorization code (HTTP {})",
-                token_res.status()
-            )));
+        let status = token_res.status();
+        if !status.is_success() {
+            if matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                return Err(OidcHttpError::Unauthorized(format!(
+                    "OIDC token endpoint rejected authorization code (HTTP {status})"
+                )));
+            }
+            return Err(OidcHttpError::HttpStatus {
+                status: status.as_u16(),
+                message: format!("OIDC token endpoint returned HTTP {status}"),
+            });
         }
 
-        read_limited_json(token_res, DEFAULT_MAX_RESPONSE_BYTES)
+        read_limited_json(token_res, SMALL_MAX_RESPONSE_BYTES)
             .await
             .map_err(|e| OidcHttpError::External(format!("Invalid OIDC token response: {e}")))
     }
@@ -250,7 +313,8 @@ impl OidcHttpClient {
         jwks_uri: &str,
         allow_insecure_tls: bool,
     ) -> std::result::Result<Value, OidcHttpError> {
-        reject_cloud_metadata_url(jwks_uri).map_err(|e| OidcHttpError::External(e.to_string()))?;
+        reject_cloud_metadata_url(jwks_uri)
+            .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(allow_insecure_tls, None)
@@ -262,16 +326,14 @@ impl OidcHttpClient {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| {
-                OidcHttpError::External(format!("OIDC JWKS fetch failed: {}", e.without_url()))
-            })?;
+            .map_err(|e| map_reqwest_oidc_error("OIDC JWKS fetch failed", e))?;
         if !res.status().is_success() {
             return Err(OidcHttpError::HttpStatus {
                 status: res.status().as_u16(),
                 message: format!("OIDC JWKS endpoint returned HTTP {}", res.status()),
             });
         }
-        read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
             .await
             .map_err(|e| OidcHttpError::External(format!("Invalid OIDC JWKS JSON: {e}")))
     }
@@ -284,7 +346,7 @@ impl OidcHttpClient {
         allow_insecure_tls: bool,
     ) -> std::result::Result<Value, OidcHttpError> {
         reject_cloud_metadata_url(userinfo_endpoint)
-            .map_err(|e| OidcHttpError::External(e.to_string()))?;
+            .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
         let client = self
             .http
             .get_or_build_no_redirects(allow_insecure_tls, None)
@@ -297,12 +359,7 @@ impl OidcHttpClient {
             .bearer_auth(access_token)
             .send()
             .await
-            .map_err(|e| {
-                OidcHttpError::External(format!(
-                    "OIDC userinfo request failed: {}",
-                    e.without_url()
-                ))
-            })?;
+            .map_err(|e| map_reqwest_oidc_error("OIDC userinfo request failed", e))?;
 
         let status = res.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -316,7 +373,7 @@ impl OidcHttpClient {
                 message: format!("OIDC userinfo returned HTTP {status}"),
             });
         }
-        read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
             .await
             .map_err(|e| OidcHttpError::External(format!("Invalid OIDC userinfo JSON: {e}")))
     }
@@ -359,7 +416,9 @@ mod tests {
             .await;
 
         let oidc = OidcHttpClient::new(HttpClientFactory::new_default());
-        let (_, doc1) = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
+        let (iss1, doc1) = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
+        oidc.cache_validated_discovery(&iss1, false, doc1.clone())
+            .await;
         let (_, doc2) = oidc.fetch_discovery(&srv.uri(), false, false).await.unwrap();
         assert_eq!(doc1.token_endpoint, doc2.token_endpoint);
         assert_eq!(
@@ -381,5 +440,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tok.access_token.as_deref(), Some("acc-1"));
+    }
+
+    #[test]
+    fn basic_auth_rfc6749_form_encodes_special_chars_before_base64() {
+        let hdr = encode_basic_auth_rfc6749("id:with+slash/eq=", "sec%20&+/:=");
+        let encoded = hdr.strip_prefix("Basic ").unwrap();
+        let decoded = String::from_utf8(BASE64_STANDARD.decode(encoded).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            "id%3Awith%2Bslash%2Feq%3D:sec%2520%26%2B%2F%3A%3D"
+        );
     }
 }

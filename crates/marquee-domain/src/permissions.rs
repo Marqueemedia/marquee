@@ -4,7 +4,7 @@
 //! [`LOGIN_IDENTITY_PROVIDERS`], and pure [`compute_effective_permissions`] resolution.
 //! Does *not* own database persistence, session caching, or HTTP extraction (`marquee-core` /
 //! `marquee-server`).
-//! Invariants: system `Admin` always expands to all 13 canonical permissions and cannot be
+//! Invariants: system `Admin` always expands to all 14 canonical permissions and cannot be
 //! stripped by `Deny` overrides; non-login providers (e.g. `mdblist`) are never login identities.
 
 use std::collections::BTreeSet;

@@ -14,7 +14,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.com".to_string()),
-                password: "StrongPassword123!".to_string(),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
             },
             None,
             None,
@@ -128,7 +128,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
             CreateUserInput {
                 username: "curator".to_string(),
                 email: Some("curator@example.com".to_string()),
-                password: Some("CuratorPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("CuratorPass123!".to_string())),
                 role_ids: vec![custom_role.id],
                 disabled: false,
             },
@@ -209,7 +209,11 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
 
     let (jf_principal, _jf_token) = runtime
         .external_auth
-        .jellyfin_login("bob_jf", "pass", marquee_core::AuditContext::default())
+        .jellyfin_login(
+            "bob_jf",
+            &secrecy::SecretString::from("pass".to_string()),
+            marquee_core::AuditContext::default(),
+        )
         .await
         .expect("jellyfin login");
     assert_eq!(jf_principal.username, "bob_jf");
@@ -306,6 +310,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
             "aud": "marquee-client",
             "sub": "sub-carol-42",
             "nonce": nonce,
+            "iat": Utc::now().timestamp(),
             "exp": (Utc::now().timestamp() + 300),
             "preferred_username": "carol",
             "email": "carol@example.com"
@@ -572,13 +577,45 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
         .await
         .expect("create jellyfin media server");
 
+    // Configure auth jellyfin.server_url to match the media server origin (M-13).
+    let mut jf_auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    jf_auth_cfg.jellyfin.server_url = mock.uri();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: jf_auth_cfg.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("set jellyfin auth server_url");
+
     let jf_users = runtime
         .external_auth
-        .list_jellyfin_auth_users(Some(jf_server.id), &runtime.secret_key)
+        .list_jellyfin_auth_users(Some(jf_server.id))
         .await
         .expect("list_jellyfin_auth_users must decrypt per-row AAD token");
     assert_eq!(jf_users.server_users.len(), 1);
     assert_eq!(jf_users.server_users[0].username, "Alice");
+
+    // Mismatched auth jellyfin.server_url must be rejected (M-13).
+    jf_auth_cfg.jellyfin.server_url = "http://127.0.0.1:1".to_string();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: jf_auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("change jellyfin auth server_url");
+    let mismatch_err = runtime
+        .external_auth
+        .list_jellyfin_auth_users(Some(jf_server.id))
+        .await
+        .expect_err("mismatched jellyfin server URL must fail");
+    assert!(matches!(
+        mismatch_err,
+        marquee_core::CoreError::Validation { .. }
+    ));
 }
 #[tokio::test]
 async fn external_auth_audit_hardening_and_role_sync() {
@@ -594,7 +631,7 @@ async fn external_auth_audit_hardening_and_role_sync() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.com".to_string()),
-                password: "StrongPassword123!".to_string(),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
             },
             None,
             None,
@@ -649,12 +686,12 @@ async fn external_auth_audit_hardening_and_role_sync() {
             })))
             .mount_as_scoped(&mock)
             .await;
-        let res = runtime
+        let err = runtime
             .external_auth
             .test_oidc_discovery(&mock.uri(), false)
             .await
-            .expect("blank doc.issuer must fall back to configured issuer");
-        assert_eq!(res.issuer, mock.uri());
+            .expect_err("blank doc.issuer must be rejected per OIDC Discovery 4.3");
+        assert!(matches!(err, marquee_core::CoreError::External(_)));
     }
 
     // 2. Forward-Auth multi-group role mapping (order-independent) + role sync on subsequent login +
@@ -914,7 +951,7 @@ async fn external_auth_audit_hardening_and_role_sync() {
         .external_auth
         .jellyfin_login(
             "baduser",
-            "badpass",
+            &secrecy::SecretString::from("badpass".to_string()),
             marquee_core::AuditContext::new(Some("203.0.113.9".to_string()), None),
         )
         .await
@@ -948,7 +985,7 @@ async fn auth_and_iam_stage1a_hardening() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.com".to_string()),
-                password: "StrongPassword123!".to_string(),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
             },
             Some("127.0.0.1".to_string()),
             Some("TestAgent/1.0".to_string()),
@@ -1015,7 +1052,7 @@ async fn auth_and_iam_stage1a_hardening() {
             CreateUserInput {
                 username: "disabled_acct".to_string(),
                 email: None,
-                password: Some("ValidPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ValidPass123!".to_string())),
                 role_ids: vec![],
                 disabled: true,
             },
@@ -1131,7 +1168,7 @@ async fn auth_and_iam_stage1a_hardening() {
             UpdateUserInput {
                 username: None,
                 email: None,
-                password: Some("RotatedPass789!".to_string()),
+                password: Some(secrecy::SecretString::from("RotatedPass789!".to_string())),
                 role_ids: None,
                 disabled: Some(false),
             },
@@ -1177,7 +1214,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.com".to_string()),
-                password: "StrongPassword123!".to_string(),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
             },
             None,
             None,
@@ -1696,7 +1733,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
             CreateUserInput {
                 username: "delegated_mgr".to_string(),
                 email: None,
-                password: Some("DelegatedPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("DelegatedPass123!".to_string())),
                 role_ids: vec![user_mgr_role.id],
                 disabled: false,
             },
@@ -1714,7 +1751,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
                 CreateUserInput {
                     username: "escalated_admin".to_string(),
                     email: None,
-                    password: Some("EscPass123!".to_string()),
+                    password: Some(secrecy::SecretString::from("EscPass123!".to_string())),
                     role_ids: vec![admin_role_id],
                     disabled: false,
                 },
@@ -1751,7 +1788,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
                 UpdateUserInput {
                     username: None,
                     email: None,
-                    password: Some("HijackedPass123!".to_string()),
+                    password: Some(secrecy::SecretString::from("HijackedPass123!".to_string())),
                     role_ids: None,
                     disabled: None,
                 },
@@ -1790,7 +1827,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
                 CreateUserInput {
                     username: "viewer_attempt".to_string(),
                     email: None,
-                    password: Some("ViewerPass123!".to_string()),
+                    password: Some(secrecy::SecretString::from("ViewerPass123!".to_string())),
                     role_ids: vec![viewer_role_id],
                     disabled: false,
                 },
@@ -1820,7 +1857,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
             CreateUserInput {
                 username: "lower_user".to_string(),
                 email: None,
-                password: Some("LowerPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("LowerPass123!".to_string())),
                 role_ids: vec![lib_only_role.id],
                 disabled: false,
             },
@@ -1884,7 +1921,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.com".to_string()),
-                password: "StrongPassword123!".to_string(),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
             },
             None,
             None,
@@ -1912,7 +1949,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             CreateUserInput {
                 username: "auth_delegate".to_string(),
                 email: None,
-                password: Some("DelegatePass123!".to_string()),
+                password: Some(secrecy::SecretString::from("DelegatePass123!".to_string())),
                 role_ids: vec![delegated_role.id],
                 disabled: false,
             },
@@ -2133,14 +2170,20 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
     // stale `source = "forward_auth"` row still exists!
     let mut fa_cleared = fa_cfg.clone();
     fa_cleared.forward_auth.group_role_map.clear();
-    runtime
+    let (_updated_fa, fa_revoked) = runtime
         .settings
-        .update_auth(UpdateAuthSettingsInput {
-            settings: fa_cleared.clone(),
-            oidc_client_secret: None,
-        })
+        .update_auth_for_actor_context_with_revocation(
+            UpdateAuthSettingsInput {
+                settings: fa_cleared.clone(),
+                oidc_client_secret: None,
+            },
+            None,
+            None,
+        )
         .await
         .unwrap();
+    assert!(fa_revoked, "clearing group_role_map must revoke forward_auth sessions atomically");
+    runtime.auth.sessions().invalidate_all().await;
     assert!(
         !runtime
             .external_auth
@@ -2150,13 +2193,8 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
         "stale forward_auth role row must fail verify_forward_auth_live_groups when group_role_map is cleared"
     );
 
-    // Revoking sessions by provider "forward_auth" revokes `fa_token` while keeping `admin_local_token`.
-    let revoked_count = runtime
-        .auth
-        .revoke_sessions_by_provider("forward_auth")
-        .await
-        .unwrap();
-    assert_eq!(revoked_count, 1);
+    // Clearing `group_role_map` via `update_auth` atomically revokes `forward_auth` sessions
+    // inside `write_tx` (M-17), keeping `admin_local_token` intact.
     assert!(runtime.auth.authenticate_session(&fa_token).await.is_err());
     assert!(
         runtime
@@ -2165,6 +2203,12 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             .await
             .is_ok()
     );
+    let revoked_count = runtime
+        .auth
+        .revoke_sessions_by_provider("forward_auth")
+        .await
+        .unwrap();
+    assert_eq!(revoked_count, 0);
 
     // Last-Admin promotion: give Admin its Admin role with `source = "forward_auth"`, clear
     // `group_role_map`, and re-authenticate Admin via forward-auth -> Admin role is promoted to
@@ -2243,7 +2287,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             CreateUserInput {
                 username: "ÜserOne".to_string(),
                 email: None,
-                password: Some("UnicodePass123!".to_string()),
+                password: Some(secrecy::SecretString::from("UnicodePass123!".to_string())),
                 role_ids: vec![],
                 disabled: false,
             },
@@ -2258,7 +2302,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             CreateUserInput {
                 username: "other_user".to_string(),
                 email: None,
-                password: Some("UnicodePass123!".to_string()),
+                password: Some(secrecy::SecretString::from("UnicodePass123!".to_string())),
                 role_ids: vec![],
                 disabled: false,
             },
@@ -2395,4 +2439,352 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
     );
     assert!(!dbg_oidc.contains("SUPER_SECRET_ACCESS"));
     assert!(!dbg_oidc.contains("SUPER_SECRET_ID"));
+}
+
+#[tokio::test]
+async fn revoke_user_identity_prunes_orphaned_provider_roles_and_protects_last_admin() {
+    use marquee_core::AuditContext;
+    use marquee_db::entities::{roles, user_identities, user_roles};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let (runtime, _dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    let mod_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Moderator"))
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .expect("Moderator role");
+    let viewer_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Viewer"))
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .expect("Viewer role");
+
+    let alice = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "alice_idp".to_string(),
+                email: Some("alice@example.com".to_string()),
+                password: Some(secrecy::SecretString::from("AlicePass123!".to_string())),
+                role_ids: vec![marquee_domain::RoleId::new(viewer_role.id)],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let ident_id = runtime
+        .db
+        .write_tx(|tx| {
+            let uid = alice.id.to_string();
+            Box::pin(async move {
+                let ident = user_identities::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    provider: Set("oidc".to_string()),
+                    provider_issuer: Set("https://idp.example.com".to_string()),
+                    provider_subject: Set("alice-sub-1".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                user_roles::ActiveModel {
+                    user_id: Set(uid),
+                    role_id: Set(mod_role.id),
+                    source: Set("oidc".to_string()),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<i64, marquee_core::CoreError>(ident.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    // Revoking the sole OIDC identity prunes the orphaned `source = "oidc"` role
+    // while keeping the manual `Viewer` role intact.
+    runtime
+        .iam
+        .revoke_user_identity_with_actor_permissions(
+            alice.id,
+            marquee_domain::UserIdentityId::new(ident_id),
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            AuditContext::default(),
+        )
+        .await
+        .expect("revoke alice oidc identity");
+
+    let alice_after = runtime.iam.get_user(alice.id).await.unwrap();
+    assert_eq!(alice_after.roles, vec!["Viewer".to_string()]);
+    let audit = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("iam.user_identity_revoked".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit.items[0].details.as_ref().unwrap()["pruned_role_ids"], json!([mod_role.id]));
+
+    // Last-Admin protection: even if the Admin has a local password, revoking the sole OIDC
+    // identity that supplies their only Admin role must be blocked with Conflict.
+    let admin_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Admin"))
+        .filter(roles::Column::IsSystem.eq(true))
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .expect("Admin role");
+    let admin_oidc_id = runtime
+        .db
+        .write_tx(|tx| {
+            let aid = admin.user_id.to_string();
+            Box::pin(async move {
+                user_roles::Entity::delete_many()
+                    .filter(user_roles::Column::UserId.eq(&aid))
+                    .exec(tx)
+                    .await?;
+                user_roles::ActiveModel {
+                    user_id: Set(aid.clone()),
+                    role_id: Set(admin_role.id),
+                    source: Set("oidc".to_string()),
+                }
+                .insert(tx)
+                .await?;
+                let ident = user_identities::ActiveModel {
+                    user_id: Set(aid),
+                    provider: Set("oidc".to_string()),
+                    provider_issuer: Set("https://idp.example.com".to_string()),
+                    provider_subject: Set("admin-sub-1".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<i64, marquee_core::CoreError>(ident.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    let err = runtime
+        .iam
+        .revoke_user_identity_with_actor_permissions(
+            admin.user_id,
+            marquee_domain::UserIdentityId::new(admin_oidc_id),
+            Some(admin.user_id),
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("must not drop last Admin via orphaned OIDC role pruning");
+    assert!(matches!(err, marquee_core::CoreError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn scoped_api_key_with_all_permissions_is_not_effective_admin() {
+    use marquee_core::ALL_PERMISSIONS;
+    use marquee_domain::ImportListAction;
+
+    let (runtime, _dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    let all_scopes: Vec<String> = ALL_PERMISSIONS.iter().map(|p| p.to_string()).collect();
+    let (_summary, raw_key) = runtime
+        .auth
+        .create_api_key(admin.user_id, "AllPermsScoped", Some(all_scopes))
+        .await
+        .unwrap();
+
+    let scoped_principal = runtime.auth.authenticate_api_key(&raw_key).await.unwrap();
+    assert_eq!(scoped_principal.permissions.len(), ALL_PERMISSIONS.len());
+    assert!(
+        !scoped_principal.is_effective_admin(),
+        "scoped API key must never be effective Admin even with all permissions"
+    );
+
+    // Scoped API key cannot delegate an automated import list to an Admin user (H-3).
+    let err = runtime
+        .import_lists
+        .create_for_actor(
+            marquee_core::CreateImportListInput {
+                name: "Scoped Escalation".to_string(),
+                provider: marquee_domain::ImportListProviderType::Tmdb,
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: marquee_domain::ImportListMediaFilter::Movie,
+                config: json!({ "list_kind": "popular" }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 0,
+                shared_with_users: false,
+                sync_level: marquee_domain::ImportListSyncLevel::Disabled,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: false,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                request_user_id: Some(admin.user_id),
+                tag_ids: vec![],
+            },
+            Some(&scoped_principal),
+        )
+        .await
+        .expect_err("scoped API key must not delegate import list to Admin user");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+}
+
+#[tokio::test]
+async fn oidc_userinfo_fails_closed_when_group_claim_absent_from_id_token() {
+    const TEST_ED25519_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH0KFRVI1322hGatXszw4hURkZEdAax1owkoRdKr5f0C\n-----END PRIVATE KEY-----\n";
+    const TEST_ED25519_X: &str = "_CaMrINlCa2FlXb3g7oek3YmLnIiNYH1aDogF6Oakck";
+
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    let mut cfg = runtime.settings.get_auth().await.unwrap().settings;
+    cfg.oidc.enabled = true;
+    cfg.oidc.issuer_url = mock.uri();
+    cfg.oidc.client_id = "marquee-client".to_string();
+    cfg.oidc.auto_provision = true;
+    cfg.oidc.group_claim = "groups".to_string();
+    cfg.oidc
+        .group_role_map
+        .insert("admins".to_string(), "Admin".to_string());
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: cfg,
+            oidc_client_secret: Some("oidc-sec".to_string()),
+        })
+        .await
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": mock.uri(),
+            "authorization_endpoint": format!("{}/authorize", mock.uri()),
+            "token_endpoint": format!("{}/token", mock.uri()),
+            "userinfo_endpoint": format!("{}/userinfo", mock.uri()),
+            "jwks_uri": format!("{}/jwks", mock.uri())
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": "test-ed-1",
+                "alg": "EdDSA",
+                "use": "sig",
+                "x": TEST_ED25519_X
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&mock)
+        .await;
+
+    let start = runtime
+        .external_auth
+        .oidc_start("https://marquee.example.com/api/v1/auth/oidc/callback")
+        .await
+        .unwrap();
+    let nonce = url::Url::parse(&start.authorize_url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "nonce")
+        .map(|(_, v)| v.to_string())
+        .unwrap();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = Some("test-ed-1".to_string());
+    let id_token = jsonwebtoken::encode(
+        &header,
+        &json!({
+            "iss": mock.uri(),
+            "aud": "marquee-client",
+            "sub": "sub-group-test",
+            "nonce": nonce,
+            "iat": Utc::now().timestamp(),
+            "exp": (Utc::now().timestamp() + 300),
+            "preferred_username": "group_user"
+        }),
+        &jsonwebtoken::EncodingKey::from_ed_pem(TEST_ED25519_PEM.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "acc-tok",
+            "id_token": id_token
+        })))
+        .mount(&mock)
+        .await;
+
+    let err = runtime
+        .external_auth
+        .oidc_callback(&start.state, "code-1", marquee_core::AuditContext::default())
+        .await
+        .expect_err("userinfo 500 must fail closed when group claim is missing from id_token");
+    assert!(matches!(err, marquee_core::CoreError::External(_)));
+}
+
+#[tokio::test]
+async fn public_backchannel_ssrf_guard_blocks_loopback_and_private_ips() {
+    let loopback = url::Url::parse("http://127.0.0.1/token").unwrap();
+    let private_ip = url::Url::parse("http://10.0.0.5/jwks").unwrap();
+    let localhost = url::Url::parse("https://localhost/userinfo").unwrap();
+
+    for blocked in [&loopback, &private_ip, &localhost] {
+        let err = marquee_integrations::http::validate_public_backchannel_url(blocked)
+            .await
+            .expect_err("non-public back-channel URL must be blocked");
+        assert!(err.is::<marquee_integrations::http::SsrfBlockedError>());
+    }
 }

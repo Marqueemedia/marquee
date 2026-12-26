@@ -67,7 +67,7 @@ pub async fn boot_admin_env(
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.com".to_string()),
-                password: "StrongPassword123!".to_string(),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
             },
             None,
             None,

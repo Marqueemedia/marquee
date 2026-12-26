@@ -203,7 +203,7 @@ async fn external_auth_and_session_security() {
             UpdateUserInput {
                 username: None,
                 email: None,
-                password: Some("NewStrongPassword456!".to_string()),
+                password: Some(secrecy::SecretString::from("NewStrongPassword456!".to_string())),
                 role_ids: None,
                 disabled: None,
             },
@@ -423,7 +423,7 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
             marquee_core::CreateUserInput {
                 username: "settings_op".to_string(),
                 email: Some("op@example.com".to_string()),
-                password: Some("StrongPassword123!".to_string()),
+                password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
                 role_ids: vec![settings_only_role.id],
                 disabled: false,
             },
@@ -807,7 +807,7 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
                 marquee_core::CreateUserInput {
                     username: "lib_mgr".to_string(),
                     email: Some("mgr@example.com".to_string()),
-                    password: Some("StrongPassword123!".to_string()),
+                    password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
                     role_ids: vec![mgr_role.id],
                     disabled: false,
                 },
@@ -904,7 +904,7 @@ async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_ke
             marquee_core::CreateUserInput {
                 username: "delegated_mgr".to_string(),
                 email: None,
-                password: Some("DelegatedPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("DelegatedPass123!".to_string())),
                 role_ids: vec![delegated_role.id],
                 disabled: false,
             },
@@ -1062,7 +1062,7 @@ async fn security_audit_http_auth_settings_invites_sse_and_general_env_guard() {
             CreateUserInput {
                 username: "auth_settings_delegate".to_string(),
                 email: None,
-                password: Some("DelegatePass123!".to_string()),
+                password: Some(secrecy::SecretString::from("DelegatePass123!".to_string())),
                 role_ids: vec![del_role.id],
                 disabled: false,
             },

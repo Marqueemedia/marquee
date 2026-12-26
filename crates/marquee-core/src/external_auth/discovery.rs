@@ -7,12 +7,12 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, FixedOffset, Utc};
-use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set};
-use secrecy::ExposeSecret;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::json;
 
 use marquee_db::entities::{settings as settings_entity, user_identities};
-use marquee_domain::{MediaServerId, MediaServerType};
+use marquee_domain::{MediaServerId, MediaServerType, UserId};
 use marquee_integrations::media_servers::{
     JellyfinAuthClient, JellyfinAuthError, PlexDiscoveryStore,
     plex_discovery::{
@@ -21,8 +21,12 @@ use marquee_integrations::media_servers::{
     },
 };
 
-use crate::crypto::SecretKey;
+use crate::auth::{AuditContext, AuthPrincipal, record_audit_tx};
+use crate::config_store::ConfigStore;
 use crate::error::CoreError;
+use crate::iam::anti_escalation::{
+    lock_admin_role_tx, lock_settings_auth_tx, lock_users_sorted_tx, resolve_actor_context_tx,
+};
 use crate::iam::{IamService, UserRbacSummary};
 use crate::media_servers::MediaServerService;
 
@@ -57,34 +61,6 @@ impl ProviderIdentityContext {
             None => (None, None, Vec::new()),
         }
     }
-}
-
-async fn upsert_setting_tx(
-    tx: &DatabaseTransaction,
-    key: &str,
-    value_text: String,
-    encrypted: bool,
-    now: DateTime<FixedOffset>,
-) -> Result<(), CoreError> {
-    settings_entity::Entity::insert(settings_entity::ActiveModel {
-        key: Set(key.to_string()),
-        schema_version: Set(1),
-        value_text: Set(value_text),
-        encrypted: Set(encrypted),
-        updated_at: Set(now),
-    })
-    .on_conflict(
-        sea_orm::sea_query::OnConflict::column(settings_entity::Column::Key)
-            .update_columns([
-                settings_entity::Column::ValueText,
-                settings_entity::Column::Encrypted,
-                settings_entity::Column::UpdatedAt,
-            ])
-            .to_owned(),
-    )
-    .exec(tx)
-    .await?;
-    Ok(())
 }
 
 impl ExternalAuthService {
@@ -149,6 +125,28 @@ impl ExternalAuthService {
         })
     }
 
+    /// Discovers Plex server users for an authenticated actor. Only persists the global Plex
+    /// discovery credentials when `actor.is_effective_admin()` is confirmed both on the principal
+    /// and live inside `write_tx`.
+    pub async fn list_plex_auth_users_for_actor(
+        &self,
+        plex_store: &PlexDiscoveryStore,
+        actor: &AuthPrincipal,
+        discovery_token: Option<&SecretString>,
+        machine_id: Option<&str>,
+        audit: AuditContext,
+    ) -> Result<ExternalAuthUsersView, CoreError> {
+        self.list_plex_auth_users_inner(
+            plex_store,
+            &actor.user_id.to_string(),
+            discovery_token.map(SecretString::expose_secret),
+            machine_id,
+            actor.is_effective_admin().then_some(actor.user_id),
+            &audit,
+        )
+        .await
+    }
+
     pub async fn list_plex_auth_users(
         &self,
         plex_store: &PlexDiscoveryStore,
@@ -156,16 +154,35 @@ impl ExternalAuthService {
         discovery_token: Option<&str>,
         machine_id: Option<&str>,
     ) -> Result<ExternalAuthUsersView, CoreError> {
+        self.list_plex_auth_users_inner(
+            plex_store,
+            caller_user_id,
+            discovery_token,
+            machine_id,
+            None,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    async fn list_plex_auth_users_inner(
+        &self,
+        plex_store: &PlexDiscoveryStore,
+        caller_user_id: &str,
+        discovery_token: Option<&str>,
+        machine_id: Option<&str>,
+        persist_as_admin: Option<UserId>,
+        audit: &AuditContext,
+    ) -> Result<ExternalAuthUsersView, CoreError> {
         let ctx = self.load_provider_identity_context("plex", Some("")).await?;
 
         let configured_machine_ids: Vec<String> = self
             .settings
-            .get_auth()
+            .get_auth_public()
             .await
             .ok()
             .map(|res| {
-                res.settings
-                    .plex
+                res.plex
                     .allowed_machine_ids
                     .into_iter()
                     .map(|s| s.trim().to_string())
@@ -195,7 +212,7 @@ impl ExternalAuthService {
                     &self.http,
                     &api_base_url,
                     &client_identifier,
-                    &auth_token,
+                    auth_token.expose_secret(),
                 )
                 .await
                 .map_err(|e| CoreError::External(e.to_string()))?,
@@ -206,7 +223,7 @@ impl ExternalAuthService {
                     &self.http,
                     &api_base_url,
                     &client_identifier,
-                    &auth_token,
+                    auth_token.expose_secret(),
                     mid,
                 )
                 .await
@@ -215,17 +232,17 @@ impl ExternalAuthService {
                 Vec::new()
             };
 
-            // Persist the verified Plex owner discovery token (encrypted at rest),
-            // selected machine ID, and the exact X-Plex-Client-Identifier that minted
-            // the PIN token so Auth, Requests, and IAM pages automatically load all
-            // Plex server users on refresh without requiring re-login.
-            if let Err(err) = self
-                .persist_plex_discovery_credentials(
-                    &auth_token,
-                    resolved_machine_id.as_deref(),
-                    Some(&client_identifier),
-                )
-                .await
+            // Only effective system Admins may persist global Plex discovery credentials (H-8).
+            if let Some(admin_uid) = persist_as_admin
+                && let Err(err) = self
+                    .persist_plex_discovery_credentials(
+                        admin_uid,
+                        &auth_token,
+                        resolved_machine_id.as_deref(),
+                        Some(&client_identifier),
+                        audit,
+                    )
+                    .await
             {
                 tracing::warn!(
                     error = %err,
@@ -272,11 +289,13 @@ impl ExternalAuthService {
 
     async fn persist_plex_discovery_credentials(
         &self,
-        auth_token: &str,
+        actor_id: UserId,
+        auth_token: &SecretString,
         machine_id: Option<&str>,
         client_id: Option<&str>,
+        audit: &AuditContext,
     ) -> Result<(), CoreError> {
-        let trimmed_tok = auth_token.trim();
+        let trimmed_tok = auth_token.expose_secret().trim();
         if trimmed_tok.is_empty() {
             return Ok(());
         }
@@ -285,23 +304,76 @@ impl ExternalAuthService {
             .encrypt_with_aad(trimmed_tok, PLEX_DISCOVERY_TOKEN_AAD)?;
         let machine_id_owned = non_empty_trimmed(machine_id).map(str::to_string);
         let client_id_owned = non_empty_trimmed(client_id).map(str::to_string);
-        let now = Utc::now().fixed_offset();
+        let audit_owned = audit.clone();
 
         self.db
             .write_tx(|tx| {
                 let enc = enc.clone();
                 let machine_id_owned = machine_id_owned.clone();
                 let client_id_owned = client_id_owned.clone();
+                let audit = audit_owned.clone();
                 Box::pin(async move {
-                    upsert_setting_tx(tx, PLEX_DISCOVERY_TOKEN_SETTING_KEY, enc, true, now).await?;
-                    if let Some(mid) = machine_id_owned {
-                        upsert_setting_tx(tx, PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY, mid, false, now)
-                            .await?;
+                    // Canonical PG lock order: Admin role -> settings(auth) -> actor user.
+                    let _ = lock_admin_role_tx(tx).await?;
+                    let _ = lock_settings_auth_tx(tx).await?;
+                    lock_users_sorted_tx(tx, &[actor_id]).await?;
+
+                    let actor = resolve_actor_context_tx(tx, Some(actor_id), None, false).await?;
+                    if !actor.is_some_and(|a| a.is_effective_admin) {
+                        return Err(CoreError::Forbidden(
+                            "Only Admins can persist global Plex discovery credentials".into(),
+                        ));
                     }
-                    if let Some(cid) = client_id_owned {
-                        upsert_setting_tx(tx, PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY, cid, false, now)
-                            .await?;
+
+                    ConfigStore::upsert_raw_tx(
+                        tx,
+                        PLEX_DISCOVERY_TOKEN_SETTING_KEY,
+                        enc,
+                        true,
+                        1,
+                    )
+                    .await?;
+                    if let Some(ref mid) = machine_id_owned {
+                        ConfigStore::upsert_raw_tx(
+                            tx,
+                            PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY,
+                            mid.clone(),
+                            false,
+                            1,
+                        )
+                        .await?;
+                    } else {
+                        settings_entity::Entity::delete_by_id(
+                            PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY,
+                        )
+                        .exec(tx)
+                        .await?;
                     }
+                    if let Some(ref cid) = client_id_owned {
+                        ConfigStore::upsert_raw_tx(
+                            tx,
+                            PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY,
+                            cid.clone(),
+                            false,
+                            1,
+                        )
+                        .await?;
+                    }
+
+                    let actor_str = actor_id.to_string();
+                    record_audit_tx(
+                        tx,
+                        Some(&actor_str),
+                        "settings.plex_discovery_credentials_updated",
+                        Some("plex"),
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(json!({
+                            "machine_id_set": machine_id_owned.is_some(),
+                            "client_id_set": client_id_owned.is_some(),
+                        })),
+                    )
+                    .await?;
                     Ok::<(), CoreError>(())
                 })
             })
@@ -526,9 +598,8 @@ impl ExternalAuthService {
     pub async fn list_jellyfin_auth_users(
         &self,
         media_server_id: Option<MediaServerId>,
-        _secret_key: &SecretKey,
     ) -> Result<ExternalAuthUsersView, CoreError> {
-        let auth_cfg = self.settings.get_auth().await?.settings;
+        let auth_cfg = self.settings.get_auth_public().await?;
         let jf_issuer = normalize_provider_issuer(&auth_cfg.jellyfin.server_url);
         let ctx = self
             .load_provider_identity_context("jellyfin", Some(&jf_issuer))
@@ -536,6 +607,12 @@ impl ExternalAuthService {
 
         let mut server_users = Vec::new();
         if let Some(ms_id) = media_server_id {
+            if jf_issuer.is_empty() {
+                return Err(CoreError::validation(
+                    "Configure and save Jellyfin / Emby Server URL in Auth Settings before listing server users",
+                    Some("media_server_id"),
+                ));
+            }
             let media_servers_svc = self.media_servers.clone().unwrap_or_else(|| {
                 MediaServerService::new(
                     self.db.clone(),
@@ -559,6 +636,12 @@ impl ExternalAuthService {
             ) {
                 return Err(CoreError::validation(
                     "Selected media server must be a Jellyfin or Emby server",
+                    Some("media_server_id"),
+                ));
+            }
+            if normalize_provider_issuer(&server.base_url) != jf_issuer {
+                return Err(CoreError::validation(
+                    "Selected Jellyfin / Emby server URL does not match the configured Auth Server URL",
                     Some("media_server_id"),
                 ));
             }

@@ -264,11 +264,13 @@ pub(super) async fn validate_import_list_actor_and_target_tx(
     tx: &DatabaseTransaction,
     actor_id: Option<UserId>,
     actor_perms_cap: Option<&std::collections::BTreeSet<String>>,
+    actor_is_scoped_key: bool,
     action: ImportListAction,
     search_on_add: bool,
     request_user_id: Option<UserId>,
 ) -> Result<(), CoreError> {
-    let resolved_actor = resolve_actor_context_tx(tx, actor_id, actor_perms_cap).await?;
+    let resolved_actor =
+        resolve_actor_context_tx(tx, actor_id, actor_perms_cap, actor_is_scoped_key).await?;
     if let Some(ref actor) = resolved_actor {
         if !actor.permissions.contains("system.settings") {
             return Err(CoreError::Forbidden(
@@ -310,6 +312,7 @@ pub(super) async fn validate_import_list_actor_and_target_tx(
             tx,
             actor_id,
             actor_perms_cap,
+            actor_is_scoped_key,
             target_uid,
             target_required,
             "Configured request_user_id does not hold 'requests.create' or 'requests.manage' permission",

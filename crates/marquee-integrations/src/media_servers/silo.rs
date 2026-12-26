@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets, validate_base_url,
 };
 use crate::resilience::ClassifiedHttpError;
 
@@ -121,8 +121,7 @@ impl SiloMediaServerClient {
             )
             .into());
         }
-        let base = self.config.base_url.trim().trim_end_matches('/').to_string();
-        reject_cloud_metadata_url(&base)
+        let base = validate_base_url(self.config.base_url.trim(), "")
             .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
         Ok((base, token))
     }

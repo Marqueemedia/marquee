@@ -401,9 +401,6 @@ async fn update_auth(
     AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
     Json(body): Json<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
-    principal.require_admin_session()?;
     if body.plex.allowed_machine_ids.len() > MAX_ALLOWED_MACHINE_IDS {
         return Err(ApiError::validation(
             "plex.allowed_machine_ids",
@@ -428,18 +425,11 @@ async fn update_auth(
             ),
         ));
     }
-    let prev_fa = state
-        .runtime
-        .settings
-        .get_auth()
-        .await
-        .ok()
-        .map(|a| a.settings.forward_auth);
     let oidc_secret_updated = body.oidc_client_secret.is_some();
-    let updated = state
+    let (updated, forward_auth_revoked) = state
         .runtime
         .settings
-        .update_auth_for_actor_context(
+        .update_auth_for_actor_context_with_revocation(
             UpdateAuthSettingsInput {
                 settings: AuthSettings {
                     local_auth_enabled: body.local_auth_enabled,
@@ -459,22 +449,9 @@ async fn update_auth(
         .await?;
     // Flush cached OIDC discovery & JWKS immediately so issuer/client edits take effect right away (FED-06).
     state.runtime.external_auth.clear_oidc_caches().await;
-    // If Forward-Auth was disabled or its identity/group/default-role rules changed, revoke
-    // persisted `forward_auth` sessions in DB and invalidate caches/SSE streams so clients
-    // re-authenticate through `POST /auth/forward` and reconcile synced roles (`FED-04`).
-    if let Some(prev) = prev_fa {
-        let next_fa = &updated.settings.forward_auth;
-        let fa_security_changed = (prev.enabled && !next_fa.enabled)
-            || prev.effective_headers() != next_fa.effective_headers()
-            || prev.group_role_map != next_fa.group_role_map
-            || prev.default_role != next_fa.default_role;
-        if fa_security_changed {
-            state
-                .runtime
-                .auth
-                .revoke_sessions_by_provider("forward_auth")
-                .await?;
-        }
+    // Forward-Auth sessions were already deleted atomically inside `write_tx`; invalidate cache & SSE post-commit (M-17).
+    if forward_auth_revoked {
+        state.runtime.auth.sessions().invalidate_all().await;
     }
     state
         .record_audit(

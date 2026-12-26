@@ -1190,7 +1190,7 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
             marquee_core::SetupRequest {
                 username: "rotadmin".to_string(),
                 email: Some("rot@example.test".to_string()),
-                password: "RotationPass123!".to_string(),
+                password: secrecy::SecretString::from("RotationPass123!".to_string()),
             },
             None,
             None,

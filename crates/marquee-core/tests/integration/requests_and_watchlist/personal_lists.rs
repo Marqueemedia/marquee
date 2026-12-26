@@ -93,7 +93,7 @@ async fn multi_user_banner_visibility_and_sharing_modes() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.test".to_string()),
-                password: "password1234".to_string(),
+                password: secrecy::SecretString::from("password1234".to_string()),
             },
             None,
             None,
@@ -136,7 +136,7 @@ async fn multi_user_banner_visibility_and_sharing_modes() {
             CreateUserInput {
                 username: "bob".to_string(),
                 email: Some("bob@example.test".to_string()),
-                password: Some("password1234".to_string()),
+                password: Some(secrecy::SecretString::from("password1234".to_string())),
                 role_ids: vec![RoleId::new(req_role.id)],
                 disabled: false,
             },
@@ -272,7 +272,7 @@ async fn personal_lists_crud_cap_isolation_and_permissions() {
             CreateUserInput {
                 username: "charlie".to_string(),
                 email: Some("charlie@example.test".to_string()),
-                password: Some("password1234".to_string()),
+                password: Some(secrecy::SecretString::from("password1234".to_string())),
                 role_ids: vec![RoleId::new(viewer_role.id)],
                 disabled: false,
             },
@@ -662,7 +662,7 @@ async fn import_list_sync_level_reconciles_safely_with_provenance_and_empty_fetc
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.test".to_string()),
-                password: "password1234".to_string(),
+                password: secrecy::SecretString::from("password1234".to_string()),
             },
             None,
             None,

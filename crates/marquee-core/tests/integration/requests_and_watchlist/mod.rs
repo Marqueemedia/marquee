@@ -45,7 +45,7 @@ pub(super) async fn setup_admin_and_requester(
             SetupRequest {
                 username: "admin".to_string(),
                 email: Some("admin@example.test".to_string()),
-                password: "password1234".to_string(),
+                password: secrecy::SecretString::from("password1234".to_string()),
             },
             None,
             None,
@@ -67,7 +67,7 @@ pub(super) async fn setup_admin_and_requester(
             CreateUserInput {
                 username: "alice".to_string(),
                 email: Some("alice@example.test".to_string()),
-                password: Some("password1234".to_string()),
+                password: Some(secrecy::SecretString::from("password1234".to_string())),
                 role_ids: vec![req_role_id],
                 disabled: false,
             },

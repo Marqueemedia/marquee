@@ -134,7 +134,7 @@ async fn calendar_feed_token_auto_generates_authenticates_ics_and_rotates_with_r
             CreateUserInput {
                 username: "cal_viewer".to_string(),
                 email: None,
-                password: Some("ViewerPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ViewerPass123!".to_string())),
                 role_ids: vec![viewer_role.id],
                 disabled: false,
             },

@@ -21,9 +21,9 @@ use crate::auth::{
     record_audit_tx, user_has_usable_login_tx,
 };
 use crate::error::{CoreError, is_unique_violation};
-use crate::iam::users::{
-    ensure_perms_subset, load_roles_effective_permissions_conn, principal_is_system_admin,
-    resolve_actor_context_tx,
+use crate::iam::anti_escalation::{
+    ensure_perms_subset, load_roles_effective_permissions_conn, lock_admin_role_tx,
+    lock_users_sorted_tx, principal_is_system_admin, resolve_actor_context_tx,
 };
 
 use super::identity::{
@@ -31,8 +31,8 @@ use super::identity::{
     validate_subject,
 };
 use super::{
-    ExternalAuthService, ExternalLinkedUserView, GrantExternalUserInput, non_empty_trimmed,
-    normalize_provider_issuer,
+    ExternalAuthService, ExternalLinkedUserView, GrantExternalUserInput, IdentityMetadata,
+    non_empty_trimmed, normalize_provider_issuer,
 };
 
 fn normalize_external_provider(raw: &str) -> Result<&'static str, CoreError> {
@@ -113,7 +113,12 @@ impl ExternalAuthService {
                 let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let actor = resolve_actor_context_tx(tx, actor_id, None).await?;
+                    // Canonical PG lock order: Admin role -> actor user (and target/prev before lockout checks).
+                    let _ = lock_admin_role_tx(tx).await?;
+                    if let Some(aid) = actor_id {
+                        lock_users_sorted_tx(tx, &[aid]).await?;
+                    }
+                    let actor = resolve_actor_context_tx(tx, actor_id, None, false).await?;
                     if let Some(ref actor_ctx) = actor
                         && (!actor_ctx.permissions.contains("system.settings")
                             || !actor_ctx.permissions.contains("system.users"))
@@ -241,6 +246,9 @@ impl ExternalAuthService {
                     let ident_created_at = if let Some(existing_ident) = existing_ident {
                         let is_reassignment = existing_ident.user_id != target_user.id;
                         if is_reassignment {
+                            if let Ok(prev_uid) = existing_ident.user_id.parse::<UserId>() {
+                                lock_users_sorted_tx(tx, &[prev_uid]).await?;
+                            }
                             if let Some(prev_user) =
                                 users::Entity::find_by_id(&existing_ident.user_id)
                                     .one(tx)
@@ -286,9 +294,23 @@ impl ExternalAuthService {
                             reassigned_from = Some(existing_ident.user_id.clone());
                         }
                         let orig_created_at = existing_ident.created_at;
+                        let mut merged_meta =
+                            IdentityMetadata::from_json(existing_ident.metadata_json.as_deref());
+                        if let Some(u) = non_empty_trimmed(Some(&external_username)) {
+                            merged_meta.username = Some(u.to_string());
+                        }
+                        if let Some(em) = external_email
+                            .as_deref()
+                            .and_then(|s| non_empty_trimmed(Some(s)))
+                        {
+                            merged_meta.email = Some(em.to_string());
+                        }
+                        if is_reassignment {
+                            merged_meta.token_stale = false;
+                        }
                         let mut active: user_identities::ActiveModel = existing_ident.into();
                         active.user_id = Set(target_user.id.clone());
-                        active.metadata_json = Set(meta_json);
+                        active.metadata_json = Set(Some(merged_meta.to_json_string()));
                         // Clear stored OAuth token when reassigning an identity to a different user
                         // so the new user never inherits the previous user's encrypted token.
                         if is_reassignment {
@@ -421,7 +443,12 @@ impl ExternalAuthService {
                 let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let actor = resolve_actor_context_tx(tx, actor_id, None).await?;
+                    // Canonical PG lock order: Admin role -> actor/target users.
+                    let _ = lock_admin_role_tx(tx).await?;
+                    if let Some(aid) = actor_id {
+                        lock_users_sorted_tx(tx, &[aid]).await?;
+                    }
+                    let actor = resolve_actor_context_tx(tx, actor_id, None, false).await?;
                     if let Some(ref actor_ctx) = actor
                         && (!actor_ctx.permissions.contains("system.settings")
                             || !actor_ctx.permissions.contains("system.users"))
@@ -443,6 +470,9 @@ impl ExternalAuthService {
                         )));
                     };
                     let uid = existing.user_id.clone();
+                    if let Ok(parsed_uid) = uid.parse::<UserId>() {
+                        lock_users_sorted_tx(tx, &[parsed_uid]).await?;
+                    }
                     if let Some(target_user) = users::Entity::find_by_id(&uid).one(tx).await? {
                         if let Some(ref actor_ctx) = actor {
                             let target_principal = load_principal_conn(tx, &target_user).await?;

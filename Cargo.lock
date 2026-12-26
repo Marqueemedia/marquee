@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-arr-v3"
-version = "2.0.0-rc.14"
+version = "2.0.0-rc.15"
 dependencies = [
  "axum",
  "chrono",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-core"
-version = "2.0.0-rc.14"
+version = "2.0.0-rc.15"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-db"
-version = "2.0.0-rc.14"
+version = "2.0.0-rc.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-domain"
-version = "2.0.0-rc.14"
+version = "2.0.0-rc.15"
 dependencies = [
  "fancy-regex",
  "proptest",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-integrations"
-version = "2.0.0-rc.14"
+version = "2.0.0-rc.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-server"
-version = "2.0.0-rc.14"
+version = "2.0.0-rc.15"
 dependencies = [
  "anyhow",
  "axum",
@@ -2500,6 +2500,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror",
  "time",

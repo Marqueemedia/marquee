@@ -26,8 +26,8 @@ use serde_json::json;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use utoipa::IntoParams;
 
-use marquee_core::AuthInvalidation;
 use marquee_core::events::DomainEvent;
+use marquee_core::{AuthInvalidation, AuthMethod};
 use marquee_domain::UserId;
 
 use crate::error::{ApiError, ErrorEnvelope};
@@ -52,14 +52,19 @@ impl Drop for SseUserGuard {
     }
 }
 
+const MAX_SSE_EVENT_FILTER_NAMES: usize = 32;
+
+#[allow(clippy::too_many_arguments)]
 fn event_allowed_for_principal(
     event: &DomainEvent,
     principal_user_id: UserId,
+    is_interactive_session: bool,
     can_view_library: bool,
     can_view_system: bool,
     can_view_queue: bool,
     can_create_requests: bool,
     can_manage_requests: bool,
+    can_manage_personal_lists: bool,
 ) -> bool {
     match event {
         DomainEvent::JobStarted { kind, .. }
@@ -74,7 +79,10 @@ fn event_allowed_for_principal(
         | DomainEvent::DownloadFailed { .. } => can_view_queue,
         DomainEvent::MediaUpdated { .. } => can_view_library,
         DomainEvent::ImportListSynced { owner_user_id, .. } => match owner_user_id {
-            Some(owner) => *owner == principal_user_id,
+            // Personal list sync events require an interactive session with `lists.personal` (M-15).
+            Some(owner) => {
+                *owner == principal_user_id && is_interactive_session && can_manage_personal_lists
+            }
             None => can_view_system,
         },
         DomainEvent::RequestCreated { user_id, .. }
@@ -119,19 +127,22 @@ pub async fn sse_events(
         principal.require_permission("library.view")?;
     }
     let principal_user_id = principal.user_id;
+    let is_interactive_session = matches!(principal.auth_method, AuthMethod::Session);
     let principal_session_hash = principal.session_token_hash.clone();
     let principal_api_key_id = principal.api_key_id;
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
-    let allowed_names: Option<HashSet<String>> = q.events.and_then(|raw| {
+    let can_manage_personal_lists = principal.has_permission("lists.personal");
+    let allowed_names: Arc<Option<HashSet<String>>> = Arc::new(q.events.and_then(|raw| {
         let set: HashSet<String> = raw
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .take(MAX_SSE_EVENT_FILTER_NAMES)
             .map(|s| s.to_ascii_lowercase())
             .collect();
         (!set.is_empty()).then_some(set)
-    });
+    }));
 
     let user_guard = {
         let mut guard = state
@@ -234,21 +245,23 @@ pub async fn sse_events(
                 .filter_map(move |msg| {
                     let _keep = Arc::clone(&keep_guards);
                     let seq = Arc::clone(&event_seq);
-                    let filter = allowed_names.clone();
+                    let filter = Arc::clone(&allowed_names);
                     future::ready(match msg {
                         Ok(event)
                             if event_allowed_for_principal(
                                 &event,
                                 principal_user_id,
+                                is_interactive_session,
                                 can_view_library,
                                 can_view_system,
                                 can_view_queue,
                                 can_create_requests,
                                 can_manage_requests,
+                                can_manage_personal_lists,
                             ) =>
                         {
                             let name = event.event_name();
-                            if let Some(ref set) = filter
+                            if let Some(ref set) = *filter
                                 && !set.contains(name)
                             {
                                 return future::ready(None);
@@ -259,9 +272,9 @@ pub async fn sse_events(
                             Some(Ok(Event::default().id(id).event(name).data(payload)))
                         }
                         Ok(_) => None,
-                        Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                        Err(BroadcastStreamRecvError::Lagged(_missed)) => {
                             let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
-                            let payload = json!({ "missed": missed }).to_string();
+                            let payload = json!({ "resync": true }).to_string();
                             Some(Ok(Event::default()
                                 .id(id)
                                 .event("system.resync")
@@ -305,9 +318,23 @@ mod tests {
             item_count: 10,
         };
 
-        assert!(event_allowed_for_principal(&personal, alice, false, false, false, false, false));
-        assert!(!event_allowed_for_principal(&personal, admin, true, true, true, true, true));
-        assert!(event_allowed_for_principal(&global, admin, false, true, false, false, false));
-        assert!(!event_allowed_for_principal(&global, alice, true, false, false, true, false));
+        assert!(event_allowed_for_principal(
+            &personal, alice, true, false, false, false, false, false, true
+        ));
+        assert!(!event_allowed_for_principal(
+            &personal, alice, false, true, true, true, true, true, true
+        ));
+        assert!(!event_allowed_for_principal(
+            &personal, alice, true, true, true, true, true, true, false
+        ));
+        assert!(!event_allowed_for_principal(
+            &personal, admin, true, true, true, true, true, true, true
+        ));
+        assert!(event_allowed_for_principal(
+            &global, admin, true, false, true, false, false, false, false
+        ));
+        assert!(!event_allowed_for_principal(
+            &global, alice, true, true, false, false, true, false, true
+        ));
     }
 }

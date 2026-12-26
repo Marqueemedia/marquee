@@ -14,6 +14,7 @@ use marquee_domain::UserId;
 
 use crate::auth::{AuditContext, AuthPrincipal};
 use crate::error::CoreError;
+use crate::settings::ForwardAuthConfig;
 
 use super::identity::{IdentityResolutionInput, resolve_mapped_roles};
 use super::{ExternalAuthService, non_empty_trimmed};
@@ -28,7 +29,19 @@ impl ExternalAuthService {
         user_id: UserId,
         remote_groups: &[String],
     ) -> Result<bool, CoreError> {
-        let cfg = self.settings.get_auth().await?.settings.forward_auth;
+        let cfg = self.settings.get_auth_public().await?.forward_auth;
+        self.verify_forward_auth_live_groups_with_config(user_id, remote_groups, &cfg)
+            .await
+    }
+
+    /// Same as [`Self::verify_forward_auth_live_groups`] using a caller-supplied
+    /// [`ForwardAuthConfig`] snapshot to avoid redundant `settings.auth` lookups on hot paths.
+    pub async fn verify_forward_auth_live_groups_with_config(
+        &self,
+        user_id: UserId,
+        remote_groups: &[String],
+        cfg: &ForwardAuthConfig,
+    ) -> Result<bool, CoreError> {
         let conn = self.db.read().conn();
         let current_role_ids: BTreeSet<i64> = user_roles::Entity::find()
             .filter(user_roles::Column::UserId.eq(user_id.to_string()))
@@ -87,7 +100,7 @@ impl ExternalAuthService {
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
-        let cfg = self.settings.get_auth().await?.settings;
+        let cfg = self.settings.get_auth_public().await?;
         if !cfg.forward_auth.enabled {
             return Err(CoreError::Forbidden("Forward-Auth is disabled".into()));
         }

@@ -7,6 +7,8 @@
 //! Invariants: rejects empty passwords; rejects remote accounts with `Policy.IsDisabled == true`;
 //! sends standard `Authorization: MediaBrowser` header (compatible with Jellyfin 10.11/12+ and Emby).
 
+use secrecy::{ExposeSecret, SecretString};
+
 use marquee_integrations::http::validate_base_url;
 use marquee_integrations::media_servers::{JellyfinAuthClient, JellyfinAuthError};
 
@@ -40,7 +42,7 @@ impl ExternalAuthService {
     pub async fn jellyfin_login(
         &self,
         username: &str,
-        password: &str,
+        password: &SecretString,
         audit: AuditContext,
     ) -> Result<(AuthPrincipal, String), CoreError> {
         self.jellyfin_login_with_prev(username, password, audit, None)
@@ -50,11 +52,11 @@ impl ExternalAuthService {
     pub async fn jellyfin_login_with_prev(
         &self,
         username: &str,
-        password: &str,
+        password: &SecretString,
         audit: AuditContext,
         previous_session_token: Option<&str>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
-        let cfg = self.settings.get_auth().await?.settings;
+        let cfg = self.settings.get_auth_public().await?;
         let label = if cfg.jellyfin.server_type.eq_ignore_ascii_case("emby") {
             "Emby"
         } else {
@@ -73,7 +75,7 @@ impl ExternalAuthService {
             ));
         }
         // Reject blank passwords so passwordless Jellyfin accounts cannot log in unauthenticated (MED-3).
-        if password.is_empty() {
+        if password.expose_secret().is_empty() {
             self.record_login_failure("jellyfin", None, &audit, "empty_password")
                 .await;
             return Err(CoreError::Unauthorized(format!(
@@ -100,7 +102,7 @@ impl ExternalAuthService {
                 cfg.jellyfin.allow_insecure_tls,
                 &device_id,
                 trimmed_username,
-                password,
+                password.expose_secret(),
                 label,
             )
             .await

@@ -1,0 +1,294 @@
+//! In-memory session cache and real-time revocation broadcast (`SessionStore`).
+//!
+//! Owns `AuthInvalidation`, `CachedSession`, and `SessionStore`. Does *not* own DB session
+//! persistence (`auth::sessions`, `auth::local_login`).
+//! Invariants: cache eviction + `run_pending_tasks()` ALWAYS complete *before* bumping
+//! `invalidation_epoch` and broadcasting; `get_with_epoch` and `insert_if_epoch` hold
+//! `invalidation_lock.read()` so a revoked session can never be stamped with a post-revocation epoch.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use moka::future::Cache;
+use tokio::sync::broadcast;
+
+use marquee_domain::{ApiKeyId, UserId};
+
+use super::AuthPrincipal;
+
+const BATCH_ALL_INVALIDATION_THRESHOLD: usize = 64;
+
+/// Real-time revocation notification emitted by [`SessionStore`] so long-lived streams
+/// (such as SSE `/api/v1/events`) can terminate or re-evaluate permissions immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthInvalidation {
+    Session { token_hash: String },
+    User { user_id: UserId },
+    ApiKey { api_key_id: ApiKeyId, user_id: UserId },
+    All,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedSession {
+    pub principal: AuthPrincipal,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct SessionStore {
+    cache: Cache<String, CachedSession>,
+    invalidation_epoch: Arc<AtomicU64>,
+    invalidation_lock: Arc<tokio::sync::RwLock<()>>,
+    invalidations: broadcast::Sender<AuthInvalidation>,
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        let (invalidations, _) = broadcast::channel(256);
+        Self {
+            cache: Cache::builder()
+                .max_capacity(2048)
+                .time_to_live(Duration::from_secs(30))
+                .support_invalidation_closures()
+                .build(),
+            invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            invalidation_lock: Arc::new(tokio::sync::RwLock::new(())),
+            invalidations,
+        }
+    }
+
+    pub fn subscribe_invalidations(&self) -> broadcast::Receiver<AuthInvalidation> {
+        self.invalidations.subscribe()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.invalidation_epoch.load(Ordering::Acquire)
+    }
+
+    /// Reads a cached session entry together with the current `invalidation_epoch` under the
+    /// shared read lock, preventing a concurrent revocation from stamping a post-revocation epoch
+    /// onto a pre-eviction cache hit.
+    pub(super) async fn get_with_epoch(&self, token_hash: &str) -> Option<(CachedSession, u64)> {
+        let _guard = self.invalidation_lock.read().await;
+        let epoch = self.epoch();
+        let entry = self.cache.get(token_hash).await?;
+        Some((entry, epoch))
+    }
+
+    /// Inserts a cached session only while holding the shared invalidation read lock and
+    /// verifying that `epoch()` still equals `expected_epoch`, closing the TOCTOU window where
+    /// a concurrent revocation could complete between the epoch check and `cache.insert`.
+    pub(super) async fn insert_if_epoch(
+        &self,
+        token_hash: String,
+        entry: CachedSession,
+        expected_epoch: u64,
+    ) {
+        let _guard = self.invalidation_lock.read().await;
+        if self.epoch() == expected_epoch {
+            self.cache.insert(token_hash, entry).await;
+        }
+    }
+
+    /// Atomically evicts `revoke_hashes`, bumps epoch once, broadcasts invalidations, and
+    /// inserts `new_entry` stamped with the post-revocation epoch (used by password rotation).
+    pub(super) async fn invalidate_and_insert(
+        &self,
+        revoke_hashes: &[String],
+        new_hash: String,
+        mut new_entry: CachedSession,
+    ) -> u64 {
+        let _guard = self.invalidation_lock.write().await;
+        for hash in revoke_hashes {
+            self.cache.invalidate(hash).await;
+        }
+        self.cache.run_pending_tasks().await;
+        let new_epoch = if revoke_hashes.is_empty() {
+            self.epoch()
+        } else {
+            self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        new_entry.principal.auth_epoch = new_epoch;
+        self.cache.insert(new_hash, new_entry).await;
+        if revoke_hashes.len() > BATCH_ALL_INVALIDATION_THRESHOLD {
+            let _ = self.invalidations.send(AuthInvalidation::All);
+        } else {
+            for hash in revoke_hashes {
+                let _ = self.invalidations.send(AuthInvalidation::Session {
+                    token_hash: hash.clone(),
+                });
+            }
+        }
+        new_epoch
+    }
+
+    /// Invalidates a batch of session hashes and API keys under a single write lock and epoch
+    /// bump. Emits a single `AuthInvalidation::All` when batch size exceeds 64 so SSE broadcast
+    /// channels never lag-storm and disconnect healthy streams.
+    pub async fn invalidate_batch(
+        &self,
+        session_hashes: &[String],
+        api_keys: &[(ApiKeyId, UserId)],
+    ) -> u64 {
+        if session_hashes.is_empty() && api_keys.is_empty() {
+            return self.epoch();
+        }
+        let _guard = self.invalidation_lock.write().await;
+        for hash in session_hashes {
+            self.cache.invalidate(hash).await;
+        }
+        self.cache.run_pending_tasks().await;
+        let new_epoch = self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if session_hashes.len().saturating_add(api_keys.len()) > BATCH_ALL_INVALIDATION_THRESHOLD {
+            let _ = self.invalidations.send(AuthInvalidation::All);
+        } else {
+            for hash in session_hashes {
+                let _ = self.invalidations.send(AuthInvalidation::Session {
+                    token_hash: hash.clone(),
+                });
+            }
+            for &(api_key_id, user_id) in api_keys {
+                let _ = self.invalidations.send(AuthInvalidation::ApiKey {
+                    api_key_id,
+                    user_id,
+                });
+            }
+        }
+        new_epoch
+    }
+
+    pub async fn invalidate(&self, token_hash: &str) {
+        let _guard = self.invalidation_lock.write().await;
+        self.cache.invalidate(token_hash).await;
+        self.cache.run_pending_tasks().await;
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.invalidations.send(AuthInvalidation::Session {
+            token_hash: token_hash.to_string(),
+        });
+    }
+
+    pub async fn invalidate_user(&self, user_id: UserId) {
+        let _guard = self.invalidation_lock.write().await;
+        let _ = self
+            .cache
+            .invalidate_entries_if(move |_, v| v.principal.user_id == user_id);
+        self.cache.run_pending_tasks().await;
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.invalidations.send(AuthInvalidation::User { user_id });
+    }
+
+    pub async fn invalidate_api_key(&self, api_key_id: ApiKeyId, user_id: UserId) {
+        let _guard = self.invalidation_lock.write().await;
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.invalidations.send(AuthInvalidation::ApiKey {
+            api_key_id,
+            user_id,
+        });
+    }
+
+    pub async fn invalidate_all(&self) {
+        let _guard = self.invalidation_lock.write().await;
+        self.cache.invalidate_all();
+        self.cache.run_pending_tasks().await;
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.invalidations.send(AuthInvalidation::All);
+    }
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::auth::AuthMethod;
+
+    #[tokio::test]
+    async fn session_store_invalidate_all_and_get_with_epoch_prevent_stale_epochs() {
+        let store = SessionStore::new();
+        let mut rx = store.subscribe_invalidations();
+        let uid = UserId::new_v7();
+        let principal = AuthPrincipal {
+            user_id: uid,
+            username: "alice".to_string(),
+            email: None,
+            roles: vec!["Admin".to_string()],
+            permissions: BTreeSet::new(),
+            auth_method: AuthMethod::Session,
+            api_key_id: None,
+            session_token_hash: Some("hash-1".to_string()),
+            session_provider: Some("local".to_string()),
+            session_subject: None,
+            credential_expires_at: None,
+            auth_epoch: 0,
+        };
+        store
+            .cache
+            .insert(
+                "hash-1".to_string(),
+                CachedSession {
+                    principal: principal.clone(),
+                    expires_at: Utc::now() + chrono::Duration::hours(1),
+                },
+            )
+            .await;
+        let (_, ep1) = store.get_with_epoch("hash-1").await.unwrap();
+        assert_eq!(ep1, store.epoch());
+
+        store.invalidate_all().await;
+        assert!(store.epoch() > ep1);
+        assert!(store.get_with_epoch("hash-1").await.is_none());
+        assert_eq!(rx.recv().await.unwrap(), AuthInvalidation::All);
+
+        store.invalidate_api_key(ApiKeyId::new(7), uid).await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            AuthInvalidation::ApiKey {
+                api_key_id: ApiKeyId::new(7),
+                user_id: uid
+            }
+        );
+
+        let fresh_epoch = store.epoch();
+        let fresh_entry = CachedSession {
+            principal: AuthPrincipal {
+                session_token_hash: Some("hash-2".to_string()),
+                auth_epoch: fresh_epoch,
+                ..principal
+            },
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        store
+            .insert_if_epoch("hash-2".to_string(), fresh_entry.clone(), fresh_epoch)
+            .await;
+        assert!(store.get_with_epoch("hash-2").await.is_some());
+
+        store.invalidate_user(uid).await;
+        assert!(store.get_with_epoch("hash-2").await.is_none());
+        store
+            .insert_if_epoch("hash-2".to_string(), fresh_entry, fresh_epoch)
+            .await;
+        assert!(
+            store.get_with_epoch("hash-2").await.is_none(),
+            "stale epoch insert_if_epoch must not resurrect a revoked session"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_store_invalidate_batch_emits_all_above_threshold() {
+        let store = SessionStore::new();
+        let mut rx = store.subscribe_invalidations();
+        let hashes: Vec<String> = (0..70).map(|i| format!("h-{i}")).collect();
+        let before = store.epoch();
+        let after = store.invalidate_batch(&hashes, &[]).await;
+        assert_eq!(after, before + 1);
+        assert_eq!(rx.recv().await.unwrap(), AuthInvalidation::All);
+    }
+}

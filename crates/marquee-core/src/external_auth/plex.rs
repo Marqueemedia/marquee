@@ -12,7 +12,7 @@
 
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 
 use marquee_db::entities::{sessions, user_identities, users};
 use marquee_domain::UserId;
@@ -25,6 +25,7 @@ use crate::auth::{
     AuditContext, load_auth_login_policy_tx, record_audit_tx, user_has_usable_login_tx,
 };
 use crate::error::{CoreError, is_unique_violation};
+use crate::iam::anti_escalation::{lock_admin_role_tx, lock_users_sorted_tx};
 
 use super::identity::{IdentityResolutionInput, ResolvedRoles, validate_subject};
 use super::{
@@ -89,12 +90,11 @@ pub(crate) async fn poll_plex_pin(
     client_identifier: &str,
     pin_id: i64,
     code: &str,
-) -> Result<Option<String>, CoreError> {
-    let token = PlexTvClient::new(http.clone(), base_url, client_identifier)
+) -> Result<Option<SecretString>, CoreError> {
+    PlexTvClient::new(http.clone(), base_url, client_identifier)
         .poll_pin(pin_id, code)
         .await
-        .map_err(|e| CoreError::External(e.to_string()))?;
-    Ok(token.map(|s| s.expose_secret().to_string()))
+        .map_err(|e| CoreError::External(e.to_string()))
 }
 
 /// Fetches the authenticated Plex account profile via [`PlexTvClient`].
@@ -219,7 +219,7 @@ impl ExternalAuthService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
             cfg.plex.require_server_access,
             &cfg.plex.allowed_machine_ids,
         )
@@ -234,7 +234,7 @@ impl ExternalAuthService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
         )
         .await
         {
@@ -307,13 +307,13 @@ impl ExternalAuthService {
         subject: &str,
         username: &str,
         email: Option<&str>,
-        auth_token: &str,
+        auth_token: &SecretString,
     ) -> Result<(), CoreError> {
         let uid_str = user_id.to_string();
         let subject_owned = subject.to_string();
         let username_owned = username.to_string();
         let email_owned = email.map(str::to_string);
-        let auth_token_owned = auth_token.to_string();
+        let auth_token_owned = auth_token.clone();
         let secret_key = self.secret_key.clone();
 
         self.db
@@ -344,7 +344,7 @@ impl ExternalAuthService {
                     let now = Utc::now().fixed_offset();
                     let aad = plex_identity_token_aad(ident.id);
                     let enc = secret_key
-                        .encrypt_with_aad(&auth_token_owned, aad.as_bytes())
+                        .encrypt_with_aad(auth_token_owned.expose_secret(), aad.as_bytes())
                         .map_err(CoreError::Internal)?;
                     let meta = build_plex_metadata_json(
                         ident.metadata_json.as_deref(),
@@ -504,13 +504,13 @@ impl ExternalAuthService {
             ));
         }
 
-        let cfg = self.settings.get_auth().await?.settings;
+        let cfg = self.settings.get_auth_public().await?;
         if cfg.plex.enabled
             && let Err((_, err)) = verify_plex_server_access(
                 &self.http,
                 &pending.api_base_url,
                 &pending.client_identifier,
-                &auth_token,
+                auth_token.expose_secret(),
                 cfg.plex.require_server_access,
                 &cfg.plex.allowed_machine_ids,
             )
@@ -523,7 +523,7 @@ impl ExternalAuthService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
         )
         .await?;
 
@@ -546,9 +546,11 @@ impl ExternalAuthService {
                 let secret_key = secret_key.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    if let Some(u) = users::Entity::find_by_id(&uid_str).one(tx).await?
-                        && u.disabled
-                    {
+                    let user_row = users::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("User {user_id} not found")))?;
+                    if user_row.disabled {
                         return Err(CoreError::Forbidden("Account is disabled".into()));
                     }
                     if let Some(owner) = user_identities::Entity::find()
@@ -582,7 +584,7 @@ impl ExternalAuthService {
                         }
                         let aad = plex_identity_token_aad(ident.id);
                         let enc = secret_key
-                            .encrypt_with_aad(&auth_token, aad.as_bytes())
+                            .encrypt_with_aad(auth_token.expose_secret(), aad.as_bytes())
                             .map_err(CoreError::Internal)?;
                         let meta = build_plex_metadata_json(
                             ident.metadata_json.as_deref(),
@@ -630,7 +632,7 @@ impl ExternalAuthService {
 
                         let aad = plex_identity_token_aad(inserted.id);
                         let enc = secret_key
-                            .encrypt_with_aad(&auth_token, aad.as_bytes())
+                            .encrypt_with_aad(auth_token.expose_secret(), aad.as_bytes())
                             .map_err(CoreError::Internal)?;
                         let mut active: user_identities::ActiveModel = inserted.into();
                         active.access_token_enc = Set(Some(enc));
@@ -681,6 +683,10 @@ impl ExternalAuthService {
                 let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: Admin role -> target user before lockout checks.
+                    let _ = lock_admin_role_tx(tx).await?;
+                    lock_users_sorted_tx(tx, &[user_id]).await?;
+
                     let user_row = users::Entity::find_by_id(&uid_str).one(tx).await?;
                     let identities = user_identities::Entity::find()
                         .filter(user_identities::Column::UserId.eq(&uid_str))

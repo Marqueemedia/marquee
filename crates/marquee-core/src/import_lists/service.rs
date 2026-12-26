@@ -26,7 +26,7 @@ use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, validate_common_fields,
     validate_import_list_actor_and_target_tx, validate_provider_config, validate_provider_secret,
 };
-use crate::auth::AuthPrincipal;
+use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::error::CoreError;
 
 impl ImportListService {
@@ -134,6 +134,9 @@ impl ImportListService {
         let secret_key = self.secret_key.clone();
         let actor_id = actor.map(|a| a.user_id);
         let actor_perms = actor.map(|a| a.permissions.clone());
+        let actor_is_scoped_key = actor.is_some_and(|a| {
+            matches!(a.auth_method, AuthMethod::ApiKey { scoped: true })
+        });
         let trakt_grant_id = input
             .trakt_oauth_grant_id
             .as_deref()
@@ -223,6 +226,7 @@ impl ImportListService {
                         tx,
                         actor_id,
                         actor_perms.as_ref(),
+                        actor_is_scoped_key,
                         input.action,
                         input.search_on_add,
                         input.request_user_id,
@@ -328,6 +332,9 @@ impl ImportListService {
         let secret_key = self.secret_key.clone();
         let actor_id = actor.map(|a| a.user_id);
         let actor_perms = actor.map(|a| a.permissions.clone());
+        let actor_is_scoped_key = actor.is_some_and(|a| {
+            matches!(a.auth_method, AuthMethod::ApiKey { scoped: true })
+        });
         let clear_secret_flag = input.clear_secret.unwrap_or(false);
         let trakt_grant_id = input
             .trakt_oauth_grant_id
@@ -407,6 +414,7 @@ impl ImportListService {
                         tx,
                         actor_id,
                         actor_perms.as_ref(),
+                        actor_is_scoped_key,
                         input.action,
                         input.search_on_add,
                         input.request_user_id,

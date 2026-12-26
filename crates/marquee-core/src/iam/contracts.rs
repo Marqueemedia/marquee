@@ -32,7 +32,7 @@ use marquee_domain::{
 use crate::auth::{AuthPrincipal, find_user_by_username_ci, load_principal_conn};
 use crate::error::{CoreError, is_unique_violation};
 
-use super::users::{
+use super::anti_escalation::{
     ResolvedActor, ensure_perms_subset, principal_is_system_admin, resolve_actor_context_tx,
 };
 use super::IamService;
@@ -193,17 +193,15 @@ impl IamService {
         }
         let mut ov_by_user: HashMap<String, Vec<PermissionOverride>> = HashMap::new();
         for ov in ov_rows {
-            let effect = match ov.effect.as_str() {
-                "deny" => PermissionEffect::Deny,
-                _ => PermissionEffect::Grant,
-            };
-            ov_by_user
-                .entry(ov.user_id)
-                .or_default()
-                .push(PermissionOverride {
-                    permission: ov.permission,
-                    effect,
-                });
+            if let Ok(effect) = ov.effect.parse::<PermissionEffect>() {
+                ov_by_user
+                    .entry(ov.user_id)
+                    .or_default()
+                    .push(PermissionOverride {
+                        permission: ov.permission,
+                        effect,
+                    });
+            }
         }
 
         let mut out = Vec::with_capacity(user_rows.len());
@@ -417,15 +415,22 @@ impl IamService {
         if user_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows: Vec<(String, String)> = users::Entity::find()
-            .select_only()
-            .column(users::Column::Id)
-            .column(users::Column::Username)
-            .filter(users::Column::Id.is_in(user_ids.to_vec()))
-            .into_tuple::<(String, String)>()
-            .all(conn)
-            .await?;
-        Ok(rows.into_iter().collect())
+        let mut unique: Vec<String> = user_ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        let mut out = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let rows: Vec<(String, String)> = users::Entity::find()
+                .select_only()
+                .column(users::Column::Id)
+                .column(users::Column::Username)
+                .filter(users::Column::Id.is_in(chunk.to_vec()))
+                .into_tuple::<(String, String)>()
+                .all(conn)
+                .await?;
+            out.extend(rows);
+        }
+        Ok(out)
     }
 
     /// Returns the distinct role IDs currently assigned to `user_id`.
@@ -514,7 +519,7 @@ impl IamService {
         role_id: i64,
         opts: ManageRoleOptions,
     ) -> Result<(Option<ResolvedActor>, RoleRbacSummary), CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap).await?;
+        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, false).await?;
         let role = Self::get_role_summary_conn(tx, role_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Role {role_id} not found")))?;
@@ -585,7 +590,7 @@ impl IamService {
         target_user_id: UserId,
         opts: ManageUserOptions,
     ) -> Result<(Option<ResolvedActor>, AuthPrincipal), CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap).await?;
+        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, false).await?;
         let target_user = users::Entity::find_by_id(target_user_id.to_string())
             .one(tx)
             .await?
@@ -630,16 +635,20 @@ impl IamService {
     /// list's `request_user_id`) to `target_user_id`, rejecting disabled targets, targets missing
     /// `target_required_any_perms`, and privilege amplification even when `actor_id == Some(target_user_id)`
     /// (prevents scoped API keys from self-escalating through background workers).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn validate_actor_delegates_to_user_tx(
         tx: &DatabaseTransaction,
         actor_id: Option<UserId>,
         actor_permissions_cap: Option<&BTreeSet<String>>,
+        actor_is_scoped_key: bool,
         target_user_id: UserId,
         target_required_any_perms: &[&str],
         target_missing_perm_msg: &str,
         cross_user_required_perms: &[&str],
     ) -> Result<AuthPrincipal, CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap).await?;
+        let actor =
+            resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, actor_is_scoped_key)
+                .await?;
         let target_user = users::Entity::find_by_id(target_user_id.to_string())
             .one(tx)
             .await?

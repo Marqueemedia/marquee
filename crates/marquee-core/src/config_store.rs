@@ -471,7 +471,7 @@ impl ConfigStore {
         Self::upsert_raw_tx(tx, key, encrypted, true, schema_version).await
     }
 
-    async fn upsert_raw_tx(
+    pub(crate) async fn upsert_raw_tx(
         tx: &sea_orm::DatabaseTransaction,
         key: &str,
         value_text: String,

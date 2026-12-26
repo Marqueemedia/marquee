@@ -399,17 +399,8 @@ pub(super) async fn rotate_calendar_feed_token(
     let token = state
         .runtime
         .auth
-        .rotate_user_calendar_feed_token(principal.user_id)
+        .rotate_user_calendar_feed_token(principal.user_id, &ctx.audit_context())
         .await?;
-    state
-        .record_audit(
-            Some(principal.user_id),
-            "calendar.feed_token_rotated",
-            None,
-            &ctx,
-            json!({ "user_id": principal.user_id.to_string() }),
-        )
-        .await;
     Ok(Json(CalendarFeedTokenResponse { token }))
 }
 

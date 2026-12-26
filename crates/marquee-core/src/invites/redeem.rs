@@ -17,6 +17,7 @@ use marquee_domain::{
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
+use secrecy::ExposeSecret;
 use serde_json::json;
 
 use super::service::{MAX_USERNAME_CHARS, compute_invite_status};
@@ -283,7 +284,7 @@ impl InviteService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
             auth_cfg.plex.require_server_access,
             &auth_cfg.plex.allowed_machine_ids,
         )
@@ -296,7 +297,7 @@ impl InviteService {
             &self.http,
             &pending.api_base_url,
             &pending.client_identifier,
-            &auth_token,
+            auth_token.expose_secret(),
         )
         .await?;
 
@@ -362,7 +363,7 @@ impl InviteService {
                             "",
                             &subject,
                             meta_json,
-                            Some(&auth_token),
+                            Some(auth_token.expose_secret()),
                         )
                         .await?;
 

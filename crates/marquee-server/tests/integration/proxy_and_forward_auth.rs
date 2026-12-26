@@ -1096,8 +1096,33 @@ async fn wave_1b_general_settings_preserves_env_proxy_defaults() {
     assert_eq!(updated_omit["trusted_proxies"], json!(["172.16.0.0/12"]));
     assert_eq!(updated_omit["frame_ancestors"], "'self' https://dash.env.test");
 
-    // 3. PUT /sub/api/v1/settings/general sending empty/default proxy fields ALSO preserves env defaults!
+    // 3. PUT /sub/api/v1/settings/general sending empty proxy fields ALSO preserves env defaults!
     let (st, updated_empty) = send_json(
+        &app,
+        Method::PUT,
+        "/sub/api/v1/settings/general",
+        Some(&admin_key),
+        Some(json!({
+            "instance_name": "Marquee Env 2",
+            "public_url": "",
+            "trusted_proxies": [],
+            "frame_ancestors": "",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "warn",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT with empty proxy fields failed: {updated_empty}");
+    assert_eq!(updated_empty["log_level"], "warn");
+    assert_eq!(updated_empty["public_url"], "https://marquee.env.test/sub");
+    assert_eq!(updated_empty["trusted_proxies"], json!(["172.16.0.0/12"]));
+    assert_eq!(updated_empty["frame_ancestors"], "'self' https://dash.env.test");
+
+    // 3b. Explicitly sending "'self'" tightens frame_ancestors (a security-field change),
+    //     so an API key must be rejected with 403 Forbidden.
+    let (st, _tighten_rejected) = send_json(
         &app,
         Method::PUT,
         "/sub/api/v1/settings/general",
@@ -1114,11 +1139,11 @@ async fn wave_1b_general_settings_preserves_env_proxy_defaults() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "PUT with empty proxy fields failed: {updated_empty}");
-    assert_eq!(updated_empty["log_level"], "warn");
-    assert_eq!(updated_empty["public_url"], "https://marquee.env.test/sub");
-    assert_eq!(updated_empty["trusted_proxies"], json!(["172.16.0.0/12"]));
-    assert_eq!(updated_empty["frame_ancestors"], "'self' https://dash.env.test");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "explicitly tightening frame_ancestors to 'self' via API key must be rejected"
+    );
 
     // 4. Diagnostics still reflect all env defaults.
     let (st, diag) = send_json(

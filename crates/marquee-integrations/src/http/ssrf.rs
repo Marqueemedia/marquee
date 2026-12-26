@@ -384,6 +384,46 @@ pub fn is_public_origin_url(url: &Url) -> bool {
         || clean.ends_with(".internal"))
 }
 
+/// Enforces that a discovered back-channel URL (e.g. OIDC `token_endpoint`, `jwks_uri`, or
+/// `userinfo_endpoint` advertised by a public issuer) targets a public host and resolves
+/// exclusively to globally routable IP addresses.
+pub async fn validate_public_backchannel_url(url: &Url) -> Result<()> {
+    if !is_public_origin_url(url) {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Blocked public-to-private back-channel endpoint".to_string(),
+        )));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Back-channel URL is missing a host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Blocked back-channel endpoint targeting non-public IP".to_string(),
+            )));
+        }
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| anyhow::anyhow!("Failed to resolve back-channel endpoint hostname"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("Back-channel endpoint hostname resolved to no addresses");
+    }
+    for addr in &addrs {
+        if is_non_public_ip(addr.ip()) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Blocked back-channel endpoint resolving to non-public IP".to_string(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validates an HTTP redirect target against SSRF, DNS-rebinding public-to-private pivots,
 /// `https` -> `http` downgrades, control characters, and embedded credentials.
 pub async fn validate_redirect_target(

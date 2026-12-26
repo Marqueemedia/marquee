@@ -155,6 +155,9 @@ impl ExternalAuthService {
         provider: &str,
         require_active: bool,
     ) -> Result<Option<ProviderTokenHandle>, CoreError> {
+        if !is_login_identity_provider(provider) {
+            return Ok(None);
+        }
         let conn = self.db.read().conn();
         if require_active {
             let user_row = users::Entity::find_by_id(user_id.to_string())

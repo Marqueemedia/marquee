@@ -41,7 +41,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             CreateUserInput {
                 username: "mod_alice".to_string(),
                 email: None,
-                password: Some("ModPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("ModPass123!".to_string())),
                 role_ids: vec![marquee_domain::RoleId::new(mod_role_id)],
                 disabled: false,
             },
@@ -891,7 +891,7 @@ async fn stage1b_revoke_invite_anti_escalation_and_reassignment_clears_oauth_tok
             CreateUserInput {
                 username: "mod_user".to_string(),
                 email: Some("mod@example.test".to_string()),
-                password: Some("password1234".to_string()),
+                password: Some(secrecy::SecretString::from("password1234".to_string())),
                 role_ids: vec![mod_role.id],
                 disabled: false,
             },

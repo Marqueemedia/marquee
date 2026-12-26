@@ -1,33 +1,37 @@
-//! Federated identity resolution, auto-provisioning, and IdP group-to-role synchronization.
+//! Federated identity resolution, auto-provisioning, and unique username allocation.
 //!
-//! Owns `resolve_or_provision_identity`, `sync_provider_roles_if_changed`, case-insensitive
-//! unique username allocation, and group claim mapping.
-//! Does *not* own provider HTTP handshakes (`oidc.rs`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`).
-//! Invariants: scopes identities by `(provider, provider_issuer, provider_subject)`; verifies
-//! `!user.disabled` before syncing roles or mutating user state; cleans up stale `source = provider`
-//! roles when `group_role_map` is cleared while protecting the last active usable Admin; writes
-//! `auth.external_roles_synced` audit rows on every role change.
+//! Owns `resolve_or_provision_identity`, `allocate_unique_username`, `extract_claim_groups`,
+//! `resolve_mapped_roles`, and subject/email validation helpers.
+//! Does *not* own provider HTTP handshakes (`oidc/`, `plex.rs`, `jellyfin.rs`, `forward_auth.rs`)
+//! or IdP role synchronization (`identity::role_sync`).
+//! Invariants: serializes concurrent first-time logins via PG advisory lock on
+//! `(provider, issuer, subject)`; scopes identities by `(provider, provider_issuer,
+//! provider_subject)`; gates non-ASCII full-table username scan to SQLite.
+
+mod role_sync;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, QueryFilter, Set,
     sea_query::{Expr, ExprTrait, Func},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use marquee_db::entities::{roles, user_identities, user_roles, users};
-use marquee_domain::{UserId, permissions::ROLE_ADMIN};
+use marquee_db::acquire_tx_advisory_locks;
+use marquee_db::entities::{user_identities, users};
+use marquee_domain::UserId;
 
 use crate::auth::{
-    AuditContext, ensure_not_last_admin, normalize_and_validate_email as auth_validate_email,
-    record_audit_tx,
+    AuditContext, normalize_and_validate_email as auth_validate_email, record_audit_tx,
 };
 use crate::error::{CoreError, is_unique_violation};
 
 use super::{ExternalAuthService, MAX_SUBJECT_LEN, non_empty_trimmed, normalize_provider_issuer};
+use self::role_sync::assign_roles_for_source_tx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedRoles {
@@ -173,10 +177,7 @@ pub(super) fn normalize_and_validate_email(
 }
 
 pub(super) fn sanitize_username_base(hint: &str, provider: &str) -> String {
-    let cleaned: String = hint
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>();
+    let cleaned: String = hint.chars().filter(|c| !c.is_control()).collect::<String>();
     let base: String = cleaned.trim().chars().take(56).collect();
     if base.is_empty() {
         format!("{provider}_user")
@@ -200,27 +201,28 @@ pub(crate) async fn allocate_unique_username(
     }
     let lower_candidates: Vec<String> = candidates.iter().map(|c| c.to_lowercase()).collect();
 
-    let existing_lower: HashSet<String> = if base.is_ascii() {
-        users::Entity::find()
-            .filter(
-                Expr::expr(Func::lower(Expr::col(users::Column::Username)))
-                    .is_in(lower_candidates),
-            )
-            .all(tx)
-            .await?
-            .into_iter()
-            .map(|u| u.username.to_lowercase())
-            .collect()
-    } else {
-        // SQLite `LOWER()` folds only ASCII A-Z; fold all existing usernames in Rust for
-        // non-ASCII hints so Unicode case collisions never occur on SQLite.
-        users::Entity::find()
-            .all(tx)
-            .await?
-            .into_iter()
-            .map(|u| u.username.to_lowercase())
-            .collect()
-    };
+    let existing_lower: HashSet<String> =
+        if base.is_ascii() || tx.get_database_backend() != DatabaseBackend::Sqlite {
+            users::Entity::find()
+                .filter(
+                    Expr::expr(Func::lower(Expr::col(users::Column::Username)))
+                        .is_in(lower_candidates),
+                )
+                .all(tx)
+                .await?
+                .into_iter()
+                .map(|u| u.username.to_lowercase())
+                .collect()
+        } else {
+            // SQLite `LOWER()` folds only ASCII A-Z; fold all existing usernames in Rust for
+            // non-ASCII hints so Unicode case collisions never occur on SQLite.
+            users::Entity::find()
+                .all(tx)
+                .await?
+                .into_iter()
+                .map(|u| u.username.to_lowercase())
+                .collect()
+        };
 
     if let Some(free) = candidates
         .into_iter()
@@ -350,6 +352,10 @@ impl ExternalAuthService {
                 let desired_roles = desired_roles.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Serialize concurrent first-time logins for the same external identity on PG.
+                    let lock_key = format!("external_identity:{provider}:{issuer}:{subject}");
+                    acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+
                     // Double-check inside write_tx to handle concurrent first-time logins.
                     if let Some(existing_id) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(&provider))
@@ -473,373 +479,6 @@ impl ExternalAuthService {
 
         Ok(uid)
     }
-
-    /// Cleans up stale `source == provider` role rows when an admin clears `group_role_map`
-    /// (`sync_existing == false`). If clearing leaves the user with no remaining roles, seeds
-    /// `fallback_role_names` as `manual`; never demotes the last usable active Admin (IAM-02).
-    async fn clear_stale_provider_roles_if_any(
-        &self,
-        user_id: UserId,
-        provider: &str,
-        fallback_role_names: &[String],
-        audit: &AuditContext,
-    ) -> Result<(), CoreError> {
-        let uid_str = user_id.to_string();
-        let conn = self.db.read().conn();
-        let has_stale = user_roles::Entity::find()
-            .filter(user_roles::Column::UserId.eq(&uid_str))
-            .filter(user_roles::Column::Source.eq(provider))
-            .one(conn)
-            .await?
-            .is_some();
-        if !has_stale {
-            return Ok(());
-        }
-
-        let provider_owned = provider.to_string();
-        let fallback_owned = fallback_role_names.to_vec();
-        let audit_owned = audit.clone();
-        let changed = self
-            .db
-            .write_tx(|tx| {
-                let uid_str = uid_str.clone();
-                let provider = provider_owned.clone();
-                let fallback = fallback_owned.clone();
-                let audit = audit_owned.clone();
-                Box::pin(async move {
-                    if let Some(u) = users::Entity::find_by_id(&uid_str).one(tx).await?
-                        && u.disabled
-                    {
-                        return Ok::<bool, CoreError>(false);
-                    }
-                    let all_links = user_roles::Entity::find()
-                        .filter(user_roles::Column::UserId.eq(&uid_str))
-                        .all(tx)
-                        .await?;
-                    let provider_ids: BTreeSet<i64> = all_links
-                        .iter()
-                        .filter(|ur| ur.source == provider)
-                        .map(|ur| ur.role_id)
-                        .collect();
-                    if provider_ids.is_empty() {
-                        return Ok(false);
-                    }
-                    let other_ids: BTreeSet<i64> = all_links
-                        .iter()
-                        .filter(|ur| ur.source != provider)
-                        .map(|ur| ur.role_id)
-                        .collect();
-
-                    let mut promoted_manual_admin_id: Option<i64> = None;
-                    if let Some(admin_role) = roles::Entity::find()
-                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
-                        .one(tx)
-                        .await?
-                        && provider_ids.contains(&admin_role.id)
-                        && !other_ids.contains(&admin_role.id)
-                        && ensure_not_last_admin(tx, user_id).await.is_err()
-                    {
-                        promoted_manual_admin_id = Some(admin_role.id);
-                    }
-
-                    let to_remove: Vec<i64> = provider_ids.iter().copied().collect();
-                    if to_remove.is_empty() {
-                        return Ok(false);
-                    }
-                    for rid in &to_remove {
-                        user_roles::Entity::delete_many()
-                            .filter(user_roles::Column::UserId.eq(&uid_str))
-                            .filter(user_roles::Column::RoleId.eq(*rid))
-                            .filter(user_roles::Column::Source.eq(&provider))
-                            .exec(tx)
-                            .await?;
-                    }
-                    // Promote a last-Admin preserved role to `source = "manual"` so future
-                    // `verify_forward_auth_live_groups` checks never loop 401 on a stale provider row.
-                    if let Some(admin_rid) = promoted_manual_admin_id {
-                        user_roles::Entity::insert(user_roles::ActiveModel {
-                            user_id: Set(uid_str.clone()),
-                            role_id: Set(admin_rid),
-                            source: Set("manual".to_string()),
-                        })
-                        .on_conflict(
-                            sea_orm::sea_query::OnConflict::columns([
-                                user_roles::Column::UserId,
-                                user_roles::Column::RoleId,
-                                user_roles::Column::Source,
-                            ])
-                            .do_nothing()
-                            .to_owned(),
-                        )
-                        .exec(tx)
-                        .await?;
-                    }
-
-                    // If user now has no roles at all, assign the configured default role manually.
-                    let mut seeded_fallback = Vec::new();
-                    if other_ids.is_empty()
-                        && promoted_manual_admin_id.is_none()
-                        && !fallback.is_empty()
-                    {
-                        seeded_fallback =
-                            assign_roles_for_source_tx(tx, &uid_str, "manual", &fallback).await?;
-                    }
-
-                    record_audit_tx(
-                        tx,
-                        Some(&uid_str),
-                        "auth.external_roles_synced",
-                        Some(&provider),
-                        audit.ip_address.as_deref(),
-                        audit.user_agent.as_deref(),
-                        Some(json!({
-                            "removed_role_ids": to_remove,
-                            "added_role_ids": Vec::<i64>::new(),
-                            "fallback_manual_roles": seeded_fallback,
-                            "reason": "group_role_map_cleared",
-                        })),
-                    )
-                    .await?;
-                    Ok(true)
-                })
-            })
-            .await?;
-
-        if changed {
-            self.auth.sessions().invalidate_user(user_id).await;
-        }
-        Ok(())
-    }
-
-    /// Syncs `user_roles` rows with `source == provider` to match `desired_role_names`,
-    /// preserving any `local`/`manual` roles and refusing to demote the last active Admin.
-    /// Avoids opening a write transaction when the current provider roles already match.
-    async fn sync_provider_roles_if_changed(
-        &self,
-        user_id: UserId,
-        provider: &str,
-        desired_role_names: &[String],
-        audit: &AuditContext,
-    ) -> Result<(), CoreError> {
-        let uid_str = user_id.to_string();
-        let conn = self.db.read().conn();
-
-        let target_roles = if desired_role_names.is_empty() {
-            Vec::new()
-        } else {
-            roles::Entity::find()
-                .filter(roles::Column::Name.is_in(desired_role_names.to_vec()))
-                .all(conn)
-                .await?
-        };
-        let desired_ids: BTreeSet<i64> = target_roles.iter().map(|r| r.id).collect();
-        if target_roles.len() < desired_role_names.len() {
-            let found_names: HashSet<&str> = target_roles.iter().map(|r| r.name.as_str()).collect();
-            let missing: Vec<&str> = desired_role_names
-                .iter()
-                .map(String::as_str)
-                .filter(|n| !found_names.contains(n))
-                .collect();
-            tracing::warn!(
-                provider,
-                user_id = %uid_str,
-                missing_roles = ?missing,
-                "External auth group-to-role mapping referenced missing Marquee roles"
-            );
-        }
-
-        let current_ids: BTreeSet<i64> = user_roles::Entity::find()
-            .filter(user_roles::Column::UserId.eq(&uid_str))
-            .filter(user_roles::Column::Source.eq(provider))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|ur| ur.role_id)
-            .collect();
-
-        if current_ids == desired_ids {
-            return Ok(());
-        }
-
-        let provider_owned = provider.to_string();
-        let desired_names_owned = desired_role_names.to_vec();
-        let audit_owned = audit.clone();
-        let changed = self
-            .db
-            .write_tx(|tx| {
-                let uid_str = uid_str.clone();
-                let provider = provider_owned.clone();
-                let desired_names = desired_names_owned.clone();
-                let audit = audit_owned.clone();
-                Box::pin(async move {
-                    if let Some(u) = users::Entity::find_by_id(&uid_str).one(tx).await?
-                        && u.disabled
-                    {
-                        return Ok::<bool, CoreError>(false);
-                    }
-
-                    let target_roles = if desired_names.is_empty() {
-                        Vec::new()
-                    } else {
-                        roles::Entity::find()
-                            .filter(roles::Column::Name.is_in(desired_names))
-                            .all(tx)
-                            .await?
-                    };
-                    let desired_ids: BTreeSet<i64> = target_roles.iter().map(|r| r.id).collect();
-
-                    let all_user_links = user_roles::Entity::find()
-                        .filter(user_roles::Column::UserId.eq(&uid_str))
-                        .all(tx)
-                        .await?;
-                    let current_provider_ids: BTreeSet<i64> = all_user_links
-                        .iter()
-                        .filter(|ur| ur.source == provider)
-                        .map(|ur| ur.role_id)
-                        .collect();
-
-                    // Protect last active Admin from accidental demotion during provider role sync
-                    // by promoting the preserved Admin role to `source = "manual"` so subsequent
-                    // `verify_forward_auth_live_groups` checks match `desired_ids` without looping 401.
-                    let mut promoted_manual_admin_id: Option<i64> = None;
-                    if let Some(admin_role) = roles::Entity::find()
-                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
-                        .one(tx)
-                        .await?
-                        && current_provider_ids.contains(&admin_role.id)
-                        && !desired_ids.contains(&admin_role.id)
-                    {
-                        let has_admin_from_other_source = all_user_links
-                            .iter()
-                            .any(|ur| ur.role_id == admin_role.id && ur.source != provider);
-                        if !has_admin_from_other_source
-                            && ensure_not_last_admin(tx, user_id).await.is_err()
-                        {
-                            tracing::warn!(
-                                provider = %provider,
-                                user_id = %uid_str,
-                                "Promoting Admin role to manual during external auth role sync to prevent last-admin lockout"
-                            );
-                            promoted_manual_admin_id = Some(admin_role.id);
-                        }
-                    }
-
-                    if current_provider_ids == desired_ids && promoted_manual_admin_id.is_none() {
-                        return Ok::<bool, CoreError>(false);
-                    }
-
-                    let removed_ids: Vec<i64> = current_provider_ids
-                        .difference(&desired_ids)
-                        .copied()
-                        .collect();
-                    let added_ids: Vec<i64> = desired_ids
-                        .difference(&current_provider_ids)
-                        .copied()
-                        .collect();
-
-                    for removed_role_id in &removed_ids {
-                        user_roles::Entity::delete_many()
-                            .filter(user_roles::Column::UserId.eq(&uid_str))
-                            .filter(user_roles::Column::RoleId.eq(*removed_role_id))
-                            .filter(user_roles::Column::Source.eq(&provider))
-                            .exec(tx)
-                            .await?;
-                    }
-                    if let Some(admin_rid) = promoted_manual_admin_id {
-                        user_roles::Entity::insert(user_roles::ActiveModel {
-                            user_id: Set(uid_str.clone()),
-                            role_id: Set(admin_rid),
-                            source: Set("manual".to_string()),
-                        })
-                        .on_conflict(
-                            sea_orm::sea_query::OnConflict::columns([
-                                user_roles::Column::UserId,
-                                user_roles::Column::RoleId,
-                                user_roles::Column::Source,
-                            ])
-                            .do_nothing()
-                            .to_owned(),
-                        )
-                        .exec(tx)
-                        .await?;
-                    }
-                    for added_role_id in &added_ids {
-                        user_roles::ActiveModel {
-                            user_id: Set(uid_str.clone()),
-                            role_id: Set(*added_role_id),
-                            source: Set(provider.clone()),
-                        }
-                        .insert(tx)
-                        .await?;
-                    }
-
-                    record_audit_tx(
-                        tx,
-                        Some(&uid_str),
-                        "auth.external_roles_synced",
-                        Some(&provider),
-                        audit.ip_address.as_deref(),
-                        audit.user_agent.as_deref(),
-                        Some(json!({
-                            "removed_role_ids": removed_ids,
-                            "added_role_ids": added_ids,
-                        })),
-                    )
-                    .await?;
-                    Ok(true)
-                })
-            })
-            .await?;
-
-        if changed {
-            self.auth.sessions().invalidate_user(user_id).await;
-        }
-        Ok(())
-    }
-}
-
-async fn assign_roles_for_source_tx(
-    tx: &DatabaseTransaction,
-    user_id: &str,
-    source: &str,
-    role_names: &[String],
-) -> Result<Vec<String>, CoreError> {
-    if role_names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let found_roles = roles::Entity::find()
-        .filter(roles::Column::Name.is_in(role_names.to_vec()))
-        .all(tx)
-        .await?;
-
-    if found_roles.len() < role_names.len() {
-        let found_set: HashSet<&str> = found_roles.iter().map(|r| r.name.as_str()).collect();
-        let missing: Vec<&str> = role_names
-            .iter()
-            .map(String::as_str)
-            .filter(|n| !found_set.contains(n))
-            .collect();
-        tracing::warn!(
-            provider = source,
-            user_id,
-            missing_roles = ?missing,
-            "Auto-provisioning skipped unknown Marquee roles"
-        );
-    }
-
-    let mut assigned_names = Vec::with_capacity(found_roles.len());
-    for role in found_roles {
-        user_roles::ActiveModel {
-            user_id: Set(user_id.to_string()),
-            role_id: Set(role.id),
-            source: Set(source.to_string()),
-        }
-        .insert(tx)
-        .await?;
-        assigned_names.push(role.name);
-    }
-    assigned_names.sort();
-    Ok(assigned_names)
 }
 
 #[cfg(test)]
@@ -875,16 +514,8 @@ mod tests {
         map.insert("Admins".into(), "Admin".into());
         map.insert("ops".into(), "  ".into());
 
-        let r1 = resolve_mapped_roles(
-            &["everyone".into(), "admins".into()],
-            &map,
-            "User",
-        );
-        let r2 = resolve_mapped_roles(
-            &["admins".into(), "everyone".into()],
-            &map,
-            "User",
-        );
+        let r1 = resolve_mapped_roles(&["everyone".into(), "admins".into()], &map, "User");
+        let r2 = resolve_mapped_roles(&["admins".into(), "everyone".into()], &map, "User");
         assert_eq!(r1, r2);
         assert_eq!(r1.role_names, vec!["Admin".to_string(), "Viewer".to_string()]);
         assert!(r1.sync_existing);

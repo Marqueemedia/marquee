@@ -48,13 +48,14 @@ impl From<OidcStartResponse> for OidcStartDto {
 #[derive(Deserialize, ToSchema)]
 pub struct OidcCallbackBody {
     pub state: String,
-    pub code: String,
+    #[schema(value_type = String)]
+    pub code: SecretString,
 }
 
 impl std::fmt::Debug for OidcCallbackBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OidcCallbackBody")
-            .field("state", &self.state)
+            .field("state", &"[REDACTED]")
             .field("code", &"[REDACTED]")
             .finish()
     }
@@ -214,7 +215,7 @@ pub(super) async fn oidc_callback(
     jar: CookieJar,
     Json(body): Json<OidcCallbackBody>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
-    if body.state.trim().is_empty() || body.code.trim().is_empty() {
+    if body.state.trim().is_empty() || body.code.expose_secret().trim().is_empty() {
         return Err(ApiError::BadRequest(
             "OIDC callback requires non-empty state and code".to_string(),
         ));
@@ -222,7 +223,13 @@ pub(super) async fn oidc_callback(
     let cookie_state = jar
         .get(OIDC_STATE_COOKIE_NAME)
         .map(|c| c.value().to_string());
-    if cookie_state.as_deref() != Some(body.state.as_str()) {
+    let state_matches = {
+        use subtle::ConstantTimeEq;
+        cookie_state
+            .as_deref()
+            .is_some_and(|cs| bool::from(cs.as_bytes().ct_eq(body.state.as_bytes())))
+    };
+    if !state_matches {
         state
             .record_security_audit(
                 None,
@@ -245,7 +252,7 @@ pub(super) async fn oidc_callback(
         .external_auth
         .oidc_callback_with_prev(
             &body.state,
-            &body.code,
+            body.code.expose_secret(),
             ctx.audit_context(),
             prev_session.as_deref(),
         )
@@ -253,9 +260,9 @@ pub(super) async fn oidc_callback(
     let lifetime_days = state
         .runtime
         .settings
-        .get_auth()
+        .get_auth_public()
         .await
-        .map(|a| a.settings.session_lifetime_days)
+        .map(|a| a.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
     let secure = cookie_is_secure(&ctx, &proxy);
@@ -346,9 +353,9 @@ pub(super) async fn plex_poll(
         let lifetime_days = state
             .runtime
             .settings
-            .get_auth()
+            .get_auth_public()
             .await
-            .map(|a| a.settings.session_lifetime_days)
+            .map(|a| a.session_lifetime_days)
             .unwrap_or(30);
         let proxy = state.proxy.snapshot();
         let secure = cookie_is_secure(&ctx, &proxy);
@@ -387,7 +394,7 @@ pub(super) async fn jellyfin_login(
         .external_auth
         .jellyfin_login_with_prev(
             &body.username,
-            body.password.expose_secret(),
+            &body.password,
             ctx.audit_context(),
             prev_session.as_deref(),
         )
@@ -395,9 +402,9 @@ pub(super) async fn jellyfin_login(
     let lifetime_days = state
         .runtime
         .settings
-        .get_auth()
+        .get_auth_public()
         .await
-        .map(|a| a.settings.session_lifetime_days)
+        .map(|a| a.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
     let secure = cookie_is_secure(&ctx, &proxy);
@@ -432,7 +439,7 @@ pub(super) async fn forward_auth_login(
             "Forward-Auth headers are only accepted from trusted proxies".to_string(),
         ));
     }
-    let auth_cfg = state.runtime.settings.get_auth().await?.settings;
+    let auth_cfg = state.runtime.settings.get_auth_public().await?;
     let cfg = auth_cfg.forward_auth;
     if !cfg.enabled {
         return Err(ApiError::Forbidden(
@@ -479,9 +486,10 @@ mod debug_redaction_tests {
             "{:?}",
             OidcCallbackBody {
                 state: "st-1".to_string(),
-                code: "SUPER_SECRET_OIDC_CODE".to_string(),
+                code: SecretString::from("SUPER_SECRET_OIDC_CODE".to_string()),
             }
         );
+        assert!(!oidc.contains("st-1"));
         assert!(!oidc.contains("SUPER_SECRET_OIDC_CODE"));
         assert!(oidc.contains("[REDACTED]"));
 

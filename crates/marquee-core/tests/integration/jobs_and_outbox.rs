@@ -315,7 +315,7 @@ async fn scoped_api_key_rejects_empty_and_malformed_scopes() {
             SetupRequest {
                 username: "admin".to_string(),
                 email: None,
-                password: "super-strong-password".to_string(),
+                password: secrecy::SecretString::from("super-strong-password".to_string()),
             },
             None,
             None,
@@ -668,7 +668,7 @@ async fn jobs_and_outbox_hardening_regressions() {
                 SetupRequest {
                     username: "admin2h3".to_string(),
                     email: Some(long_email),
-                    password: "super-strong-password".to_string(),
+                    password: secrecy::SecretString::from("super-strong-password".to_string()),
                 },
                 None,
                 None,

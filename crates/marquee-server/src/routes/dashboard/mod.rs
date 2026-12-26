@@ -36,7 +36,6 @@ pub(super) use axum::{
 };
 pub(super) use chrono::{DateTime, NaiveDate, Utc};
 pub(super) use serde::{Deserialize, Serialize};
-pub(super) use serde_json::json;
 pub(super) use url::form_urlencoded;
 pub(super) use utoipa::{IntoParams, ToSchema};
 pub(super) use utoipa_axum::{router::OpenApiRouter, routes};

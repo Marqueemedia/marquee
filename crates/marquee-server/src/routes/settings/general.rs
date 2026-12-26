@@ -141,9 +141,7 @@ fn merge_effective_proxy_defaults(
             .map(ToString::to_string)
             .collect();
     }
-    if (cfg.frame_ancestors.trim().is_empty() || cfg.frame_ancestors.trim() == "'self'")
-        && proxy.frame_ancestors != "'self'"
-    {
+    if cfg.frame_ancestors.trim().is_empty() {
         cfg.frame_ancestors = proxy.frame_ancestors.clone();
     }
     cfg
@@ -219,8 +217,11 @@ async fn update_general(
     let parsed_proxies =
         parse_trusted_proxies_strict(&raw_trusted_proxies).map_err(ApiError::BadRequest)?;
     let trusted_proxies: Vec<String> = parsed_proxies.iter().map(ToString::to_string).collect();
-    let frame_ancestors =
-        validate_frame_ancestors(&raw_frame_ancestors).map_err(ApiError::BadRequest)?;
+    let frame_ancestors = if raw_frame_ancestors.trim().is_empty() {
+        String::new()
+    } else {
+        validate_frame_ancestors(&raw_frame_ancestors).map_err(ApiError::BadRequest)?
+    };
 
     let next_settings = GeneralSettings {
         instance_name: body.instance_name,

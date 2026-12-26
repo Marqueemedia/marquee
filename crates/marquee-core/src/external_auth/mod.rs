@@ -306,7 +306,7 @@ impl ExternalAuthService {
     }
 
     pub async fn list_providers(&self) -> Result<AuthProvidersSummary, CoreError> {
-        let cfg = self.settings.get_auth().await?.settings;
+        let cfg = self.settings.get_auth_public().await?;
         let oidc_enabled = cfg.oidc.enabled
             && !cfg.oidc.issuer_url.trim().is_empty()
             && !cfg.oidc.client_id.trim().is_empty();

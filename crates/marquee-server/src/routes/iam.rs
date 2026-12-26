@@ -13,7 +13,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -261,7 +261,6 @@ async fn create_user(
     SessionSystemUsers(principal): SessionSystemUsers,
     Json(body): Json<CreateUserBody>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
-    principal.require_permission("system.users")?;
     if body.role_ids.len() > MAX_ROLE_IDS {
         return Err(ApiError::validation(
             "role_ids",
@@ -275,7 +274,7 @@ async fn create_user(
             CreateUserInput {
                 username: body.username,
                 email: body.email,
-                password: body.password.map(|s| s.expose_secret().to_string()),
+                password: body.password,
                 role_ids: body.role_ids,
                 disabled: body.disabled,
             },
@@ -328,7 +327,6 @@ async fn update_user(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateUserBody>,
 ) -> Result<Json<UserResponse>, ApiError> {
-    principal.require_permission("system.users")?;
     if body
         .role_ids
         .as_ref()
@@ -347,7 +345,7 @@ async fn update_user(
             UpdateUserInput {
                 username: body.username,
                 email: body.email,
-                password: body.password.map(|s| s.expose_secret().to_string()),
+                password: body.password,
                 role_ids: body.role_ids,
                 disabled: body.disabled,
             },

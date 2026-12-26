@@ -9,19 +9,17 @@
 //! `IdentityLifecycleHook`s inside the transaction; audit prefix filtering uses collation-safe
 //! escaped `LIKE` expressions that behave identically on SQLite and PostgreSQL.
 
-use marquee_db::PgLockExt;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use sea_orm::sea_query::{Expr, ExprTrait, LikeExpr};
 use sea_orm::{
-    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect,
+    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde_json::{Value, json};
 
-use marquee_db::entities::{audit_logs, sessions, user_identities, users};
+use marquee_db::entities::{audit_logs, sessions, user_identities, user_roles, users};
 use marquee_domain::{
     AuditLogId, SessionId, UserId, UserIdentityId, permissions::is_login_identity_provider,
 };
@@ -33,7 +31,10 @@ use crate::auth::{
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
 
-use super::users::{ensure_perms_subset, principal_is_system_admin, resolve_actor_context_tx};
+use super::anti_escalation::{
+    ensure_perms_subset, lock_admin_role_tx, lock_users_sorted_tx, principal_is_system_admin,
+    resolve_actor_context_tx,
+};
 use super::{AuditLogFilter, AuditLogPageResponse, AuditLogView, IamService, SessionView};
 
 /// Escapes SQL `LIKE` wildcards (`\`, `%`, `_`) so prefix filtering works identically across
@@ -159,8 +160,13 @@ impl IamService {
 
                     // Anti-escalation when revoking a session belonging to a different user (IAM-12).
                     if actor_str.as_deref() != Some(target_uid.as_str())
-                        && let Some(actor) =
-                            resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                        && let Some(actor) = resolve_actor_context_tx(
+                            tx,
+                            actor_id,
+                            actor_perms_cap.as_ref(),
+                            false,
+                        )
+                        .await?
                     {
                         if !actor.permissions.contains("system.users") {
                             return Err(CoreError::Forbidden(
@@ -216,28 +222,43 @@ impl IamService {
     ) -> Result<u64, CoreError> {
         let uid_str = user_id.to_string();
         let keep_str = keep_session_id.map(|s| s.to_string());
-        let hashes = self
+        let (hashes, revoked_count) = self
             .db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let keep_str = keep_str.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut q =
-                        sessions::Entity::find().filter(sessions::Column::UserId.eq(&uid_str));
-                    if let Some(ref k) = keep_str {
-                        q = q.filter(sessions::Column::Id.ne(k));
+                    let keep_hash = if let Some(ref k) = keep_str {
+                        sessions::Entity::find_by_id(k)
+                            .filter(sessions::Column::UserId.eq(&uid_str))
+                            .select_only()
+                            .column(sessions::Column::TokenHash)
+                            .into_tuple::<String>()
+                            .one(tx)
+                            .await?
+                    } else {
+                        None
+                    };
+
+                    let mut select_q = sessions::Entity::find()
+                        .select_only()
+                        .column(sessions::Column::TokenHash)
+                        .filter(sessions::Column::UserId.eq(&uid_str));
+                    let mut delete_q =
+                        sessions::Entity::delete_many().filter(sessions::Column::UserId.eq(&uid_str));
+
+                    if let Some(ref kh) = keep_hash {
+                        select_q = select_q.filter(sessions::Column::TokenHash.ne(kh));
+                        delete_q = delete_q.filter(sessions::Column::TokenHash.ne(kh));
+                    } else if let Some(ref k) = keep_str {
+                        select_q = select_q.filter(sessions::Column::Id.ne(k));
+                        delete_q = delete_q.filter(sessions::Column::Id.ne(k));
                     }
-                    let rows = q.all(tx).await?;
-                    let hashes: Vec<String> = rows.iter().map(|r| r.token_hash.clone()).collect();
-                    let ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
-                    let revoked_count = ids.len() as u64;
-                    if !ids.is_empty() {
-                        sessions::Entity::delete_many()
-                            .filter(sessions::Column::Id.is_in(ids))
-                            .exec(tx)
-                            .await?;
-                    }
+
+                    let hashes: Vec<String> = select_q.into_tuple::<String>().all(tx).await?;
+                    let res = delete_q.exec(tx).await?;
+                    let revoked_count = res.rows_affected;
                     record_audit_tx(
                         tx,
                         Some(&uid_str),
@@ -248,15 +269,12 @@ impl IamService {
                         Some(json!({ "revoked_count": revoked_count })),
                     )
                     .await?;
-                    Ok::<Vec<String>, CoreError>(hashes)
+                    Ok::<(Vec<String>, u64), CoreError>((hashes, revoked_count))
                 })
             })
             .await?;
-        let count = hashes.len() as u64;
-        for h in &hashes {
-            self.auth.sessions().invalidate(h).await;
-        }
-        Ok(count)
+        self.auth.sessions().invalidate_batch(&hashes, &[]).await;
+        Ok(revoked_count)
     }
 
     /// Admin-facing revocation of any linked login identity (`oidc`, `plex`, `jellyfin`,
@@ -284,16 +302,28 @@ impl IamService {
                 let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: Admin role -> target/actor users sorted by id.
+                    let admin_role = lock_admin_role_tx(tx).await?;
+                    let mut lock_uids = vec![target_user_id];
+                    if let Some(aid) = actor_id {
+                        lock_uids.push(aid);
+                    }
+                    lock_users_sorted_tx(tx, &lock_uids).await?;
+
                     let target_user = users::Entity::find_by_id(&uid_str)
-                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
                             CoreError::NotFound(format!("User {target_user_id} not found"))
                         })?;
 
-                    if let Some(actor) =
-                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    if let Some(actor) = resolve_actor_context_tx(
+                        tx,
+                        actor_id,
+                        actor_perms_cap.as_ref(),
+                        false,
+                    )
+                    .await?
                     {
                         if !actor.permissions.contains("system.users") {
                             return Err(CoreError::Forbidden(
@@ -350,6 +380,43 @@ impl IamService {
                     user_identities::Entity::delete_by_id(ident.id)
                         .exec(tx)
                         .await?;
+
+                    // Prune orphaned IdP-synced roles when the user has no remaining identity
+                    // for this provider (protecting last Admin even if another login remains).
+                    let remaining_for_provider = user_identities::Entity::find()
+                        .filter(user_identities::Column::UserId.eq(&uid_str))
+                        .filter(user_identities::Column::Provider.eq(&provider))
+                        .count(tx)
+                        .await?;
+                    let mut pruned_role_ids: Vec<i64> = Vec::new();
+                    if remaining_for_provider == 0 {
+                        let all_user_roles = user_roles::Entity::find()
+                            .filter(user_roles::Column::UserId.eq(&uid_str))
+                            .all(tx)
+                            .await?;
+                        let orphaned: Vec<i64> = all_user_roles
+                            .iter()
+                            .filter(|ur| ur.source == provider)
+                            .map(|ur| ur.role_id)
+                            .collect();
+                        if !orphaned.is_empty() {
+                            if let Some(ref ar) = admin_role
+                                && orphaned.contains(&ar.id)
+                                && !all_user_roles
+                                    .iter()
+                                    .any(|ur| ur.role_id == ar.id && ur.source != provider)
+                            {
+                                ensure_not_last_admin(tx, target_user_id).await?;
+                            }
+                            user_roles::Entity::delete_many()
+                                .filter(user_roles::Column::UserId.eq(&uid_str))
+                                .filter(user_roles::Column::Source.eq(&provider))
+                                .exec(tx)
+                                .await?;
+                            pruned_role_ids = orphaned;
+                        }
+                    }
+
                     sessions::Entity::delete_many()
                         .filter(sessions::Column::UserId.eq(&uid_str))
                         .exec(tx)
@@ -373,6 +440,7 @@ impl IamService {
                             "identity_id": identity_id.as_i64(),
                             "provider": provider,
                             "provider_subject": subject,
+                            "pruned_role_ids": pruned_role_ids,
                         })),
                     )
                     .await?;
@@ -458,7 +526,11 @@ pub struct SessionCleanupJobHandler;
 #[async_trait]
 impl JobHandler for SessionCleanupJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-        let deleted = ctx.runtime.auth.cleanup_expired_sessions().await?;
+        let deleted = ctx
+            .runtime
+            .auth
+            .cleanup_expired_sessions_with_cancel(&ctx.cancel)
+            .await?;
         Ok(Some(json!({
             "deleted_sessions": deleted,
             "message": format!("Cleaned up {deleted} expired session/API key record(s)"),
@@ -477,7 +549,11 @@ impl JobHandler for AuditLogPruningJobHandler {
             .and_then(Value::as_i64)
             .unwrap_or(90)
             .clamp(7, 3650);
-        let deleted = ctx.runtime.auth.prune_audit_logs(days).await?;
+        let deleted = ctx
+            .runtime
+            .auth
+            .prune_audit_logs_with_cancel(days, &ctx.cancel)
+            .await?;
         Ok(Some(json!({
             "older_than_days": days,
             "deleted_audit_logs": deleted,

@@ -8,9 +8,12 @@
 //! and `IdentityLifecycleHook` traits; redacts passwords in `Debug`; filters non-login provider
 //! tokens out of `UserView.identities`.
 
+pub(crate) mod anti_escalation;
 pub(crate) mod contracts;
 mod roles;
 mod sessions_audit;
+mod user_overrides;
+mod user_views;
 pub(crate) mod users;
 
 use std::collections::BTreeSet;
@@ -18,6 +21,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,11 +34,13 @@ use crate::auth::AuthService;
 use crate::config_store::ConfigStore;
 use crate::hooks::{IdentityLifecycleHook, RoleDeleteGuard};
 
+pub(crate) use self::anti_escalation::{
+    ensure_perms_subset, load_roles_effective_permissions_conn, resolve_actor_context_tx,
+};
 pub(crate) use self::contracts::{
     ManageRoleOptions, ManageUserOptions, ProvisionUserSpec, RoleRbacSummary, UserRbacSummary,
 };
 pub use self::sessions_audit::{AuditLogPruningJobHandler, SessionCleanupJobHandler};
-pub(crate) use self::users::resolve_actor_context_tx;
 
 pub const JOB_SESSION_CLEANUP: &str = "session_cleanup";
 pub const JOB_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
@@ -80,14 +86,12 @@ pub struct UserView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct CreateUserInput {
     pub username: String,
     pub email: Option<String>,
-    pub password: Option<String>,
-    #[serde(default)]
+    pub password: Option<SecretString>,
     pub role_ids: Vec<RoleId>,
-    #[serde(default)]
     pub disabled: bool,
 }
 
@@ -103,11 +107,11 @@ impl fmt::Debug for CreateUserInput {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct UpdateUserInput {
     pub username: Option<String>,
     pub email: Option<Option<String>>,
-    pub password: Option<String>,
+    pub password: Option<SecretString>,
     pub role_ids: Option<Vec<RoleId>>,
     pub disabled: Option<bool>,
 }

@@ -1,21 +1,24 @@
-//! Top-level Axum router assembly, OpenAPI 3.1 aggregation, and global middleware stack.
+//! Top-level Axum router assembly, OpenAPI 3.1 aggregation, and middleware stack wiring.
 //!
 //! Mounts `/healthz`, `/api/docs`, `/api/v1/*`, Arr v3 compatibility bridges (`/api/v3`, `/radarr`,
 //! `/sonarr`, `/arr/library/{library_id}`), and embedded SPA assets under optional `PUBLIC_URL` subpaths.
-//! Invariants: enforces request-ID propagation, concurrency load shedding, CSRF guards on `/api/v1/*`,
-//! security headers, and mounts SSE outside the 120s HTTP request timeout layer.
+//! Does *not* own individual middleware implementations (`router::layers`, `middleware/`).
+//! Invariants: initializes `cookie_failure_limiter` (60/min burst 20); keeps `/healthz` outside
+//! concurrency load shedding; mounts SSE outside the 120s HTTP request timeout layer.
+
+mod layers;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderName, HeaderValue, Request, StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
+    http::{StatusCode, header},
+    middleware,
+    response::IntoResponse,
     routing::get,
 };
 use serde::Serialize;
@@ -24,13 +27,11 @@ use tower::ServiceBuilder;
 use tower_http::{
     catch_panic::CatchPanicLayer, compression::CompressionLayer, timeout::TimeoutLayer,
 };
-use tracing::Instrument;
 use utoipa::{
     Modify, OpenApi, ToSchema,
     openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme},
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
-use uuid::Uuid;
 
 use marquee_arr_v3::ArrScope;
 use marquee_core::AppRuntime;
@@ -45,7 +46,11 @@ use crate::middleware::{
 use crate::proxy::{ProxyConfig, ProxyConfigHandle, proxy_context_middleware};
 use crate::routes;
 
-static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+use self::layers::{
+    concurrency_load_shed_middleware, error_request_id_middleware, handle_panic_response,
+    http_access_log_middleware, request_id_middleware,
+};
+
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 512;
 
@@ -164,168 +169,6 @@ async fn api_not_found() -> ApiError {
     ApiError::NotFound
 }
 
-fn is_valid_request_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -> Response {
-    let request_id = req
-        .headers()
-        .get(&REQUEST_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| is_valid_request_id(s))
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("req_{}", Uuid::new_v4().simple()));
-
-    if let Ok(val) = HeaderValue::from_str(&request_id) {
-        req.headers_mut().insert(REQUEST_ID_HEADER.clone(), val);
-    }
-    let mut res = next.run(req).await;
-    if let Ok(val) = HeaderValue::from_str(&request_id) {
-        res.headers_mut().insert(REQUEST_ID_HEADER.clone(), val);
-    }
-    res
-}
-
-fn error_code_for_status(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::BAD_REQUEST => "bad_request",
-        StatusCode::UNAUTHORIZED => "unauthorized",
-        StatusCode::FORBIDDEN => "forbidden",
-        StatusCode::NOT_FOUND => "not_found",
-        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
-        StatusCode::REQUEST_TIMEOUT => "request_timeout",
-        StatusCode::CONFLICT => "conflict",
-        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
-        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
-        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
-        _ if status.is_client_error() => "bad_request",
-        _ => "internal_error",
-    }
-}
-
-fn sanitize_plain_rejection_message(status: StatusCode, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return status
-            .canonical_reason()
-            .unwrap_or("Request failed")
-            .to_string();
-    }
-    // Avoid exposing Rust primitive type names (e.g. `i32`, `i64`, `u64`) from Axum Path rejections.
-    if trimmed.starts_with("Invalid URL:") {
-        return "Invalid URL path parameter".to_string();
-    }
-    marquee_core::redact_secrets_in_text(&marquee_core::redact_urls_in_text(trimmed))
-}
-
-async fn error_request_id_middleware(
-    req: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let is_head = req.method() == axum::http::Method::HEAD;
-    let request_id = req
-        .headers()
-        .get(&REQUEST_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let res = next.run(req).await;
-    let status = res.status();
-    if !(status.is_client_error() || status.is_server_error()) {
-        return res;
-    }
-    let content_type = res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let is_json = content_type
-        .as_deref()
-        .is_some_and(|ct| ct.starts_with("application/json"));
-    let is_plain_or_empty = content_type
-        .as_deref()
-        .is_none_or(|ct| ct.starts_with("text/plain"));
-
-    if !is_json && !is_plain_or_empty {
-        return res;
-    }
-    if res
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|len| len > 64 * 1024)
-    {
-        return res;
-    }
-
-    if is_plain_or_empty {
-        let (mut parts, body) = res.into_parts();
-        let bytes = axum::body::to_bytes(body, 64 * 1024)
-            .await
-            .unwrap_or_default();
-        let raw = String::from_utf8_lossy(&bytes);
-        let message = sanitize_plain_rejection_message(status, &raw);
-        parts.headers.remove(header::CONTENT_LENGTH);
-        parts.headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        if is_head {
-            return Response::from_parts(parts, axum::body::Body::empty());
-        }
-        let encoded = serde_json::to_vec(&ErrorEnvelope {
-            error: message,
-            code: error_code_for_status(status),
-            request_id,
-            details: None,
-        })
-        .unwrap_or_else(|_| b"{\"error\":\"Request failed\",\"code\":\"bad_request\"}".to_vec());
-        return Response::from_parts(parts, axum::body::Body::from(encoded));
-    }
-
-    let Some(req_id) = request_id else {
-        return res;
-    };
-    let (mut parts, body) = res.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-        parts.headers.remove(header::CONTENT_LENGTH);
-        parts.headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        let fallback = serde_json::to_vec(&ErrorEnvelope {
-            error: "Error response too large".to_string(),
-            code: "internal_error",
-            request_id: Some(req_id),
-            details: None,
-        })
-        .unwrap_or_else(|_| {
-            b"{\"error\":\"Error response too large\",\"code\":\"internal_error\"}".to_vec()
-        });
-        return Response::from_parts(parts, axum::body::Body::from(fallback));
-    };
-    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(obj) = val.as_object_mut()
-        && obj.contains_key("error")
-        && obj.contains_key("code")
-        && !obj.contains_key("request_id")
-    {
-        obj.insert("request_id".to_string(), serde_json::Value::String(req_id));
-        if let Ok(encoded) = serde_json::to_vec(&val) {
-            parts.headers.remove(header::CONTENT_LENGTH);
-            return Response::from_parts(parts, axum::body::Body::from(encoded));
-        }
-    }
-    Response::from_parts(parts, axum::body::Body::from(bytes))
-}
-
 fn v1_openapi_router(
     auth_rate_limiter: Arc<AuthRateLimiter>,
     audit_state: Option<Arc<ServerState>>,
@@ -357,9 +200,6 @@ fn v1_sse_openapi_router() -> OpenApiRouter<Arc<ServerState>> {
 }
 
 /// Builds the complete internal OpenAPI 3.1 document for `/api/v1/*` (paths prefixed with `/api/v1`).
-///
-/// Used by the `marquee openapi` CLI export that feeds `ui/src/api/schema.d.ts` generation.
-/// (`GET /api/v1/openapi.json` serves the curated subset built by [`crate::openapi_public::public_openapi_document`].)
 pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
@@ -369,39 +209,6 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
         )
         .split_for_parts();
     openapi
-}
-
-async fn concurrency_load_shed_middleware(
-    State(semaphore): State<Arc<Semaphore>>,
-    req: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let Ok(permit) = semaphore.try_acquire_owned() else {
-        let request_id = req
-            .headers()
-            .get(&REQUEST_ID_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        tracing::warn!(
-            path = %req.uri().path(),
-            "shedding HTTP request because concurrency limit is saturated"
-        );
-        let mut res = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorEnvelope {
-                error: "Server is temporarily overloaded; please retry shortly".to_string(),
-                code: "service_unavailable",
-                request_id,
-                details: None,
-            }),
-        )
-            .into_response();
-        res.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return res;
-    };
-    let _permit = permit;
-    next.run(req).await
 }
 
 pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
@@ -424,6 +231,7 @@ fn build_router_with_concurrency_semaphore(
     let proxy_handle = ProxyConfigHandle::new(proxy);
     let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let api_key_failure_limiter = Arc::new(AuthRateLimiter::new(20, 10));
+    let cookie_failure_limiter = Arc::new(AuthRateLimiter::new(60, 20));
     let arr_failure_limiter: Arc<dyn marquee_arr_v3::FailedCredentialLimiter> =
         api_key_failure_limiter.clone();
     let state = Arc::new(ServerState {
@@ -433,13 +241,12 @@ fn build_router_with_concurrency_semaphore(
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
         api_key_failure_limiter,
+        cookie_failure_limiter,
         security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
         security_audit_semaphore: Arc::new(Semaphore::new(MAX_PENDING_SECURITY_AUDITS)),
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    // Serve the curated public OpenAPI 3.1 document at `/api/v1/openapi.json` (while `openapi_document()`
-    // remains the full internal spec for `marquee openapi` UI codegen and RBAC route-matrix tests).
     let public_openapi = crate::openapi_public::public_openapi_document();
     let openapi_bytes =
         Bytes::from(serde_json::to_vec(&public_openapi).unwrap_or_else(|_| b"{}".to_vec()));
@@ -453,12 +260,7 @@ fn build_router_with_concurrency_semaphore(
             "/openapi.json",
             get(move || {
                 let bytes = openapi_bytes.clone();
-                async move {
-                    (
-                        [(header::CONTENT_TYPE, "application/json")],
-                        bytes,
-                    )
-                }
+                async move { ([(header::CONTENT_TYPE, "application/json")], bytes) }
             }),
         )
         .fallback(api_not_found)
@@ -484,10 +286,8 @@ fn build_router_with_concurrency_semaphore(
         .merge(api_v1_timed)
         .layer(middleware::from_fn(error_request_id_middleware));
 
-    let arr_timeout = TimeoutLayer::with_status_code(
-        StatusCode::REQUEST_TIMEOUT,
-        Duration::from_secs(30),
-    );
+    let arr_timeout =
+        TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(30));
 
     let core_app = Router::new()
         .route("/api", get(marquee_arr_v3::api_version_info))
@@ -578,9 +378,6 @@ fn build_router_with_concurrency_semaphore(
         },
     );
 
-    // Apply bounded concurrency limiting + immediate 503 load shedding to application/API routes,
-    // while keeping `/healthz` (and `{base_path}/healthz`) completely outside the limiter so
-    // container health probes always succeed even under API saturation.
     let limited_app = if mounted_base_path.is_empty() {
         core_app
     } else {
@@ -616,98 +413,20 @@ fn build_router_with_concurrency_semaphore(
     combined.with_state(state).layer(outer_layers)
 }
 
-/// Convert any unexpected handler panic into a redacted `500 Internal Server Error` JSON envelope
-/// without leaking stack traces, secrets, or internal state to HTTP callers.
-fn handle_panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
-    let raw = if let Some(s) = err.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = err.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".to_string()
-    };
-    let redacted = marquee_core::redact_secrets_in_text(&marquee_core::redact_urls_in_text(&raw));
-    tracing::error!(panic = %redacted, "HTTP handler panicked");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ErrorEnvelope {
-            error: "Internal server error".to_string(),
-            code: "internal_error",
-            request_id: None,
-            details: None,
-        }),
-    )
-        .into_response()
-}
-
-fn is_low_signal_http_path(path: &str) -> bool {
-    if path == "/healthz"
-        || path.ends_with("/healthz")
-        || path == "/api/v1/health"
-        || path.ends_with("/api/v1/health")
-    {
-        return true;
-    }
-    // Demote SPA/static asset 2xx/3xx responses to debug; keep API traffic at info.
-    let is_api = path.starts_with("/api/")
-        || path == "/api"
-        || path.contains("/api/v1/")
-        || path.contains("/api/v3/")
-        || path.starts_with("/radarr/api")
-        || path.starts_with("/sonarr/api")
-        || path.starts_with("/arr/");
-    !is_api
-}
-
-async fn http_access_log_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
-    let req_id = req
-        .headers()
-        .get(&REQUEST_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("-")
-        .to_string();
-    let path = req.uri().path().to_string();
-    // Log only the path (strip query parameters such as ?apikey=...).
-    let span = tracing::info_span!(
-        "http_request",
-        method = %req.method(),
-        path = %path,
-        request_id = %req_id,
-        client_ip = tracing::field::Empty,
-        user_id = tracing::field::Empty,
-    );
-
-    let started = Instant::now();
-    let res = next.run(req).instrument(span.clone()).await;
-    let latency_ms = started.elapsed().as_millis() as u64;
-    let status = res.status();
-
-    span.in_scope(|| {
-        if status.is_server_error() {
-            tracing::error!(status = status.as_u16(), latency_ms, "http response");
-        } else if status.is_client_error() {
-            tracing::warn!(status = status.as_u16(), latency_ms, "http response");
-        } else if is_low_signal_http_path(&path) {
-            tracing::debug!(status = status.as_u16(), latency_ms, "http response");
-        } else {
-            tracing::info!(status = status.as_u16(), latency_ms, "http response");
-        }
-    });
-
-    res
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
+    use axum::http::Request;
     use http_body_util::BodyExt;
     use marquee_core::SecretKey;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn healthz_bypasses_concurrency_limit_while_api_load_sheds_with_503() {
-        let db = marquee_core::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
+        let db = marquee_core::connect_migrate_and_bootstrap("sqlite::memory:")
+            .await
+            .unwrap();
         let secret = Arc::new(SecretKey::ephemeral_for_tests());
         let runtime = Arc::new(AppRuntime::new(db, secret));
 
@@ -717,11 +436,8 @@ mod tests {
         proxy.mounted_base_path = "/marquee".to_string();
 
         let app = build_router_with_concurrency_semaphore(runtime, proxy, sem.clone());
-
-        // Saturate the concurrency semaphore.
         let held_permit = sem.clone().acquire_owned().await.unwrap();
 
-        // 1. Saturated API route must immediately shed load with 503 + Retry-After: 5 + JSON ErrorEnvelope.
         let api_res = app
             .clone()
             .oneshot(
@@ -745,7 +461,6 @@ mod tests {
         assert_eq!(json["code"], "service_unavailable");
         assert!(json["request_id"].as_str().is_some());
 
-        // 2. Root `/healthz` AND subpath `/marquee/healthz` must STILL respond 200 OK while saturated.
         for path in ["/healthz", "/marquee/healthz"] {
             let hz_res = app
                 .clone()
@@ -759,7 +474,6 @@ mod tests {
             );
         }
 
-        // 3. Releasing the permit restores normal API handling.
         drop(held_permit);
         let recovered = app
             .oneshot(
@@ -775,6 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn error_request_id_middleware_returns_json_envelope_for_oversized_chunked_error() {
+        use axum::response::Response;
         let oversized_app = Router::new()
             .route(
                 "/big-error",
@@ -793,7 +508,7 @@ mod tests {
                 }),
             )
             .layer(middleware::from_fn(error_request_id_middleware))
-            .layer(middleware::from_fn(request_id_middleware));
+            .layer(middleware::from_fn(self::layers::request_id_middleware));
 
         let res = oversized_app
             .oneshot(

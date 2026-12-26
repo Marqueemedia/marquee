@@ -3,15 +3,16 @@
 //! Owns transactional `audit_logs` insertion (`record_audit_tx`) and chunked deletion
 //! (`prune_audit_logs`).
 //! Does *not* own audit query pagination (that lives in `iam/sessions_audit.rs`).
-//! Invariants: defensively caps `provider` (32 chars), `event_type` (64 chars), and
-//! `ip_address` (64 chars) so PostgreSQL `VARCHAR` column limits never abort security writes;
-//! prunes in 1,000-row batches so SQLite write locks stay bounded.
+//! Invariants: defensively caps `provider` (32 chars), `event_type` (64 chars),
+//! `ip_address` (64 chars), and `user_agent` (512 chars) so PostgreSQL `VARCHAR` limits never
+//! abort security writes; prunes in 500-row batches respecting `CancellationToken`.
 
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
 };
+use tokio_util::sync::CancellationToken;
 
 use marquee_db::entities::audit_logs;
 use marquee_domain::UserId;
@@ -20,13 +21,18 @@ use crate::error::CoreError;
 
 use super::{AuditContext, AuthService};
 
-const AUDIT_PRUNE_BATCH_SIZE: u64 = 1000;
+const AUDIT_PRUNE_BATCH_SIZE: u64 = 500;
 const MAX_AUDIT_EVENT_TYPE_CHARS: usize = 64;
 const MAX_AUDIT_PROVIDER_CHARS: usize = 32;
 const MAX_AUDIT_IP_CHARS: usize = 64;
+pub(super) const MAX_USER_AGENT_CHARS: usize = 512;
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
+}
+
+pub(super) fn truncate_user_agent(value: &str) -> String {
+    truncate_chars(value, MAX_USER_AGENT_CHARS)
 }
 
 impl AuthService {
@@ -60,6 +66,15 @@ impl AuthService {
     }
 
     pub async fn prune_audit_logs(&self, older_than_days: i64) -> Result<u64, CoreError> {
+        self.prune_audit_logs_with_cancel(older_than_days, &CancellationToken::new())
+            .await
+    }
+
+    pub async fn prune_audit_logs_with_cancel(
+        &self,
+        older_than_days: i64,
+        cancel: &CancellationToken,
+    ) -> Result<u64, CoreError> {
         if older_than_days < 1 {
             return Err(CoreError::validation(
                 "older_than_days must be at least 1",
@@ -69,6 +84,9 @@ impl AuthService {
         let cutoff = (Utc::now() - chrono::Duration::days(older_than_days)).fixed_offset();
         let mut total_deleted = 0u64;
         loop {
+            if cancel.is_cancelled() {
+                break;
+            }
             let deleted = self
                 .db
                 .write_tx(|tx| {
@@ -126,13 +144,14 @@ pub(crate) async fn record_audit_tx(
     let event_type_bounded = truncate_chars(event_type, MAX_AUDIT_EVENT_TYPE_CHARS);
     let provider_bounded = provider.map(|p| truncate_chars(p, MAX_AUDIT_PROVIDER_CHARS));
     let ip_bounded = ip_address.map(|ip| truncate_chars(ip, MAX_AUDIT_IP_CHARS));
+    let ua_bounded = user_agent.map(truncate_user_agent);
 
     audit_logs::ActiveModel {
         user_id: Set(user_id.map(str::to_string)),
         event_type: Set(event_type_bounded.clone()),
         provider: Set(provider_bounded.clone()),
         ip_address: Set(ip_bounded.clone()),
-        user_agent: Set(user_agent.map(str::to_string)),
+        user_agent: Set(ua_bounded),
         details_json: Set(details_json),
         created_at: Set(Utc::now().fixed_offset()),
         ..Default::default()

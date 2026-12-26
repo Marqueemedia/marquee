@@ -35,7 +35,7 @@ use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, validate_common_fields,
     validate_provider_config, validate_provider_secret,
 };
-use crate::auth::AuthPrincipal;
+use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::error::CoreError;
 use crate::iam::resolve_actor_context_tx;
 
@@ -203,6 +203,7 @@ impl ImportListService {
         let secret_key = self.secret_key.clone();
         let actor_id = actor.user_id;
         let actor_perms = actor.permissions.clone();
+        let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
         let action = input.action;
         let owner_uid_str = actor_id.to_string();
 
@@ -210,8 +211,13 @@ impl ImportListService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let resolved =
-                        resolve_actor_context_tx(tx, Some(actor_id), Some(&actor_perms)).await?;
+                    let resolved = resolve_actor_context_tx(
+                        tx,
+                        Some(actor_id),
+                        Some(&actor_perms),
+                        actor_is_scoped_key,
+                    )
+                    .await?;
                     ensure_personal_actor_perms(resolved.as_ref(), action)?;
                     let current_count = import_lists::Entity::find()
                         .filter(import_lists::Column::OwnerUserId.eq(&owner_uid_str))
@@ -363,6 +369,7 @@ impl ImportListService {
         let secret_key = self.secret_key.clone();
         let actor_id = actor.user_id;
         let actor_perms = actor.permissions.clone();
+        let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
         let expected_provider = existing.provider;
         let requested_config_for_guard = input.config.clone();
         let action = input.action;
@@ -371,8 +378,13 @@ impl ImportListService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let resolved =
-                        resolve_actor_context_tx(tx, Some(actor_id), Some(&actor_perms)).await?;
+                    let resolved = resolve_actor_context_tx(
+                        tx,
+                        Some(actor_id),
+                        Some(&actor_perms),
+                        actor_is_scoped_key,
+                    )
+                    .await?;
                     ensure_personal_actor_perms(resolved.as_ref(), action)?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .filter(import_lists::Column::OwnerUserId.eq(actor_id.to_string()))
@@ -737,7 +749,7 @@ fn ensure_required_provider_secret(
 }
 
 fn ensure_personal_actor_perms(
-    actor: Option<&crate::iam::users::ResolvedActor>,
+    actor: Option<&crate::iam::anti_escalation::ResolvedActor>,
     action: ImportListAction,
 ) -> Result<(), CoreError> {
     let Some(actor) = actor else {

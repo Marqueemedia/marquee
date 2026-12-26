@@ -235,9 +235,9 @@ async fn setup(
     let lifetime_days = state
         .runtime
         .settings
-        .get_auth()
+        .get_auth_public()
         .await
-        .map(|a| a.settings.session_lifetime_days)
+        .map(|a| a.session_lifetime_days)
         .unwrap_or(30);
     let (principal, raw_token) = state
         .runtime
@@ -246,7 +246,7 @@ async fn setup(
             SetupRequest {
                 username: body.username,
                 email: body.email,
-                password: body.password.expose_secret().to_string(),
+                password: body.password,
             },
             ctx.client_ip_string(),
             ctx.user_agent.clone(),
@@ -283,7 +283,7 @@ async fn login(
     jar: CookieJar,
     Json(body): Json<LoginBody>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
-    let auth_cfg = state.runtime.settings.get_auth().await?.settings;
+    let auth_cfg = state.runtime.settings.get_auth_public().await?;
     if !auth_cfg.local_auth_enabled {
         return Err(ApiError::Forbidden(
             "Local authentication is disabled".to_string(),

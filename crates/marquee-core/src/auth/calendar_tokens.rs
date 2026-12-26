@@ -14,7 +14,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::{AuthService, load_principal_conn};
+use super::{AuditContext, AuthService, load_principal_conn, record_audit_tx};
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 
@@ -107,10 +107,13 @@ impl AuthService {
         Ok((!trimmed.is_empty()).then_some(trimmed))
     }
 
-    /// Mints or rotates the authenticated user's personal revocable calendar iCal feed token (`F-09`).
+    /// Mints or rotates the authenticated user's personal revocable calendar iCal feed token.
+    /// Verifies live `calendar.view` permission and records `calendar.feed_token_rotated`
+    /// atomically inside the same write transaction.
     pub async fn rotate_user_calendar_feed_token(
         &self,
         user_id: UserId,
+        audit: &AuditContext,
     ) -> Result<String, CoreError> {
         let config = self.require_config_store()?;
         let raw_token = format!("mqc_{}", crate::crypto::generate_opaque_token());
@@ -128,6 +131,7 @@ impl AuthService {
                 let uid_str = uid_str.clone();
                 let token_hash = token_hash.clone();
                 let token_enc = token_enc.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     let Some(user) = users::Entity::find_by_id(&uid_str).one(tx).await? else {
                         return Err(CoreError::NotFound("User not found".to_string()));
@@ -135,8 +139,14 @@ impl AuthService {
                     if user.disabled {
                         return Err(CoreError::Forbidden("Account is disabled".to_string()));
                     }
+                    let principal = load_principal_conn(tx, &user).await?;
+                    if !principal.has_permission("calendar.view") {
+                        return Err(CoreError::Forbidden(
+                            "Missing required permission 'calendar.view'".to_string(),
+                        ));
+                    }
                     let model = user_calendar_tokens::ActiveModel {
-                        user_id: Set(uid_str),
+                        user_id: Set(uid_str.clone()),
                         token_hash: Set(token_hash),
                         token_enc: Set(token_enc),
                         created_at: Set(now),
@@ -154,6 +164,16 @@ impl AuthService {
                         )
                         .exec_without_returning(tx)
                         .await?;
+                    record_audit_tx(
+                        tx,
+                        Some(&uid_str),
+                        "calendar.feed_token_rotated",
+                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        None,
+                    )
+                    .await?;
                     Ok::<(), CoreError>(())
                 })
             })

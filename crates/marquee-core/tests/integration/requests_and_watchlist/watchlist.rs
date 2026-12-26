@@ -738,7 +738,7 @@ async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lo
             CreateUserInput {
                 username: "disabled_mdb".to_string(),
                 email: None,
-                password: Some("DisabledPass123!".to_string()),
+                password: Some(secrecy::SecretString::from("DisabledPass123!".to_string())),
                 role_ids: vec![req_role_id],
                 disabled: false,
             },
