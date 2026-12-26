@@ -1,0 +1,586 @@
+//! Unit tests for qBittorrent WebUI API v2 adapter, auth locking, and share-limit guards.
+//!
+//! Exercises queue pagination, tracker error filtering, `setLocation` business 403 handling,
+//! HTML response rejection, and `setShareLimits` fail-closed behavior using wiremock.
+
+use super::*;
+
+#[test]
+fn resolve_output_path_prefers_content_path_and_joins_safe_name() {
+    assert_eq!(
+        resolve_output_path("/downloads/Movie (2025)", "/downloads", "Other").as_deref(),
+        Some("/downloads/Movie (2025)")
+    );
+    assert_eq!(
+        resolve_output_path("", "/downloads/", "Movie.2025.1080p.mkv").as_deref(),
+        Some("/downloads/Movie.2025.1080p.mkv")
+    );
+    assert_eq!(
+        resolve_output_path("  ", r"C:\downloads\", "Movie.2025.1080p.mkv").as_deref(),
+        Some(r"C:\downloads\Movie.2025.1080p.mkv")
+    );
+    // Legitimate ellipsis in release titles is allowed.
+    assert_eq!(
+        resolve_output_path("", "/downloads", "Once.Upon.a.Time...2019.mkv").as_deref(),
+        Some("/downloads/Once.Upon.a.Time...2019.mkv")
+    );
+}
+
+#[test]
+fn resolve_output_path_never_falls_back_to_bare_save_path_on_empty_or_unsafe_name() {
+    assert_eq!(resolve_output_path("", "/downloads", ""), None);
+    assert_eq!(resolve_output_path("", "/downloads", "   "), None);
+    assert_eq!(resolve_output_path("", "/downloads", "."), None);
+    assert_eq!(resolve_output_path("", "/downloads", ".."), None);
+    assert_eq!(resolve_output_path("", "/downloads", "../escape"), None);
+    assert_eq!(resolve_output_path("", "/downloads", "sub/file.mkv"), None);
+    assert_eq!(resolve_output_path("", "/downloads", r"sub\file.mkv"), None);
+    assert_eq!(resolve_output_path("", "/downloads", "bad\0name.mkv"), None);
+    assert_eq!(resolve_output_path("", "", "Movie.mkv"), None);
+}
+
+#[tokio::test]
+async fn fetch_queue_uses_swarm_num_complete_for_seeder_count() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "name": "Queued.Healthy.Swarm.2025",
+                "category": "movies",
+                "tags": "4k",
+                "state": "queuedDL",
+                "size": 1000,
+                "amount_left": 1000,
+                "progress": 0.0,
+                "dlspeed": 0,
+                "eta": 8640000,
+                "num_seeds": 0,
+                "num_complete": 42,
+                "content_path": "/downloads/Queued.Healthy.Swarm.2025",
+                "save_path": "/downloads"
+            },
+            {
+                "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "name": "Unknown.Swarm.Connected.2025",
+                "category": "movies",
+                "tags": "",
+                "state": "downloading",
+                "size": 1000,
+                "amount_left": 500,
+                "progress": 0.5,
+                "dlspeed": 1024,
+                "eta": 10,
+                "num_seeds": 3,
+                "num_complete": -1,
+                "content_path": "/downloads/Unknown.Swarm.Connected.2025",
+                "save_path": "/downloads"
+            }
+        ])))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let items = fetch_queue(&http, &factory, &conn, &HttpResilience::new(), "1", "qBit")
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].status, "queued");
+    assert_eq!(items[0].seeder_count, Some(42));
+    assert_eq!(items[1].seeder_count, Some(3));
+}
+
+#[tokio::test]
+async fn fetch_queue_supports_v2_infohash_matching_and_pagination() {
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let v2_full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let v2_trunc = &v2_full[..40];
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": v2_trunc,
+                "infohash_v1": "",
+                "infohash_v2": v2_full.to_ascii_uppercase(),
+                "name": "V2.Only.Release.2025",
+                "state": "uploading",
+                "size": 2000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "content_path": "/downloads/V2.Only.Release.2025"
+            },
+            {
+                "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "infohash_v1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "infohash_v2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "name": "Hybrid.Release.2025",
+                "state": "uploading",
+                "size": 3000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "content_path": "/downloads/Hybrid.Release.2025"
+            }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "cccccccccccccccccccccccccccccccccccccccc",
+                "name": "Page2.Release.2025",
+                "state": "downloading",
+                "size": 1000,
+                "amount_left": 500,
+                "progress": 0.5,
+                "content_path": "/downloads/Page2.Release.2025"
+            }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .and(body_string_contains(format!("hashes={v2_trunc}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let items = fetch_queue_paginated(&http, &factory, &conn, &HttpResilience::new(), "1", "qBit", 2)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 3);
+    // v2-only torrent exposes full 64-char lowercase infohash_v2
+    assert_eq!(items[0].external_id, v2_full);
+    // Hybrid torrent keeps its 40-char v1 hash
+    assert_eq!(
+        items[1].external_id,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(items[2].title, "Page2.Release.2025");
+
+    // Deleting with the 64-char v2 hash truncates to qBittorrent's 40-char torrent ID.
+    remove_download(&http, &factory, &conn, v2_full, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn relocate_download_disables_auto_tmm_before_set_location() {
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let call_order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_tmm = Arc::clone(&call_order);
+    let order_loc = Arc::clone(&call_order);
+
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setAutoManagement"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("enable=false"))
+        .respond_with(move |_req: &Request| {
+            order_tmm.lock().unwrap().push("setAutoManagement");
+            ResponseTemplate::new(200)
+        })
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setLocation"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("location=%2Fdata%2Fseeding%2Fmovies"))
+        .respond_with(move |_req: &Request| {
+            order_loc.lock().unwrap().push("setLocation");
+            ResponseTemplate::new(200)
+        })
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    relocate_download(&http, &factory, &conn, hash, "/data/seeding/movies")
+        .await
+        .unwrap();
+    assert_eq!(
+        *call_order.lock().unwrap(),
+        vec!["setAutoManagement", "setLocation"]
+    );
+}
+
+#[tokio::test]
+async fn fetch_fatal_tracker_error_detects_unregistered_only_when_no_tracker_works() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let dead_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let healthy_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/trackers"))
+        .and(query_param("hash", dead_hash))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "url": "** [DHT] **", "status": 2, "msg": "" },
+            { "url": "https://tracker.example/announce", "status": 4, "msg": "Unregistered torrent" }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/trackers"))
+        .and(query_param("hash", healthy_hash))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "url": "https://dead.example/announce", "status": 4, "msg": "Unregistered torrent" },
+            { "url": "https://good.example/announce", "status": 2, "msg": "" }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    assert_eq!(
+        fetch_fatal_tracker_error(&http, &factory, &conn, &HttpResilience::new(), dead_hash)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Unregistered torrent")
+    );
+    assert_eq!(
+        fetch_fatal_tracker_error(&http, &factory, &conn, &HttpResilience::new(), healthy_hash)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn set_seed_limits_preserves_unset_axis_from_existing_torrent_properties() {
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("hashes", hash))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": hash,
+                "ratio_limit": 2.5,
+                "seeding_time_limit": 1440,
+                "inactive_seeding_time_limit": 720
+            }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("ratioLimit=3.00"))
+        .and(body_string_contains("seedingTimeLimit=1440"))
+        .and(body_string_contains("inactiveSeedingTimeLimit=720"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    set_seed_limits(&http, &factory, &conn, hash, Some(3.0), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn add_download_sends_qbit_options_force_start_and_set_category() {
+    use marquee_domain::DownloadClientOptions;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains("sequentialDownload"))
+        .and(body_string_contains("firstLastPiecePrio"))
+        .and(body_string_contains("contentLayout"))
+        .and(body_string_contains("NoSubfolder"))
+        .and(body_string_contains("extra-tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setForceStart"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("value=true"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setCategory"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("category=seeded"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let add_req = AddDownloadRequest {
+        download_url: format!("magnet:?xt=urn:btih:{hash}&dn=Test"),
+        title: "Test".to_string(),
+        category: "movies".to_string(),
+        tags: vec!["marquee".to_string()],
+        options: DownloadClientOptions {
+            qbit_sequential_download: true,
+            qbit_first_last_piece_prio: true,
+            qbit_force_start: true,
+            qbit_content_layout: Some(QbitContentLayout::NoSubfolder),
+            qbit_tags: vec!["extra-tag".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let out = add_download(&http, &factory, &conn, &add_req).await.unwrap();
+    assert_eq!(out.as_deref(), Some(hash));
+
+    set_category(&http, &factory, &conn, hash, "seeded")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn set_category_auto_creates_on_409_and_rejects_invalid_names() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let hash = "cccccccccccccccccccccccccccccccccccccccc";
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setCategory"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("category=seeded"))
+        .respond_with(ResponseTemplate::new(409))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/createCategory"))
+        .and(body_string_contains("category=seeded"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setCategory"))
+        .and(body_string_contains(format!("hashes={hash}")))
+        .and(body_string_contains("category=seeded"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    set_category(&http, &factory, &conn, hash, "  seeded  ")
+        .await
+        .unwrap();
+
+    assert!(set_category(&http, &factory, &conn, hash, "   ").await.is_err());
+    assert!(
+        set_category(&http, &factory, &conn, hash, "bad\ncat")
+            .await
+            .is_err()
+    );
+    let too_long = "a".repeat(129);
+    assert!(
+        set_category(&http, &factory, &conn, hash, &too_long)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn set_seed_limits_aborts_when_existing_snapshot_fetch_fails() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let err = set_seed_limits(
+        &http,
+        &factory,
+        &conn,
+        "1111111111111111111111111111111111111111",
+        Some(2.0),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("500"));
+}
+
+#[tokio::test]
+async fn add_download_rejects_http_200_html_proxy_login_page() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>Login</html>"))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let err = add_download(
+        &http,
+        &factory,
+        &conn,
+        &AddDownloadRequest {
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            title: "Movie".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("unexpected response"));
+}

@@ -6,8 +6,10 @@
 //! Invariants: blocks file deletion in `read_only_mode` and performs download-client HTTP calls outside DB write TXs.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
+use futures::stream::{self, StreamExt};
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients,
     tracked_downloads,
@@ -18,7 +20,7 @@ use marquee_domain::{
     MediaItemId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{QueueItem, client_capabilities, client_external_ids_match};
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
 
@@ -73,22 +75,36 @@ impl AcquisitionService {
             }
         }
 
-        let mut entries = Vec::new();
-        for c in clients {
-            let adapter = match self.build_client_adapter(&c) {
-                Ok(a) => a,
-                Err(_) => continue,
-            };
-            let Ok(mut items) = adapter.list_queue().await else {
+        let mut list_futs = Vec::with_capacity(clients.len());
+        for c in &clients {
+            let Ok(adapter) = self.build_client_adapter(c) else {
                 continue;
             };
-            let cid_str = c.id.to_string();
-            let client_tracked = tracked_by_client.get(&c.id);
+            let cid = c.id;
+            let base_url = c.base_url.clone();
+            list_futs.push(async move {
+                let items = tokio::time::timeout(StdDuration::from_secs(8), adapter.list_queue())
+                    .await
+                    .ok()?
+                    .ok()?;
+                Some((cid, base_url, items))
+            });
+        }
+        let fetched: Vec<(i64, String, Vec<QueueItem>)> = stream::iter(list_futs)
+            .buffer_unordered(4)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
+
+        let mut entries = Vec::new();
+        for (cid, base_url, mut items) in fetched {
+            let cid_str = cid.to_string();
+            let client_tracked = tracked_by_client.get(&cid);
             for item in &mut items {
-                apply_mapped_path(&c.base_url, &cid_str, item, &mappings);
+                apply_mapped_path(&base_url, &cid_str, item, &mappings);
                 let item_norm = item.external_id.trim().to_ascii_lowercase();
                 let tracked = tracked_exact
-                    .get(&(c.id, item_norm))
+                    .get(&(cid, item_norm))
                     .or_else(|| {
                         client_tracked.and_then(|rows| {
                             rows.iter().find_map(|(ext, view)| {
@@ -164,7 +180,7 @@ impl AcquisitionService {
                         "Failed removing download '{}' from '{}': {}",
                         external_id,
                         client_row.name,
-                        redact_urls_in_text(&e.to_string())
+                        redact_secrets_in_text(&e.to_string())
                     ))
                 })?;
         }
@@ -373,32 +389,51 @@ impl AcquisitionService {
             }
         }
 
-        let mut queues_by_client: HashMap<i64, Vec<QueueItem>> = HashMap::new();
+        let mut poll_futs = Vec::with_capacity(clients.len());
         for (cid, client_row) in &clients {
-            match self.build_client_adapter(client_row) {
-                Ok(adapter) => match adapter.list_queue().await {
-                    Ok(items) => {
-                        queues_by_client.insert(*cid, items);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            client_id = cid,
-                            client_name = %client_row.name,
-                            error = %redact_urls_in_text(&err.to_string()),
-                            "recover_stale_submitting failed to poll enabled download client"
-                        );
-                    }
-                },
+            let adapter = match self.build_client_adapter(client_row) {
+                Ok(a) => a,
                 Err(err) => {
                     tracing::warn!(
                         client_id = cid,
                         client_name = %client_row.name,
-                        error = %redact_urls_in_text(&err.to_string()),
+                        error = %redact_secrets_in_text(&err.to_string()),
                         "recover_stale_submitting failed to initialize download client adapter"
                     );
+                    continue;
                 }
-            }
+            };
+            let cid_val = *cid;
+            let cname = client_row.name.clone();
+            poll_futs.push(async move {
+                match tokio::time::timeout(StdDuration::from_secs(15), adapter.list_queue()).await {
+                    Ok(Ok(items)) => Some((cid_val, items)),
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            client_id = cid_val,
+                            client_name = %cname,
+                            error = %redact_secrets_in_text(&err.to_string()),
+                            "recover_stale_submitting failed to poll enabled download client"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            client_id = cid_val,
+                            client_name = %cname,
+                            "recover_stale_submitting timed out polling download client"
+                        );
+                        None
+                    }
+                }
+            });
         }
+        let polled_queues: Vec<(i64, Vec<QueueItem>)> = stream::iter(poll_futs)
+            .buffer_unordered(4)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
+        let queues_by_client: HashMap<i64, Vec<QueueItem>> = polled_queues.into_iter().collect();
 
         let mut claimed_ext: HashSet<(i64, String)> = tracked_downloads::Entity::find()
             .filter(tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]))
@@ -497,7 +532,7 @@ impl AcquisitionService {
                     .await?;
                 if updated {
                     if let Some(cid) = td.client_id {
-                        claimed_ext.insert((cid, ext_id.to_ascii_lowercase()));
+                        claimed_ext.insert((cid, ext_id.trim().to_ascii_lowercase()));
                     }
                     recovered += 1;
                 }

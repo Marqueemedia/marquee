@@ -14,7 +14,7 @@ use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
 };
 use marquee_integrations::downloads::supports_relocate;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
 
@@ -159,6 +159,12 @@ impl AcquisitionService {
 
             let Some(live) = find_live_item(&polled.live_items, td_client_id, &ext_id, client_type)
             else {
+                if polled
+                    .unverified_missing_ids
+                    .contains(&(td_client_id, ext_id.trim().to_ascii_lowercase()))
+                {
+                    continue;
+                }
                 let grace_secs = vanish_grace_seconds(client_type);
                 let vanish_grace_elapsed = cur_state == DownloadState::ImportedSeeding
                     || td.grabbed_at.with_timezone(&Utc)
@@ -212,7 +218,7 @@ impl AcquisitionService {
                         tracked_download_id = td.id,
                         external_id = %ext_id,
                         progress_pct = live.progress_pct,
-                        error = %redact_urls_in_text(&msg),
+                        error = %redact_secrets_in_text(&msg),
                         "Skipping auto-eviction for tracker error on skip_stalled_strikes indexer (>= 5% progress) to protect private-tracker H&R standing"
                     );
                     continue;
@@ -224,7 +230,7 @@ impl AcquisitionService {
                                 td.id,
                                 cur_state,
                                 next_state,
-                                Some(&redact_urls_in_text(&msg)),
+                                Some(&redact_secrets_in_text(&msg)),
                                 None,
                             )
                             .await?
@@ -238,7 +244,7 @@ impl AcquisitionService {
                             cur_state,
                             client_row,
                             next_state,
-                            &redact_urls_in_text(&msg),
+                            &redact_secrets_in_text(&msg),
                             ActivityEventType::Failed,
                             auto_cfg.auto_blocklist_on_failure,
                         )
@@ -298,6 +304,35 @@ impl AcquisitionService {
                         );
                         continue;
                     }
+                    if client_row.remove_completed {
+                        if self
+                            .has_non_terminal_sibling_for_external_id(
+                                td.id,
+                                client_row.id,
+                                client_type,
+                                &ext_id,
+                            )
+                            .await?
+                        {
+                            tracing::info!(
+                                tracked_download_id = td.id,
+                                client_id = client_row.id,
+                                client_name = %client_row.name,
+                                external_id = %ext_id,
+                                "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
+                            );
+                        } else if let Some(adapter) = adapter_opt
+                            && let Err(err) = adapter.remove(&live.external_id, true).await
+                        {
+                            tracing::warn!(
+                                tracked_download_id = td.id,
+                                client_name = %client_row.name,
+                                error = %redact_secrets_in_text(&err.to_string()),
+                                "CDH failed to remove finished seeding torrent; will retry next cycle"
+                            );
+                            continue;
+                        }
+                    }
                     if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
                         && self
                             .transition_simple(
@@ -309,49 +344,8 @@ impl AcquisitionService {
                             )
                             .await?
                     {
-                        let mut remove_failed = false;
-                        if client_row.remove_completed {
-                            if self
-                                .has_non_terminal_sibling_for_external_id(
-                                    td.id,
-                                    client_row.id,
-                                    client_type,
-                                    &ext_id,
-                                )
-                                .await?
-                            {
-                                tracing::info!(
-                                    tracked_download_id = td.id,
-                                    client_id = client_row.id,
-                                    client_name = %client_row.name,
-                                    external_id = %ext_id,
-                                    "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
-                                );
-                            } else if let Some(adapter) = adapter_opt
-                                && let Err(err) = adapter.remove(&live.external_id, true).await
-                            {
-                                tracing::warn!(
-                                    tracked_download_id = td.id,
-                                    client_name = %client_row.name,
-                                    error = %redact_urls_in_text(&err.to_string()),
-                                    "CDH failed to remove finished seeding torrent; will retry next cycle"
-                                );
-                                remove_failed = true;
-                                let _ = self
-                                    .transition_simple(
-                                        td.id,
-                                        next_state,
-                                        cur_state,
-                                        Some("Imported; client cleanup pending retry"),
-                                        None,
-                                    )
-                                    .await;
-                            }
-                        }
-                        if !remove_failed {
-                            any_changed = true;
-                            summary.seeding_completed += 1;
-                        }
+                        any_changed = true;
+                        summary.seeding_completed += 1;
                     }
                 }
                 continue;
@@ -469,7 +463,8 @@ impl AcquisitionService {
                     && let Ok(Some(tracker_err)) = adapter.tracker_error(&live.external_id).await
                     && let Ok(next_state) = effective_state.transition(DownloadEvent::DownloadFailed)
                 {
-                    let msg = format!("Fatal tracker error: {tracker_err}");
+                    let safe_err = redact_secrets_in_text(&tracker_err);
+                    let msg = format!("Fatal tracker error: {safe_err}");
                     if self
                         .fail_and_blocklist_tracked(
                             &td,

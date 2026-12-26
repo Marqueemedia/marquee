@@ -15,7 +15,7 @@ use chrono::Utc;
 use marquee_db::entities::{download_clients, indexers, tracked_downloads};
 use marquee_domain::{DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState, EpisodeId};
 use marquee_integrations::downloads::{DownloadClient, QueueItem, client_capabilities};
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 
 use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
@@ -122,6 +122,19 @@ impl AcquisitionService {
             )
         };
 
+        let remove_via_seeding_stage =
+            !req.any_already_in_place && protocol == DownloadProtocol::Torrent && !is_local_fs && should_remove_now;
+        let (event, msg) = if remove_via_seeding_stage {
+            // Transition through ImportedSeeding before calling `adapter.remove()` so a transient
+            // removal failure never reverses terminal `Imported`.
+            (
+                DownloadEvent::ImportSucceededSeeding,
+                format!("{}; removing from torrent client", req.status_prefix),
+            )
+        } else {
+            (event, msg)
+        };
+
         let cross_seed_event = build_cross_seed_outbox_event(
             req.td.id,
             protocol,
@@ -188,7 +201,7 @@ impl AcquisitionService {
                                 tracked_download_id = req.td.id,
                                 client_name = %client_row.name,
                                 category = %post_cat,
-                                error = %redact_urls_in_text(&err.to_string()),
+                                error = %redact_secrets_in_text(&err.to_string()),
                                 "CDH failed to update post-import download category"
                             );
                         }
@@ -221,20 +234,32 @@ impl AcquisitionService {
             tracing::warn!(
                 tracked_download_id = req.td.id,
                 client_name = %client_row.name,
-                error = %redact_urls_in_text(&err.to_string()),
+                error = %redact_secrets_in_text(&err.to_string()),
                 "CDH failed to remove completed download from client after DB commit"
             );
-            if protocol == DownloadProtocol::Torrent && !is_local_fs {
+            if remove_via_seeding_stage {
                 let _ = self
                     .transition_simple(
                         req.td.id,
-                        final_state,
+                        DownloadState::ImportedSeeding,
                         DownloadState::ImportedSeeding,
                         Some(&format!("{}; client cleanup pending retry", req.status_prefix)),
                         None,
                     )
                     .await;
             }
+        } else if remove_via_seeding_stage
+            && let Ok(done_state) = DownloadState::ImportedSeeding.transition(DownloadEvent::SeedingCompleted)
+        {
+            let _ = self
+                .transition_simple(
+                    req.td.id,
+                    DownloadState::ImportedSeeding,
+                    done_state,
+                    Some(&format!("{}; seeding goal met", req.status_prefix)),
+                    None,
+                )
+                .await;
         }
 
         Ok(true)

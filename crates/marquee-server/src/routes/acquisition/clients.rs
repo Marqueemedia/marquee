@@ -169,6 +169,7 @@ pub struct TestDownloadClientConfigBody {
     pub secret: Option<SecretString>,
     #[serde(default)]
     pub ignore_tls_errors: bool,
+    pub seed_relocate_path: Option<String>,
 }
 
 impl fmt::Debug for TestDownloadClientConfigBody {
@@ -180,6 +181,7 @@ impl fmt::Debug for TestDownloadClientConfigBody {
             .field("username", &self.username)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .field("ignore_tls_errors", &self.ignore_tls_errors)
+            .field("seed_relocate_path", &self.seed_relocate_path)
             .finish()
     }
 }
@@ -244,7 +246,6 @@ async fn create_download_client(
     RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveDownloadClientBody>,
 ) -> Result<(StatusCode, Json<DownloadClientResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let saved = state
         .runtime
@@ -306,7 +307,6 @@ async fn update_download_client(
     Path(id): Path<i64>,
     Json(body): Json<SaveDownloadClientBody>,
 ) -> Result<Json<DownloadClientResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let updated = state
         .runtime
@@ -395,10 +395,9 @@ async fn test_download_client(
 )]
 async fn test_download_client_config(
     State(state): State<Arc<ServerState>>,
-    RequireSystemSettings(principal): RequireSystemSettings,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     Json(body): Json<TestDownloadClientConfigBody>,
 ) -> Result<Json<ClientTestResult>, ApiError> {
-    principal.require_permission("system.settings")?;
     let res = state
         .runtime
         .acquisition
@@ -409,6 +408,7 @@ async fn test_download_client_config(
             body.username,
             body.secret.map(|s| s.expose_secret().to_string()),
             body.ignore_tls_errors,
+            body.seed_relocate_path,
         )
         .await?;
     Ok(Json(res))
@@ -444,7 +444,6 @@ async fn create_mapping(
     RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveRemotePathMappingBody>,
 ) -> Result<(StatusCode, Json<RemotePathMappingResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
     let saved = state
         .runtime
         .acquisition
@@ -487,7 +486,6 @@ async fn update_mapping(
     Path(id): Path<i64>,
     Json(body): Json<SaveRemotePathMappingBody>,
 ) -> Result<Json<RemotePathMappingResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let updated = state
         .runtime
         .acquisition

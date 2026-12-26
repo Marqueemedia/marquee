@@ -6,19 +6,52 @@
 //! Invariants: prefers v1 SHA-1 (`pieces` / `urn:btih:`) over v2 SHA-256 (`file tree` /
 //! `urn:btmh:1220`) on hybrid torrents so 40-char download client hashes match reliably.
 
+use anyhow::{Result, bail};
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
 use super::payload::starts_with_ascii_ci;
+
+/// Validates a torrent infohash string for download-client RPC calls.
+/// Requires 40-char (v1) or 64-char (v2) ASCII hex; optionally truncates 64-char v2 hashes to
+/// their 40-char client prefix and normalizes casing (lowercase by default, uppercase for rTorrent).
+pub fn validate_torrent_hash(
+    raw: &str,
+    truncate_v2_to_40: bool,
+    uppercase: bool,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("Invalid torrent hash: must be a non-empty 40- or 64-char hex string");
+    }
+    if !(trimmed.len() == 40 || trimmed.len() == 64)
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("Invalid torrent hash: expected 40- or 64-char ASCII hex");
+    }
+    let slice = if truncate_v2_to_40 && trimmed.len() == 64 {
+        &trimmed[..40]
+    } else {
+        trimmed
+    };
+    Ok(if uppercase {
+        slice.to_ascii_uppercase()
+    } else {
+        slice.to_ascii_lowercase()
+    })
+}
 
 /// Extract lowercase hex BitTorrent infohash from raw bencoded `.torrent` bytes (`info` dict).
 /// Returns v1 SHA-1 hex (40 chars) for standard/hybrid torrents, or v2 SHA-256 hex (64 chars)
 /// for v2-only torrents without `pieces`. Returns `None` if the bencode structure is invalid.
 pub fn extract_torrent_infohash(bytes: &[u8]) -> Option<String> {
     let info_slice = find_top_level_info_slice(bytes)?;
-    // If the `info` dict contains `6:pieces`, compute v1 SHA-1; otherwise check for v2 `file tree`.
     let has_v1_pieces = info_dict_has_key(info_slice, b"pieces");
-    if has_v1_pieces || !info_dict_has_key(info_slice, b"file tree") {
+    let has_v2_file_tree = info_dict_has_key(info_slice, b"file tree");
+    if !has_v1_pieces && !has_v2_file_tree {
+        return None;
+    }
+    if has_v1_pieces {
         let mut h = Sha1::new();
         h.update(info_slice);
         Some(hex::encode(h.finalize()))
@@ -37,12 +70,16 @@ fn find_top_level_info_slice(bytes: &[u8]) -> Option<&[u8]> {
     let mut found: Option<&[u8]> = None;
     while pos < bytes.len() {
         if bytes[pos] == b'e' {
-            return found;
+            pos += 1;
+            return (pos == bytes.len()).then_some(found).flatten();
         }
         let key = parse_bencode_byte_string(bytes, &mut pos)?;
         let val_start = pos;
         skip_bencode_value(bytes, &mut pos, 0)?;
-        if key == b"info" && bytes.get(val_start) == Some(&b'd') {
+        if key == b"info" {
+            if found.is_some() || bytes.get(val_start) != Some(&b'd') {
+                return None;
+            }
             found = Some(&bytes[val_start..pos]);
         }
     }
@@ -74,7 +111,10 @@ fn info_dict_has_key(dict_bytes: &[u8], target: &[u8]) -> bool {
 fn parse_bencode_byte_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let colon_rel = bytes[*pos..].iter().position(|&b| b == b':')?;
     let len_str = std::str::from_utf8(&bytes[*pos..*pos + colon_rel]).ok()?;
-    if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
+    if len_str.is_empty()
+        || !len_str.bytes().all(|b| b.is_ascii_digit())
+        || (len_str.len() > 1 && len_str.starts_with('0'))
+    {
         return None;
     }
     let len: usize = len_str.parse().ok()?;
@@ -88,7 +128,7 @@ fn parse_bencode_byte_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a
 }
 
 fn skip_bencode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
-    if depth >= 32 || *pos >= bytes.len() {
+    if depth >= 64 || *pos >= bytes.len() {
         return None;
     }
     match bytes[*pos] {
@@ -155,20 +195,18 @@ pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
     if !starts_with_ascii_ci(trimmed, b"magnet:") {
         return None;
     }
-    let query = trimmed.split_once('?')?.1;
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let query = without_frag.split_once('?')?.1;
     let mut v2_fallback: Option<String> = None;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if !k.eq_ignore_ascii_case("xt") {
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        let is_xt = k.eq_ignore_ascii_case("xt")
+            || k.len() > 3
+                && k[..3].eq_ignore_ascii_case("xt.")
+                && k[3..].bytes().all(|b| b.is_ascii_digit());
+        if !is_xt {
             continue;
         }
-        let decoded = url::form_urlencoded::parse(format!("v={v}").as_bytes())
-            .next()
-            .map(|(_, val)| val.into_owned())
-            .unwrap_or_else(|| v.to_string());
-        let lower = decoded.to_ascii_lowercase();
+        let lower = v.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("urn:btih:") {
             let hash = rest.trim();
             if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -178,7 +216,7 @@ pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
                 && let Some(bytes) = decode_base32(hash)
                 && bytes.len() == 20
             {
-                return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+                return Some(hex::encode(bytes));
             }
         } else if let Some(rest) = lower.strip_prefix("urn:btmh:1220") {
             let hash = rest.trim();
@@ -204,7 +242,7 @@ pub(crate) fn normalize_infohash(raw: &str) -> Option<String> {
         && let Some(bytes) = decode_base32(hash)
         && bytes.len() == 20
     {
-        return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+        return Some(hex::encode(bytes));
     }
     None
 }
@@ -229,4 +267,74 @@ fn decode_base32(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloads::validate_download_url;
+
+    #[test]
+    fn extracts_hex_base32_indexed_and_fragment_magnet_infohash() {
+        let hex_magnet = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Movie";
+        assert_eq!(
+            extract_magnet_infohash(hex_magnet).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        let frag_magnet =
+            "magnet:?xt.1=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567#section";
+        assert_eq!(
+            extract_magnet_infohash(frag_magnet).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let b32_padded = "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCA======&dn=Movie";
+        assert!(extract_magnet_infohash(b32_padded).is_none());
+
+        let b32_exact = "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU";
+        assert_eq!(extract_magnet_infohash(b32_exact).unwrap().len(), 40);
+
+        assert!(validate_download_url(hex_magnet, true).is_ok());
+        assert!(validate_download_url("magnet:?xt=urn:btih:", true).is_err());
+        assert!(validate_download_url("magnet:?dn=NoHash", true).is_err());
+    }
+
+    #[test]
+    fn bencode_parser_rejects_malformed_empty_and_duplicate_info() {
+        let valid = b"d4:infod6:lengthi1234e4:name4:test6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(valid).is_some());
+
+        let empty_info = b"d4:infodee";
+        assert!(extract_torrent_infohash(empty_info).is_none());
+
+        let bad_int = b"d4:infod6:lengthiNOTANUMe4:name4:test6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(bad_int).is_none());
+
+        let neg_zero = b"d4:infod6:lengthi-0e4:name4:test6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(neg_zero).is_none());
+
+        let leading_zero = b"d04:infod6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(leading_zero).is_none());
+
+        let dup_info =
+            b"d4:infod6:pieces20:01234567890123456789e4:infod6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(dup_info).is_none());
+
+        let trailing = b"d4:infod6:pieces20:01234567890123456789eejunk";
+        assert!(extract_torrent_infohash(trailing).is_none());
+    }
+
+    #[test]
+    fn validate_torrent_hash_handles_v1_v2_truncation_and_case() {
+        let v1 = "0123456789ABCDEF0123456789abcdef01234567";
+        assert_eq!(validate_torrent_hash(v1, true, false).unwrap(), v1.to_ascii_lowercase());
+        assert_eq!(validate_torrent_hash(v1, true, true).unwrap(), v1.to_ascii_uppercase());
+
+        let v2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(validate_torrent_hash(v2, true, false).unwrap().len(), 40);
+        assert_eq!(validate_torrent_hash(v2, false, false).unwrap().len(), 64);
+
+        assert!(validate_torrent_hash("all", true, false).is_err());
+        assert!(validate_torrent_hash("abc", true, false).is_err());
+    }
 }

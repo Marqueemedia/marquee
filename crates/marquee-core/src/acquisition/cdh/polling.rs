@@ -6,8 +6,10 @@
 //! Invariant: client HTTP calls run outside DB write transactions; client adapters are built once per cycle.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
+use futures::stream::{self, StreamExt};
 use marquee_db::entities::{download_clients, tracked_downloads};
 use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId,
@@ -15,18 +17,20 @@ use marquee_domain::{
 use marquee_integrations::downloads::{
     DownloadClient, QueueItem, RemotePathMappingRule, client_capabilities,
 };
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tokio_util::sync::CancellationToken;
 
 use crate::acquisition::AcquisitionService;
-use crate::error::CoreError;
+use crate::error::{CoreError, is_unique_violation};
 
 use super::{
     CdhCycleSummary, apply_mapped_path, category_matches, external_ids_match, normalize_match_title,
 };
 
 pub(super) const DEFAULT_VANISH_GRACE_SECS: i64 = 300;
+const CLIENT_POLL_TIMEOUT: StdDuration = StdDuration::from_secs(25);
+const CLIENT_POLL_CONCURRENCY: usize = 4;
 #[cfg(test)]
 pub(super) const BLACKHOLE_VANISH_GRACE_SECS: i64 = 7 * 86_400;
 
@@ -34,6 +38,7 @@ pub(super) struct PolledQueues {
     pub polled_clients: HashMap<i64, bool>,
     pub live_items: HashMap<(i64, String), QueueItem>,
     pub adapters_by_client: HashMap<i64, Box<dyn DownloadClient>>,
+    pub unverified_missing_ids: HashSet<(i64, String)>,
 }
 
 pub(super) fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
@@ -94,7 +99,36 @@ impl AcquisitionService {
         let mut polled_clients: HashMap<i64, bool> = HashMap::new();
         let mut live_items: HashMap<(i64, String), QueueItem> = HashMap::new();
         let mut adapters_by_client: HashMap<i64, Box<dyn DownloadClient>> = HashMap::new();
+        let mut unverified_missing_ids: HashSet<(i64, String)> = HashSet::new();
+        let mut status_updates: Vec<(i64, Option<String>, chrono::DateTime<chrono::FixedOffset>)> =
+            Vec::new();
 
+        enum ClientPollOutcome {
+            Cancelled,
+            InitError {
+                client_id: i64,
+                client_name: String,
+                msg: String,
+            },
+            PollError {
+                client_id: i64,
+                client_name: String,
+                msg: String,
+                now: chrono::DateTime<chrono::FixedOffset>,
+            },
+            Polled {
+                client_id: i64,
+                items: Vec<QueueItem>,
+                unverified: Vec<String>,
+                adapter: Box<dyn DownloadClient>,
+                now: chrono::DateTime<chrono::FixedOffset>,
+            },
+        }
+
+        let mut init_errors: Vec<ClientPollOutcome> = Vec::new();
+        let mut futs = Vec::with_capacity(clients.len());
+        let mappings_arc: std::sync::Arc<[RemotePathMappingRule]> =
+            std::sync::Arc::from(mappings.to_vec());
         for c in clients {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("CDH cancelled".into()));
@@ -102,98 +136,215 @@ impl AcquisitionService {
             let adapter = match self.build_client_adapter(c) {
                 Ok(a) => a,
                 Err(e) => {
-                    let msg = redact_urls_in_text(&e.to_string());
-                    tracing::warn!(
-                        client_id = c.id,
-                        client_name = %c.name,
-                        error = %msg,
-                        "CDH failed to initialize download client adapter"
-                    );
-                    summary.errors.push(format!("{}: {}", c.name, msg));
+                    let msg = redact_secrets_in_text(&e.to_string());
+                    init_errors.push(ClientPollOutcome::InitError {
+                        client_id: c.id,
+                        client_name: c.name.clone(),
+                        msg,
+                    });
                     continue;
                 }
             };
-            let now = Utc::now().fixed_offset();
-            match adapter.list_queue().await {
-                Ok(mut items) => {
-                    summary.clients_polled += 1;
-                    polled_clients.insert(c.id, true);
-                    let cid_str = c.id.to_string();
-                    for mut item in items.drain(..) {
-                        apply_mapped_path(&c.base_url, &cid_str, &mut item, mappings);
-                        live_items.insert((c.id, item.external_id.to_ascii_lowercase()), item);
+            let c_owned = c.clone();
+            let cancel_c = cancel.clone();
+            let mappings_c = std::sync::Arc::clone(&mappings_arc);
+            let client_tracked_ext_ids: Vec<String> = active_rows
+                .iter()
+                .filter(|td| td.client_id == Some(c.id))
+                .filter_map(|td| {
+                    let ext = td.external_id.as_deref()?.trim();
+                    (!ext.is_empty()).then(|| ext.to_string())
+                })
+                .collect();
+            futs.push(async move {
+                if cancel_c.is_cancelled() {
+                    return ClientPollOutcome::Cancelled;
+                }
+                let now = Utc::now().fixed_offset();
+                let list_res = tokio::select! {
+                    _ = cancel_c.cancelled() => return ClientPollOutcome::Cancelled,
+                    res = tokio::time::timeout(CLIENT_POLL_TIMEOUT, adapter.list_queue()) => res,
+                };
+                let mut items = match list_res {
+                    Ok(Ok(items)) => items,
+                    Ok(Err(err)) => {
+                        return ClientPollOutcome::PollError {
+                            client_id: c_owned.id,
+                            client_name: c_owned.name,
+                            msg: redact_secrets_in_text(&err.to_string()),
+                            now,
+                        };
                     }
-                    // Look up any tracked IDs for this client that aged past the client's default
-                    // history window (e.g. SABnzbd/NZBGet servers with >150 history entries).
-                    let client_type = c.client_type.parse::<DownloadClientType>().ok();
-                    let missing_ids: Vec<String> = active_rows
-                        .iter()
-                        .filter(|td| td.client_id == Some(c.id))
-                        .filter_map(|td| {
-                            let ext = td.external_id.as_deref()?.trim();
-                            if ext.is_empty() {
-                                return None;
+                    Err(_) => {
+                        return ClientPollOutcome::PollError {
+                            client_id: c_owned.id,
+                            client_name: c_owned.name,
+                            msg: format!(
+                                "Timed out after {}s polling download client queue",
+                                CLIENT_POLL_TIMEOUT.as_secs()
+                            ),
+                            now,
+                        };
+                    }
+                };
+
+                let cid_str = c_owned.id.to_string();
+                let mut local_map: HashMap<(i64, String), QueueItem> = HashMap::new();
+                for mut item in items.drain(..) {
+                    apply_mapped_path(&c_owned.base_url, &cid_str, &mut item, &mappings_c);
+                    let key = item.external_id.trim().to_ascii_lowercase();
+                    local_map.insert((c_owned.id, key), item);
+                }
+
+                // Look up any tracked IDs for this client that aged past the client's default
+                // history window (e.g. SABnzbd/NZBGet servers with >150 history entries).
+                let client_type = c_owned.client_type.parse::<DownloadClientType>().ok();
+                let missing_ids: Vec<String> = client_tracked_ext_ids
+                    .into_iter()
+                    .filter(|ext| find_live_item(&local_map, c_owned.id, ext, client_type).is_none())
+                    .collect();
+                let mut unverified = Vec::new();
+                if !missing_ids.is_empty() {
+                    let lookup_res = tokio::select! {
+                        _ = cancel_c.cancelled() => return ClientPollOutcome::Cancelled,
+                        res = tokio::time::timeout(
+                            CLIENT_POLL_TIMEOUT,
+                            adapter.lookup_missing_ids(&missing_ids),
+                        ) => res,
+                    };
+                    match lookup_res {
+                        Ok(Ok(extra_items)) => {
+                            for mut item in extra_items {
+                                apply_mapped_path(&c_owned.base_url, &cid_str, &mut item, &mappings_c);
+                                let key = item.external_id.trim().to_ascii_lowercase();
+                                local_map.insert((c_owned.id, key), item);
                             }
-                            find_live_item(&live_items, c.id, ext, client_type)
-                                .is_none()
-                                .then(|| ext.to_string())
-                        })
-                        .collect();
-                    if !missing_ids.is_empty()
-                        && let Ok(extra_items) = adapter.lookup_missing_ids(&missing_ids).await
-                    {
-                        for mut item in extra_items {
-                            apply_mapped_path(&c.base_url, &cid_str, &mut item, mappings);
-                            live_items.insert((c.id, item.external_id.to_ascii_lowercase()), item);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                client_id = c_owned.id,
+                                client_name = %c_owned.name,
+                                error = %redact_secrets_in_text(&err.to_string()),
+                                "CDH lookup_missing_ids failed; deferring vanish removal for missing IDs"
+                            );
+                            unverified = missing_ids;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                client_id = c_owned.id,
+                                client_name = %c_owned.name,
+                                "CDH lookup_missing_ids timed out; deferring vanish removal for missing IDs"
+                            );
+                            unverified = missing_ids;
                         }
                     }
-                    self.record_client_poll_status(c.id, None, now).await;
-                    adapters_by_client.insert(c.id, adapter);
                 }
-                Err(err) => {
-                    let msg = redact_urls_in_text(&err.to_string());
+
+                ClientPollOutcome::Polled {
+                    client_id: c_owned.id,
+                    items: local_map.into_values().collect(),
+                    unverified,
+                    adapter,
+                    now,
+                }
+            });
+        }
+        let mut results: Vec<ClientPollOutcome> = stream::iter(futs)
+            .buffer_unordered(CLIENT_POLL_CONCURRENCY)
+            .collect()
+            .await;
+        results.splice(0..0, init_errors);
+
+        for outcome in results {
+            match outcome {
+                ClientPollOutcome::Cancelled => {
+                    return Err(CoreError::BadRequest("CDH cancelled".into()));
+                }
+                ClientPollOutcome::InitError {
+                    client_id,
+                    client_name,
+                    msg,
+                } => {
                     tracing::warn!(
-                        client_id = c.id,
-                        client_name = %c.name,
+                        client_id,
+                        client_name = %client_name,
+                        error = %msg,
+                        "CDH failed to initialize download client adapter"
+                    );
+                    summary.errors.push(format!("{client_name}: {msg}"));
+                }
+                ClientPollOutcome::PollError {
+                    client_id,
+                    client_name,
+                    msg,
+                    now,
+                } => {
+                    tracing::warn!(
+                        client_id,
+                        client_name = %client_name,
                         error = %msg,
                         "CDH failed to poll download client queue"
                     );
-                    summary.errors.push(format!("{}: {}", c.name, msg));
-                    self.record_client_poll_status(c.id, Some(msg), now).await;
+                    summary.errors.push(format!("{client_name}: {msg}"));
+                    status_updates.push((client_id, Some(msg), now));
+                }
+                ClientPollOutcome::Polled {
+                    client_id,
+                    items,
+                    unverified,
+                    adapter,
+                    now,
+                } => {
+                    summary.clients_polled += 1;
+                    polled_clients.insert(client_id, true);
+                    for item in items {
+                        let key = item.external_id.trim().to_ascii_lowercase();
+                        live_items.insert((client_id, key), item);
+                    }
+                    for ext in unverified {
+                        unverified_missing_ids.insert((client_id, ext.trim().to_ascii_lowercase()));
+                    }
+                    status_updates.push((client_id, None, now));
+                    adapters_by_client.insert(client_id, adapter);
                 }
             }
+        }
+
+        if !status_updates.is_empty() {
+            self.record_client_poll_statuses(status_updates).await;
         }
 
         Ok(PolledQueues {
             polled_clients,
             live_items,
             adapters_by_client,
+            unverified_missing_ids,
         })
     }
 
-    async fn record_client_poll_status(
+    async fn record_client_poll_statuses(
         &self,
-        client_id: i64,
-        last_error: Option<String>,
-        now: chrono::DateTime<chrono::FixedOffset>,
+        updates: Vec<(i64, Option<String>, chrono::DateTime<chrono::FixedOffset>)>,
     ) {
         let _ = self
             .db
             .write_tx(|tx| {
-                let last_error = last_error.clone();
+                let updates = updates.clone();
                 Box::pin(async move {
-                    download_clients::Entity::update_many()
-                        .col_expr(
-                            download_clients::Column::LastError,
-                            sea_orm::sea_query::Expr::value(last_error),
-                        )
-                        .col_expr(
-                            download_clients::Column::LastCheckedAt,
-                            sea_orm::sea_query::Expr::value(Some(now)),
-                        )
-                        .filter(download_clients::Column::Id.eq(client_id))
-                        .exec(tx)
-                        .await?;
+                    for (client_id, last_error, now) in updates {
+                        download_clients::Entity::update_many()
+                            .col_expr(
+                                download_clients::Column::LastError,
+                                sea_orm::sea_query::Expr::value(last_error),
+                            )
+                            .col_expr(
+                                download_clients::Column::LastCheckedAt,
+                                sea_orm::sea_query::Expr::value(Some(now)),
+                            )
+                            .filter(download_clients::Column::Id.eq(client_id))
+                            .exec(tx)
+                            .await?;
+                    }
                     Ok::<_, CoreError>(())
                 })
             })
@@ -230,12 +381,23 @@ impl AcquisitionService {
             claimed_ext_ids,
         );
 
+        if candidates.len() > 1 {
+            tracing::warn!(
+                tracked_download_id = td.id,
+                client_id = td_client_id,
+                release_title = %td.release_title,
+                match_count = candidates.len(),
+                "CDH found multiple candidate queue items for tracked download without external_id; skipping auto-bind"
+            );
+            return Ok(None);
+        }
+
         if candidates.len() == 1 {
             let matched_ext = candidates[0].external_id.trim().to_string();
             let td_id = td.id;
             let ext_store = matched_ext.clone();
             let now_fix = Utc::now().fixed_offset();
-            let saved = self
+            let saved_res = self
                 .db
                 .write_tx(|tx| {
                     let ext_store = ext_store.clone();
@@ -250,13 +412,37 @@ impl AcquisitionService {
                                 sea_orm::sea_query::Expr::value(now_fix),
                             )
                             .filter(tracked_downloads::Column::Id.eq(td_id))
-                            .filter(tracked_downloads::Column::ExternalId.is_null())
+                            .filter(
+                                sea_orm::Condition::any()
+                                    .add(tracked_downloads::Column::ExternalId.is_null())
+                                    .add(tracked_downloads::Column::ExternalId.eq("")),
+                            )
                             .exec(tx)
-                            .await?;
+                            .await
+                            .map_err(|e| {
+                                if is_unique_violation(&e) {
+                                    CoreError::Conflict("external_id already bound".to_string())
+                                } else {
+                                    CoreError::from(e)
+                                }
+                            })?;
                         Ok::<_, CoreError>(res.rows_affected == 1)
                     })
                 })
-                .await?;
+                .await;
+            let saved = match saved_res {
+                Ok(v) => v,
+                Err(CoreError::Conflict(_)) => {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        client_id = td_client_id,
+                        external_id = %matched_ext,
+                        "CDH skipped external_id bind due to unique constraint conflict"
+                    );
+                    false
+                }
+                Err(err) => return Err(err),
+            };
             if saved {
                 claimed_ext_ids.insert((td_client_id, matched_ext.to_ascii_lowercase()));
                 *any_changed = true;

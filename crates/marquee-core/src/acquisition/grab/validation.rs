@@ -21,27 +21,49 @@ use crate::quality::{DelayProfileView, PreferredProtocol};
 use super::super::SQL_IN_CHUNK_SIZE;
 
 /// Arr-style download client tag routing (candidates pre-sorted by priority, id):
+/// 1. Eligible clients whose tags overlap with `target_tags` (in priority/id order).
+/// 2. Followed by untagged fallback clients (in priority/id order).
+///
+/// Clients with tags that do not overlap `target_tags` are never included.
+pub(crate) fn rank_download_clients_by_tags(
+    candidates: Vec<download_clients::Model>,
+    client_tags: &HashMap<i64, Vec<TagId>>,
+    target_tags: &[TagId],
+) -> Vec<download_clients::Model> {
+    let mut tagged_matches = Vec::new();
+    let mut untagged = Vec::new();
+    for c in candidates {
+        match client_tags.get(&c.id) {
+            Some(tags) if !tags.is_empty() => {
+                if !target_tags.is_empty() && tags.iter().any(|t| target_tags.contains(t)) {
+                    tagged_matches.push(c);
+                }
+            }
+            _ => untagged.push(c),
+        }
+    }
+    if !tagged_matches.is_empty() {
+        tagged_matches.extend(untagged);
+        tagged_matches
+    } else {
+        untagged
+    }
+}
+
+/// Arr-style download client tag routing (candidates pre-sorted by priority, id):
 /// 1. Prefer the highest-priority enabled client whose tags overlap with `target_tags`.
 /// 2. Otherwise fall back to the highest-priority untagged client.
 ///
 /// Clients with tags that do not overlap `target_tags` are never selected.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn select_download_client_by_tags(
     candidates: Vec<download_clients::Model>,
     client_tags: &HashMap<i64, Vec<TagId>>,
     target_tags: &[TagId],
 ) -> Option<download_clients::Model> {
-    if !target_tags.is_empty()
-        && let Some(pos) = candidates.iter().position(|c| {
-            client_tags
-                .get(&c.id)
-                .is_some_and(|tags| !tags.is_empty() && tags.iter().any(|t| target_tags.contains(t)))
-        })
-    {
-        return Some(candidates.into_iter().nth(pos).unwrap());
-    }
-    candidates
+    rank_download_clients_by_tags(candidates, client_tags, target_tags)
         .into_iter()
-        .find(|c| client_tags.get(&c.id).is_none_or(|tags| tags.is_empty()))
+        .next()
 }
 
 pub(crate) fn build_claim_keys(target_id: i64, media_type: &str, ep_ids: &[i64]) -> Vec<String> {

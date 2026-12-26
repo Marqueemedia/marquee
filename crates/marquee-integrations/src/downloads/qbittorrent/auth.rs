@@ -1,0 +1,215 @@
+//! qBittorrent WebUI session authentication, single-flight login lock, and hash validation.
+//!
+//! Owns `QbitAuth`, `authenticate`, `send_authed`, `send_authed_checked`, and `validate_qbit_hash`.
+//! Does *not* own torrent queue/add/relocate/limit operations (`qbittorrent::mod`).
+//! Invariants: serializes logins under `HttpClientFactory::session_lock` to prevent concurrent
+//! IP bans; rejects empty `SID=` cookies; skips cookie eviction on business `403` responses (e.g.
+//! `setLocation` filesystem permission errors).
+
+use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
+use reqwest::header::{COOKIE, SET_COOKIE};
+
+use crate::downloads::{ClientConnection, validate_torrent_hash};
+use crate::http::{
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, cache_secret_digest, read_limited_text,
+    redact_url_secrets,
+};
+
+#[derive(Clone)]
+pub(super) enum QbitAuth {
+    None,
+    Cookie(String),
+    Bearer(String),
+}
+
+pub(super) fn clean_base(conn: &ClientConnection) -> &str {
+    conn.base_url.trim().trim_end_matches('/')
+}
+
+pub(super) fn session_cache_key(conn: &ClientConnection) -> String {
+    let base = clean_base(conn);
+    let user = conn.username.as_deref().unwrap_or("").trim();
+    let digest = cache_secret_digest(conn.secret.as_deref().unwrap_or(""));
+    format!("qbit:{base}:{user}:{digest}")
+}
+
+pub(super) fn apply_auth(req: reqwest::RequestBuilder, auth: &QbitAuth) -> reqwest::RequestBuilder {
+    match auth {
+        QbitAuth::None => req,
+        QbitAuth::Cookie(c) => req.header(COOKIE, c),
+        QbitAuth::Bearer(key) => req.bearer_auth(key),
+    }
+}
+
+pub(super) fn validate_qbit_hash(external_id: &str) -> Result<String> {
+    validate_torrent_hash(external_id, true, false)
+        .map_err(|_| anyhow::anyhow!("Invalid qBittorrent torrent hash; 'all' and multi-hash delimiters are not allowed"))
+}
+
+pub(super) async fn authenticate(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    force_refresh: bool,
+) -> Result<QbitAuth> {
+    let username = conn.username.as_deref().unwrap_or("").trim();
+    let secret = conn.secret.as_deref().unwrap_or("");
+    if username.is_empty() && secret.trim().is_empty() {
+        return Ok(QbitAuth::None);
+    }
+    if username.is_empty() {
+        return Ok(QbitAuth::Bearer(secret.trim().to_string()));
+    }
+
+    let cache_key = session_cache_key(conn);
+    if !force_refresh && let Some(cached) = factory.cached_session_get(&cache_key).await {
+        return Ok(QbitAuth::Cookie(cached));
+    }
+
+    let lock = factory.session_lock(&cache_key).await;
+    let _guard = lock.lock().await;
+    if !force_refresh && let Some(cached) = factory.cached_session_get(&cache_key).await {
+        return Ok(QbitAuth::Cookie(cached));
+    }
+
+    let url = format!("{}/api/v2/auth/login", clean_base(conn));
+    let res = http
+        .post(&url)
+        .form(&[("username", username), ("password", secret)])
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| {
+            format!(
+                "qBittorrent login request failed at {}",
+                redact_url_secrets(&url)
+            )
+        })?;
+
+    if !res.status().is_success() {
+        bail!("qBittorrent login returned HTTP {}", res.status());
+    }
+
+    let cookie = res
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .map(str::trim)
+        .find(|pair| {
+            pair.strip_prefix("SID=")
+                .is_some_and(|val| !val.trim().is_empty())
+        })
+        .map(str::to_string);
+
+    let body = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
+        .await
+        .context("Failed to read qBittorrent login response")?;
+    let body_trimmed = body.trim();
+    if body_trimmed.eq_ignore_ascii_case("Fails.") {
+        bail!("qBittorrent rejected credentials");
+    }
+    if cookie.is_none() && !body_trimmed.eq_ignore_ascii_case("Ok.") {
+        bail!("qBittorrent login returned unexpected response without SID cookie");
+    }
+
+    Ok(match cookie {
+        Some(c) => {
+            factory.cached_session_put(cache_key, c.clone()).await;
+            QbitAuth::Cookie(c)
+        }
+        None => QbitAuth::None,
+    })
+}
+
+pub(super) async fn send_authed<F>(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    mut build_req: F,
+) -> Result<(reqwest::Response, QbitAuth)>
+where
+    F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
+{
+    let auth = authenticate(http, factory, conn, false).await?;
+    let res = build_req(&auth)
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
+    if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && let QbitAuth::Cookie(ref failed_cookie) = auth
+    {
+        let cache_key = session_cache_key(conn);
+        let evicted = factory
+            .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
+            .await;
+        let fresh = authenticate(http, factory, conn, evicted).await?;
+        let fresh = match fresh {
+            QbitAuth::Cookie(ref c) if c == failed_cookie => {
+                authenticate(http, factory, conn, true).await?
+            }
+            other => other,
+        };
+        let retry_res = build_req(&fresh)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        return Ok((retry_res, fresh));
+    }
+    Ok((res, auth))
+}
+
+/// Variant of `send_authed` for endpoints such as `setLocation` where qBittorrent returns
+/// `403 Forbidden` with a descriptive filesystem error body instead of an auth expiry (`Forbidden`).
+pub(super) async fn send_authed_preserve_business_403<F>(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    mut build_req: F,
+) -> Result<(reqwest::Response, Option<String>)>
+where
+    F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
+{
+    let auth = authenticate(http, factory, conn, false).await?;
+    let res = build_req(&auth)
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
+    if res.status() == StatusCode::FORBIDDEN {
+        let body = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
+            .await
+            .context("Failed to read qBittorrent 403 response")?;
+        let trimmed = body.trim();
+        let is_auth_expiry = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Forbidden");
+        if is_auth_expiry && let QbitAuth::Cookie(ref failed_cookie) = auth {
+            let cache_key = session_cache_key(conn);
+            let evicted = factory
+                .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
+                .await;
+            let fresh = authenticate(http, factory, conn, evicted).await?;
+            let retry_res = build_req(&fresh)
+                .send()
+                .await
+                .map_err(|e| e.without_url())?;
+            return Ok((retry_res, None));
+        }
+        bail!("qBittorrent rejected request (HTTP 403): {}", crate::http::redact_secrets_in_text(trimmed));
+    }
+    if res.status() == StatusCode::UNAUTHORIZED
+        && let QbitAuth::Cookie(ref failed_cookie) = auth
+    {
+        let cache_key = session_cache_key(conn);
+        let evicted = factory
+            .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
+            .await;
+        let fresh = authenticate(http, factory, conn, evicted).await?;
+        let retry_res = build_req(&fresh)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        return Ok((retry_res, None));
+    }
+    Ok((res, None))
+}

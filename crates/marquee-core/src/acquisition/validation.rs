@@ -150,6 +150,12 @@ pub(crate) fn validate_http_url_no_creds(raw: &str, field: &str) -> Result<Strin
     }
     let clean = validate_base_url(trimmed, trimmed)
         .map_err(|e| CoreError::validation(format!("Invalid {field}: {e}"), Some(field)))?;
+    if clean.chars().count() > 512 {
+        return Err(CoreError::validation(
+            format!("{field} must not exceed 512 characters"),
+            Some(field),
+        ));
+    }
     let parsed = url::Url::parse(&clean)
         .map_err(|_| CoreError::validation(format!("Invalid {field}"), Some(field)))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -329,6 +335,7 @@ fn validate_safe_local_dir(
     Ok(trimmed.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_client_url(
     client_type: DownloadClientType,
     raw: &str,
@@ -339,6 +346,23 @@ pub(crate) fn validate_client_url(
         return validate_safe_local_dir(trimmed, "base_url", data_dir);
     }
     validate_http_url_no_creds(trimmed, "base_url")
+}
+
+pub(crate) async fn validate_client_url_async(
+    client_type: DownloadClientType,
+    raw: &str,
+    data_dir: Option<&Path>,
+) -> Result<String, CoreError> {
+    if client_capabilities(client_type).uses_local_filesystem {
+        let raw_owned = raw.trim().to_string();
+        let data_dir_owned = data_dir.map(Path::to_path_buf);
+        return tokio::task::spawn_blocking(move || {
+            validate_safe_local_dir(&raw_owned, "base_url", data_dir_owned.as_deref())
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("path validation task failed: {e}")))?;
+    }
+    validate_http_url_no_creds(raw.trim(), "base_url")
 }
 
 fn validate_remote_relocate_path(
@@ -412,6 +436,31 @@ pub(crate) fn validate_seed_relocate_path(
     validate_remote_relocate_path(s, "seed_relocate_path", data_dir).map(Some)
 }
 
+pub(crate) async fn validate_seed_relocate_path_async(
+    client_type: DownloadClientType,
+    raw: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Result<Option<String>, CoreError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if client_capabilities(client_type).uses_local_filesystem {
+        let s_owned = s.to_string();
+        let data_dir_owned = data_dir.map(Path::to_path_buf);
+        return tokio::task::spawn_blocking(move || {
+            validate_safe_local_dir(
+                &s_owned,
+                "seed_relocate_path",
+                data_dir_owned.as_deref(),
+            )
+            .map(Some)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("path validation task failed: {e}")))?;
+    }
+    validate_seed_relocate_path(client_type, Some(s), data_dir)
+}
+
 pub(crate) fn validate_required_remote_path(raw: &str, field: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -427,6 +476,7 @@ pub(crate) fn validate_required_remote_path(raw: &str, field: &str) -> Result<St
     Ok(trimmed.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_required_local_path(
     raw: &str,
     field: &str,
@@ -435,8 +485,22 @@ pub(crate) fn validate_required_local_path(
     validate_safe_local_dir(raw, field, data_dir)
 }
 
+pub(crate) async fn validate_required_local_path_async(
+    raw: &str,
+    field: &'static str,
+    data_dir: Option<&Path>,
+) -> Result<String, CoreError> {
+    let raw_owned = raw.to_string();
+    let data_dir_owned = data_dir.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        validate_safe_local_dir(&raw_owned, field, data_dir_owned.as_deref())
+    })
+    .await
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("path validation task failed: {e}")))?
+}
+
 pub(crate) fn normalize_seed_ratio_limit(raw: Option<f64>) -> Option<f64> {
-    raw.filter(|&r| r.is_finite() && r >= 0.0)
+    raw.filter(|&r| r.is_finite() && (0.0..=10_000.0).contains(&r))
 }
 
 pub(crate) fn normalize_category(raw: Option<&str>, fallback: &str) -> String {

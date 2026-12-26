@@ -14,8 +14,9 @@ use reqwest::header::LOCATION;
 use url::Url;
 
 use crate::http::{
-    HttpClientFactory, check_proxy_target_ssrf, is_ssrf_blocked_error, redact_url_secrets,
-    reject_cloud_metadata_url,
+    HttpClientFactory, check_proxy_target_ssrf, is_public_origin_url, is_ssrf_blocked_error,
+    redact_url_secrets, reject_cloud_metadata_url, reject_url_credentials,
+    validate_redirect_target,
 };
 
 use super::infohash::{extract_magnet_infohash, extract_torrent_infohash};
@@ -63,7 +64,66 @@ pub fn looks_like_nzb_xml(bytes: &[u8]) -> bool {
     {
         return false;
     }
-    head_trim.to_ascii_lowercase().contains("<nzb")
+    let lower = head_trim.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find("<nzb") {
+        let after = rest.as_bytes().get(idx + 4).copied();
+        if matches!(after, Some(b'>' | b':' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return true;
+        }
+        rest = &rest[idx + 4..];
+    }
+    false
+}
+
+/// Returns `true` when an error message from `validate_download_url` / payload prefetching
+/// represents a permanent, non-retryable input or policy error (e.g. invalid magnet URI,
+/// disallowed scheme, SSRF block, or oversized payload).
+pub fn is_permanent_download_url_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("control characters")
+        || lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("cannot be empty")
+        || lower.contains("must contain a valid")
+        || lower.contains("magnet url must contain")
+        || lower.contains("blocked ")
+        || lower.contains("metadata")
+        || lower.contains("exceeds maximum")
+        || lower.contains("exceeded maximum")
+        || lower.contains("embedded credentials")
+        || lower.contains("redirect")
+}
+
+/// Sanitizes an arbitrary release title into a safe `<stem>.torrent` multipart filename.
+pub(crate) fn sanitize_torrent_filename(title: &str) -> String {
+    sanitize_upload_filename(title, ".torrent", "marquee-upload.torrent")
+}
+
+/// Sanitizes an arbitrary release title into a safe `<stem>.nzb` multipart filename.
+pub(crate) fn sanitize_nzb_filename(title: &str) -> String {
+    sanitize_upload_filename(title, ".nzb", "marquee-upload.nzb")
+}
+
+fn sanitize_upload_filename(title: &str, ext: &str, fallback: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '"' | '\r' | '\n'))
+        .collect();
+    let trimmed = cleaned.trim().trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let truncated: String = trimmed.chars().take(180).collect();
+    let stem = truncated.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if stem.is_empty() {
+        return fallback.to_string();
+    }
+    if stem.len() >= ext.len() && stem[stem.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+        stem.to_string()
+    } else {
+        format!("{stem}{ext}")
+    }
 }
 
 #[inline]
@@ -95,6 +155,8 @@ pub(crate) fn validate_download_url(raw: &str, allow_magnet: bool) -> Result<&st
         return Ok(trimmed);
     }
     reject_cloud_metadata_url(trimmed)?;
+    let parsed = Url::parse(trimmed).map_err(|_| anyhow::anyhow!("Invalid download URL"))?;
+    reject_url_credentials(&parsed)?;
     Ok(trimmed)
 }
 
@@ -121,8 +183,13 @@ async fn prefetch_payload_bytes(
     }
 
     let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-    let client = http_factory.build_no_redirects(allow_insecure_tls, clean_proxy)?;
+    let client = http_factory
+        .get_or_build_no_redirects(allow_insecure_tls, clean_proxy)
+        .await?;
 
+    let initial_parsed =
+        Url::parse(trimmed).map_err(|_| anyhow::anyhow!("Invalid {kind_label} download URL"))?;
+    let started_public = is_public_origin_url(&initial_parsed);
     let mut current_url = trimmed.to_string();
     for _ in 0..=MAX_REDIRECT_HOPS {
         validate_download_url(&current_url, false)?;
@@ -176,13 +243,14 @@ async fn prefetch_payload_bytes(
                 validate_download_url(loc, true)?;
                 return Ok(PrefetchOutcome::RedirectedMagnet(loc.to_string()));
             }
-            let next_url = if let Ok(base) = Url::parse(&current_url) {
-                base.join(loc)
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|_| loc.to_string())
-            } else {
-                loc.to_string()
-            };
+            let base = Url::parse(&current_url)
+                .map_err(|_| anyhow::anyhow!("Invalid {kind_label} base URL during redirect"))?;
+            let next_parsed = validate_redirect_target(&base, loc, started_public)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Blocked {kind_label} redirect: {e}")
+                })?;
+            let next_url = next_parsed.to_string();
             validate_download_url(&next_url, false)?;
             current_url = next_url;
             continue;
@@ -201,14 +269,9 @@ async fn prefetch_payload_bytes(
         if let Some(len) = res.content_length()
             && len > max_bytes as u64
         {
-            tracing::warn!(
-                url = %redact_url_secrets(&current_url),
-                len,
-                max_bytes,
-                kind = kind_label,
-                "pre-fetched payload exceeds size limit; falling back to passing URL to client"
+            bail!(
+                "{kind_label} payload exceeds maximum allowed size ({len} bytes > {max_bytes} bytes)"
             );
-            return Ok(PrefetchOutcome::FallbackUrl(trimmed.to_string()));
         }
 
         let mut buf: Vec<u8> = Vec::new();
@@ -216,13 +279,9 @@ async fn prefetch_payload_bytes(
             match res.chunk().await {
                 Ok(Some(chunk)) => {
                     if buf.len().saturating_add(chunk.len()) > max_bytes {
-                        tracing::warn!(
-                            url = %redact_url_secrets(&current_url),
-                            max_bytes,
-                            kind = kind_label,
-                            "pre-fetched payload exceeded streaming size limit; falling back to passing URL to client"
+                        bail!(
+                            "{kind_label} payload exceeded maximum streaming size ({max_bytes} bytes)"
                         );
-                        return Ok(PrefetchOutcome::FallbackUrl(trimmed.to_string()));
                     }
                     buf.extend_from_slice(&chunk);
                 }
@@ -330,5 +389,40 @@ pub async fn resolve_nzb_payload_with_proxy(
             );
             Ok(ResolvedNzbPayload::Url(download_url.trim().to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn looks_like_nzb_xml_requires_tag_delimiter() {
+        assert!(looks_like_nzb_xml(b"<?xml version=\"1.0\"?><nzb xmlns=\"x\"></nzb>"));
+        assert!(looks_like_nzb_xml(b"<nzb>\n</nzb>"));
+        assert!(!looks_like_nzb_xml(b"<nzb_error>bad</nzb_error>"));
+        assert!(!looks_like_nzb_xml(b"<html><body>login</body></html>"));
+    }
+
+    #[tokio::test]
+    async fn payload_prefetch_fails_closed_on_oversized_response_and_bad_redirect() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big.torrent"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![0u8; MAX_TORRENT_BYTES + 1]),
+            )
+            .mount(&srv)
+            .await;
+
+        let http = HttpClientFactory::new_default();
+        let err = resolve_torrent_payload(&http, &format!("{}/big.torrent", srv.uri()), false)
+            .await
+            .unwrap_err();
+        assert!(is_permanent_download_url_error(&err.to_string()));
+
+        assert!(validate_download_url("https://user:pass@example.com/a.torrent", false).is_err());
     }
 }

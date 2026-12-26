@@ -77,6 +77,46 @@ impl DownloadClientOptions {
             .map(|d| d.clamp(MIN_RECENT_AGE_DAYS, MAX_RECENT_AGE_DAYS));
     }
 
+    /// Validate user-supplied advanced options before persisting, returning clear field errors
+    /// instead of silently clamping out-of-range values or accepting malformed category paths.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref cat) = self.post_import_category {
+            let trimmed = cat.trim();
+            if !trimmed.is_empty() {
+                if trimmed.chars().count() > MAX_OPTION_STR_LEN {
+                    return Err(format!(
+                        "post_import_category cannot exceed {MAX_OPTION_STR_LEN} characters"
+                    ));
+                }
+                if trimmed.chars().any(char::is_control) {
+                    return Err("post_import_category cannot contain control characters".to_string());
+                }
+                if trimmed.contains('\\')
+                    || trimmed.starts_with('/')
+                    || trimmed.ends_with('/')
+                    || trimmed.contains("//")
+                    || trimmed.split('/').any(|seg| seg == "..")
+                {
+                    return Err(
+                        "post_import_category cannot contain backslashes, '..' segments, or leading/trailing/double slashes"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if self.qbit_tags.len() > MAX_QBIT_TAGS {
+            return Err(format!("qbit_tags cannot exceed {MAX_QBIT_TAGS} entries"));
+        }
+        if let Some(days) = self.usenet_recent_age_days
+            && !(MIN_RECENT_AGE_DAYS..=MAX_RECENT_AGE_DAYS).contains(&days)
+        {
+            return Err(format!(
+                "usenet_recent_age_days must be between {MIN_RECENT_AGE_DAYS} and {MAX_RECENT_AGE_DAYS}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Effective age threshold in days used to classify a release as "recent" for Usenet priority.
     #[must_use]
     pub fn effective_recent_age_days(&self) -> i32 {

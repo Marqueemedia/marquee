@@ -1,40 +1,81 @@
-//! Download client and remote path mapping CRUD, secret encryption, and connection testing.
+//! Download client CRUD, secret encryption, adapter construction, and connection testing.
 //!
-//! Owns `download_clients`, `download_client_tags`, and `remote_path_mappings` persistence and
-//! client adapter construction on `AcquisitionService`. Does *not* own wire adapters
+//! Owns `download_clients` and `download_client_tags` persistence on `AcquisitionService` and
+//! delegates `remote_path_mappings` CRUD to `clients::mappings`. Does *not* own wire adapters
 //! (`marquee-integrations::downloads`) or queue polling (`acquisition::cdh`).
-//! Invariants: encrypts secrets with per-row AAD, enforces same-origin on credential reuse, and runs HTTP tests outside write TXs.
+//! Invariants: encrypts secrets with per-row AAD, enforces origin/path/type/TLS guards on
+//! credential reuse, and runs HTTP tests outside write TXs.
+
+mod mappings;
 
 use marquee_db::PgLockExt;
 use std::collections::HashMap;
 
 use chrono::Utc;
-use marquee_db::entities::{
-    download_client_tags, download_clients, remote_path_mappings, tracked_downloads,
-};
-use marquee_domain::{DownloadClientId, DownloadClientType, RemotePathMappingId, TagId};
+use marquee_db::entities::{download_client_tags, download_clients, tracked_downloads};
+use marquee_domain::{DownloadClientId, DownloadClientType, TagId};
 use marquee_integrations::downloads::{
-    ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
-    build_download_client, client_capabilities, client_protocol,
+    ClientConnection, ClientTestResult, DownloadClient, build_download_client,
+    client_capabilities, client_protocol,
 };
-use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
+use marquee_integrations::http::{redact_secrets_in_text, same_url_origin};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use secrecy::ExposeSecret;
 
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 
-use super::types::{
-    DownloadClientView, RemotePathMappingView, SaveDownloadClientInput, SaveRemotePathMappingInput,
-};
+use super::types::{DownloadClientView, SaveDownloadClientInput};
 use super::validation::{
     SQL_IN_CHUNK_SIZE, clean_opt, dedup_tag_ids, ensure_tags_exist, model_to_client_view,
-    model_to_mapping_view, normalize_category, validate_client_url, validate_required_local_path,
-    validate_required_name, validate_required_remote_path, validate_seed_relocate_path,
+    normalize_category, validate_client_url_async, validate_required_name,
+    validate_seed_relocate_path_async,
 };
 use super::{AcquisitionService, aad_download_client};
+
+fn normalized_url_path(raw: &str) -> Option<String> {
+    url::Url::parse(raw.trim())
+        .ok()
+        .map(|u| u.path().trim_end_matches('/').to_string())
+}
+
+fn ensure_secret_reuse_allowed(
+    row: &download_clients::Model,
+    client_type: DownloadClientType,
+    base_url: &str,
+    ignore_tls_errors: bool,
+    action_label: &str,
+) -> Result<(), CoreError> {
+    if row.client_type != client_type.as_str() {
+        return Err(CoreError::validation(
+            format!(
+                "{action_label} with a different client_type requires providing a new secret or clearing it explicitly"
+            ),
+            Some("secret"),
+        ));
+    }
+    if ignore_tls_errors && !row.ignore_tls_errors {
+        return Err(CoreError::validation(
+            format!(
+                "{action_label} while enabling ignore_tls_errors requires providing a new secret or clearing it explicitly"
+            ),
+            Some("secret"),
+        ));
+    }
+    if !client_capabilities(client_type).uses_local_filesystem
+        && (!same_url_origin(&row.base_url, base_url)
+            || normalized_url_path(&row.base_url) != normalized_url_path(base_url))
+    {
+        return Err(CoreError::validation(
+            format!(
+                "{action_label} with a different base_url origin or path requires providing a new secret or clearing it explicitly"
+            ),
+            Some("secret"),
+        ));
+    }
+    Ok(())
+}
 
 impl AcquisitionService {
     pub async fn list_download_clients(&self) -> Result<Vec<DownloadClientView>, CoreError> {
@@ -107,11 +148,12 @@ impl AcquisitionService {
         input: SaveDownloadClientInput,
     ) -> Result<DownloadClientView, CoreError> {
         let name = validate_required_name(&input.name, 128, "name")?;
-        let base_url = validate_client_url(
+        let base_url = validate_client_url_async(
             input.client_type,
             &input.base_url,
             self.data_dir.as_deref(),
-        )?;
+        )
+        .await?;
         let protocol = client_protocol(input.client_type);
         let raw_secret = input
             .secret
@@ -119,12 +161,17 @@ impl AcquisitionService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let seed_relocate = validate_seed_relocate_path(
+        let seed_relocate = validate_seed_relocate_path_async(
             input.client_type,
             input.seed_relocate_path.as_deref(),
             self.data_dir.as_deref(),
-        )?;
+        )
+        .await?;
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
+        input
+            .options
+            .validate()
+            .map_err(|msg| CoreError::validation(msg, Some("options")))?;
         let mut clean_options = input.options.clone();
         clean_options.normalize();
         let options_json = serde_json::to_string(&clean_options)
@@ -207,11 +254,12 @@ impl AcquisitionService {
         input: SaveDownloadClientInput,
     ) -> Result<DownloadClientView, CoreError> {
         let name = validate_required_name(&input.name, 128, "name")?;
-        let base_url = validate_client_url(
+        let base_url = validate_client_url_async(
             input.client_type,
             &input.base_url,
             self.data_dir.as_deref(),
-        )?;
+        )
+        .await?;
         let protocol = client_protocol(input.client_type);
         let new_secret_op: Option<Option<String>> = match input.secret.as_deref() {
             None => None,
@@ -221,12 +269,17 @@ impl AcquisitionService {
                     .encrypt_with_aad(raw.trim(), &aad_download_client(id.as_i64()))?,
             )),
         };
-        let seed_relocate = validate_seed_relocate_path(
+        let seed_relocate = validate_seed_relocate_path_async(
             input.client_type,
             input.seed_relocate_path.as_deref(),
             self.data_dir.as_deref(),
-        )?;
+        )
+        .await?;
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
+        input
+            .options
+            .validate()
+            .map_err(|msg| CoreError::validation(msg, Some("options")))?;
         let mut clean_options = input.options.clone();
         clean_options.normalize();
         let options_json = serde_json::to_string(&clean_options)
@@ -248,6 +301,7 @@ impl AcquisitionService {
                 let dedup_tags = dedup_tags.clone();
                 Box::pin(async move {
                     let Some(row) = download_clients::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -256,15 +310,29 @@ impl AcquisitionService {
                             id.as_i64()
                         )));
                     };
-                    if !client_capabilities(input.client_type).uses_local_filesystem
-                        && new_secret_op.is_none()
-                        && row.secret_enc.is_some()
-                        && !same_url_origin(&row.base_url, &base_url)
-                    {
-                        return Err(CoreError::validation(
-                            "Changing client base_url origin requires providing a new secret or clearing it explicitly",
-                            Some("secret"),
-                        ));
+                    if row.client_type != input.client_type.as_str() {
+                        let active_count = tracked_downloads::Entity::find()
+                            .filter(tracked_downloads::Column::ClientId.eq(id.as_i64()))
+                            .filter(
+                                tracked_downloads::Column::State
+                                    .is_not_in(["imported", "failed", "removed"]),
+                            )
+                            .count(tx)
+                            .await?;
+                        if active_count > 0 {
+                            return Err(CoreError::Conflict(format!(
+                                "Cannot change client_type while {active_count} active download(s) exist"
+                            )));
+                        }
+                    }
+                    if new_secret_op.is_none() && row.secret_enc.is_some() {
+                        ensure_secret_reuse_allowed(
+                            &row,
+                            input.client_type,
+                            &base_url,
+                            input.ignore_tls_errors,
+                            "Changing client",
+                        )?;
                     }
                     ensure_tags_exist(tx, &dedup_tags).await?;
 
@@ -396,12 +464,12 @@ impl AcquisitionService {
 
         let (result, last_err) = match res {
             Ok(mut test_res) => {
-                test_res.message = redact_urls_in_text(&test_res.message);
+                test_res.message = redact_secrets_in_text(&test_res.message);
                 let err = (!test_res.ok).then(|| test_res.message.clone());
                 (test_res, err)
             }
             Err(err) => {
-                let msg = redact_urls_in_text(&err.to_string());
+                let msg = redact_secrets_in_text(&err.to_string());
                 let ctype = row
                     .client_type
                     .parse::<DownloadClientType>()
@@ -448,6 +516,7 @@ impl AcquisitionService {
     }
 
     /// Test an unsaved (or currently-being-edited) download client connection before saving.
+    #[allow(clippy::too_many_arguments)]
     pub async fn test_download_client_config(
         &self,
         existing_id: Option<DownloadClientId>,
@@ -456,6 +525,7 @@ impl AcquisitionService {
         username: Option<String>,
         secret: Option<String>,
         ignore_tls_errors: bool,
+        completed_path: Option<String>,
     ) -> Result<ClientTestResult, CoreError> {
         let caps = client_capabilities(client_type);
         if caps.test_writes_to_disk
@@ -468,7 +538,14 @@ impl AcquisitionService {
                     .to_string(),
             ));
         }
-        let clean_url = validate_client_url(client_type, base_url, self.data_dir.as_deref())?;
+        let clean_url =
+            validate_client_url_async(client_type, base_url, self.data_dir.as_deref()).await?;
+        let clean_completed_path = validate_seed_relocate_path_async(
+            client_type,
+            completed_path.as_deref(),
+            self.data_dir.as_deref(),
+        )
+        .await?;
         let resolved_secret = match secret.filter(|s| !s.trim().is_empty()) {
             Some(s) => Some(s.trim().to_string()),
             None => match existing_id {
@@ -479,14 +556,13 @@ impl AcquisitionService {
                     {
                         match row.secret_enc.as_deref() {
                             Some(enc) => {
-                                if !caps.uses_local_filesystem
-                                    && !same_url_origin(&row.base_url, &clean_url)
-                                {
-                                    return Err(CoreError::validation(
-                                        "Testing client against a different base_url origin requires providing a new secret",
-                                        Some("secret"),
-                                    ));
-                                }
+                                ensure_secret_reuse_allowed(
+                                    &row,
+                                    client_type,
+                                    &clean_url,
+                                    ignore_tls_errors,
+                                    "Testing client",
+                                )?;
                                 Some(
                                     self.secret_key
                                         .decrypt_with_aad(enc, &aad_download_client(row.id))?
@@ -509,7 +585,7 @@ impl AcquisitionService {
             username: clean_opt(username, 128),
             secret: resolved_secret,
             ignore_tls_errors,
-            completed_path: None,
+            completed_path: clean_completed_path,
         };
         let client = build_download_client(
             self.http_factory.clone(),
@@ -519,128 +595,16 @@ impl AcquisitionService {
         );
         match client.test().await {
             Ok(mut test_res) => {
-                test_res.message = redact_urls_in_text(&test_res.message);
+                test_res.message = redact_secrets_in_text(&test_res.message);
                 Ok(test_res)
             }
             Err(err) => Ok(ClientTestResult {
                 ok: false,
                 client_type,
                 version: None,
-                message: redact_urls_in_text(&err.to_string()),
+                message: redact_secrets_in_text(&err.to_string()),
             }),
         }
-    }
-
-    pub async fn list_remote_path_mappings(&self) -> Result<Vec<RemotePathMappingView>, CoreError> {
-        let rows = remote_path_mappings::Entity::find()
-            .order_by_asc(remote_path_mappings::Column::Host)
-            .order_by_asc(remote_path_mappings::Column::Id)
-            .all(self.db.read().conn())
-            .await?;
-        Ok(rows.into_iter().map(model_to_mapping_view).collect())
-    }
-
-    pub async fn create_remote_path_mapping(
-        &self,
-        input: SaveRemotePathMappingInput,
-    ) -> Result<RemotePathMappingView, CoreError> {
-        let host = validate_required_name(&input.host, 255, "host")?;
-        let remote_path = validate_required_remote_path(&input.remote_path, "remote_path")?;
-        let local_path = validate_required_local_path(
-            &input.local_path,
-            "local_path",
-            self.data_dir.as_deref(),
-        )?;
-        let now = Utc::now().fixed_offset();
-
-        let saved = self
-            .db
-            .write_tx(|tx| {
-                let host = host.clone();
-                let remote_path = remote_path.clone();
-                let local_path = local_path.clone();
-                Box::pin(async move {
-                    remote_path_mappings::ActiveModel {
-                        host: Set(host),
-                        remote_path: Set(remote_path),
-                        local_path: Set(local_path),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                        ..Default::default()
-                    }
-                    .insert(tx)
-                    .await
-                    .map_err(CoreError::from)
-                })
-            })
-            .await?;
-
-        Ok(model_to_mapping_view(saved))
-    }
-
-    pub async fn update_remote_path_mapping(
-        &self,
-        id: RemotePathMappingId,
-        input: SaveRemotePathMappingInput,
-    ) -> Result<RemotePathMappingView, CoreError> {
-        let host = validate_required_name(&input.host, 255, "host")?;
-        let remote_path = validate_required_remote_path(&input.remote_path, "remote_path")?;
-        let local_path = validate_required_local_path(
-            &input.local_path,
-            "local_path",
-            self.data_dir.as_deref(),
-        )?;
-        let now = Utc::now().fixed_offset();
-
-        let saved = self
-            .db
-            .write_tx(|tx| {
-                let host = host.clone();
-                let remote_path = remote_path.clone();
-                let local_path = local_path.clone();
-                Box::pin(async move {
-                    let Some(row) = remote_path_mappings::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Remote path mapping {} not found",
-                            id.as_i64()
-                        )));
-                    };
-                    let mut active: remote_path_mappings::ActiveModel = row.into();
-                    active.host = Set(host);
-                    active.remote_path = Set(remote_path);
-                    active.local_path = Set(local_path);
-                    active.updated_at = Set(now);
-                    active.update(tx).await.map_err(CoreError::from)
-                })
-            })
-            .await?;
-
-        Ok(model_to_mapping_view(saved))
-    }
-
-    pub async fn delete_remote_path_mapping(
-        &self,
-        id: RemotePathMappingId,
-    ) -> Result<(), CoreError> {
-        self.db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let res = remote_path_mappings::Entity::delete_by_id(id.as_i64())
-                        .exec(tx)
-                        .await?;
-                    if res.rows_affected == 0 {
-                        return Err(CoreError::NotFound(format!(
-                            "Remote path mapping {} not found",
-                            id.as_i64()
-                        )));
-                    }
-                    Ok::<_, CoreError>(())
-                })
-            })
-            .await
     }
 
     pub(crate) fn build_client_adapter(
@@ -671,23 +635,6 @@ impl AcquisitionService {
             row.name.clone(),
             conn,
         ))
-    }
-
-    pub(crate) async fn load_remote_path_rules(
-        &self,
-    ) -> Result<Vec<RemotePathMappingRule>, CoreError> {
-        let rows = remote_path_mappings::Entity::find()
-            .order_by_asc(remote_path_mappings::Column::Id)
-            .all(self.db.read().conn())
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| RemotePathMappingRule {
-                host: r.host,
-                remote_path: r.remote_path,
-                local_path: r.local_path,
-            })
-            .collect())
     }
 }
 

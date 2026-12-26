@@ -110,10 +110,9 @@ pub async fn list_releases(
 pub async fn grab_release(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("queue.manage")?;
 
     let (target_id, is_movie, season, episode, explicit_ep_ids) = if let Some(mid) = body
         .get("movieId")
@@ -224,7 +223,11 @@ pub async fn grab_release(
                 .and_then(Value::as_i64)
                 .and_then(|v| i32::try_from(v).ok()),
             size_bytes: body.get("size").and_then(Value::as_i64),
-            published_at: None,
+            published_at: body
+                .get("publishDate")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
             info_hash: body
                 .get("infoHash")
                 .and_then(Value::as_str)

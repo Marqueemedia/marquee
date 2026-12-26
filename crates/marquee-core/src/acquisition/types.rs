@@ -36,6 +36,14 @@ pub struct SaveDownloadClientInput {
     pub tag_ids: Vec<TagId>,
 }
 
+impl Drop for SaveDownloadClientInput {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.secret {
+            zeroize::Zeroize::zeroize(s);
+        }
+    }
+}
+
 impl std::fmt::Debug for SaveDownloadClientInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SaveDownloadClientInput")

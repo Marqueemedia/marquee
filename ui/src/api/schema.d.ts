@@ -8623,6 +8623,7 @@ export interface components {
             id?: components["schemas"]["DownloadClientId"] | null;
             ignore_tls_errors?: boolean;
             secret?: string | null;
+            seed_relocate_path?: string | null;
             username?: string | null;
         };
         TestEmailSettingsBody: {

@@ -1,5 +1,23 @@
 [
   {
+    "version": "2.0.0-rc.14",
+    "date": "2026-12-26",
+    "title": "Download Clients, Grab Failover, CDH Polling & Arr v3 Client Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized download client and orchestration modules into cohesive submodules under 800 lines (downloads/{mod,types,infohash,path_mapping,payload}, qbittorrent/{mod,auth,queue,tests}, deluge/{mod,rpc,tests}, rtorrent/{mod,xmlrpc,tests}, sabnzbd/{mod,tests}, nzbget/{mod,tests}, blackhole/{mod,tests}, acquisition/clients/{mod,mappings}, and acquisition/grab/{mod,submit,finalize}) with synced living docs",
+      "Added instance-owned read-only HttpResilience retries and circuit breakers (5 / 30s) plus single-flight session_lock login/negotiation across qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, and NZBGet, with concurrent bounded CDH queue polling (buffer_unordered(4)) and per-client timeouts",
+      "Added ordered tag-based download client failover on transient grab rejections, batched CDH poll status updates, zeroized secrets on SaveDownloadClientInput and ClientConnection drop, secret redaction via redact_secrets_in_text, and spawn_blocking async local path validation",
+      "Streamlined qBittorrent .torrent uploads via zero-copy Bytes streaming, NZBGet concurrent status/listgroups/history polling with typed deserialization, O(1) SABnzbd history merging, and Blackhole queue scanning (5,000-entry cap skipping in-progress markers)"
+    ],
+    "fixed": [
+      "Hardened download client credential reuse (requiring matching origin, URL path, client_type, and non-downgraded ignore_tls_errors on updates and config tests), blocked client_type changes while active downloads exist, and enforced Arr v3 pre-body RBAC, port/host/IPv6 checks, Blackhole/SABnzbd fields, preserved client options on update, and HTTP 400 on failed /downloadclient/test",
+      "Fixed rTorrent stopped multi-file torrent path resolution (d.is_multi_file=), XML-RPC <ex:nil/>/<base64/>/faultCode parsing, qBittorrent setShareLimits aborting on snapshot errors instead of clobbering -2, preserving SID on setLocation 403s, rejecting HTTP 200 HTML add responses, Transmission semver RPC header parsing, and Deluge null URL/duplicate recovery",
+      "Fixed SABnzbd addfile placing apikey/params in multipart fields instead of URL query strings, NZBGet UsenetPriority::Paused passing AddPaused=true with priority 0 and mapping DELETED/FETCH and DELETED/DUPE as failed, and strict JSON array/slot checks across SABnzbd and NZBGet",
+      "Hardened Blackhole writes to reuse SSRF/redirect/size-capped payload prefetching and reject HTML/invalid payloads, disambiguate regular file collisions with persist_noclobber, confine removals with cap_std refusing symlinks and ambiguous stems while cleaning unconsumed watch files, protect CDH vanish detection with unverified_missing_ids, handle uq_td_active_client_ext conflicts with claim cleanup, and transition Importing -> ImportedSeeding -> Imported so terminal Imported is never reversed"
+    ]
+  },
+  {
     "version": "2.0.0-rc.13",
     "date": "2026-12-26",
     "title": "Catalog, Metadata Refresh, Anime/TVDB/TMDB Sync, Targets & Rollups Hardening",

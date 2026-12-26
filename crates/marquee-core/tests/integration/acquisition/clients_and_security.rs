@@ -394,6 +394,7 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
             Some("admin".to_string()),
             None,
             false,
+            None,
         )
         .await;
     assert!(matches!(err_dc, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "secret"));
@@ -644,7 +645,7 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
                 client_type: dcs[0].client_type,
                 base_url: dcs[0].base_url.clone(),
                 username: dcs[0].username.clone(),
-                secret: None,
+                secret: Some("secret-pass".to_string()),
                 category_movies: Some(dcs[0].category_movies.clone()),
                 category_tv: Some(dcs[0].category_tv.clone()),
                 category_anime: Some(dcs[0].category_anime.clone()),
@@ -879,6 +880,7 @@ async fn wave2a_read_only_safe_mode_blocks_grabs_blackhole_probes_and_short_circ
                 None,
                 None,
                 false,
+                None,
             )
             .await,
         Err(CoreError::Forbidden(_))

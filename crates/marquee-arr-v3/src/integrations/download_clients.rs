@@ -1,6 +1,16 @@
 //! Arr v3 `/downloadclient` and `/remotepathmapping` compatibility handlers.
+//!
+//! Owns translating Radarr/Sonarr download-client and remote-path-mapping JSON payloads
+//! (including Blackhole folders, SABnzbd `apiKey`, and host/port/urlBase normalization) to
+//! `AcquisitionService`. Does *not* own adapter wire protocols (`marquee-integrations`) or
+//! direct SeaORM persistence (`marquee-core`).
+//! Invariants: requires `system.settings` pre-body via `ArrRequireSystemSettings`; preserves
+//! client `options` on Arr updates; routes `/downloadclient/test` through config validation.
 
 use super::*;
+use crate::ArrRequireSystemSettings;
+
+const MAX_TAG_IDS: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Download Clients (/downloadclient)
@@ -29,25 +39,60 @@ fn client_type_to_arr(ct: DownloadClientType) -> (&'static str, &'static str, &'
 
 fn download_client_to_arr_json(c: &DownloadClientView, is_sonarr: bool) -> Value {
     let (implementation, impl_name, contract) = client_type_to_arr(c.client_type);
-    let parsed = url::Url::parse(&c.base_url).ok();
-    let host = parsed
-        .as_ref()
-        .and_then(|u| u.host_str())
-        .unwrap_or(&c.base_url)
-        .to_string();
-    let port = parsed
-        .as_ref()
-        .and_then(|u| u.port_or_known_default())
-        .unwrap_or(8080);
-    let use_ssl = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
-    let url_base = parsed
-        .as_ref()
-        .map(|u| u.path().trim_matches('/').to_string())
-        .unwrap_or_default();
     let cat_field = if is_sonarr {
         arr_field("tvCategory", json!(c.category_tv))
     } else {
         arr_field("movieCategory", json!(c.category_movies))
+    };
+
+    let fields = match c.client_type {
+        DownloadClientType::TorrentBlackhole => vec![
+            arr_field("torrentFolder", json!(c.base_url)),
+            arr_field(
+                "watchFolder",
+                json!(c.seed_relocate_path.as_deref().unwrap_or("")),
+            ),
+            cat_field,
+        ],
+        DownloadClientType::UsenetBlackhole => vec![
+            arr_field("nzbFolder", json!(c.base_url)),
+            arr_field(
+                "watchFolder",
+                json!(c.seed_relocate_path.as_deref().unwrap_or("")),
+            ),
+            cat_field,
+        ],
+        _ => {
+            let parsed = url::Url::parse(&c.base_url).ok();
+            let host = parsed
+                .as_ref()
+                .and_then(|u| u.host_str())
+                .unwrap_or(&c.base_url)
+                .to_string();
+            let port = parsed
+                .as_ref()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or(8080);
+            let use_ssl = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
+            let url_base = parsed
+                .as_ref()
+                .map(|u| u.path().trim_matches('/').to_string())
+                .unwrap_or_default();
+            let secret_field = if c.client_type == DownloadClientType::Sabnzbd {
+                arr_field("apiKey", json!(if c.has_secret { "********" } else { "" }))
+            } else {
+                arr_field("password", json!(if c.has_secret { "********" } else { "" }))
+            };
+            vec![
+                arr_field("host", json!(host)),
+                arr_field("port", json!(port)),
+                arr_field("useSsl", json!(use_ssl)),
+                arr_field("urlBase", json!(url_base)),
+                arr_field("username", json!(c.username.as_deref().unwrap_or(""))),
+                secret_field,
+                cat_field,
+            ]
+        }
     };
 
     json!({
@@ -64,15 +109,7 @@ fn download_client_to_arr_json(c: &DownloadClientView, is_sonarr: bool) -> Value
         "implementation": implementation,
         "implementationName": impl_name,
         "configContract": contract,
-        "fields": [
-            arr_field("host", json!(host)),
-            arr_field("port", json!(port)),
-            arr_field("useSsl", json!(use_ssl)),
-            arr_field("urlBase", json!(url_base)),
-            arr_field("username", json!(c.username.as_deref().unwrap_or(""))),
-            arr_field("password", json!(if c.has_secret { "********" } else { "" })),
-            cat_field,
-        ],
+        "fields": fields,
         "tags": c.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
     })
 }
@@ -119,10 +156,11 @@ fn parse_arr_download_client_input(body: &Value) -> Result<SaveDownloadClientInp
         )));
     };
 
-    let base_url = if matches!(
+    let is_blackhole = matches!(
         client_type,
         DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole
-    ) {
+    );
+    let base_url = if is_blackhole {
         field_str(obj, "torrentFolder")
             .or_else(|| field_str(obj, "nzbFolder"))
             .or_else(|| field_str(obj, "baseUrl"))
@@ -130,9 +168,32 @@ fn parse_arr_download_client_input(body: &Value) -> Result<SaveDownloadClientInp
     } else if let Some(direct) = field_str(obj, "baseUrl") {
         direct
     } else {
-        let host = field_str(obj, "host")
+        let raw_host = field_str(obj, "host")
             .ok_or_else(|| ArrError::bad_request("Download client host field is required"))?;
+        if raw_host.contains('/') || raw_host.contains('\\') {
+            return Err(ArrError::bad_request(
+                "Download client host must not contain path separators",
+            ));
+        }
+        let host = if raw_host.starts_with('[') && raw_host.ends_with(']') {
+            raw_host
+        } else if raw_host.contains(':') {
+            if raw_host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{raw_host}]")
+            } else {
+                return Err(ArrError::bad_request(
+                    "Download client host must not contain ':' unless it is a valid IPv6 address",
+                ));
+            }
+        } else {
+            raw_host
+        };
         let port = field_i32(obj, "port").unwrap_or(8080);
+        if !(1..=65535).contains(&port) {
+            return Err(ArrError::bad_request(
+                "Download client port must be between 1 and 65535",
+            ));
+        }
         let use_ssl = field_bool(obj, "useSsl").unwrap_or(false);
         let scheme = if use_ssl { "https" } else { "http" };
         let url_base = field_str(obj, "urlBase").unwrap_or_default();
@@ -143,6 +204,19 @@ fn parse_arr_download_client_input(body: &Value) -> Result<SaveDownloadClientInp
             format!("{scheme}://{host}:{port}/{trimmed_base}")
         }
     };
+
+    let seed_relocate_path = if is_blackhole {
+        field_str(obj, "watchFolder")
+    } else {
+        None
+    };
+
+    let tag_ids = body_tags(obj);
+    if tag_ids.len() > MAX_TAG_IDS {
+        return Err(ArrError::bad_request(format!(
+            "Too many tags (max {MAX_TAG_IDS})"
+        )));
+    }
 
     let secret = field_str(obj, "password")
         .or_else(|| field_str(obj, "apiKey"))
@@ -173,18 +247,17 @@ fn parse_arr_download_client_input(body: &Value) -> Result<SaveDownloadClientInp
             .unwrap_or(true),
         add_paused: field_bool(obj, "addPaused").unwrap_or(false),
         ignore_tls_errors: false,
-        seed_relocate_path: None,
+        seed_relocate_path,
         options: marquee_domain::DownloadClientOptions::default(),
-        tag_ids: body_tags(obj),
+        tag_ids,
     })
 }
 
 pub async fn list_download_clients(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrScopeExt(scope): ArrScopeExt,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let rows = runtime.acquisition.list_download_clients().await?;
     Ok(Json(Value::Array(
@@ -196,11 +269,10 @@ pub async fn list_download_clients(
 
 pub async fn get_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrScopeExt(scope): ArrScopeExt,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let row = runtime
         .acquisition
@@ -211,11 +283,10 @@ pub async fn get_download_client(
 
 pub async fn create_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrScopeExt(scope): ArrScopeExt,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("system.settings")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let input = parse_arr_download_client_input(&body)?;
     let saved = runtime.acquisition.create_download_client(input).await?;
@@ -227,12 +298,11 @@ pub async fn create_download_client(
 
 pub async fn update_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrScopeExt(scope): ArrScopeExt,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let client_id = DownloadClientId::new(id);
     let existing = runtime.acquisition.get_download_client(client_id).await?;
@@ -252,9 +322,14 @@ pub async fn update_download_client(
         if find_field(obj, "addPaused").is_none() {
             input.add_paused = existing.add_paused;
         }
+        if find_field(obj, "watchFolder").is_none() {
+            input.seed_relocate_path = existing.seed_relocate_path;
+        }
+    } else {
+        input.seed_relocate_path = existing.seed_relocate_path;
     }
     input.ignore_tls_errors = existing.ignore_tls_errors;
-    input.seed_relocate_path = existing.seed_relocate_path;
+    input.options = existing.options;
     let saved = runtime
         .acquisition
         .update_download_client(client_id, input)
@@ -264,10 +339,9 @@ pub async fn update_download_client(
 
 pub async fn delete_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("system.settings")?;
     runtime
         .acquisition
         .delete_download_client(DownloadClientId::new(id))
@@ -277,40 +351,44 @@ pub async fn delete_download_client(
 
 pub async fn test_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let existing_id = body
         .get("id")
         .and_then(Value::as_i64)
         .filter(|&id| id > 0)
         .map(DownloadClientId::new);
-    let input = parse_arr_download_client_input(&body)?;
+    let mut input = parse_arr_download_client_input(&body)?;
     if let Some(id) = existing_id
-        && input.secret.is_none()
+        && let Ok(existing) = runtime.acquisition.get_download_client(id).await
     {
-        let _ = runtime.acquisition.test_download_client(id).await?;
-    } else {
-        let _ = runtime
-            .acquisition
-            .test_download_client_config(
-                existing_id,
-                input.client_type,
-                &input.base_url,
-                input.username,
-                input.secret,
-                input.ignore_tls_errors,
-            )
-            .await?;
+        input.ignore_tls_errors = existing.ignore_tls_errors;
+        if input.seed_relocate_path.is_none() {
+            input.seed_relocate_path = existing.seed_relocate_path;
+        }
+    }
+    let res = runtime
+        .acquisition
+        .test_download_client_config(
+            existing_id,
+            input.client_type,
+            &input.base_url,
+            input.username.take(),
+            input.secret.take(),
+            input.ignore_tls_errors,
+            input.seed_relocate_path.take(),
+        )
+        .await?;
+    if !res.ok {
+        return Err(ArrError::bad_request(res.message));
     }
     Ok(Json(json!({})))
 }
 
 pub async fn download_client_schema(
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let all = [
         (DownloadClientType::Qbittorrent, "torrent"),
         (DownloadClientType::Transmission, "torrent"),
@@ -390,19 +468,17 @@ fn parse_rpm_input(body: &Value) -> Result<SaveRemotePathMappingInput, ArrError>
 
 pub async fn list_remote_path_mappings(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let rows = runtime.acquisition.list_remote_path_mappings().await?;
     Ok(Json(Value::Array(rows.iter().map(rpm_to_arr_json).collect())))
 }
 
 pub async fn create_remote_path_mapping(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
-    principal.require_permission("system.settings")?;
     let input = parse_rpm_input(&body)?;
     let saved = runtime
         .acquisition
@@ -413,11 +489,10 @@ pub async fn create_remote_path_mapping(
 
 pub async fn update_remote_path_mapping(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let input = parse_rpm_input(&body)?;
     let saved = runtime
         .acquisition
@@ -428,10 +503,9 @@ pub async fn update_remote_path_mapping(
 
 pub async fn delete_remote_path_mapping(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("system.settings")?;
     runtime
         .acquisition
         .delete_remote_path_mapping(RemotePathMappingId::new(id))

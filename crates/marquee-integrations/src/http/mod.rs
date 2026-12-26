@@ -120,6 +120,7 @@ pub struct HttpClientFactory {
     cached_insecure_no_redirects: Option<Client>,
     proxy_clients: Cache<(bool, bool, String), Client>,
     session_cache: Cache<String, String>,
+    session_locks: Cache<String, Arc<tokio::sync::Mutex<()>>>,
     long_session_cache: Cache<String, String>,
     long_session_locks: Cache<String, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -169,6 +170,10 @@ impl HttpClientFactory {
             session_cache: Cache::builder()
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(20 * 60))
+                .build(),
+            session_locks: Cache::builder()
+                .max_capacity(256)
+                .time_to_idle(Duration::from_secs(1800))
                 .build(),
             long_session_cache: Cache::builder()
                 .max_capacity(64)
@@ -232,6 +237,16 @@ impl HttpClientFactory {
 
     pub async fn cached_long_session_invalidate(&self, key: &str) {
         self.long_session_cache.invalidate(key).await;
+    }
+
+    /// Returns a shared per-key single-flight mutex owned by this `HttpClientFactory` so
+    /// concurrent download-client calls coalesce login and CSRF/session-ID negotiation.
+    pub async fn session_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.session_locks
+            .get_with(key.to_string(), async {
+                Arc::new(tokio::sync::Mutex::new(()))
+            })
+            .await
     }
 
     /// Returns a shared per-key single-flight mutex owned by this `HttpClientFactory` so

@@ -888,7 +888,9 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
     bh_client
         .add(&AddDownloadRequest {
             download_url: "http://ignored".to_string(),
-            torrent_bytes: Some(b"d8:announce1:xe".to_vec()),
+            torrent_bytes: Some(
+                b"d8:announce1:x4:infod6:pieces20:01234567890123456789ee".to_vec(),
+            ),
             nzb_bytes: None,
             title: "My.Release".to_string(),
             category: "movies".to_string(),
@@ -1328,7 +1330,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
     let rt_srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(body_string_contains("d.erase"))
-        .and(body_string_contains("AABBCCDD"))
+        .and(body_string_contains("0123456789ABCDEF0123456789ABCDEF01234567"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             "<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>",
         ))
@@ -1349,7 +1351,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
         },
     );
     rt_client
-        .remove("AABBCCDD", true)
+        .remove("0123456789ABCDEF0123456789ABCDEF01234567", true)
         .await
         .expect("rTorrent d.erase should succeed even when delete_files=true");
 
@@ -1525,13 +1527,16 @@ async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
         .expect("html fallback");
     assert!(matches!(fallback, ResolvedNzbPayload::Url(u) if u == html_url));
 
-    // 2. SABnzbd add with `nzb_bytes` uploads multipart via `mode=addfile`
+    // 2. SABnzbd add with `nzb_bytes` uploads multipart via `mode=addfile` (params in body, not query)
     let sab_srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api"))
-        .and(query_param("mode", "addfile"))
-        .and(query_param("apikey", "sab-key"))
-        .and(query_param("cat", "movies"))
+        .and(body_string_contains("name=\"mode\""))
+        .and(body_string_contains("addfile"))
+        .and(body_string_contains("name=\"apikey\""))
+        .and(body_string_contains("sab-key"))
+        .and(body_string_contains("name=\"cat\""))
+        .and(body_string_contains("movies"))
         .and(body_string_contains("<nzb"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "status": true,

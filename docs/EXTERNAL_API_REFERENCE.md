@@ -451,18 +451,15 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ## 6. Download Clients
 
-> **Cross-cutting gap:** None of the 6 download client adapters currently wrap calls in `HttpResilience` (retries/circuit-breaker/rate-limiter). Transient network blips fail immediately until the next poll cycle.
+> **Resilience & Security:** Read-only RPCs across all 6 HTTP download client adapters run through an instance-owned `HttpResilience` (bounded 1-retry backoff + circuit breaker `5 / 30s`), single-flight `HttpClientFactory::session_lock` cookie/session negotiation, `redact_secrets_in_text` error scrubbing, and strict `validate_torrent_hash` / `nzo_id` / `NZBID` checks. Mutations (`add`, `remove`, `relocate`, `set_category`, `set_seed_limits`) are never retried automatically.
 
 ### 6.1 qBittorrent WebUI API v2
 - **Official Docs:** https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-4.1)
-- **Code Location:** `crates/marquee-integrations/src/downloads/qbittorrent.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/qbittorrent/{mod,auth,queue,tests}.rs`
 
 #### Current Usage
-- Auth: `POST /api/v2/auth/login` → `SID` cookie cached 20m + 1× 401/403 re-login (also supports unauthenticated or proxy `Authorization: Bearer`).
-- Endpoints: `GET /api/v2/app/version`, `POST /api/v2/torrents/add` (sends both `paused` and `stopped` for v4/v5 compat), `GET /api/v2/torrents/info?limit=500&offset=...`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/files`, `GET /api/v2/torrents/trackers`, `POST /api/v2/torrents/setAutoManagement`, `POST /api/v2/torrents/setLocation`, `POST /api/v2/torrents/setShareLimits`.
-- **Known Gaps:**
-  - `setShareLimits` sends `-2` ("use global") for any unset axis (`ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`), clobbering existing per-torrent limits on the other axis.
-  - `torrents/info` pagination omits `sort=added_on` (or `hash`), so concurrent adds/deletes can skip items across page boundaries.
+- Auth: `POST /api/v2/auth/login` → `SID` cookie cached 20m under single-flight `session_lock` (rejects empty `SID=`) + 1× 401/403 re-login (also supports unauthenticated or proxy `Authorization: Bearer`). `setLocation` uses `send_authed_preserve_business_403` so permission 403s do not evict a valid SID.
+- Endpoints: `GET /api/v2/app/version`, `POST /api/v2/torrents/add` (zero-copy `Bytes` upload, explicit `paused` + `stopped`, strict `Ok.`/empty check rejecting HTTP 200 HTML login pages), `GET /api/v2/torrents/info?sort=added_on&limit=500&offset=...`, `POST /api/v2/torrents/delete`, `GET /api/v2/torrents/files`, `GET /api/v2/torrents/trackers` (ignores errors while any real tracker is status `1|2|3`; requires `status == 4`), `POST /api/v2/torrents/setAutoManagement`, `POST /api/v2/torrents/setLocation`, `POST /api/v2/torrents/setShareLimits` (fetches existing limits first and aborts on failure so unset axes are never clobbered with `-2`).
 
 #### Possible Future Usage
 - `GET /api/v2/sync/maindata?rid={rid}` — Incremental delta sync instead of full `torrents/info` polling on huge (10k+) torrent libraries.
@@ -472,7 +469,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 #### Never Use
 - **v1 API paths (`/query/*`, `/command/*`, `/login`)** — Removed in qBittorrent 4.1+.
-- **`hashes=all` on `POST /api/v2/torrents/delete`** — Already explicitly blocked (`qbittorrent.rs:482-498`); keep enforced.
+- **`hashes=all` on `POST /api/v2/torrents/delete`** — Explicitly blocked by `validate_qbit_hash`.
 - **`POST /api/v2/torrents/pause` or `/resume` exclusively** — Removed/renamed to `/stop` and `/start` in qBittorrent 5.0 (WebUI API v2.11+).
 - **Full 64-char BitTorrent v2 infohash in `hashes=`** — qBittorrent expects 40-char truncated hex hash (already handled).
 
@@ -480,12 +477,12 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.2 SABnzbd API
 - **Official Docs:** https://sabnzbd.org/wiki/advanced/api
-- **Code Location:** `crates/marquee-integrations/src/downloads/sabnzbd.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/sabnzbd/{mod,tests}.rs`
 
 #### Current Usage
-- `GET /api?output=json&apikey=...&mode={version|queue|history}` (history supports `limit=150` and `nzo_ids=...` in chunks of 50).
-- `POST /api` — `mode=addfile` (multipart `name`), `mode=addurl`, `mode=queue&name=delete`, `mode=history&name=delete`.
-- **Known Gaps:** History delete only checks `status == true` (doesn't confirm `nzo_id` was in `nzo_ids`); `apikey` is in query string on GETs (required by SABnzbd — keep strict URL redaction).
+- `GET /api?output=json&apikey=...&mode={version|queue|history}` (history supports `limit=150` and `nzo_ids=...` in chunks of 50). Requires `queue.slots` / `history.slots` arrays to exist so malformed/auth-error JSON never looks like an empty queue.
+- `POST /api` — `mode=addfile` sends `mode`, `output`, `apikey`, `cat`, `nzbname`, `priority` as multipart `.text(...)` fields (not query string); `mode=addurl`, `mode=queue&name=delete`, `mode=history&name=delete`. Requires `status == true` on add and confirms `nzo_id` in `nzo_ids` when present on deletes.
+- **Known Note:** `apikey` is required in query string on GETs by SABnzbd; keep strict `redact_secrets_in_text` / `redact_url_secrets` scrubbing.
 
 #### Possible Future Usage
 - `mode=get_cats` — Validate configured category exists in SABnzbd.
@@ -501,10 +498,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.3 NZBGet JSON-RPC
 - **Official Docs:** https://nzbget.com/documentation/api-reference/
-- **Code Location:** `crates/marquee-integrations/src/downloads/nzbget.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/nzbget/{mod,tests}.rs`
 
 #### Current Usage
-- `POST /jsonrpc` (JSON-RPC 1.1, optional HTTP Basic Auth): `version`, `append` (10-arg v16+ signature), `status`, `listgroups`, `history([false])`, `editqueue` (3-arg v18+ signature: `GroupFinalDelete`/`GroupDelete`, `HistoryFinalDelete`/`HistoryDelete`).
+- `POST /jsonrpc` (JSON-RPC 1.1, optional HTTP Basic Auth): `version` (requires non-empty string), `append` (10-arg v16+ signature; maps `UsenetPriority::Paused` to `AddPaused=true` with priority `0`), concurrent `status` + `listgroups` + `history([false])` deserialized into typed structs, `editqueue` (3-arg v18+ signature: `GroupFinalDelete`/`GroupDelete`, `HistoryFinalDelete`/`HistoryDelete`; requires `i32 > 0`).
+- **Known Quirks:** `listgroups` and `history` must return JSON arrays (else bail). `DELETED/FETCH` and `DELETED/DUPE` map to `"failed"`; `DELETED/MANUAL` stays omitted.
 - **Known Gaps:** `history([false])` pulls the entire history list on every poll (no server-side pagination, only 16 MiB cap).
 
 #### Possible Future Usage
@@ -523,9 +521,9 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/downloads/transmission.rs`
 
 #### Current Usage
-- `POST /transmission/rpc` (optional Basic Auth + `X-Transmission-Session-Id` negotiated on `409`, cached 20m): `session-get`, `torrent-add`, `torrent-set` (with `<3.0` fallback without `labels`), `torrent-get`, `torrent-remove`, `torrent-set-location`.
+- `POST /transmission/rpc` (optional Basic Auth + `X-Transmission-Session-Id` negotiated on `409` under `session_lock`, cached 20m): `session-get`, `torrent-add`, `torrent-set` (with `<3.0` fallback without `labels`, skips label overwrite on `torrent-duplicate`), `torrent-get`, `torrent-remove`, `torrent-set-location`. Parses semver `X-Transmission-Rpc-Version` `(major, minor)`.
 - **Known Gaps:**
-  - Uses legacy RPC envelope (`kebab-case` / `camelCase`). **Transmission 4.1+** introduces JSON-RPC 2.0 (`"jsonrpc": "2.0"`, `snake_case` keys/methods, `X-Transmission-Rpc-Version` header on `409`). Legacy mode still works for now, but future versions will require JSON-RPC 2.0 support.
+  - Uses legacy RPC envelope (`kebab-case` / `camelCase`). **Transmission 4.1+** introduces JSON-RPC 2.0 (`"jsonrpc": "2.0"`, `snake_case` keys/methods, `X-Transmission-Rpc-Version` header on `409`).
   - `set_seed_limits` ignores seeding time (`seedIdleLimit`/`seedIdleMode` or time-based limits).
 
 #### Possible Future Usage
@@ -541,11 +539,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.5 Deluge Web JSON-RPC
 - **Official Docs:** https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html
-- **Code Location:** `crates/marquee-integrations/src/downloads/deluge.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/deluge/{mod,rpc,tests}.rs`
 
 #### Current Usage
-- `POST /json`: `auth.login` → `_session_id` cookie cached 20m + 1× auth-expired retry; `web.connected`, `web.get_hosts`, `web.connect`; `daemon.get_version` (fallback `daemon.info`); `core.add_torrent_{file,magnet,url}`; `label.{add,set_torrent}`; `core.set_torrent_options`; `core.get_torrents_status`; `core.get_torrent_status`; `core.remove_torrent`; `core.move_storage`.
-- **Known Gaps:** If `deluged` restarts while `_session_id` is still cached in Moka, `web.connected`/`web.connect` is not re-run and `core.*` calls fail until cookie expiry. `set_seed_limits` ignores time limit; `add.tags` ignored (Label plugin is single-label).
+- `POST /json`: `auth.login` → `_session_id` cookie cached 20m under `session_lock` (rejects empty `_session_id=`) + 1× auth-expired retry; `web.connected`, `web.get_hosts` (verifies `Online`/`Connected` host status), `web.connect`; `daemon.get_version` (fallback `daemon.info`); `core.add_torrent_{file,magnet,url}` (passes `stop_at_ratio`/`stop_ratio` inline; fails on `add_torrent_url` returning `null`; verifies local infohash via `core.get_torrent_status` on file/magnet duplicate `null`); `label.{add,set_torrent}` (skips `set_torrent` when `label.add` returns `UnknownMethod`); `core.set_torrent_options`; `core.get_torrents_status` (includes `total_remaining`); `core.get_torrent_status`; `core.remove_torrent`; `core.move_storage`.
+- **Known Gaps:** `set_seed_limits` ignores time limit; `add.tags` ignored (Label plugin is single-label).
 
 #### Possible Future Usage
 - `core.get_config_value(["download_location"])` — Path mapping hints.
@@ -559,11 +557,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 6.6 rTorrent XML-RPC
 - **Official Docs:** https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html
-- **Code Location:** `crates/marquee-integrations/src/downloads/rtorrent.rs`
+- **Code Location:** `crates/marquee-integrations/src/downloads/rtorrent/{mod,xmlrpc,tests}.rs`
 
 #### Current Usage
-- `POST {base_url}` (`Content-Type: text/xml`, optional Basic Auth): `system.client_version`, `load.raw` / `load.raw_start`, `load.normal` / `load.start`, `d.multicall2`, `d.erase`, `f.multicall`.
-- **Known Gaps:** `d.erase` removes the torrent from rTorrent but does **not** delete local files even when `delete_files=true`; `relocate_download` and `set_seed_limits` unsupported.
+- `POST {base_url}` (`Content-Type: text/xml`, optional Basic Auth): `system.client_version`, `load.raw` / `load.raw_start`, `load.normal` / `load.start`, `d.multicall2` (includes `d.is_multi_file=` so stopped multi-file torrents resolve `d.directory` safely instead of duplicating `d.name`), `d.erase`, `f.multicall`. `xmlrpc.rs` handles `<ex:nil/>`, `<base64/>`, `<struct/>`, preserves `faultCode`, and redacts fault text.
+- **Known Gaps:** `d.erase` removes the torrent from rTorrent but does **not** delete local files even when `delete_files=true` (`supports_delete_files = false`); `relocate_download` and `set_seed_limits` unsupported.
 
 #### Possible Future Usage
 - `d.directory.set` + `d.close` / `d.start` (paired with filesystem move) if rTorrent relocation is ever needed.

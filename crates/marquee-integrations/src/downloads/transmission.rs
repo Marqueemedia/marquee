@@ -2,9 +2,10 @@
 //!
 //! Owns Transmission RPC calls for session checks, metainfo/magnet submission, queue polling,
 //! file listing, removal, and `torrent-set-location` relocation. Does *not* own torrent prefetch
-//! (`downloads::payload`) or CDH state transitions (`marquee-core`).
-//! Quirks: handles HTTP 409 `X-Transmission-Session-Id` CSRF negotiation and caches the session
-//! token per `(url, user, secret_digest)` in `HttpClientFactory` alongside optional Basic Auth.
+//! (`downloads::payload`) or CDH orchestration (`marquee-core`).
+//! Invariants: serializes HTTP 409 `X-Transmission-Session-Id` negotiation via `session_lock`;
+//! validates 40/64-char hex infohashes; never overwrites existing labels on `torrent-duplicate`;
+//! redacts upstream RPC errors.
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -16,20 +17,28 @@ use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
-    normalize_client_tags,
+    join_safe_output_path, normalize_client_tags, validate_torrent_hash,
 };
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, cache_secret_digest, read_limited_json,
+    redact_secrets_in_text,
 };
+use crate::resilience::HttpResilience;
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 const RPC_VERSION_HEADER: &str = "X-Transmission-Rpc-Version";
 
-/// Parse the major RPC protocol version from Transmission's `X-Transmission-Rpc-Version` header
-/// (e.g. `"17"` or `"18.0.0"` in Transmission 4.1+).
-fn parse_rpc_version_header(headers: &reqwest::header::HeaderMap) -> Option<u32> {
+/// Parse `(major, minor)` from Transmission's `X-Transmission-Rpc-Version` header
+/// (supports legacy integer e.g. `"17"` and Transmission 4.1+ semver e.g. `"5.4.0"` / `"6.0.0"`).
+fn parse_rpc_version_header(headers: &reqwest::header::HeaderMap) -> Option<(u32, u32)> {
     let raw = headers.get(RPC_VERSION_HEADER)?.to_str().ok()?.trim();
-    raw.split('.').next()?.parse::<u32>().ok()
+    let mut parts = raw.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
 }
 
 #[derive(Deserialize)]
@@ -55,15 +64,25 @@ fn session_cache_key(conn: &ClientConnection) -> String {
     format!("tx:{url}:{user}:{digest}")
 }
 
-async fn rpc_call(
+fn is_modern_rpc_version(ver: (u32, u32)) -> bool {
+    // Legacy RPC integers topped out at 17; Transmission 4.1+ switched to semver 5.x/6.x.
+    ver.0 >= 18 || (5..15).contains(&ver.0)
+}
+
+async fn rpc_call_inner(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
     conn: &ClientConnection,
+    resilience: Option<&HttpResilience>,
     method: &str,
     arguments: Value,
 ) -> Result<Value> {
     let url = rpc_url(&conn.base_url);
     let cache_key = session_cache_key(conn);
+    let cb_key = format!("transmission:{url}");
+    if let Some(r) = resilience {
+        r.check_circuit(&cb_key).await?;
+    }
     let payload = json!({ "method": method, "arguments": arguments });
 
     let send = |session_id: Option<&str>| {
@@ -78,41 +97,67 @@ async fn rpc_call(
     };
 
     let cached_sid = factory.cached_session_get(&cache_key).await;
-    let mut res = send(cached_sid.as_deref())
-        .await
-        .map_err(|e| e.without_url())
-        .context("Transmission RPC request failed")?;
-    if res.status() == StatusCode::CONFLICT {
-        if let Some(rpc_ver) = parse_rpc_version_header(res.headers()) {
-            tracing::debug!(
-                rpc_version = rpc_ver,
-                "detected Transmission RPC version during 409 session negotiation"
-            );
+    let mut res = match send(cached_sid.as_deref()).await {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(r) = resilience {
+                r.record_circuit_failure(&cb_key).await;
+            }
+            return Err(e.without_url()).context("Transmission RPC request failed");
         }
-        let sid = res
-            .headers()
-            .get(SESSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .context("Transmission 409 missing X-Transmission-Session-Id header")?;
-        factory.cached_session_put(cache_key, sid.clone()).await;
-        res = send(Some(&sid))
-            .await
-            .map_err(|e| e.without_url())
-            .context("Transmission RPC retry failed")?;
+    };
+    if res.status() == StatusCode::CONFLICT {
+        let lock = factory.session_lock(&cache_key).await;
+        let _guard = lock.lock().await;
+        let current_cached = factory.cached_session_get(&cache_key).await;
+        let sid = if let Some(fresh) = current_cached.filter(|s| Some(s) != cached_sid.as_ref()) {
+            fresh
+        } else {
+            if let Some(rpc_ver) = parse_rpc_version_header(res.headers()) {
+                tracing::debug!(
+                    rpc_version = ?rpc_ver,
+                    "detected Transmission RPC version during 409 session negotiation"
+                );
+            }
+            let sid = res
+                .headers()
+                .get(SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .context("Transmission 409 missing X-Transmission-Session-Id header")?;
+            factory.cached_session_put(cache_key, sid.clone()).await;
+            sid
+        };
+        res = match send(Some(&sid)).await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(r) = resilience {
+                    r.record_circuit_failure(&cb_key).await;
+                }
+                return Err(e.without_url()).context("Transmission RPC retry failed");
+            }
+        };
     }
 
     if !res.status().is_success() {
+        if let Some(r) = resilience
+            && (res.status().is_server_error() || res.status() == StatusCode::TOO_MANY_REQUESTS)
+        {
+            r.record_circuit_failure(&cb_key).await;
+        }
         bail!("Transmission RPC returned HTTP {}", res.status());
+    }
+    if let Some(r) = resilience {
+        r.record_circuit_success(&cb_key).await;
     }
 
     if let Some(rpc_ver) = parse_rpc_version_header(res.headers())
-        && rpc_ver >= 18
+        && is_modern_rpc_version(rpc_ver)
     {
         tracing::debug!(
-            rpc_version = rpc_ver,
+            rpc_version = ?rpc_ver,
             method,
             "Transmission >= 4.1 RPC header observed (legacy compatibility envelope active)"
         );
@@ -122,17 +167,39 @@ async fn rpc_call(
         .await
         .context("Invalid Transmission JSON")?;
     if parsed.result != "success" {
-        bail!("Transmission RPC error: {}", parsed.result);
+        bail!(
+            "Transmission RPC error: {}",
+            redact_secrets_in_text(&parsed.result)
+        );
     }
     Ok(parsed.arguments)
+}
+
+async fn rpc_call(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    method: &str,
+    arguments: Value,
+) -> Result<Value> {
+    rpc_call_inner(http, factory, conn, None, method, arguments).await
 }
 
 pub async fn test(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
     conn: &ClientConnection,
+    resilience: &HttpResilience,
 ) -> Result<ClientTestResult> {
-    let args = rpc_call(http, factory, conn, "session-get", json!({})).await?;
+    let args = rpc_call_inner(
+        http,
+        factory,
+        conn,
+        Some(resilience),
+        "session-get",
+        json!({}),
+    )
+    .await?;
     let version = args
         .get("version")
         .and_then(Value::as_str)
@@ -173,18 +240,22 @@ pub async fn add_download(
     let labels = normalize_client_tags(&raw_labels);
 
     let resp = rpc_call(http, factory, conn, "torrent-add", args).await?;
-    let hash = resp
-        .get("torrent-added")
-        .or_else(|| resp.get("torrent-duplicate"))
+    let added = resp.get("torrent-added");
+    let duplicate = resp.get("torrent-duplicate");
+    let is_duplicate = added.is_none() && duplicate.is_some();
+    let hash = added
+        .or(duplicate)
         .and_then(|t| t.get("hashString"))
         .and_then(Value::as_str)
         .map(str::to_string);
 
     if let Some(ref h) = hash {
         let ratio_opt = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0);
-        if !labels.is_empty() || ratio_opt.is_some() {
+        // Never overwrite existing labels on `torrent-duplicate`.
+        let apply_labels = !is_duplicate && !labels.is_empty();
+        if apply_labels || ratio_opt.is_some() {
             let mut set_args = json!({ "ids": [h] });
-            if !labels.is_empty() {
+            if apply_labels {
                 set_args["labels"] = json!(labels);
             }
             if let Some(ratio) = ratio_opt {
@@ -192,12 +263,10 @@ pub async fn add_download(
                 set_args["seedRatioMode"] = json!(1);
             }
             if let Err(err) = rpc_call(http, factory, conn, "torrent-set", set_args).await {
-                if !labels.is_empty()
-                    && let Some(ratio) = ratio_opt
-                {
+                if apply_labels && let Some(ratio) = ratio_opt {
                     tracing::warn!(
                         hash = %h,
-                        error = ?err,
+                        error = %redact_secrets_in_text(&err.to_string()),
                         "Transmission torrent-set with labels+ratio failed (server may be <3.0); retrying ratio only"
                     );
                     if let Err(ratio_err) = rpc_call(
@@ -215,14 +284,14 @@ pub async fn add_download(
                     {
                         tracing::warn!(
                             hash = %h,
-                            error = ?ratio_err,
+                            error = %redact_secrets_in_text(&ratio_err.to_string()),
                             "Transmission torrent-set seed ratio limit failed after torrent-add succeeded; CDH will enforce limits"
                         );
                     }
                 } else {
                     tracing::warn!(
                         hash = %h,
-                        error = ?err,
+                        error = %redact_secrets_in_text(&err.to_string()),
                         "Transmission torrent-set post-add options failed after torrent-add succeeded"
                     );
                 }
@@ -237,13 +306,15 @@ pub async fn fetch_queue(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
     conn: &ClientConnection,
+    resilience: &HttpResilience,
     client_id: &str,
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
-    let args = rpc_call(
+    let mut args = rpc_call_inner(
         http,
         factory,
         conn,
+        Some(resilience),
         "torrent-get",
         json!({
             "fields": [
@@ -256,11 +327,10 @@ pub async fn fetch_queue(
     )
     .await?;
 
-    let torrents = args
-        .get("torrents")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let torrents = match args.get_mut("torrents").and_then(Value::as_array_mut) {
+        Some(arr) => std::mem::take(arr),
+        None => return Ok(Vec::new()),
+    };
 
     Ok(torrents
         .into_iter()
@@ -281,9 +351,10 @@ pub async fn fetch_queue(
                 .get("errorString")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(redact_secrets_in_text);
             let status_num = t.get("status").and_then(Value::as_i64).unwrap_or(0);
-            let pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
+            let raw_pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
+            let pct = if raw_pct.is_finite() { raw_pct } else { 0.0 };
             let is_fatal_tracker = err_code == 2
                 && pct < 1.0
                 && err_str
@@ -318,7 +389,7 @@ pub async fn fetch_queue(
             let download_dir = t
                 .get("downloadDir")
                 .and_then(Value::as_str)
-                .and_then(|dir| resolve_output_path(dir, raw_name));
+                .and_then(|dir| join_safe_output_path(dir, raw_name));
             let eta = t.get("eta").and_then(Value::as_i64).filter(|&e| e >= 0);
 
             let rate_dl = t.get("rateDownload").and_then(Value::as_u64).unwrap_or(0);
@@ -401,13 +472,14 @@ pub async fn remove_download(
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
+    let hash = validate_torrent_hash(external_id, true, false)?;
     rpc_call(
         http,
         factory,
         conn,
         "torrent-remove",
         json!({
-            "ids": [external_id],
+            "ids": [hash],
             "delete-local-data": delete_files
         }),
     )
@@ -419,15 +491,18 @@ pub async fn fetch_torrent_files(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
     conn: &ClientConnection,
+    resilience: &HttpResilience,
     external_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
-    let args = rpc_call(
+    let hash = validate_torrent_hash(external_id, true, false)?;
+    let args = rpc_call_inner(
         http,
         factory,
         conn,
+        Some(resilience),
         "torrent-get",
         json!({
-            "ids": [external_id],
+            "ids": [hash],
             "fields": ["files"]
         }),
     )
@@ -460,14 +535,19 @@ pub async fn relocate_download(
     external_id: &str,
     destination_path: &str,
 ) -> Result<()> {
+    let hash = validate_torrent_hash(external_id, true, false)?;
+    let clean_dest = destination_path.trim();
+    if clean_dest.is_empty() || clean_dest.chars().any(char::is_control) {
+        bail!("Destination path must be non-empty and free of control characters");
+    }
     rpc_call(
         http,
         factory,
         conn,
         "torrent-set-location",
         json!({
-            "ids": [external_id],
-            "location": destination_path,
+            "ids": [hash],
+            "location": clean_dest,
             "move": true
         }),
     )
@@ -483,6 +563,7 @@ pub async fn set_seed_limits(
     ratio: Option<f64>,
     _mins: Option<i32>,
 ) -> Result<()> {
+    let hash = validate_torrent_hash(external_id, true, false)?;
     if let Some(r) = ratio.filter(|r| r.is_finite() && *r >= 0.0) {
         rpc_call(
             http,
@@ -490,7 +571,7 @@ pub async fn set_seed_limits(
             conn,
             "torrent-set",
             json!({
-                "ids": [external_id],
+                "ids": [hash],
                 "seedRatioLimit": r,
                 "seedRatioMode": 1
             }),
@@ -498,34 +579,6 @@ pub async fn set_seed_limits(
         .await?;
     }
     Ok(())
-}
-
-fn resolve_output_path(download_dir: &str, name: &str) -> Option<String> {
-    let dir = download_dir.trim();
-    if dir.is_empty() {
-        return None;
-    }
-    let leaf = name.trim();
-    if leaf.is_empty()
-        || leaf == "."
-        || leaf == ".."
-        || leaf.contains('/')
-        || leaf.contains('\\')
-        || leaf.contains('\0')
-    {
-        return None;
-    }
-    let sep = if dir.contains('\\') && !dir.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
-    let clean_dir = dir.trim_end_matches(['/', '\\']);
-    if clean_dir.is_empty() {
-        Some(format!("{sep}{leaf}"))
-    } else {
-        Some(format!("{clean_dir}{sep}{leaf}"))
-    }
 }
 
 #[cfg(test)]
@@ -576,9 +629,7 @@ mod tests {
                             "rateDownload": 4096,
                             "eta": 10,
                             "peersSendingToUs": 5,
-                            "trackerStats": [
-                                { "seederCount": -1 }
-                            ],
+                            "trackerStats": [{ "seederCount": -1 }],
                             "downloadDir": "/downloads",
                             "error": 0,
                             "errorString": "",
@@ -600,8 +651,9 @@ mod tests {
         };
         let factory = HttpClientFactory::new_default();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resilience = HttpResilience::new();
 
-        let items = fetch_queue(&http, &factory, &conn, "1", "Transmission")
+        let items = fetch_queue(&http, &factory, &conn, &resilience, "1", "Transmission")
             .await
             .unwrap();
         assert_eq!(items.len(), 2);
@@ -668,8 +720,9 @@ mod tests {
         };
         let factory = HttpClientFactory::new_default();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resilience = HttpResilience::new();
 
-        let items = fetch_queue(&http, &factory, &conn, "1", "Transmission")
+        let items = fetch_queue(&http, &factory, &conn, &resilience, "1", "Transmission")
             .await
             .unwrap();
         assert_eq!(items.len(), 2);
@@ -683,23 +736,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_output_path_joins_safe_names_and_rejects_unsafe_ones() {
-        assert_eq!(
-            resolve_output_path("/downloads/", "Movie.2025.1080p.mkv").as_deref(),
-            Some("/downloads/Movie.2025.1080p.mkv")
-        );
-        assert_eq!(
-            resolve_output_path(r"C:\downloads\", "Movie.2025.1080p.mkv").as_deref(),
-            Some(r"C:\downloads\Movie.2025.1080p.mkv")
-        );
-        assert_eq!(resolve_output_path("/downloads", ""), None);
-        assert_eq!(resolve_output_path("/downloads", "   "), None);
-        assert_eq!(resolve_output_path("/downloads", "."), None);
-        assert_eq!(resolve_output_path("/downloads", ".."), None);
-        assert_eq!(resolve_output_path("/downloads", "../escape"), None);
-        assert_eq!(resolve_output_path("/downloads", "sub/file.mkv"), None);
-        assert_eq!(resolve_output_path("/downloads", r"sub\file.mkv"), None);
-        assert_eq!(resolve_output_path("/downloads", "bad\0name"), None);
-        assert_eq!(resolve_output_path("", "Movie.mkv"), None);
+    fn parse_rpc_version_handles_legacy_and_semver() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(RPC_VERSION_HEADER, "5.4.0".parse().unwrap());
+        assert_eq!(parse_rpc_version_header(&h), Some((5, 4)));
+        assert!(is_modern_rpc_version((5, 4)));
+        h.insert(RPC_VERSION_HEADER, "17".parse().unwrap());
+        assert_eq!(parse_rpc_version_header(&h), Some((17, 0)));
+        assert!(!is_modern_rpc_version((17, 0)));
     }
 }
