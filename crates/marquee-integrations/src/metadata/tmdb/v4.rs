@@ -25,8 +25,8 @@ use crate::http::{
 use crate::metadata::send_with_resilience;
 use crate::resilience::HttpResilience;
 
-use super::dto::{TmdbDiscoverEntry, TmdbDiscoverPage, TmdbDiscoverPaged, TmdbDiscoverRaw};
-use super::{TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_TIMEOUT, image_url, non_empty, non_empty_trimmed, parse_year};
+use super::dto::{TmdbDiscoverPage, TmdbDiscoverPaged, TmdbDiscoverRaw};
+use super::{TMDB_TIMEOUT, non_empty};
 
 pub const DEFAULT_TMDB_V4_BASE_URL: &str = "https://api.themoviedb.org/4";
 
@@ -131,7 +131,7 @@ impl TmdbV4UserClient {
     ) -> Result<T> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
-        let token = self.access_token.expose_secret().trim().to_string();
+        let token = super::super::strip_bearer_prefix(self.access_token.expose_secret()).to_string();
         let res = send_with_resilience(&self.resilience, "tmdb", || {
             let mut req = client
                 .get(&url)
@@ -147,7 +147,13 @@ impl TmdbV4UserClient {
         .with_context(|| context_msg.to_string())?;
 
         if !res.status().is_success() {
-            bail!("TMDB v4 {} returned HTTP {}", path, res.status());
+            let status = res.status();
+            let err = crate::resilience::ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("TMDB v4 {path} returned HTTP {status}"),
+            );
+            return Err(err.into());
         }
         read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
             .await
@@ -210,7 +216,7 @@ impl TmdbV4UserClient {
         let items = data
             .results
             .into_iter()
-            .filter_map(|r| map_v4_discover_raw(r, default_mt))
+            .filter_map(|r| super::discover::map_discover_raw(r, default_mt))
             .collect();
         Ok(TmdbDiscoverPage {
             page: data.page.unwrap_or(page_num).max(1),
@@ -242,7 +248,7 @@ impl TmdbV4UserClient {
                 } else {
                     "tv"
                 };
-                map_v4_discover_raw(r, fallback_mt)
+                super::discover::map_discover_raw(r, fallback_mt)
             })
             .collect();
         Ok(TmdbDiscoverPage {
@@ -251,42 +257,6 @@ impl TmdbV4UserClient {
             items,
         })
     }
-}
-
-fn map_v4_discover_raw(r: TmdbDiscoverRaw, default_mt: &str) -> Option<TmdbDiscoverEntry> {
-    let media_type = match r.media_type.as_deref() {
-        Some("movie") => "movies",
-        Some("tv") => "tv",
-        Some(_) => return None,
-        None => default_mt,
-    };
-    let title = match media_type {
-        "movies" => non_empty_trimmed(r.title).or_else(|| non_empty_trimmed(r.name))?,
-        _ => non_empty_trimmed(r.name).or_else(|| non_empty_trimmed(r.title))?,
-    };
-    let date = match media_type {
-        "movies" => r.release_date.as_deref(),
-        _ => r.first_air_date.as_deref(),
-    };
-    Some(TmdbDiscoverEntry {
-        tmdb_id: r.id,
-        media_type: media_type.to_string(),
-        title,
-        year: parse_year(date),
-        overview: non_empty(r.overview),
-        poster_url: image_url(TMDB_IMAGE_BASE, r.poster_path),
-        backdrop_url: image_url(TMDB_BACKDROP_BASE, r.backdrop_path),
-        vote_average: r.vote_average.filter(|&v| v.is_finite() && v > 0.0),
-        popularity: if r.popularity.is_finite() {
-            r.popularity
-        } else {
-            0.0
-        },
-        release_date: date.and_then(|d| {
-            let t = d.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        }),
-    })
 }
 
 #[cfg(test)]

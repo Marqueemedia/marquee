@@ -32,8 +32,7 @@ use crate::auth::AuthService;
 use crate::catalog::{
     AnimeMappingSyncJobHandler, CatalogService, CollectionSyncJobHandler,
     ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC,
-    JOB_MDBLIST_RATINGS_SYNC, JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler,
-    MetadataRefreshJobHandler,
+    JOB_METADATA_REFRESH, MetadataRefreshJobHandler,
 };
 use crate::config_store::ConfigStore;
 use crate::crypto::{SecretKey, SecretKeySource};
@@ -396,10 +395,6 @@ impl AppRuntime {
         jobs.register_handler_sync(
             JOB_IMPORT_LIST_SYNC_ALL,
             Arc::new(ImportListSyncJobHandler),
-        );
-        jobs.register_handler_sync(
-            JOB_MDBLIST_RATINGS_SYNC,
-            Arc::new(MdbListRatingsSyncJobHandler),
         );
         jobs.register_handler_sync(
             JOB_MDBLIST_WATCHLIST_SYNC,

@@ -26,13 +26,13 @@ use crate::http::{
     redact_url_secrets, validate_base_url,
 };
 use crate::metadata::{ConditionalFetch, send_with_resilience};
-use crate::resilience::HttpResilience;
+use crate::resilience::{ClassifiedHttpError, HttpResilience};
 
 use self::dto::TvdbLoginResponse;
 
 pub use self::dto::{
-    TVDB_ARTWORK_BASE, TvdbEpisode, TvdbPreferences, TvdbSearchResult, TvdbSeasonSummary,
-    TvdbSeriesExtended, TvdbTestOutcome, TvdbUpdateRecord,
+    TVDB_ARTWORK_BASE, TvdbEpisode, TvdbEpisodesFetch, TvdbPreferences, TvdbSearchResult,
+    TvdbSeasonSummary, TvdbSeriesExtended, TvdbTestOutcome, TvdbUpdateRecord, TvdbUpdatesPage,
 };
 pub use self::lang::{bcp47_to_tvdb_lang, iso2_to_tvdb_country};
 
@@ -186,6 +186,14 @@ impl TvdbClient {
         matches!(self.auth, TvdbAuth::KeylessRelay { .. })
     }
 
+    fn provider_label(&self) -> &'static str {
+        if self.is_relay() {
+            "tvdb_relay"
+        } else {
+            "tvdb"
+        }
+    }
+
     async fn login_locked(
         &self,
         api_key: &SecretString,
@@ -216,7 +224,13 @@ impl TvdbClient {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         if !res.status().is_success() {
-            bail!("TVDB v4 returned HTTP {}", res.status());
+            let status = res.status();
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("TVDB v4 returned HTTP {status}"),
+            )
+            .into());
         }
 
         let parsed: TvdbLoginResponse = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
@@ -264,7 +278,13 @@ impl TvdbClient {
             return Ok(None);
         }
         if !res.status().is_success() {
-            bail!("TVDB v4 {} returned HTTP {}", path, res.status());
+            let status = res.status();
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("TVDB v4 {path} returned HTTP {status}"),
+            )
+            .into());
         }
         let etag = super::extract_etag_header(res.headers());
         let parsed: T = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
@@ -375,17 +395,11 @@ impl TvdbClient {
             TvdbAuth::KeylessRelay { bearer_token } => {
                 let client = self.http.get_or_build_no_redirects(false, None).await?;
                 let url = format!("{}/languages", self.base_url);
-                let relay_bearer = bearer_token.as_ref().map(|s| {
-                    let t = s.expose_secret().trim();
-                    let b = t.as_bytes();
-                    if b.len() > 7 && b[..7].eq_ignore_ascii_case(b"bearer ") {
-                        t[7..].trim()
-                    } else {
-                        t
-                    }
-                });
+                let relay_bearer = bearer_token
+                    .as_ref()
+                    .map(|s| super::strip_bearer_prefix(s.expose_secret()));
                 let started = Instant::now();
-                let res = send_with_resilience(&self.resilience, "tvdb", || {
+                let res = send_with_resilience(&self.resilience, self.provider_label(), || {
                     let mut req = client
                         .get(&url)
                         .header(reqwest::header::ACCEPT, "application/json")
@@ -399,12 +413,29 @@ impl TvdbClient {
                 .context("TVDB v4 relay connection test failed")?;
                 let latency_ms = started.elapsed().as_millis() as u64;
                 if !res.status().is_success() {
-                    bail!("TVDB v4 relay returned HTTP {}", res.status());
+                    let status = res.status();
+                    return Err(ClassifiedHttpError::from_status_and_headers(
+                        status,
+                        res.headers(),
+                        format!("TVDB v4 relay returned HTTP {status}"),
+                    )
+                    .into());
                 }
-                let _: serde_json::Value =
+                let body: serde_json::Value =
                     read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
                         .await
                         .context("TVDB v4 relay /languages returned invalid JSON")?;
+                if body
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("failure"))
+                {
+                    let msg = body
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("relay returned status=failure");
+                    bail!("TVDB v4 relay connection test failed: {msg}");
+                }
                 Ok(TvdbTestOutcome {
                     ok: true,
                     mode: "relay".to_string(),
@@ -437,601 +468,4 @@ impl TvdbClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use wiremock::matchers::{method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    #[tokio::test]
-    async fn series_episodes_in_language_uses_lang_path_and_falls_back_on_404() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/login"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": { "token": "jwt-test-token" }
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/100/episodes/default/eng"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "episodes": [{
-                        "id": 1001,
-                        "name": "The Journey's End",
-                        "aired": "2023-09-29",
-                        "runtime": 25,
-                        "seasonNumber": 1,
-                        "number": 1,
-                        "absoluteNumber": 1
-                    }]
-                },
-                "links": { "next": null }
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/200/episodes/default/eng"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/200/episodes/default"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "episodes": [{
-                        "id": 2001,
-                        "name": "Fallback Native Title",
-                        "aired": "2024-01-01",
-                        "seasonNumber": 1,
-                        "number": 1
-                    }]
-                },
-                "links": { "next": null }
-            })))
-            .mount(&server)
-            .await;
-
-        let client = TvdbClient::new(
-            HttpClientFactory::new_default(),
-            server.uri(),
-            "tvdb-api-key",
-            None,
-        )
-        .unwrap();
-
-        let eng_eps = client
-            .series_episodes_in_language(100, "default", Some("eng"))
-            .await
-            .unwrap();
-        assert_eq!(eng_eps.len(), 1);
-        assert_eq!(eng_eps[0].title.as_deref(), Some("The Journey's End"));
-
-        let fallback_eps = client
-            .series_episodes_in_language(200, "default", Some("eng"))
-            .await
-            .unwrap();
-        assert_eq!(fallback_eps.len(), 1);
-        assert_eq!(
-            fallback_eps[0].title.as_deref(),
-            Some("Fallback Native Title")
-        );
-    }
-
-    #[tokio::test]
-    async fn keyless_relay_skips_login_and_parses_rich_extended_search_and_updates() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/languages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{ "id": "eng", "name": "English" }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/424536/extended"))
-            .and(query_param("meta", "translations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "id": 424536,
-                    "name": "葬送のフリーレン",
-                    "overview": "Japanese overview",
-                    "firstAired": "2023-09-29",
-                    "averageRuntime": 24,
-                    "originalLanguage": "jpn",
-                    "originalCountry": "jpn",
-                    "image": "/banners/v4/series/424536/posters/default.jpg",
-                    "status": { "name": "Continuing" },
-                    "latestNetwork": { "name": "Nippon TV" },
-                    "airsDays": { "friday": true },
-                    "airsTime": "23:00",
-                    "genres": [{ "name": "Animation" }, { "name": "Fantasy" }],
-                    "contentRatings": [
-                        { "name": "TV-14", "country": "usa" },
-                        { "name": "12", "country": "deu" }
-                    ],
-                    "translations": {
-                        "nameTranslations": [
-                            { "language": "eng", "name": "Frieren: Beyond Journey's End", "isPrimary": true },
-                            { "language": "deu", "name": "Frieren – Nach dem Ende der Reise" }
-                        ],
-                        "overviewTranslations": [
-                            { "language": "eng", "overview": "An elf mage reflects on mortality." }
-                        ]
-                    },
-                    "artworks": [
-                        { "type": 2, "language": "eng", "score": 100.0, "image": "https://artworks.thetvdb.com/posters/eng.jpg" },
-                        { "type": 3, "language": null, "score": 95.0, "image": "/banners/fanart/bg.jpg" },
-                        { "type": 7, "seasonId": 7001, "language": "eng", "score": 80.0, "image": "https://artworks.thetvdb.com/seasons/s1.jpg" }
-                    ],
-                    "remoteIds": [
-                        { "id": "tt22248376", "type": 2, "sourceName": "IMDB" },
-                        { "id": "209867", "type": 12, "sourceName": "TheMovieDB.com" }
-                    ],
-                    "seasons": [
-                        { "id": 7001, "number": 1, "name": "Season 1", "type": { "type": "official" } }
-                    ]
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/search"))
-            .and(query_param("query", "frieren"))
-            .and(query_param("type", "series"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{
-                    "tvdb_id": "424536",
-                    "name": "葬送のフリーレン",
-                    "translations": { "eng": "Frieren: Beyond Journey's End" },
-                    "overviews": { "eng": "An elf mage reflects." },
-                    "year": "2023",
-                    "image_url": "https://artworks.thetvdb.com/posters/eng.jpg",
-                    "remote_ids": [{ "id": "tt22248376", "type": 2, "sourceName": "IMDB" }]
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/search/remoteid/tt22248376"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{ "series": { "id": 424536, "name": "Frieren", "firstAired": "2023-09-29" } }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/updates"))
-            .and(query_param("since", "1700000000"))
-            .and(query_param("type", "series"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{ "entityType": "series", "recordId": 424536, "method": "update", "timeStamp": 1700000500 }],
-                "links": { "next": null }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // Keyless relay refuses direct api4.thetvdb.com.
-        assert!(
-            TvdbClient::new_relay(
-                HttpClientFactory::new_default(),
-                DEFAULT_TVDB_BASE_URL,
-                TvdbPreferences::default(),
-            )
-            .is_err()
-        );
-
-        let relay = TvdbClient::new_relay(
-            HttpClientFactory::new_default(),
-            server.uri(),
-            TvdbPreferences::default(),
-        )
-        .unwrap();
-        assert!(relay.is_relay());
-
-        let test = relay.test_connection().await.unwrap();
-        assert_eq!(test.mode, "relay");
-
-        let ext = relay.series_extended(424536).await.unwrap().unwrap();
-        assert_eq!(ext.name, "Frieren: Beyond Journey's End");
-        assert_eq!(ext.original_name.as_deref(), Some("葬送のフリーレン"));
-        assert_eq!(
-            ext.overview.as_deref(),
-            Some("An elf mage reflects on mortality.")
-        );
-        assert_eq!(ext.network_name.as_deref(), Some("Nippon TV"));
-        assert_eq!(ext.runtime_mins, Some(24));
-        assert_eq!(ext.content_rating.as_deref(), Some("TV-14"));
-        assert_eq!(ext.genres, vec!["Animation", "Fantasy"]);
-        assert_eq!(ext.airs_days, vec!["friday"]);
-        assert_eq!(ext.airs_time.as_deref(), Some("23:00"));
-        assert_eq!(
-            ext.poster_url.as_deref(),
-            Some("https://artworks.thetvdb.com/posters/eng.jpg")
-        );
-        assert_eq!(
-            ext.backdrop_url.as_deref(),
-            Some("https://artworks.thetvdb.com/banners/fanart/bg.jpg")
-        );
-        assert_eq!(ext.imdb_id.as_deref(), Some("tt22248376"));
-        assert_eq!(ext.tmdb_id, Some(209867));
-        assert_eq!(ext.seasons.len(), 1);
-        assert_eq!(
-            ext.seasons[0].poster_url.as_deref(),
-            Some("https://artworks.thetvdb.com/seasons/s1.jpg")
-        );
-
-        let hits = relay.search_series("Frieren", None).await.unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].tvdb_id, 424536);
-        assert_eq!(hits[0].name, "Frieren: Beyond Journey's End");
-
-        let by_imdb = relay
-            .find_series_by_remote_id("tt22248376")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(by_imdb.tvdb_id, 424536);
-
-        let updates = relay.series_updates(1_700_000_000, 2).await.unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].record_id, 424536);
-        assert_eq!(ext.status.as_deref(), Some("continuing"));
-    }
-
-    #[tokio::test]
-    async fn canonicalizes_tvdb_query_order_lowercase_search_gzip_and_episode_updates() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/search"))
-            .and(query_param("query", "breaking bad"))
-            .and(query_param("type", "series"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{ "tvdb_id": "81189", "name": "Breaking Bad" }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/updates"))
-            .and(query_param("page", "0"))
-            .and(query_param("since", "1700000400"))
-            .and(query_param("type", "episodes"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{
-                    "entityType": "episodes",
-                    "recordId": 99901,
-                    "seriesId": 81189,
-                    "methodInt": 1,
-                    "timeStamp": 1700000500
-                }],
-                "links": { "next": null }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let relay = TvdbClient::new_relay(
-            HttpClientFactory::new_default(),
-            server.uri(),
-            TvdbPreferences::default(),
-        )
-        .unwrap();
-
-        let hits = relay
-            .search_series("  Breaking   Bad  ", None)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-
-        let ep_updates = relay.episode_updates(1_700_000_400, 2).await.unwrap();
-        assert_eq!(ep_updates.len(), 1);
-        assert_eq!(ep_updates[0].record_id, 99901);
-        assert_eq!(ep_updates[0].series_id, Some(81189));
-        assert_eq!(ep_updates[0].method, "create");
-
-        let received = server.received_requests().await.unwrap();
-        let search_req = received.iter().find(|r| r.url.path() == "/search").unwrap();
-        assert_eq!(
-            search_req.url.query(),
-            Some("query=breaking+bad&type=series")
-        );
-        assert!(
-            search_req
-                .headers
-                .get("accept-encoding")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.contains("gzip"))
-        );
-
-        let updates_req = received
-            .iter()
-            .find(|r| r.url.path() == "/updates")
-            .unwrap();
-        assert_eq!(
-            updates_req.url.query(),
-            Some("page=0&since=1700000400&type=episodes")
-        );
-    }
-
-    #[tokio::test]
-    async fn partial_episode_translations_backfill_missing_titles_and_default_season_type_and_remote_ids_work()
-     {
-        use wiremock::matchers::header;
-
-        let server = MockServer::start().await;
-
-        // 1. Partially-translated episodes: ep 1 has English title, ep 2 has null name/overview.
-        Mock::given(method("GET"))
-            .and(path("/series/500/episodes/default/eng"))
-            .and(header("accept", "application/json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "episodes": [
-                        { "id": 5001, "name": "English Ep 1", "overview": "Eng overview 1", "seasonNumber": 1, "number": 1 },
-                        { "id": 5002, "name": null, "overview": null, "seasonNumber": 1, "number": 2 }
-                    ]
-                },
-                "links": { "next": null }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/500/episodes/default"))
-            .and(header("accept", "application/json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "episodes": [
-                        { "id": 5001, "name": "Native Ep 1", "overview": "Native overview 1", "seasonNumber": 1, "number": 1 },
-                        { "id": 5002, "name": "Native Ep 2", "overview": "Native overview 2", "seasonNumber": 1, "number": 2 }
-                    ]
-                },
-                "links": { "next": null }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // 2. defaultSeasonType (id=3) overrides "official" season filtering, status normalizes
-        //    "Upcoming" -> "announced", and nameTranslations[].aliases are captured.
-        Mock::given(method("GET"))
-            .and(path("/series/500/extended"))
-            .and(query_param("meta", "translations"))
-            .and(header("accept", "application/json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": {
-                    "id": 500,
-                    "name": "Default Type Show",
-                    "status": { "name": "Upcoming" },
-                    "defaultSeasonType": 3,
-                    "translations": {
-                        "nameTranslations": [
-                            { "language": "eng", "name": "Default Type Show", "isPrimary": true, "aliases": ["Nested Translation Alias"] }
-                        ],
-                        "overviewTranslations": []
-                    },
-                    "seasons": [
-                        { "id": 10, "number": 1, "name": "Official S1", "type": { "id": 1, "type": "official" } },
-                        { "id": 30, "number": 1, "name": "DVD Default S1", "type": { "id": 3, "type": "dvd" } }
-                    ]
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // 3. Multiple colliding numeric remoteid candidates are all returned (deduped).
-        Mock::given(method("GET"))
-            .and(path("/search/remoteid/1396"))
-            .and(header("accept", "application/json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [
-                    { "series": { "id": 99999, "name": "Wrong TVMaze Collision", "status": { "name": "Ended" } } },
-                    { "series": { "id": 81189, "name": "Breaking Bad", "status": { "name": "Ended" } } }
-                ]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let relay = TvdbClient::new_relay(
-            HttpClientFactory::new_default(),
-            server.uri(),
-            TvdbPreferences::default(),
-        )
-        .unwrap();
-
-        let eps = relay
-            .series_episodes_in_language(500, "default", Some("eng"))
-            .await
-            .unwrap();
-        assert_eq!(eps.len(), 2);
-        assert_eq!(eps[0].title.as_deref(), Some("English Ep 1"));
-        assert_eq!(eps[0].overview.as_deref(), Some("Eng overview 1"));
-        assert_eq!(eps[1].title.as_deref(), Some("Native Ep 2"));
-        assert_eq!(eps[1].overview.as_deref(), Some("Native overview 2"));
-
-        let ext = relay.series_extended(500).await.unwrap().unwrap();
-        assert_eq!(ext.status.as_deref(), Some("announced"));
-        assert_eq!(ext.seasons.len(), 1);
-        assert_eq!(ext.seasons[0].name.as_deref(), Some("DVD Default S1"));
-        assert!(ext.aliases.iter().any(|a| a == "Nested Translation Alias"));
-
-        let matches = relay.find_all_series_by_remote_id("1396").await.unwrap();
-        assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].tvdb_id, 99999);
-        assert_eq!(matches[0].status.as_deref(), Some("ended"));
-        assert_eq!(matches[1].tvdb_id, 81189);
-
-        // prefer_english_titles=false with en-US yields None for episode translation route.
-        let native_prefs = TvdbPreferences {
-            language: "en-US".to_string(),
-            region: "US".to_string(),
-            prefer_english_titles: false,
-        };
-        assert_eq!(native_prefs.preferred_tvdb_episode_lang(), None);
-        let de_prefs = TvdbPreferences {
-            language: "de-DE".to_string(),
-            region: "DE".to_string(),
-            prefer_english_titles: false,
-        };
-        assert_eq!(de_prefs.preferred_tvdb_episode_lang(), Some("deu"));
-    }
-
-    #[tokio::test]
-    async fn conditional_etag_revalidation_and_private_relay_bearer_token() {
-        use wiremock::matchers::header;
-
-        let server = MockServer::start().await;
-
-        // 1. Private relay test_connection uses GET /languages with static Bearer token (never POST /login).
-        Mock::given(method("GET"))
-            .and(path("/languages"))
-            .and(header("authorization", "Bearer priv-relay-secret"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "status": "success",
-                "data": [{ "id": "eng", "name": "English" }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // 2. Series extended 304 when matching If-None-Match is sent, else 200 with weak ETag.
-        Mock::given(method("GET"))
-            .and(path("/series/81189/extended"))
-            .and(query_param("meta", "translations"))
-            .and(header("authorization", "Bearer priv-relay-secret"))
-            .and(header("if-none-match", "W/\"ext-v1\""))
-            .respond_with(ResponseTemplate::new(304))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/81189/extended"))
-            .and(query_param("meta", "translations"))
-            .and(header("authorization", "Bearer priv-relay-secret"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("etag", "W/\"ext-v1\"")
-                    .set_body_json(serde_json::json!({
-                        "status": "success",
-                        "data": {
-                            "id": 81189,
-                            "name": "Breaking Bad",
-                            "status": { "name": "Ended" }
-                        }
-                    })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // 3. Episodes 304 when matching If-None-Match is sent, else 200 with weak ETag.
-        Mock::given(method("GET"))
-            .and(path("/series/81189/episodes/default"))
-            .and(query_param("page", "0"))
-            .and(header("authorization", "Bearer priv-relay-secret"))
-            .and(header("if-none-match", "W/\"eps-v1\""))
-            .respond_with(ResponseTemplate::new(304))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/series/81189/episodes/default"))
-            .and(query_param("page", "0"))
-            .and(header("authorization", "Bearer priv-relay-secret"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("etag", "W/\"eps-v1\"")
-                    .set_body_json(serde_json::json!({
-                        "status": "success",
-                        "data": {
-                            "episodes": [
-                                { "id": 1, "name": "Pilot", "seasonNumber": 1, "number": 1 }
-                            ]
-                        },
-                        "links": { "next": null }
-                    })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let relay = TvdbClient::new_relay(
-            HttpClientFactory::new_default(),
-            server.uri(),
-            TvdbPreferences::default(),
-        )
-        .unwrap()
-        .with_relay_bearer_token(Some(SecretString::from("priv-relay-secret".to_string())));
-
-        let outcome = relay.test_connection().await.unwrap();
-        assert_eq!(outcome.mode, "relay");
-
-        let ext_first = relay
-            .series_extended_conditional(81189, None)
-            .await
-            .unwrap()
-            .unwrap();
-        let ext_etag = match ext_first {
-            ConditionalFetch::Modified { value, etag } => {
-                assert_eq!(value.name, "Breaking Bad");
-                etag.expect("ext etag should be returned")
-            }
-            ConditionalFetch::NotModified => panic!("expected 200 on first ext fetch"),
-        };
-        assert_eq!(ext_etag, "W/\"ext-v1\"");
-
-        let ext_second = relay
-            .series_extended_conditional(81189, Some(&ext_etag))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(ext_second, ConditionalFetch::NotModified));
-
-        let eps_first = relay
-            .series_episodes_in_language_conditional(81189, "default", None, None)
-            .await
-            .unwrap();
-        let eps_etag = match eps_first {
-            ConditionalFetch::Modified { value, etag } => {
-                assert_eq!(value.len(), 1);
-                etag.expect("single-page eps etag should be returned")
-            }
-            ConditionalFetch::NotModified => panic!("expected 200 on first eps fetch"),
-        };
-        assert_eq!(eps_etag, "W/\"eps-v1\"");
-
-        let eps_second = relay
-            .series_episodes_in_language_conditional(81189, "default", None, Some(&eps_etag))
-            .await
-            .unwrap();
-        assert!(matches!(eps_second, ConditionalFetch::NotModified));
-
-        // Verify POST /login was never called in private relay mode.
-        let received = server.received_requests().await.unwrap();
-        assert!(
-            received.iter().all(|r| r.url.path() != "/login"),
-            "relay mode must never call POST /login"
-        );
-    }
-}
+mod tests;

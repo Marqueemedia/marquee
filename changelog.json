@@ -1,5 +1,23 @@
 [
   {
+    "version": "2.0.0-rc.13",
+    "date": "2026-12-26",
+    "title": "Catalog, Metadata Refresh, Anime/TVDB/TMDB Sync, Targets & Rollups Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized catalog, targets, rollups, and metadata modules into cohesive submodules under 600 lines (rollups/{mod,profile_loader,scoring,tests}, metadata/tmdb/tests, metadata/tvdb/tests, metadata/mdblist/{mod,dto,tests}, catalog/jobs/{mod,metadata_refresh,collection_sync}, catalog/collections/{mod,queries,sync,tests}, catalog/episodes/{mod,sync,anime_correlation,file_links,queries,tests}, catalog/refresh/{mod,shared,tests,series/{mod,persist,tmdb,tvdb}}, catalog/media_items/{mod,upsert,mutations,tests}, targets/crud/{mod,update,routing_eval,tests}, and targets/relocation/{mod,preflight,commit,disk,cleanup}) with updated living docs",
+      "Isolated circuit breakers by provider_label:origin so TMDB /3 and TVDB /v4 sharing a relay origin fail independently, tuned relay-safe metadata RPS caps, batched AniList cour fetches via id_in GraphQL queries, streamlined Fribb JSON parsing without double serde_json::Value allocation, and added zero-alloc ASCII fast-path IMDb TSV parsing",
+      "Retired unused global catalog MDBList ratings sync (keeping per-user /api/v1/account/mdblist/sync intact and deprecated serde no-op settings fields for backup compatibility) and moved apply_imdb_ratings out of read-only media_queries.rs into media_items/mutations.rs",
+      "Added sorted PostgreSQL advisory locks and SQLite-safe chunking across catalog merges, collections, external ID upserts, episode syncing, target bulk edits, and exclusions, plus skipped redundant rollup writes when computed snapshots are unchanged"
+    ],
+    "fixed": [
+      "Hardened redirect SSRF validation (validate_redirect_target) to block https-to-http downgrades, embedded URL credentials, control characters, and public-to-private/loopback/CGNAT/metadata IP pivots across TVMaze, IMDb, and Fribb fetches",
+      "Fixed TVDB incremental updates cursor advancing on truncated or failed sweeps, fixed absolute-ordering episodes missing seasonNumber, prevented future TBA episodes from disabling ETag caching while still backfilling aired/undated rows, fixed overview language fallback to English when prefer_english_titles is false, and fixed repeated double series_extended fetches on 304 when cached_eps_etag is missing",
+      "Fixed TheXEM string data miss responses being misclassified as transient failures, anime correlation matching Season 0 specials or blind offset=0 after unknown prior cours, Fribb object TMDB IDs on movies, and media_item_genres unique constraint violations on genre re-sync",
+      "Fixed merge hook events being dropped instead of published post-commit, target relocation noreplace/chown_group/case-only sidecar moves, ReplaceExisting sibling file cleanup when move_files is false, redundant relocation refresh outbox events, tag-filtered media-server delete refreshes, and Advanced-mode rollup language gating"
+    ]
+  },
+  {
     "version": "2.0.0-rc.12",
     "date": "2026-12-25",
     "title": "Release Parser, Quality Scorer & TRaSH/Profilarr/SeaDex Sync Hardening",

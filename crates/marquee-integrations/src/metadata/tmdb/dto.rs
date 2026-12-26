@@ -294,6 +294,7 @@ pub(super) struct TmdbPagedMovies {
 #[derive(Deserialize)]
 pub(super) struct TmdbMovieRaw {
     pub(super) id: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) title: String,
     pub(super) original_title: Option<String>,
     pub(super) release_date: Option<String>,
@@ -312,6 +313,7 @@ pub(super) struct TmdbPagedTv {
 #[derive(Deserialize)]
 pub(super) struct TmdbTvRaw {
     pub(super) id: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) name: String,
     pub(super) original_name: Option<String>,
     pub(super) first_air_date: Option<String>,
@@ -343,6 +345,7 @@ pub(super) struct TmdbMultiRaw {
 
 #[derive(Deserialize)]
 pub(super) struct TmdbGenre {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) name: String,
 }
 
@@ -376,6 +379,7 @@ pub(super) struct TmdbReleaseEntry {
 #[derive(Deserialize)]
 pub(super) struct TmdbCollectionRaw {
     pub(super) id: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) name: String,
 }
 
@@ -748,6 +752,7 @@ pub(super) struct TmdbEpisodeGroupDetailRaw {
 pub(super) struct TmdbEpisodeGroupBucketRaw {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) order: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) episodes: Vec<TmdbEpisodeGroupItemRaw>,

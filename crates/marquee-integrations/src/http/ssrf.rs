@@ -332,6 +332,128 @@ pub fn validate_base_url(raw: &str, default_url: &str) -> Result<String> {
     Ok(clean)
 }
 
+/// Rejects URLs containing embedded `username:password@` credentials.
+pub fn reject_url_credentials(url: &Url) -> Result<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("URL must not contain embedded credentials");
+    }
+    Ok(())
+}
+
+/// Returns `true` if `ip` is a private, loopback, CGNAT, link-local, ULA, unspecified,
+/// multicast, or broadcast IP address (i.e. NOT globally routable public space).
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    if is_blocked_metadata_ip(ip) {
+        return true;
+    }
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_documentation()
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+        }
+    }
+}
+
+/// Returns `true` if `url` points at a public hostname or public literal IP (not RFC1918/loopback/local).
+pub fn is_public_origin_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return !is_non_public_ip(ip);
+    }
+    !(clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+        || clean.ends_with(".internal"))
+}
+
+/// Validates an HTTP redirect target against SSRF, DNS-rebinding public-to-private pivots,
+/// `https` -> `http` downgrades, control characters, and embedded credentials.
+pub async fn validate_redirect_target(
+    current: &Url,
+    raw_location: &str,
+    started_public: bool,
+) -> Result<Url> {
+    if raw_location.chars().any(|c| c.is_control()) {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Redirect Location header contains control characters".to_string(),
+        )));
+    }
+    let next = current
+        .join(raw_location.trim())
+        .context("Invalid redirect Location URL")?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(anyhow::Error::new(SsrfBlockedError(format!(
+            "Unsupported redirect URL scheme '{}'",
+            next.scheme()
+        ))));
+    }
+    if current.scheme() == "https" && next.scheme() != "https" {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Blocked HTTPS-to-HTTP redirect downgrade".to_string(),
+        )));
+    }
+    reject_url_credentials(&next)
+        .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
+
+    let checked = resolve_and_check_ssrf(next.as_str()).await?;
+    if started_public {
+        let host = checked
+            .host_str()
+            .context("Redirect URL is missing a host")?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if is_blocked_metadata_hostname(host) || !is_public_origin_url(&checked) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Blocked redirect from public origin to private or local host".to_string(),
+            )));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_non_public_ip(ip) {
+                return Err(anyhow::Error::new(SsrfBlockedError(
+                    "Blocked redirect from public origin to non-public IP".to_string(),
+                )));
+            }
+        } else {
+            let port = checked.port_or_known_default().unwrap_or(80);
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|_| anyhow::anyhow!("Failed to resolve redirect hostname"))?
+                .collect();
+            if addrs.is_empty() {
+                bail!("Redirect hostname resolved to no addresses");
+            }
+            for addr in &addrs {
+                if is_non_public_ip(addr.ip()) {
+                    return Err(anyhow::Error::new(SsrfBlockedError(
+                        "Blocked redirect from public origin to hostname resolving to private/local IP"
+                            .to_string(),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(checked)
+}
+
 /// Serde helper that treats explicit JSON `null` identically to a missing field for `Default` types.
 pub(crate) fn deserialize_null_default<'de, D, T>(
     deserializer: D,
@@ -365,4 +487,69 @@ pub fn same_url_origin(a: &str, b: &str) -> bool {
     ua.scheme().eq_ignore_ascii_case(ub.scheme())
         && host_a == host_b
         && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn validate_redirect_target_blocks_downgrade_credentials_controls_and_private_ips() {
+        let public_https = Url::parse("https://api.example.com/v1/resource").unwrap();
+
+        assert!(
+            validate_redirect_target(&public_https, "http://cdn.example.com/file", true)
+                .await
+                .is_err(),
+            "https -> http downgrade must be blocked"
+        );
+        assert!(
+            validate_redirect_target(
+                &public_https,
+                "https://user:pass@cdn.example.com/file",
+                true
+            )
+            .await
+            .is_err(),
+            "embedded credentials in redirect target must be blocked"
+        );
+        assert!(
+            validate_redirect_target(
+                &public_https,
+                "https://cdn.example.com/file\r\nX-Injected: 1",
+                true
+            )
+            .await
+            .is_err(),
+            "control characters in Location header must be blocked"
+        );
+        assert!(
+            validate_redirect_target(&public_https, "https://127.0.0.1/internal", true)
+                .await
+                .is_err(),
+            "redirect from public origin to loopback IP must be blocked"
+        );
+        assert!(
+            validate_redirect_target(&public_https, "https://10.0.0.5/internal", true)
+                .await
+                .is_err(),
+            "redirect from public origin to RFC1918 private IP must be blocked"
+        );
+        assert!(
+            validate_redirect_target(&public_https, "https://100.64.0.1/internal", true)
+                .await
+                .is_err(),
+            "redirect from public origin to CGNAT IP must be blocked"
+        );
+        assert!(
+            validate_redirect_target(&public_https, "https://169.254.169.254/latest", false)
+                .await
+                .is_err(),
+            "redirect to cloud metadata IP must always be blocked"
+        );
+        let ok = validate_redirect_target(&public_https, "https://8.8.8.8/ok", true)
+            .await
+            .unwrap();
+        assert_eq!(ok.as_str(), "https://8.8.8.8/ok");
+    }
 }

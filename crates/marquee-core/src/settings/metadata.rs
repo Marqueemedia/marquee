@@ -649,9 +649,7 @@ impl SettingsService {
     }
 
     pub fn anime_client(&self) -> Result<AnimeClient, CoreError> {
-        AnimeClient::new(self.http.clone(), "", "", "")
-            .map(|c| c.with_resilience(self.http_resilience.clone()))
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+        Ok(self.shared_anime_client.clone())
     }
 
     pub async fn test_tmdb(

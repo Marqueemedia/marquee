@@ -27,7 +27,6 @@ pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
 pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
 pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
 pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
-pub const DEDUP_MDBLIST_RATINGS_SYNC: &str = "mdblist_ratings_sync";
 pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
 pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
 
@@ -203,14 +202,6 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         visibility: JobVisibility::System,
     },
     JobSpec {
-        kind: "mdblist_ratings_sync",
-        queue_class: QueueClass::ExternalApi,
-        default_priority: 0,
-        schedule_dedup_key: Some(DEDUP_MDBLIST_RATINGS_SYNC),
-        default_interval_secs: Some(86_400),
-        visibility: JobVisibility::System,
-    },
-    JobSpec {
         kind: "mdblist_watchlist_sync",
         queue_class: QueueClass::ExternalApi,
         default_priority: 0,
@@ -376,7 +367,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 21);
+        assert_eq!(scheduled_count, 20);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));

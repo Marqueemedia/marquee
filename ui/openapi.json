@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.12"
+    "version": "2.0.0-rc.13"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -16063,37 +16063,6 @@
         "responses": {
           "202": {
             "description": "IMDb public ratings dataset sync job queued",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/api/v1/settings/metadata/mdblist-ratings/sync": {
-      "post": {
-        "tags": [
-          "Settings"
-        ],
-        "operationId": "trigger_mdblist_ratings_sync",
-        "responses": {
-          "202": {
-            "description": "MDBList aggregated ratings sync job queued",
             "content": {
               "application/json": {
                 "schema": {

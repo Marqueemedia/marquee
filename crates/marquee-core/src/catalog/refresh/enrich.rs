@@ -141,34 +141,42 @@ pub(super) fn group_tvdb_episodes_into_seasons(
 }
 
 /// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`), returning
-/// the grouped seasons plus any response `ETag` suitable for future `If-None-Match` checks.
+/// the grouped seasons, any response `ETag` suitable for future `If-None-Match` checks, and
+/// whether the fetch represents a complete, non-truncated primary sync safe for pruning.
 pub(super) async fn fetch_tvdb_seasons_from_extended_with_etag(
     tvdb: &TvdbClient,
     tvdb_id: i32,
     ext: &TvdbSeriesExtended,
     season_type: &str,
     meta_settings: Option<&MetadataSettings>,
-) -> Result<(Vec<UpsertSeasonInput>, Option<String>), CoreError> {
+) -> Result<(Vec<UpsertSeasonInput>, Option<String>, bool), CoreError> {
     let lang = resolve_tvdb_lang(meta_settings);
-    let (mut tvdb_eps, mut etag) = match tvdb
-        .series_episodes_in_language_conditional(tvdb_id, season_type, lang, None)
+    let (mut tvdb_eps, mut etag, truncated) = match tvdb
+        .series_episodes_in_language_conditional_with_meta(tvdb_id, season_type, lang, None)
         .await
         .map_err(|e| CoreError::External(format!("TVDB episodes fetch failed: {e}")))?
     {
-        ConditionalFetch::Modified { value, etag } => (value, etag),
-        ConditionalFetch::NotModified => (Vec::new(), None),
+        ConditionalFetch::Modified { value, etag } => (value.episodes, etag, value.truncated),
+        ConditionalFetch::NotModified => (Vec::new(), None, false),
     };
+    let mut fell_back_to_default = false;
     if tvdb_eps.is_empty() && season_type != "default" {
         // Fallback to `"default"` episodes — clear ETag so a `"default"` ETag is never stored
         // under an `"absolute"` cache key.
         etag = None;
+        fell_back_to_default = true;
         tvdb_eps = tvdb
             .series_episodes_in_language(tvdb_id, "default", lang)
             .await
             .map_err(|e| CoreError::External(format!("TVDB default episodes fetch failed: {e}")))?;
     }
+    if truncated {
+        etag = None;
+    }
 
-    Ok((group_tvdb_episodes_into_seasons(ext, tvdb_eps), etag))
+    let seasons = group_tvdb_episodes_into_seasons(ext, tvdb_eps);
+    let full_sync_ok = !truncated && !fell_back_to_default && !seasons.is_empty();
+    Ok((seasons, etag, full_sync_ok))
 }
 
 /// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`) and
@@ -180,7 +188,7 @@ pub(super) async fn fetch_tvdb_seasons_from_extended(
     season_type: &str,
     meta_settings: Option<&MetadataSettings>,
 ) -> Result<Vec<UpsertSeasonInput>, CoreError> {
-    let (seasons, _) =
+    let (seasons, _, _) =
         fetch_tvdb_seasons_from_extended_with_etag(tvdb, tvdb_id, ext, season_type, meta_settings)
             .await?;
     Ok(seasons)
@@ -238,9 +246,10 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                     .collect();
                 Ok((mapped, true))
             } else {
+                // Falling back from TVDB ordering to TMDB must not prune TVDB-numbered episodes.
                 Ok((
                     fetch_tmdb_aired_seasons(tmdb, tmdb_id, &details.seasons).await?,
-                    true,
+                    false,
                 ))
             }
         }
@@ -321,9 +330,10 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                     }
                 }
             } else {
+                // Falling back from TVDB ordering to TMDB must not prune TVDB-numbered episodes.
                 Ok((
                     fetch_tmdb_aired_seasons(tmdb, tmdb_id, &details.seasons).await?,
-                    true,
+                    false,
                 ))
             }
         }
@@ -389,6 +399,11 @@ pub(super) async fn enrich_seasons_with_tvmaze(
                         .get(&(season.season_number, ep.episode_number))
                         .copied()
                         .or_else(|| {
+                            // Never fallback by air_date on Season 0 specials so a special sharing
+                            // a regular episode's date never inherits its runtime/air_timestamp.
+                            if season.season_number <= 0 {
+                                return None;
+                            }
                             ep.air_date
                                 .as_deref()
                                 .and_then(|d| mz_by_date.get(d.trim()).and_then(|v| *v))
@@ -481,43 +496,47 @@ pub(super) async fn enrich_anime_xem_and_anilist(
         .take(MAX_ANILIST_COURS_PER_REFRESH)
         .collect();
 
+    let al_ids: Vec<i32> = unique_cour_mappings
+        .iter()
+        .filter_map(|m| m.anilist_id)
+        .collect();
+    let batch_info = match anime_client.fetch_anilist_by_ids(&al_ids).await {
+        Ok(map) => map,
+        Err(err) => {
+            tracing::debug!(
+                media_item_id = %id,
+                error = %err,
+                "AniList batch cour lookup failed (non-fatal)"
+            );
+            std::collections::HashMap::new()
+        }
+    };
     for m in &unique_cour_mappings {
         let Some(al_id) = m.anilist_id else {
             continue;
         };
-        match anime_client.fetch_anilist_by_id(al_id).await {
-            Ok(Some(info)) => {
-                for alias in collect_unique_aliases(&info, &[]) {
-                    if !alias.eq_ignore_ascii_case(title) {
-                        raw_aliases.push(UpsertAliasInput {
-                            alias,
-                            language: None,
-                            source: "anilist".to_string(),
-                        });
-                    }
+        if let Some(info) = batch_info.get(&al_id) {
+            for alias in collect_unique_aliases(info, &[]) {
+                if !alias.eq_ignore_ascii_case(title) {
+                    raw_aliases.push(UpsertAliasInput {
+                        alias,
+                        language: None,
+                        source: "anilist".to_string(),
+                    });
                 }
-                let verified_season_one = unique_cour_mappings.len() == 1
-                    && regular_season_count == 1
-                    && m.season_tmdb.is_none()
-                    && m.season_tvdb.is_none();
-                cour_contexts.push(AnimeCourContext {
-                    anilist_id: al_id,
-                    season_tmdb: m.season_tmdb,
-                    season_tvdb: m.season_tvdb,
-                    episode_count: info.episodes,
-                    next_airing: info.next_airing,
-                    verified_season_one,
-                });
             }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::debug!(
-                    media_item_id = %id,
-                    anilist_id = al_id,
-                    error = %err,
-                    "AniList cour lookup failed (non-fatal)"
-                );
-            }
+            let verified_season_one = unique_cour_mappings.len() == 1
+                && regular_season_count == 1
+                && m.season_tmdb.is_none()
+                && m.season_tvdb.is_none();
+            cour_contexts.push(AnimeCourContext {
+                anilist_id: al_id,
+                season_tmdb: m.season_tmdb,
+                season_tvdb: m.season_tvdb,
+                episode_count: info.episodes,
+                next_airing: info.next_airing.clone(),
+                verified_season_one,
+            });
         }
     }
 

@@ -468,7 +468,7 @@ impl HttpResilience {
                 if serialized == "null" {
                     provider_label.to_string()
                 } else {
-                    serialized
+                    format!("{provider_label}:{serialized}")
                 }
             };
 
@@ -695,5 +695,49 @@ mod tests {
         // Fresh failure count starts from 1 again.
         resilience.record_circuit_failure(origin).await;
         assert!(resilience.check_circuit(origin).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_isolates_distinct_provider_labels_on_shared_origin() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/3/movie/1"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v4/languages"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let resilience = HttpResilience::with_retry_delays(
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            0,
+        )
+        .with_circuit_breaker(2, Duration::from_secs(30));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tmdb_url = format!("{}/3/movie/1", server.uri());
+        let tvdb_url = format!("{}/v4/languages", server.uri());
+
+        // Trip the circuit breaker for `tmdb_relay` on the shared relay origin.
+        for _ in 0..2 {
+            let _ = resilience
+                .send_with_retry("tmdb_relay", || client.get(&tmdb_url))
+                .await;
+        }
+        let open_err = resilience
+            .send_with_retry("tmdb_relay", || client.get(&tmdb_url))
+            .await
+            .expect_err("tmdb_relay circuit must be open");
+        assert!(open_err.downcast_ref::<CircuitBreakerOpenError>().is_some());
+
+        // `tvdb_relay` sharing the exact same origin must remain closed and succeed.
+        let resp = resilience
+            .send_with_retry("tvdb_relay", || client.get(&tvdb_url))
+            .await
+            .expect("tvdb_relay circuit must stay isolated from tmdb_relay");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

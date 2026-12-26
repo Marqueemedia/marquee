@@ -8,10 +8,11 @@
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json};
 use crate::metadata::send_with_resilience;
+use crate::resilience::ClassifiedHttpError;
 
 use super::dto::XemEpisodeMapping;
 use super::{AnimeClient, XEM_TIMEOUT};
@@ -19,8 +20,10 @@ use super::{AnimeClient, XEM_TIMEOUT};
 #[derive(Deserialize)]
 struct XemResponse {
     result: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_xem_data")]
-    data: Vec<XemDataRow>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    data: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -37,13 +40,9 @@ struct XemNumSet {
     absolute: Option<i32>,
 }
 
-/// TheXEM returns `"data": "failure"` (a string) or `"data": null` or an empty object when a mapping
-/// does not exist. Deserialize all non-array shapes safely to an empty vector.
-fn deserialize_xem_data<'de, D>(deserializer: D) -> std::result::Result<Vec<XemDataRow>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let val = serde_json::Value::deserialize(deserializer)?;
+/// TheXEM returns `"data": "no show with that id found"` (a string), `"data": null`, or an empty
+/// object when a mapping does not exist. Extract valid mapping rows safely from arrays only.
+fn extract_xem_rows(val: serde_json::Value) -> (Vec<XemDataRow>, Option<String>) {
     match val {
         serde_json::Value::Array(items) => {
             let mut rows = Vec::with_capacity(items.len());
@@ -52,9 +51,10 @@ where
                     rows.push(row);
                 }
             }
-            Ok(rows)
+            (rows, None)
         }
-        _ => Ok(Vec::new()),
+        serde_json::Value::String(s) => (Vec::new(), Some(s)),
+        _ => (Vec::new(), None),
     }
 }
 
@@ -92,19 +92,53 @@ impl AnimeClient {
             return Ok(Vec::new());
         }
         if !res.status().is_success() {
-            bail!("TheXEM returned HTTP {}", res.status());
+            let status = res.status();
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("TheXEM returned HTTP {status}"),
+            )
+            .into());
         }
 
         let parsed: XemResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
             .await
             .context("Invalid TheXEM JSON")?;
+        let (rows, data_msg) = extract_xem_rows(parsed.data);
         if parsed.result.as_deref() != Some("success") {
-            self.xem_cache.insert(cache_key, Vec::new()).await;
-            return Ok(Vec::new());
+            let msg = parsed
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let detail = data_msg.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_miss = |s: &str| {
+                s.contains("no single match")
+                    || s.contains("no show")
+                    || s.contains("does not exist")
+                    || s.contains("no data")
+                    || s.contains("not found")
+            };
+            if is_miss(&msg) || is_miss(&detail) {
+                self.xem_cache.insert(cache_key, Vec::new()).await;
+                return Ok(Vec::new());
+            }
+            if msg.is_empty() && detail.is_empty() {
+                // Unknown empty failure shape: return empty without poisoning the 15m cache.
+                return Ok(Vec::new());
+            }
+            bail!(
+                "TheXEM returned failure: {}",
+                parsed
+                    .message
+                    .as_deref()
+                    .or(data_msg.as_deref())
+                    .unwrap_or("")
+            );
         }
 
         let mut out = Vec::new();
-        for row in parsed.data {
+        for row in rows {
             let tvdb_pair = row
                 .tvdb
                 .as_ref()

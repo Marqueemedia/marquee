@@ -3860,22 +3860,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/settings/metadata/mdblist-ratings/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["trigger_mdblist_ratings_sync"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/settings/metadata/mdblist/test": {
         parameters: {
             query?: never;
@@ -19385,26 +19369,6 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description IMDb public ratings dataset sync job queued */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
-                };
-            };
-        };
-    };
-    trigger_mdblist_ratings_sync: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description MDBList aggregated ratings sync job queued */
             202: {
                 headers: {
                     [name: string]: unknown;

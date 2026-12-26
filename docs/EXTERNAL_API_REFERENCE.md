@@ -195,14 +195,14 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.1 TMDB (The Movie Database) API v3 / v4
 - **Official Docs:** https://developer.themoviedb.org/docs/getting-started
-- **Code Location:** `crates/marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover}.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover,v4,dto,tests}.rs`
 
 #### Current Usage
 - Base URL: `https://api.themoviedb.org/3` (or built-in Marquee Metadata Relay `{relay}/3` / self-hosted mirror); Image CDN: `https://image.tmdb.org/t/p/{w500,w1280,w185}`.
 - Auth: Auto-detects v4 Bearer JWT (`Authorization: Bearer`) vs v3 query param (`?api_key=`), or relay mode (`TmdbClient::new_relay`, which refuses `api.themoviedb.org`, sends zero credentials to the public relay, and optionally attaches `Authorization: Bearer` from `MARQUEE_METADATA_RELAY_TOKEN` exclusively for the built-in `MARQUEE_METADATA_RELAY_URL` when running a private self-hosted relay). All requests send `Accept: application/json` and `Accept-Encoding: gzip`, sort query parameters and `append_to_response` tokens alphabetically, normalize BCP-47 `language` / uppercase `region` / lowercased single-space `query`, clamp Discover `page` to `1..=100`, and omit default `page=1` and `include_adult=false` for Cloudflare Tier-0 edge caching.
 - Conditional Caching (`ETag` / `304`): `MetadataRefreshJobHandler` persists response `ETag`s per `(tmdb_id, language, region, base_url_hash)` in `http_metadata_cache` (30-day TTL) and sends `If-None-Match` on subsequent scheduled refreshes (`movie_details_conditional`), skipping JSON parsing and DB writes on `304 Not Modified`. Manual refreshes remain unconditional.
 - Endpoints: `/configuration` (validated JSON object rejecting `{"success": false}` in `test_connection`), `/find/{external_id}` (supports `imdb_id` and `tvdb_id`), `/search/{movie,tv,multi,person}`, `/movie/{id}`, `/tv/{id}` (`episode_run_time` falling back to `last_episode_to_air.runtime` / `next_episode_to_air.runtime`), `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week` (`language`, `page` only), `/list/{id}` (paginated public TMDB v3 lists for `tmdb` import lists; omits default `page=1`), `/movie/{popular,upcoming,top_rated,now_playing}` (`language`, `region`, `page>1`), `/tv/{popular,top_rated,on_the_air,airing_today}` (`language`, `page>1` only), `/discover/{movie,tv}` (`with_release_type=2|3` for theaters, `4` digital, `5` physical; `with_companies={id}` & `with_keywords={id}` sorted by `popularity.desc` for `tmdb` import lists), `/{movie,tv}/{id}/recommendations`.
-- Resilience: `HttpResilience` at 25 RPS, 15s timeout, no redirects.
+- Resilience: `HttpResilience` at 6 RPS on `tmdb_relay` / 25 RPS direct, 15s timeout, no redirects. Circuit breaker keys include `provider_label:origin` so TMDB `/3` and TVDB `/v4` sharing a relay origin fail independently. Non-2xx responses return `ClassifiedHttpError::from_status_and_headers`; blank search queries short-circuit without network calls; `tv_episode_groups` treats `404` as `None`.
 - **Role:** Primary metadata provider for Movies, Discover, Collections, and unified People/Credits (non-fatal TMDB credits/ratings backfill for TVDB-primary TV & Anime).
 
 #### Possible Future Usage
@@ -220,7 +220,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.2 TheTVDB API v4
 - **Official Docs:** https://github.com/thetvdb/v4-api · https://api4.thetvdb.com/v4
-- **Code Location:** `crates/marquee-integrations/src/metadata/tvdb/{mod,dto,lang}.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/tvdb/{mod,series,episodes,search,dto,lang,tests}.rs`
 
 #### Current Usage
 - **Role:** First-class primary metadata and episode authority for TV Series & Anime whenever configured via built-in Marquee Metadata Relay (`{relay}/v4`), custom mirror, or personal TVDB v4 API key.
@@ -229,10 +229,10 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - Relay mode (`TvdbClient::new_relay`, refuses normalized `api4.thetvdb.com` host): sends zero credentials to the public relay, optionally attaches `Authorization: Bearer` from `MARQUEE_METADATA_RELAY_TOKEN` exclusively for the built-in `MARQUEE_METADATA_RELAY_URL` on private self-hosted deployments, never calls `POST /login`, and verifies connectivity via `GET /languages` (`mode: "relay"`).
 - Conditional Caching (`ETag` / `304`): `MetadataRefreshJobHandler` persists weak/strong `ETag`s per `(tvdb_id, prefs, base_url_hash)` for `/series/{id}/extended?meta=translations` and single-page `/series/{id}/episodes/{season_type}[/{lang}]?page=0` in `http_metadata_cache` (30-day TTL), skipping full TVDB/TMDB/TVMaze/DB sync when both return `304 Not Modified`. Manual refreshes remain unconditional.
 - `GET /series/{id}/extended?meta=translations` — Localized series title/overview (`bcp47_to_tvdb_lang`, including TVDB's dedicated `"pt"` for `pt-BR` and `"zhtw"` for Traditional Chinese, respecting `prefer_english_titles`), normalized lowercase status (`continuing`/`ended`/`announced`), artwork selection (poster, backdrop, season posters aligned to `defaultSeasonType`), genres, network, runtime, content rating (`iso2_to_tvdb_country`), air schedule, seasons, translation aliases, and cross-provider `remoteIds` (IMDb + slug-tolerant TMDB parsing). All requests send `Accept: application/json`.
-- `GET /series/{id}/episodes/{season_type}[/{lang}]?page={0..49}` — Episode listings supporting `"default"` (`tvdb_aired`) and `"absolute"` (`EpisodeOrdering::Absolute`), honoring `prefer_english_titles` on episode routes, falling back to unlocalized `/episodes/{season_type}` on `404`/empty responses, and backfilling missing `title`/`overview` fields from `/episodes/{season_type}` when localized responses are only partially translated.
+- `GET /series/{id}/episodes/{season_type}[/{lang}]?page={0..49}` — Episode listings supporting `"default"` (`tvdb_aired`) and `"absolute"` (`EpisodeOrdering::Absolute`) via `series_episodes_in_language_conditional_with_meta` (returning `TvdbEpisodesFetch { episodes, truncated }`), honoring `prefer_english_titles` on episode routes, falling back to unlocalized `/episodes/{season_type}` on `404`/empty responses, falling back to `season=1` when `absolute` episodes omit `seasonNumber`, and backfilling missing `title`/`overview` fields only for aired episodes so future TBA rows do not disable ETag caching. Truncated fetches clear the cached ETag and disable destructive pruning.
 - `GET /search?query=...&type=series` & `GET /search/remoteid/{id}` — Primary TV/Anime search (including alias expansion in scanner scoring) and IMDb/TMDB cross-ID lookup. Because TVDB's `/search/remoteid/{numeric}` matches across multiple numeric providers (TMDB, TVMaze, Zap2it, etc.), `find_all_series_by_remote_id` returns all deduplicated `series` candidates and numeric TMDB cross-lookups verify up to 5 candidates against `series_extended(hit.tvdb_id).tmdb_id == Some(tmdb_id)` before acceptance.
-- `GET /updates?page={0..}&since={unix_ts}&type={series|episodes}` — Incremental change detection cursor in `MetadataRefreshJobHandler` (`http_cache` key `tvdb:last_updates_sync_unix`, quantized down to 15-minute UTC boundaries for relay CDN cache sharing, polling both `type=series` and `type=episodes` (`seriesId` boost), and advanced only after an uncancelled, untruncated sweep completes). All TVDB requests send `Accept: application/json` + `Accept-Encoding: gzip`, sort query params alphabetically, and lowercase/collapse search queries.
-- Resilience: `HttpResilience` at 15 RPS, 15s timeout, no redirects.
+- `GET /updates?page={0..}&since={unix_ts}&type={series|episodes}` — Incremental change detection cursor in `MetadataRefreshJobHandler` (`http_cache` key `tvdb:last_updates_sync_unix`, quantized down to 15-minute UTC boundaries for relay CDN cache sharing), using `updates_by_type_page` / `series_updates_page` / `episode_updates_page` (`record_id: i64`, `truncated: bool`). The cursor advances only when both `series` and `episodes` sweeps succeed uncancelled, untruncated, and with no boosted-item failures. All TVDB requests send `Accept: application/json` + `Accept-Encoding: gzip`, sort query params alphabetically, and lowercase/collapse search queries.
+- Resilience: `HttpResilience` at 6 RPS on `tvdb_relay` / 15 RPS direct, 15s timeout, no redirects; circuit breaker isolated by `provider_label:origin` (`tvdb_relay` vs `tmdb_relay`). Relay `test_connection` verifies `status != "failure"`.
 
 #### Possible Future Usage
 - `GET /series/{id}/episodes/dvd[/{lang}]` / `official` — Support DVD and Official episode ordering variants when user-configurable TVDB ordering modes expand beyond `tvdb_aired` and `absolute`.
@@ -251,9 +251,8 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/metadata/tvmaze.rs`
 
 #### Current Usage
-- `GET /shows/1` (connection test), `GET /lookup/shows?imdb=...` / `?thetvdb=...` (manual SSRF-safe redirect follow up to 3 hops), `GET /singlesearch/shows?q=...`, `GET /shows/{id}/episodes`.
-- Resilience: `HttpResilience` at 5 RPS, 12s timeout.
-- **Known Gaps:** `/shows/{id}/episodes` omits `?specials=1`; `test_connection` doesn't parse JSON.
+- `GET /shows/1` (connection test, deserializing `TvMazeShowResponse`), `GET /lookup/shows?imdb=...` / `?thetvdb=...` (manual redirect follow up to 3 hops guarded by `validate_redirect_target`, blocking `https→http` downgrades, embedded credentials, control chars, and private IP pivots), `GET /singlesearch/shows?q=...`, `GET /shows/{id}/episodes`.
+- Resilience: `HttpResilience` at 2 RPS, 12s timeout; non-2xx responses return `ClassifiedHttpError`.
 
 #### Possible Future Usage
 - `GET /shows/{id}/episodes?specials=1` — Include special episodes.
@@ -271,8 +270,7 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/metadata/imdb.rs`
 
 #### Current Usage
-- `GET https://datasets.imdbws.com/title.ratings.tsv.gz` — ETag `If-None-Match` (`304`), 64 MiB cap, 120s timeout, parsed on `spawn_blocking`.
-- **Known Gaps:** Uses `factory.build(false, None)` (follows redirects automatically without per-hop SSRF checks).
+- `GET https://datasets.imdbws.com/title.ratings.tsv.gz` — ETag `If-None-Match` (`304`), 64 MiB cap, 120s timeout, manual redirects validated by `validate_redirect_target` and `reject_url_credentials`, `.without_url()` fallback error sanitization, `ClassifiedHttpError` on non-2xx, and zero-alloc ASCII fast-path parsing (`parse_ratings_reader`) on `spawn_blocking` with uppercase target ID normalization.
 
 #### Possible Future Usage
 - `title.akas.tsv.gz` / `title.basics.tsv.gz` — Offline alternate-title / runtime / year lookups (very large; only if ever needed).
@@ -285,16 +283,13 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.5 MDBList
 - **Official Docs:** https://mdblist.docs.apiary.io/
-- **Code Locations:** `crates/marquee-integrations/src/metadata/mdblist.rs`, `crates/marquee-integrations/src/lists/mod.rs`
+- **Code Locations:** `crates/marquee-integrations/src/metadata/mdblist/{mod,dto,tests}.rs`, `crates/marquee-integrations/src/lists/mod.rs`
 
 #### Current Usage
-- Base URL: `https://api.mdblist.com`; auth via `?apikey=<key>`.
-- Endpoints: `GET /user`, `GET /lists/user`, `GET /lists/top`, `GET /lists/{id}/items`, `GET /lists/{username}/{slug}/items`, `GET /watchlist/items`, `GET /tmdb/{movie|show}/{tmdb_id}`.
-- Resilience: `HttpResilience` at 1 RPS, 20s timeout.
-- **Known Gaps / Bugs:**
-  - `mdblist.rs:366` calls `self.http.build(false, None)` per request (defeats connection pooling + allows unguarded redirects).
-  - `lists/mod.rs:142-145` advances pagination `offset` by the *post-filter* item count instead of the raw API page size, which can terminate pagination early or shift offsets.
-  - Inconsistent `unified=true` vs `unified=1`.
+- Base URL: `https://api.mdblist.com`; auth via `?apikey=<key>` or OAuth Bearer (`strip_bearer_prefix` in `new_oauth_bearer`).
+- **Scope:** Strictly used for **import lists and per-user account sync** (`/api/v1/account/mdblist/sync`). Global catalog MDBList ratings (`catalog/mdblist_ratings.rs`, `POST /api/v1/settings/metadata/mdblist-ratings/sync`, `MdbListMediaInfo`, `get_media_info`) have been retired; `MetadataSettings.{mdblist_ratings_sync_enabled, mdblist_ratings_ttl_days}` remain as deprecated no-op serde fields for backup/UI compatibility.
+- Endpoints: `GET /user`, `GET /lists/user`, `GET /lists/top`, `GET /lists/{id}/items`, `GET /lists/{username}/{slug}/items` (rejecting `.`, `..`, and control chars in `parse_mdblist_target`), `GET /watchlist/items`. Retains `tvdb_id`-only list items and deserializes null `movies`/`shows` arrays cleanly.
+- Resilience: `HttpResilience` at 1 RPS, 20s timeout; transport errors preserve `SsrfBlockedError`/`CircuitBreakerOpenError` chains and call `redact_secrets_in_text`.
 
 #### Possible Future Usage
 - `POST /tmdb/{movie|show}` (batch lookup, up to 200 IDs per request) — Drastically reduces daily quota burn for ratings enrichment.
@@ -341,13 +336,13 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - AniList GraphQL: https://anilist.gitbook.io/anilist-apiv2-docs/ (`https://graphql.anilist.co`)
   - Fribb `anime-lists`: https://github.com/Fribb/anime-lists
   - TheXEM: https://thexem.info/home/api (`https://thexem.info`)
-- **Code Location:** `crates/marquee-integrations/src/metadata/anime/{mod,sources,correlate,dto}.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/anime/{mod,anilist,correlate,fribb,xem}.rs`
 
 #### Current Usage
-- **AniList:** `POST /` GraphQL `Media(id, type: ANIME)` and `Page { media(search, type: ANIME, sort: POPULARITY_DESC) }` (3 RPS, 12s timeout).
-- **Fribb:** `GET .../anime-list-full.json` with `If-None-Match` ETag, 50 MiB streaming parse, SSRF-safe manual redirects, in-memory `FribbIndex` (5 RPS, 60s timeout).
-- **TheXEM:** `GET /map/all?id={id}&origin={tvdb|anidb}` (5 RPS, 10s timeout).
-- **Known Gaps:** Fribb drops `If-None-Match` on redirect hops (`sources.rs:647`); AniList and TheXEM have no TTL cache.
+- **AniList:** `POST /` GraphQL `Media(id, type: ANIME)`, batched `Page(page:1, perPage:50) { media(id_in: $ids, type: ANIME) { ... } }` (`fetch_anilist_by_ids`), and `Page { media(search, type: ANIME, sort: POPULARITY_DESC) }` (1 RPS, 12s timeout; rejects embedded URL credentials; `ClassifiedHttpError` on non-2xx).
+- **Fribb:** `GET .../anime-list-full.json` with `If-None-Match` ETag, 50 MiB streaming parse using `FribbStreamElem` (`#[serde(untagged)]` + `IgnoredAny` to avoid double `Value` allocation), `FribbTmdbId::as_id(is_movie)`, `validate_redirect_target` manual redirects, `reject_url_credentials`, and in-memory `FribbIndex` (5 RPS, 60s timeout).
+- **TheXEM:** `GET /map/all?id={id}&origin={tvdb|anidb}` (5 RPS, 10s timeout; caches empty results only on genuine-miss responses, never transient failures; `ClassifiedHttpError` on non-2xx).
+- **Correlation (`correlate.rs`):** Guards `xem_abs`/`xem_by_anidb_only` on `ep.season_number > 0`, prefers `ep.episode_number` under `Absolute` ordering, and tracks `season_offset_unknown` when a prior cour lacks `episode_count`.
 
 #### Possible Future Usage
 - **AniList:** Batch `Page { media(id_in: [...]) }` queries; `airingSchedule` for anime release calendar; `relations` for sequel/prequel/OVA linking.

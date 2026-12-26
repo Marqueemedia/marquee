@@ -29,6 +29,9 @@ impl TmdbClient {
         year: Option<i32>,
     ) -> Result<Vec<TmdbSearchResult>> {
         let clean_query = normalize_search_query(query);
+        if clean_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let year_str = year.map(|y| y.to_string());
         let mut params = vec![
             ("language", self.preferences.language.as_str()),

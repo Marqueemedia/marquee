@@ -17,6 +17,7 @@ use marquee_db::PgLockExt;
 use marquee_db::entities::{job_schedules, roles, user_roles, users};
 use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 use marquee_integrations::http::{HttpClientFactory, same_url_origin, validate_base_url};
+use marquee_integrations::metadata::AnimeClient;
 use marquee_integrations::resilience::HttpResilience;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use secrecy::{ExposeSecret, SecretString};
@@ -262,22 +263,31 @@ pub struct SettingsService {
     pub(super) config: ConfigStore,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
+    pub(super) shared_anime_client: AnimeClient,
     pub(super) metadata_relay_url: Arc<Option<String>>,
     pub(super) metadata_relay_token: Arc<Option<SecretString>>,
 }
 
 impl SettingsService {
     pub fn new(config: ConfigStore, http: HttpClientFactory) -> Self {
+        let http_resilience = HttpResilience::new();
+        let shared_anime_client = AnimeClient::new(http.clone(), "", "", "")
+            .expect("default AnimeClient endpoints are valid")
+            .with_resilience(http_resilience.clone());
         Self {
             config,
             http,
-            http_resilience: HttpResilience::new(),
+            http_resilience,
+            shared_anime_client,
             metadata_relay_url: Arc::new(None),
             metadata_relay_token: Arc::new(None),
         }
     }
 
     pub fn with_http_resilience(mut self, resilience: HttpResilience) -> Self {
+        self.shared_anime_client = AnimeClient::new(self.http.clone(), "", "", "")
+            .expect("default AnimeClient endpoints are valid")
+            .with_resilience(resilience.clone());
         self.http_resilience = resilience;
         self
     }

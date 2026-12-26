@@ -7,7 +7,6 @@
 //! caps payloads at `FRIBB_MAX_BYTES`, and runs JSON parsing on `spawn_blocking`.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -15,8 +14,11 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
-use crate::http::{is_blocked_metadata_ip, read_limited_bytes, reject_cloud_metadata_url};
+use crate::http::{
+    is_public_origin_url, read_limited_bytes, reject_cloud_metadata_url, validate_redirect_target,
+};
 use crate::metadata::send_with_resilience;
+use crate::resilience::ClassifiedHttpError;
 
 use super::anilist::non_empty_trimmed_opt;
 use super::dto::{FribbEntry, FribbIndex, FribbSyncResult};
@@ -87,32 +89,6 @@ where
     deserialize_flexible_int_min(deserializer, 0)
 }
 
-fn is_private_or_loopback_host(url: &Url) -> bool {
-    let Some(host) = url.host_str().map(str::trim) else {
-        return true;
-    };
-    let clean = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if clean == "localhost" || clean.ends_with(".localhost") || clean.ends_with(".local") {
-        return true;
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return is_blocked_metadata_ip(ip)
-            || match ip.to_canonical() {
-                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-                IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                }
-            };
-    }
-    false
-}
-
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum FribbTmdbId {
@@ -128,12 +104,18 @@ enum FribbTmdbId {
 }
 
 impl FribbTmdbId {
-    fn as_id(&self) -> Option<i32> {
+    fn as_id(&self, is_movie: bool) -> Option<i32> {
         match self {
             Self::Int(v) => i32::try_from(*v).ok().filter(|&id| id > 0),
             Self::Str(s) => s.trim().parse::<i32>().ok().filter(|&id| id > 0),
             Self::Bool(false) | Self::Bool(true) => None,
-            Self::Obj { tv, movie } => (*tv).or(*movie),
+            Self::Obj { tv, movie } => {
+                if is_movie {
+                    (*movie).or(*tv)
+                } else {
+                    (*tv).or(*movie)
+                }
+            }
         }
     }
 }
@@ -188,6 +170,13 @@ fn deterministic_mapping_id(e: &FribbEntryRaw, idx: usize) -> String {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FribbStreamElem {
+    Entry(FribbEntryRaw),
+    Malformed(serde::de::IgnoredAny),
+}
+
 struct FribbStreamVisitor {
     etag: Option<String>,
 }
@@ -208,14 +197,18 @@ impl<'de> serde::de::Visitor<'de> for FribbStreamVisitor {
         let mut seen_ids = HashSet::new();
         let mut entries = Vec::new();
 
-        while let Some(val) = seq.next_element::<serde_json::Value>()? {
+        while let Some(elem) = seq.next_element::<FribbStreamElem>()? {
             let idx = total_parsed;
             total_parsed += 1;
-            let Ok(e) = serde_json::from_value::<FribbEntryRaw>(val) else {
+            let FribbStreamElem::Entry(e) = elem else {
                 skipped_malformed += 1;
                 continue;
             };
-            let tmdb_id = e.themoviedb_id.as_ref().and_then(FribbTmdbId::as_id);
+            let media_type = normalize_fribb_type(e.entry_type.as_deref());
+            let tmdb_id = e
+                .themoviedb_id
+                .as_ref()
+                .and_then(|id| id.as_id(media_type == "movie"));
             let id_count = [
                 e.anilist_id.is_some(),
                 e.anidb_id.is_some(),
@@ -248,7 +241,7 @@ impl<'de> serde::de::Visitor<'de> for FribbStreamVisitor {
                 tmdb_id,
                 tvdb_id: e.thetvdb_id,
                 imdb_id: non_empty_trimmed_opt(e.imdb_id),
-                media_type: normalize_fribb_type(e.entry_type.as_deref()),
+                media_type,
                 season_tmdb,
                 season_tvdb,
             });
@@ -268,7 +261,7 @@ impl AnimeClient {
         let _guard = self.fribb_sync_lock.lock().await;
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let initial_url = Url::parse(&self.fribb_url).context("Invalid Fribb URL")?;
-        let initial_is_private = is_private_or_loopback_host(&initial_url);
+        let started_public = is_public_origin_url(&initial_url);
         let mut current_url = initial_url;
         let clean_etag = if_none_match
             .map(str::trim)
@@ -308,19 +301,10 @@ impl AnimeClient {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .context("Fribb redirect missing Location header")?;
-                    if location.chars().any(char::is_control) {
-                        bail!("Fribb redirect Location contains disallowed control characters");
-                    }
-                    let next_url = current_url
-                        .join(location)
-                        .context("Invalid Fribb redirect Location URL")?;
-                    reject_cloud_metadata_url(next_url.as_str())?;
-                    if !initial_is_private && is_private_or_loopback_host(&next_url) {
-                        bail!(
-                            "Blocked Fribb redirect from public origin to private/loopback address"
-                        );
-                    }
-                    current_url = next_url;
+                    current_url =
+                        validate_redirect_target(&current_url, location, started_public)
+                            .await
+                            .context("Blocked unsafe Fribb redirect")?;
                     continue;
                 }
 
@@ -333,7 +317,13 @@ impl AnimeClient {
             return Ok(FribbSyncResult::SkippedNotModified);
         }
         if !res.status().is_success() {
-            bail!("Fribb anime-lists returned HTTP {}", res.status());
+            let status = res.status();
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("Fribb anime-lists returned HTTP {status}"),
+            )
+            .into());
         }
 
         let new_etag = res
@@ -377,5 +367,25 @@ impl AnimeClient {
             indexed,
             index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fribb_tmdb_obj_prefers_movie_for_movies_and_tv_for_series() {
+        let obj: FribbTmdbId = serde_json::from_str(r#"{"tv": 100, "movie": 200}"#).unwrap();
+        assert_eq!(obj.as_id(true), Some(200));
+        assert_eq!(obj.as_id(false), Some(100));
+
+        let tv_only: FribbTmdbId = serde_json::from_str(r#"{"tv": 100}"#).unwrap();
+        assert_eq!(tv_only.as_id(true), Some(100));
+        assert_eq!(tv_only.as_id(false), Some(100));
+
+        let bool_false: FribbTmdbId = serde_json::from_str("false").unwrap();
+        assert_eq!(bool_false.as_id(true), None);
+        assert_eq!(bool_false.as_id(false), None);
     }
 }

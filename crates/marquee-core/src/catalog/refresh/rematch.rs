@@ -180,20 +180,40 @@ impl CatalogService {
                     .find(|e| e.provider == ExternalIdProvider::TmdbTv)
                     .and_then(|e| e.external_id.parse::<i32>().ok())
                     .filter(|&n| n > 0);
-                let is_rematch = existing_tvdb_id != Some(target_tvdb_id)
-                    || (clean_tmdb.is_some() && existing_tmdb_id != clean_tmdb);
+                // Linking a missing `tmdb_id` onto an already-matched TVDB series must NOT trigger
+                // a destructive rematch wipe of episodes, custom monitoring, or file links.
+                let primary_changed = (existing_tvdb_id.is_some()
+                    && existing_tvdb_id != Some(target_tvdb_id))
+                    || (existing_tvdb_id.is_none()
+                        && existing_tmdb_id.is_some()
+                        && clean_tmdb.is_some()
+                        && existing_tmdb_id != clean_tmdb);
+                let tmdb_changed = clean_tmdb.is_some() && existing_tmdb_id != clean_tmdb;
+                let is_rematch = primary_changed;
 
-                if is_rematch
-                    && let Some(merged) = self
-                        .check_pre_fetch_rematch_conflict(
-                            id,
-                            ExternalIdProvider::Tvdb,
-                            target_tvdb_id,
-                            merge_if_exists,
-                            quality,
-                        )
-                        .await?
-                {
+                let conflict_check = if is_rematch {
+                    self.check_pre_fetch_rematch_conflict(
+                        id,
+                        ExternalIdProvider::Tvdb,
+                        target_tvdb_id,
+                        merge_if_exists,
+                        quality,
+                    )
+                    .await?
+                } else if tmdb_changed && let Some(tid) = clean_tmdb {
+                    self.check_pre_fetch_rematch_conflict(
+                        id,
+                        ExternalIdProvider::TmdbTv,
+                        tid,
+                        merge_if_exists,
+                        quality,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+
+                if let Some(merged) = conflict_check {
                     // Merge clears `media_file_episodes` for moved targets, so enqueue a rescan unless
                     // caller (e.g. inline library scanner) is scanning this target immediately.
                     if schedule_rescan
@@ -451,12 +471,13 @@ impl CatalogService {
         };
         let now_utc = Utc::now();
         let target_hooks = self.target_hooks.clone();
-        self.db
+        let hook_events = self
+            .db
             .write_tx(|tx| {
                 let preloaded_ruleset = preloaded_ruleset.clone();
                 let target_hooks = target_hooks.clone();
                 Box::pin(async move {
-                    merge_media_items_in_tx(
+                    let (_, hook_events) = merge_media_items_in_tx(
                         tx,
                         id,
                         dest_id,
@@ -465,10 +486,13 @@ impl CatalogService {
                         &target_hooks,
                     )
                     .await?;
-                    Ok::<(), CoreError>(())
+                    Ok::<_, CoreError>(hook_events)
                 })
             })
             .await?;
+        for ev in hook_events {
+            self.events.publish(ev);
+        }
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: id,
             reason: "merged".to_string(),

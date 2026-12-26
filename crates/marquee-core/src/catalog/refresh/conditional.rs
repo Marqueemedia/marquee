@@ -231,7 +231,7 @@ impl CatalogService {
                     let cached_eps_etag = load_cached_etag(&self.db, &eps_key).await.ok().flatten();
                     if let Some(ref eps_etag) = cached_eps_etag {
                         match tvdb
-                            .series_episodes_in_language_conditional(
+                            .series_episodes_in_language_conditional_with_meta(
                                 tvdb_id,
                                 season_type,
                                 ep_lang,
@@ -244,7 +244,7 @@ impl CatalogService {
                                 return Ok(false);
                             }
                             Ok(ConditionalFetch::Modified {
-                                value: tvdb_eps,
+                                value: tvdb_fetch,
                                 etag: new_eps_etag,
                             }) => {
                                 // Episodes changed while series metadata stayed identical — fetch
@@ -254,8 +254,9 @@ impl CatalogService {
                                     etag: new_ext_etag,
                                 })) = tvdb.series_extended_conditional(tvdb_id, None).await
                                 {
-                                    let prefetched_eps =
-                                        (!tvdb_eps.is_empty()).then_some(tvdb_eps);
+                                    let truncated = tvdb_fetch.truncated;
+                                    let prefetched_eps = (!tvdb_fetch.episodes.is_empty())
+                                        .then_some((tvdb_fetch.episodes, truncated));
                                     let now_utc = Utc::now();
                                     let now = now_utc.fixed_offset();
                                     match self
@@ -288,8 +289,9 @@ impl CatalogService {
                                                 )
                                                 .await;
                                             }
-                                            if let Some(ref e) =
-                                                new_eps_etag.or(fallback_eps_etag)
+                                            if !truncated
+                                                && let Some(ref e) =
+                                                    new_eps_etag.or(fallback_eps_etag)
                                             {
                                                 let _ = store_cached_etag(
                                                     &self.db,
@@ -338,6 +340,83 @@ impl CatalogService {
                                     "TVDB conditional episode fetch failed; falling back to standard refresh"
                                 );
                             }
+                        }
+                    } else if let Ok(Some(ConditionalFetch::Modified {
+                        value: ext,
+                        etag: new_ext_etag,
+                    })) = tvdb.series_extended_conditional(tvdb_id, None).await
+                    {
+                        // Missing episode ETag: refresh once and persist BOTH ETags so future
+                        // runs can short-circuit cleanly with 304 without repeating double fetches.
+                        let now_utc = Utc::now();
+                        let now = now_utc.fixed_offset();
+                        match self
+                            .refresh_series_from_tvdb_with_prefetch(
+                                id,
+                                &existing,
+                                existing_tmdb_id,
+                                existing_imdb_id,
+                                tvdb,
+                                tvdb_id,
+                                tmdb_opt.as_ref(),
+                                false,
+                                false,
+                                quality,
+                                Some(settings),
+                                now_utc,
+                                now,
+                                Some(ext),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok((surviving_id, new_eps_etag)) => {
+                                if let Some(ref e) = new_ext_etag {
+                                    let _ = store_cached_etag(
+                                        &self.db,
+                                        &ext_key,
+                                        e,
+                                        Duration::days(METADATA_ETAG_TTL_DAYS),
+                                    )
+                                    .await;
+                                }
+                                if let Some(ref e) = new_eps_etag {
+                                    let _ = store_cached_etag(
+                                        &self.db,
+                                        &eps_key,
+                                        e,
+                                        Duration::days(METADATA_ETAG_TTL_DAYS),
+                                    )
+                                    .await;
+                                }
+                                self.events.publish(DomainEvent::MediaUpdated {
+                                    media_item_id: surviving_id,
+                                    reason: "metadata_refreshed".to_string(),
+                                });
+                                return Ok(true);
+                            }
+                            Err(err @ (CoreError::External(_) | CoreError::NotFound(_)))
+                                if tmdb_opt.is_some() =>
+                            {
+                                tracing::warn!(
+                                    media_item_id = %id,
+                                    tvdb_id,
+                                    error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                                    "TVDB conditional series refresh (missing eps ETag) failed; falling back to TMDB"
+                                );
+                                if let Some(ref tmdb) = tmdb_opt {
+                                    self.refresh_metadata_with_settings(
+                                        id,
+                                        tmdb,
+                                        None,
+                                        quality,
+                                        Some(settings),
+                                    )
+                                    .await?;
+                                    return Ok(true);
+                                }
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
                 }

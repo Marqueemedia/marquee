@@ -1,39 +1,38 @@
-//! TMDB movie collection CRUD, part reconciliation, and collection-item linking.
+//! Collection upsert, TMDB collection synchronization, and movie-link bookkeeping.
 //!
-//! Owns `upsert_collection`, collection queries/updates, and `collection_parts` reconciliation on
-//! `CatalogService`. Does *not* own background collection auto-add sweeps (`catalog::jobs`) or
-//! movie metadata refreshes (`catalog::refresh::movie`).
-//! Invariants: validates image URLs before TXs and updates `media_items.collection_id` in bounded batches.
+//! Owns `CatalogService` write/sync methods (`upsert_collection`, `sync_collection*`,
+//! `ensure_collection_from_tmdb`, `mark_movies_collection_checked`) and unlinked-movie queries.
+//! Does *not* own collection list/detail read projections (`collections::queries`).
+//! Invariant: acquires `catalog:collection:{tmdb_id}` PG advisory lock and chunks part inserts.
 
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
 use marquee_db::entities::{
-    collection_parts, collections, import_exclusions, libraries, media_external_ids, media_items,
-    movie_details, quality_profiles, root_folders, version_targets,
+    collection_parts, collections, media_external_ids, media_items,
+    movie_details, version_targets,
 };
-use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
-    CollectionId, ExternalIdProvider, LibraryId, MediaItemId, MediaType, MinimumAvailability,
-    QualityProfileId, RootFolderId,
+    CollectionId, ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability,
 };
 use marquee_integrations::metadata::TmdbClient;
 use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, Set,
 };
 
-use super::{CATALOG_BATCH_CHUNK_SIZE, CatalogService};
-use super::media_items::validate_opt_image_url;
-use super::types::{
-    CollectionDetail, CollectionPartView, CollectionSummary, UpdateCollectionInput,
+use crate::catalog::{CATALOG_BATCH_CHUNK_SIZE, CatalogService};
+use crate::catalog::media_items::validate_opt_image_url;
+use crate::catalog::types::{
+    CollectionDetail,
     UpsertCollectionInput, UpsertCollectionPartInput,
 };
-use super::validation::{
+use crate::catalog::validation::{
     MAX_DATE_CHARS, MAX_TITLE_CHARS, clean_opt_len, clean_opt_text, validate_collection_title,
 };
-use crate::error::{CoreError, is_foreign_key_violation};
+use crate::error::CoreError;
+
 
 impl CatalogService {
     pub async fn upsert_collection(
@@ -66,6 +65,8 @@ impl CatalogService {
                 let poster_url = poster_url.clone();
                 let backdrop_url = backdrop_url.clone();
                 Box::pin(async move {
+                    let lock_key = format!("catalog:collection:{tmdb_id}");
+                    marquee_db::acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
                     let overview = clean_opt_text(overview_in);
 
                     let existing = collections::Entity::find()
@@ -161,7 +162,8 @@ impl CatalogService {
                             media_item_id: Set(matched_item_id),
                         });
                     }
-                    for chunk in part_models.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                    // 7 columns per row => 125 rows keeps SQLite bind params <= 875 (< 999 limit).
+                    for chunk in part_models.chunks(125) {
                         collection_parts::Entity::insert_many(chunk.to_vec())
                             .exec(tx)
                             .await?;
@@ -330,7 +332,7 @@ impl CatalogService {
     }
 
     /// Returns all local collection TMDB IDs without pagination caps or parts hydration.
-    pub(super) async fn list_all_collection_tmdb_ids(&self) -> Result<Vec<i32>, CoreError> {
+    pub(in crate::catalog) async fn list_all_collection_tmdb_ids(&self) -> Result<Vec<i32>, CoreError> {
         let conn = self.db.read().conn();
         let ids: Vec<i32> = collections::Entity::find()
             .select_only()
@@ -455,402 +457,4 @@ impl CatalogService {
         Ok(())
     }
 
-    pub async fn list_collections(
-        &self,
-        page: PageRequest,
-    ) -> Result<Paginated<CollectionSummary>, CoreError> {
-        let conn = self.db.read().conn();
-        let norm = page.normalized();
-        let total = collections::Entity::find().count(conn).await?;
-        let rows = collections::Entity::find()
-            .order_by_asc(collections::Column::Title)
-            .order_by_asc(collections::Column::Id)
-            .offset(norm.offset)
-            .limit(norm.page_size)
-            .all(conn)
-            .await?;
-
-        let mut parts_by_col = load_enriched_collection_parts_map(conn, &rows).await?;
-        let items = rows
-            .into_iter()
-            .map(|c| {
-                let parts = parts_by_col.remove(&c.id).unwrap_or_default();
-                build_collection_summary(c, parts)
-            })
-            .collect();
-        Ok(Paginated::new(items, norm, total))
-    }
-
-    pub async fn get_collection(&self, id: CollectionId) -> Result<CollectionDetail, CoreError> {
-        let conn = self.db.read().conn();
-        let Some(row) = collections::Entity::find_by_id(id.as_i64())
-            .one(conn)
-            .await?
-        else {
-            return Err(CoreError::NotFound(format!(
-                "Collection {} not found",
-                id.as_i64()
-            )));
-        };
-        let mut parts_by_col =
-            load_enriched_collection_parts_map(conn, std::slice::from_ref(&row)).await?;
-        let parts = parts_by_col.remove(&row.id).unwrap_or_default();
-        let summary = build_collection_summary(row, parts.clone());
-        Ok(CollectionDetail { summary, parts })
-    }
-
-    pub async fn update_collection(
-        &self,
-        id: CollectionId,
-        input: UpdateCollectionInput,
-    ) -> Result<CollectionDetail, CoreError> {
-        let now = Utc::now().fixed_offset();
-        self.db
-            .write_tx(|tx| {
-                let input = input.clone();
-                Box::pin(async move {
-                    let Some(existing) = collections::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Collection {} not found",
-                            id.as_i64()
-                        )));
-                    };
-                    let eff_lib_id = match input.library_id {
-                        Some(lid_opt) => lid_opt.map(LibraryId::as_i64),
-                        None => existing.library_id,
-                    };
-                    let eff_rf_id = match input.root_folder_id {
-                        Some(rfid_opt) => rfid_opt.map(RootFolderId::as_i64),
-                        None => existing.root_folder_id,
-                    };
-                    let eff_qp_id = match input.quality_profile_id {
-                        Some(qpid_opt) => qpid_opt.map(QualityProfileId::as_i64),
-                        None => existing.quality_profile_id,
-                    };
-                    if let Some(lid) = eff_lib_id {
-                        let Some(lib) = libraries::Entity::find_by_id(lid).one(tx).await? else {
-                            return Err(CoreError::validation(
-                                format!("Referenced library {lid} does not exist"),
-                                Some("library_id"),
-                            ));
-                        };
-                        if lib.media_type != MediaType::Movie.as_str() {
-                            return Err(CoreError::validation(
-                                format!(
-                                    "Collection library must have media_type 'movie', got '{}'",
-                                    lib.media_type
-                                ),
-                                Some("library_id"),
-                            ));
-                        }
-                    }
-                    if let Some(rfid) = eff_rf_id {
-                        let Some(rf) = root_folders::Entity::find_by_id(rfid).one(tx).await?
-                        else {
-                            return Err(CoreError::validation(
-                                format!("Referenced root folder {rfid} does not exist"),
-                                Some("root_folder_id"),
-                            ));
-                        };
-                        match eff_lib_id {
-                            Some(lid) if rf.library_id != lid => {
-                                return Err(CoreError::validation(
-                                    "Collection root_folder_id does not belong to the configured library",
-                                    Some("root_folder_id"),
-                                ));
-                            }
-                            None => {
-                                return Err(CoreError::validation(
-                                    "Collection root_folder_id requires library_id to be set",
-                                    Some("root_folder_id"),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(qpid) = eff_qp_id
-                        && quality_profiles::Entity::find_by_id(qpid)
-                            .one(tx)
-                            .await?
-                            .is_none()
-                    {
-                        return Err(CoreError::validation(
-                            format!("Referenced quality profile {qpid} does not exist"),
-                            Some("quality_profile_id"),
-                        ));
-                    }
-
-                    let mut active: collections::ActiveModel = existing.into();
-                    if let Some(m) = input.monitored {
-                        active.monitored = Set(m);
-                    }
-                    if let Some(lid) = input.library_id {
-                        active.library_id = Set(lid.map(LibraryId::as_i64));
-                    }
-                    if let Some(rfid) = input.root_folder_id {
-                        active.root_folder_id = Set(rfid.map(RootFolderId::as_i64));
-                    }
-                    if let Some(qpid) = input.quality_profile_id {
-                        active.quality_profile_id = Set(qpid.map(QualityProfileId::as_i64));
-                    }
-                    if let Some(avail) = input.minimum_availability {
-                        active.minimum_availability = Set(avail.as_str().to_string());
-                    }
-                    if let Some(s) = input.search_on_add {
-                        active.search_on_add = Set(s);
-                    }
-                    active.updated_at = Set(now);
-                    active.update(tx).await.map_err(|e| {
-                        if is_foreign_key_violation(&e) {
-                            CoreError::validation(
-                                "Referenced library, root folder, or quality profile does not exist",
-                                None::<&str>,
-                            )
-                        } else {
-                            CoreError::from(e)
-                        }
-                    })?;
-                    Ok::<_, CoreError>(())
-                })
-            })
-            .await?;
-
-        self.get_collection(id).await
-    }
-}
-
-async fn load_enriched_collection_parts_map(
-    conn: &DatabaseConnection,
-    cols: &[collections::Model],
-) -> Result<HashMap<i64, Vec<CollectionPartView>>, CoreError> {
-    if cols.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids: Vec<i64> = cols.iter().map(|c| c.id).collect();
-    let mut rows = Vec::new();
-    for chunk in ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
-        let mut batch = collection_parts::Entity::find()
-            .filter(collection_parts::Column::CollectionId.is_in(chunk.to_vec()))
-            .order_by_asc(collection_parts::Column::ReleaseDate)
-            .order_by_asc(collection_parts::Column::TmdbMovieId)
-            .all(conn)
-            .await?;
-        rows.append(&mut batch);
-    }
-
-    let media_item_ids: Vec<i64> = rows
-        .iter()
-        .filter_map(|r| r.media_item_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut items_with_files: BTreeSet<i64> = BTreeSet::new();
-    for chunk in media_item_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
-        let owned: Vec<i64> = version_targets::Entity::find()
-            .select_only()
-            .column(version_targets::Column::MediaItemId)
-            .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
-            .filter(version_targets::Column::FileCount.gt(0))
-            .into_tuple()
-            .all(conn)
-            .await?;
-        items_with_files.extend(owned);
-    }
-
-    let tmdb_ids: Vec<i32> = rows
-        .iter()
-        .map(|r| r.tmdb_movie_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut excluded_tmdb_ids: BTreeSet<i32> = BTreeSet::new();
-    for chunk in tmdb_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
-        let ex: Vec<i32> = import_exclusions::Entity::find()
-            .select_only()
-            .column(import_exclusions::Column::TmdbId)
-            .filter(import_exclusions::Column::MediaType.eq(MediaType::Movie.as_str()))
-            .filter(import_exclusions::Column::TmdbId.is_in(chunk.to_vec()))
-            .into_tuple()
-            .all(conn)
-            .await?;
-        excluded_tmdb_ids.extend(ex);
-    }
-
-    let mut map: HashMap<i64, Vec<CollectionPartView>> = HashMap::new();
-    for r in rows {
-        let has_file = r
-            .media_item_id
-            .is_some_and(|mid| items_with_files.contains(&mid));
-        let excluded = excluded_tmdb_ids.contains(&r.tmdb_movie_id);
-        map.entry(r.collection_id)
-            .or_default()
-            .push(CollectionPartView {
-                tmdb_movie_id: r.tmdb_movie_id,
-                title: r.title,
-                year: r.year,
-                poster_url: r.poster_url,
-                release_date: r.release_date,
-                media_item_id: r.media_item_id.map(MediaItemId::new),
-                has_file,
-                excluded,
-            });
-    }
-    Ok(map)
-}
-
-fn build_collection_summary(
-    row: collections::Model,
-    parts: Vec<CollectionPartView>,
-) -> CollectionSummary {
-    let part_count = parts.len();
-    let available_count = parts.iter().filter(|p| p.media_item_id.is_some()).count();
-    let owned_count = parts.iter().filter(|p| p.has_file).count();
-    let missing_count = parts
-        .iter()
-        .filter(|p| p.media_item_id.is_none() && !p.excluded)
-        .count();
-    CollectionSummary {
-        id: CollectionId::new(row.id),
-        tmdb_id: row.tmdb_id,
-        title: row.title,
-        overview: row.overview,
-        poster_url: row.poster_url,
-        backdrop_url: row.backdrop_url,
-        monitored: row.monitored,
-        library_id: row.library_id.map(LibraryId::new),
-        root_folder_id: row.root_folder_id.map(RootFolderId::new),
-        quality_profile_id: row.quality_profile_id.map(QualityProfileId::new),
-        minimum_availability: row
-            .minimum_availability
-            .parse::<MinimumAvailability>()
-            .unwrap_or(MinimumAvailability::Released),
-        search_on_add: row.search_on_add,
-        part_count,
-        available_count,
-        owned_count,
-        missing_count,
-        parts,
-        last_synced_at: row.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
-        created_at: row.created_at.with_timezone(&Utc),
-        updated_at: row.updated_at.with_timezone(&Utc),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-    use crate::catalog::UpsertMovieInput;
-    use crate::events::EventBus;
-
-    #[tokio::test]
-    async fn collection_checked_at_stops_repolling_standalone_movies() {
-        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
-        let catalog = CatalogService::new(db, EventBus::new());
-
-        let m1 = catalog
-            .upsert_movie(UpsertMovieInput {
-                title: "Standalone Movie A".to_string(),
-                year: Some(2022),
-                overview: None,
-                status: Some("released".to_string()),
-                poster_url: None,
-                backdrop_url: None,
-                runtime_mins: Some(110),
-                content_rating: None,
-                original_language: Some("en".to_string()),
-                collection_id: None,
-                in_cinemas_date: None,
-                digital_release_date: None,
-                physical_release_date: None,
-                external_ids: vec![(ExternalIdProvider::TmdbMovie, "5001".to_string())],
-                aliases: Vec::new(),
-                genres: Vec::new(),
-                synced_now: false,
-            })
-            .await
-            .unwrap();
-        let m2 = catalog
-            .upsert_movie(UpsertMovieInput {
-                title: "Standalone Movie B".to_string(),
-                year: Some(2023),
-                overview: None,
-                status: Some("released".to_string()),
-                poster_url: None,
-                backdrop_url: None,
-                runtime_mins: Some(105),
-                content_rating: None,
-                original_language: Some("en".to_string()),
-                collection_id: None,
-                in_cinemas_date: None,
-                digital_release_date: None,
-                physical_release_date: None,
-                external_ids: vec![(ExternalIdProvider::TmdbMovie, "5002".to_string())],
-                aliases: Vec::new(),
-                genres: Vec::new(),
-                synced_now: false,
-            })
-            .await
-            .unwrap();
-
-        let before = catalog.list_unlinked_movie_tmdb_ids().await.unwrap();
-        assert_eq!(before, vec![5001, 5002]);
-
-        // Stamp m1 as checked (even though collection_id remains NULL)
-        catalog
-            .mark_movies_collection_checked(&[m1.id])
-            .await
-            .unwrap();
-
-        let after = catalog.list_unlinked_movie_tmdb_ids().await.unwrap();
-        assert_eq!(after, vec![5002]);
-
-        // Stamp m2 as checked -> zero unchecked movies left
-        catalog
-            .mark_movies_collection_checked(&[m2.id])
-            .await
-            .unwrap();
-        assert!(catalog.list_unlinked_movie_tmdb_ids().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn upsert_collection_rejects_unsafe_image_urls() {
-        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
-        let catalog = CatalogService::new(db, EventBus::new());
-
-        let err_poster = catalog
-            .upsert_collection(UpsertCollectionInput {
-                tmdb_id: 9001,
-                title: "Unsafe Poster Collection".to_string(),
-                overview: None,
-                poster_url: Some("javascript:alert(1)".to_string()),
-                backdrop_url: None,
-                parts: Vec::new(),
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err_poster, CoreError::Validation { .. }));
-
-        let err_part = catalog
-            .upsert_collection(UpsertCollectionInput {
-                tmdb_id: 9002,
-                title: "Unsafe Part Collection".to_string(),
-                overview: None,
-                poster_url: Some("https://image.tmdb.org/t/p/w500/col.jpg".to_string()),
-                backdrop_url: None,
-                parts: vec![UpsertCollectionPartInput {
-                    tmdb_movie_id: 123,
-                    title: "Part 1".to_string(),
-                    year: Some(2024),
-                    poster_url: Some("data:image/png;base64,AAAA".to_string()),
-                    release_date: None,
-                }],
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err_part, CoreError::Validation { .. }));
-    }
 }

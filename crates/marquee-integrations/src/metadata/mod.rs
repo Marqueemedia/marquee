@@ -90,8 +90,8 @@ pub use imdb::{
 };
 pub use mdblist::{
     DEFAULT_MDBLIST_BASE_URL, MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem,
-    MdbListItemsPage, MdbListMediaInfo, MdbListNormalizedRating, MdbListSummary, MdbListTarget,
-    MdbListTestOutcome, MdbListUserInfo, parse_mdblist_target,
+    MdbListItemsPage, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
+    parse_mdblist_target,
 };
 pub use tmdb::{
     DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, DEFAULT_TMDB_V4_BASE_URL,
@@ -119,11 +119,11 @@ pub use tvmaze::{DEFAULT_TVMAZE_BASE_URL, TvMazeClient, TvMazeEpisodeAir, TvMaze
 fn metadata_provider_rps(provider_label: &str) -> u32 {
     match provider_label {
         "tmdb" => 25,
-        "tmdb_relay" => 4,
+        "tmdb_relay" => 6,
         "tvdb" => 15,
-        "tvdb_relay" => 4,
-        "tvmaze" => 5,
-        "anilist" => 3,
+        "tvdb_relay" => 6,
+        "tvmaze" => 2,
+        "anilist" => 1,
         "thexem" => 5,
         "fribb" => 5,
         "mdblist" => 1,

@@ -22,6 +22,7 @@ use crate::catalog::validation::{
     sync_genres, upsert_external_ids,
 };
 use crate::error::CoreError;
+use crate::events::DomainEvent;
 use crate::quality::QualityService;
 
 use super::{
@@ -146,7 +147,7 @@ impl CatalogService {
             None
         };
 
-        let surviving_id = self
+        let (surviving_id, hook_events) = self
             .db
             .write_tx(|tx| {
                 let title = title.clone();
@@ -170,7 +171,7 @@ impl CatalogService {
                 let tmdb_rating = details.vote_average;
                 let tmdb_votes = details.vote_count;
                 Box::pin(async move {
-                    if let Some(dest_id) = maybe_merge_rematch_owner_in_tx(
+                    if let Some((dest_id, hook_events)) = maybe_merge_rematch_owner_in_tx(
                         tx,
                         id,
                         ExternalIdProvider::TmdbMovie,
@@ -183,12 +184,20 @@ impl CatalogService {
                     )
                     .await?
                     {
-                        return Ok::<MediaItemId, CoreError>(dest_id);
+                        return Ok::<(MediaItemId, Vec<DomainEvent>), CoreError>((
+                            dest_id,
+                            hook_events,
+                        ));
                     }
 
                     if is_rematch {
-                        reclaim_orphaned_external_id_owners_in_tx(tx, id.as_i64(), &ext_ids)
-                            .await?;
+                        reclaim_orphaned_external_id_owners_in_tx(
+                            tx,
+                            id.as_i64(),
+                            &ext_ids,
+                            &target_hooks,
+                        )
+                        .await?;
                     }
 
                     let current_collection_id = apply_refreshed_media_item_fields(
@@ -234,22 +243,33 @@ impl CatalogService {
                             .await?;
                     }
 
+                    // Only stamp `collection_checked_at` inside write_tx when TMDB reports no
+                    // collection; otherwise stamp after `sync_collection_from_tmdb` succeeds.
+                    let checked_at = details.collection_tmdb_id.is_none().then_some(now);
                     let md = movie_details::ActiveModel {
                         media_item_id: Set(id.as_i64()),
                         in_cinemas_date: Set(in_cinemas_date),
                         digital_release_date: Set(digital_release_date),
                         physical_release_date: Set(physical_release_date),
-                        collection_checked_at: Set(Some(now)),
+                        collection_checked_at: Set(checked_at),
                     };
                     movie_details::Entity::insert(md)
                         .on_conflict(
                             OnConflict::column(movie_details::Column::MediaItemId)
-                                .update_columns([
-                                    movie_details::Column::InCinemasDate,
-                                    movie_details::Column::DigitalReleaseDate,
-                                    movie_details::Column::PhysicalReleaseDate,
-                                    movie_details::Column::CollectionCheckedAt,
-                                ])
+                                .update_columns(if checked_at.is_some() {
+                                    vec![
+                                        movie_details::Column::InCinemasDate,
+                                        movie_details::Column::DigitalReleaseDate,
+                                        movie_details::Column::PhysicalReleaseDate,
+                                        movie_details::Column::CollectionCheckedAt,
+                                    ]
+                                } else {
+                                    vec![
+                                        movie_details::Column::InCinemasDate,
+                                        movie_details::Column::DigitalReleaseDate,
+                                        movie_details::Column::PhysicalReleaseDate,
+                                    ]
+                                })
                                 .to_owned(),
                         )
                         .exec(tx)
@@ -297,21 +317,31 @@ impl CatalogService {
                         rescore_item_targets_in_tx(tx, id, preloaded_ruleset, true).await?;
                     }
 
-                    Ok::<MediaItemId, CoreError>(id)
+                    Ok::<(MediaItemId, Vec<DomainEvent>), CoreError>((id, Vec::new()))
                 })
             })
             .await?;
 
+        for ev in hook_events {
+            self.events.publish(ev);
+        }
+
         if surviving_id == id
             && let Some(col_tmdb_id) = details.collection_tmdb_id
-            && let Err(err) = self.sync_collection_from_tmdb(tmdb, col_tmdb_id).await
         {
-            tracing::warn!(
-                media_item_id = %id,
-                collection_tmdb_id = col_tmdb_id,
-                error = %err,
-                "failed syncing movie collection during metadata refresh"
-            );
+            match self.sync_collection_from_tmdb(tmdb, col_tmdb_id).await {
+                Ok(_) => {
+                    let _ = self.mark_movies_collection_checked(&[id]).await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        media_item_id = %id,
+                        collection_tmdb_id = col_tmdb_id,
+                        error = %err,
+                        "failed syncing movie collection during metadata refresh"
+                    );
+                }
+            }
         }
 
         Ok(surviving_id)

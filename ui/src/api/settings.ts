@@ -160,11 +160,6 @@ export function testMdbList(body?: TestTmdbBody | null): Promise<MdbListTestOutc
   return api.post('/api/v1/settings/metadata/mdblist/test', { body: body ?? null });
 }
 
-/** Enqueues a quota-safe sync of MDBList aggregated ratings. 202 → `{ job_id }`. */
-export function syncMdbListRatings(): Promise<AsyncJobAcceptedResponse> {
-  return api.post('/api/v1/settings/metadata/mdblist-ratings/sync');
-}
-
 /** Tests Trakt Client ID / Secret connectivity; omit `body` to test saved credentials. */
 export function testTrakt(body?: TestTraktBody | null): Promise<TraktTestOutcome> {
   return api.post('/api/v1/settings/metadata/trakt/test', { body: body ?? null });

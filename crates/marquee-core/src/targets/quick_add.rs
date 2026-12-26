@@ -230,11 +230,20 @@ impl AppRuntime {
                 let safe_title: String = media_item
                     .title
                     .chars()
-                    .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+                    .filter(|c| {
+                        !c.is_control()
+                            && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    })
                     .collect();
+                let cleaned = safe_title.trim().trim_matches('.');
+                let base = if cleaned.is_empty() {
+                    format!("media-{}", media_item.id.as_i64())
+                } else {
+                    cleaned.to_string()
+                };
                 match media_item.year {
-                    Some(y) => format!("{} ({y})", safe_title.trim()),
-                    None => safe_title.trim().to_string(),
+                    Some(y) => format!("{base} ({y})"),
+                    None => base,
                 }
             });
 
@@ -252,13 +261,13 @@ impl AppRuntime {
                     folder_path,
                     quality_profile_id: input.quality_profile_id.or(lib.default_quality_profile_id),
                     monitored: input.monitored,
-                    monitor_preset: input.monitor_preset.unwrap_or(MonitorPreset::All),
+                    monitor_preset: input.monitor_preset.unwrap_or(lib.default_monitor_preset),
                     monitor_new_items: marquee_domain::MonitorNewItems::All,
                     edition: None,
                     preferred_language: None,
                     minimum_availability: input
                         .minimum_availability
-                        .unwrap_or(MinimumAvailability::Released),
+                        .unwrap_or(lib.default_minimum_availability),
                     use_season_folders: input.use_season_folders,
                     source_kind: SourceKind::Manual,
                     tag_ids: input.tag_ids,

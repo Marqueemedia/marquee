@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json};
 use crate::metadata::{deserialize_null_default, send_with_resilience};
+use crate::resilience::ClassifiedHttpError;
 
 use super::dto::{AniListMediaInfo, AniListNextAiring, AniListRelation};
 use super::{ANILIST_TIMEOUT, AnimeClient};
@@ -43,6 +44,43 @@ query ($id: Int) {
           title {
             romaji
             english
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const ANILIST_BY_IDS_QUERY: &str = r#"
+query ($ids: [Int]) {
+  Page(page: 1, perPage: 50) {
+    media(id_in: $ids, type: ANIME) {
+      id
+      idMal
+      format
+      status
+      episodes
+      title {
+        romaji
+        english
+        native
+      }
+      synonyms
+      nextAiringEpisode {
+        episode
+        airingAt
+      }
+      relations {
+        edges {
+          relationType
+          node {
+            id
+            format
+            title {
+              romaji
+              english
+            }
           }
         }
       }
@@ -280,7 +318,13 @@ impl AnimeClient {
             return Ok(None);
         }
         if !res.status().is_success() {
-            bail!("AniList returned HTTP {}", res.status());
+            let status = res.status();
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("AniList returned HTTP {status}"),
+            )
+            .into());
         }
 
         read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
@@ -351,6 +395,81 @@ impl AnimeClient {
             .insert(anilist_id, info.clone())
             .await;
         Ok(info)
+    }
+
+    /// Batch-fetches multiple anime entries by AniList ID using a single `Page.media(id_in: ...)`
+    /// GraphQL query for cache misses (chunks of up to 50 IDs), populating `anilist_by_id_cache`.
+    pub async fn fetch_anilist_by_ids(
+        &self,
+        anilist_ids: &[i32],
+    ) -> Result<std::collections::HashMap<i32, AniListMediaInfo>> {
+        let mut out = std::collections::HashMap::new();
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for &id in anilist_ids {
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            if let Some(cached) = self.anilist_by_id_cache.get(&id).await {
+                if let Some(info) = cached {
+                    out.insert(id, info);
+                }
+            } else {
+                missing.push(id);
+            }
+        }
+
+        for chunk in missing.chunks(50) {
+            let body = serde_json::json!({
+                "query": ANILIST_BY_IDS_QUERY,
+                "variables": { "ids": chunk },
+            });
+            let Some(parsed) = self
+                .post_anilist_graphql::<AniListPageResponse>(
+                    &body,
+                    false,
+                    "AniList batch GraphQL request failed",
+                    "Invalid AniList batch JSON",
+                )
+                .await?
+            else {
+                continue;
+            };
+            if !parsed.errors.is_empty() {
+                bail!(
+                    "AniList batch GraphQL error: {}",
+                    format_anilist_errors(&parsed.errors)
+                );
+            }
+            let mut found = std::collections::HashSet::new();
+            for raw in parsed
+                .data
+                .and_then(|d| d.page)
+                .map(|p| p.media)
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+            {
+                let id = raw.id;
+                if id <= 0 {
+                    continue;
+                }
+                let info = AniListMediaInfo::from(raw);
+                found.insert(id);
+                self.anilist_by_id_cache
+                    .insert(id, Some(info.clone()))
+                    .await;
+                out.insert(id, info);
+            }
+            for &id in chunk {
+                if !found.contains(&id) {
+                    self.anilist_by_id_cache.insert(id, None).await;
+                }
+            }
+        }
+
+        Ok(out)
     }
 
     /// Searches AniList for up to 5 anime entries matching `title`, sorted by popularity.

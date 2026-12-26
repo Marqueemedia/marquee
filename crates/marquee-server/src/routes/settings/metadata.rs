@@ -14,12 +14,10 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::{
-    DEDUP_ANIME_MAPPING_SYNC, DEDUP_IMDB_RATINGS_SYNC, DEDUP_MDBLIST_RATINGS_SYNC,
-};
+use marquee_core::jobs::{DEDUP_ANIME_MAPPING_SYNC, DEDUP_IMDB_RATINGS_SYNC};
 use marquee_core::{
-    EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, JOB_MDBLIST_RATINGS_SYNC,
-    MetadataSettings, MetadataSettingsView, TvMazeTestOutcome, UpdateMetadataSettingsInput,
+    EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, MetadataSettings,
+    MetadataSettingsView, TvMazeTestOutcome, UpdateMetadataSettingsInput,
 };
 use marquee_domain::QueueClass;
 use marquee_integrations::{MdbListTestOutcome, TmdbTestOutcome, TraktTestOutcome, TvdbTestOutcome};
@@ -509,34 +507,6 @@ async fn test_mdblist(
 
 #[utoipa::path(
     post,
-    path = "/settings/metadata/mdblist-ratings/sync",
-    tag = "Settings",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "MDBList aggregated ratings sync job queued", body = AsyncJobAcceptedResponse))
-)]
-async fn trigger_mdblist_ratings_sync(
-    State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
-) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
-    let enqueued = state
-        .runtime
-        .jobs
-        .enqueue(EnqueueJobRequest {
-            kind: JOB_MDBLIST_RATINGS_SYNC.to_string(),
-            queue_class: QueueClass::ExternalApi,
-            dedup_key: Some(DEDUP_MDBLIST_RATINGS_SYNC.to_string()),
-            priority: 5,
-            payload: json!({}),
-            max_attempts: 2,
-            created_by_user_id: Some(principal.user_id),
-        })
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
-}
-
-#[utoipa::path(
-    post,
     path = "/settings/metadata/trakt/test",
     tag = "Settings",
     request_body = Option<TestTraktBody>,
@@ -582,5 +552,4 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(test_trakt))
         .routes(routes!(trigger_anime_mapping_sync))
         .routes(routes!(trigger_imdb_ratings_sync))
-        .routes(routes!(trigger_mdblist_ratings_sync))
 }

@@ -26,8 +26,9 @@ use sea_orm::{
     QuerySelect, Set,
 };
 
-use super::{CATALOG_BATCH_CHUNK_SIZE, evaluate_monitor_preset};
+use super::evaluate_monitor_preset;
 use crate::error::CoreError;
+use crate::events::DomainEvent;
 use crate::hooks::TargetLifecycleHook;
 use crate::quality::load_compiled_ruleset_from_db;
 
@@ -113,11 +114,21 @@ pub(super) async fn merge_media_items_in_tx(
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
     target_hooks: &[Arc<dyn TargetLifecycleHook>],
-) -> Result<Vec<VersionTargetId>, CoreError> {
+) -> Result<(Vec<VersionTargetId>, Vec<DomainEvent>), CoreError> {
     if source_id == dest_id {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let now = now_utc.fixed_offset();
+
+    // Sort lock keys ascending to prevent deadlocks on concurrent opposing merges.
+    let (lo, hi) = if source_id.as_i64() <= dest_id.as_i64() {
+        (source_id.as_i64(), dest_id.as_i64())
+    } else {
+        (dest_id.as_i64(), source_id.as_i64())
+    };
+    let k_lo = format!("catalog:media:{lo}");
+    let k_hi = format!("catalog:media:{hi}");
+    marquee_db::acquire_tx_advisory_locks(tx, &[&k_lo, &k_hi]).await?;
 
     let source_item = media_items::Entity::find_by_id(source_id.as_i64())
         .one(tx)
@@ -142,6 +153,12 @@ pub(super) async fn merge_media_items_in_tx(
         .order_by_asc(version_targets::Column::Id)
         .all(tx)
         .await?;
+    if !source_targets.is_empty() && source_item.media_type != dest_item.media_type {
+        return Err(CoreError::Conflict(format!(
+            "Cannot merge '{}' media item with targets into '{}' media item",
+            source_item.media_type, dest_item.media_type
+        )));
+    }
     let dest_targets = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(dest_id.as_i64()))
         .all(tx)
@@ -202,7 +219,7 @@ pub(super) async fn merge_media_items_in_tx(
                 .into_tuple()
                 .all(tx)
                 .await?;
-            for chunk in file_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            for chunk in file_ids.chunks(400) {
                 media_file_episodes::Entity::delete_many()
                     .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
                     .exec(tx)
@@ -233,7 +250,8 @@ pub(super) async fn merge_media_items_in_tx(
                         }
                     })
                     .collect();
-                for chunk in vte_models.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                // 5 columns per row => 150 rows keeps SQLite bind params <= 750.
+                for chunk in vte_models.chunks(150) {
                     version_target_episodes::Entity::insert_many(chunk.to_vec())
                         .exec(tx)
                         .await?;
@@ -308,7 +326,8 @@ pub(super) async fn merge_media_items_in_tx(
                 ..Default::default()
             })
             .collect();
-        for chunk in copies.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+        // 5 columns per row => 180 rows keeps SQLite bind params <= 900.
+        for chunk in copies.chunks(180) {
             match media_aliases::Entity::insert_many(chunk.to_vec())
                 .on_conflict(
                     OnConflict::columns([
@@ -328,8 +347,9 @@ pub(super) async fn merge_media_items_in_tx(
         }
     }
 
+    let mut hook_events: Vec<DomainEvent> = Vec::new();
     for hook in target_hooks {
-        let _ = hook.on_media_merged_tx(tx, source_id, dest_id).await?;
+        hook_events.extend(hook.on_media_merged_tx(tx, source_id, dest_id).await?);
     }
 
     // Remove the now-empty source media item (cascades remaining child metadata rows).
@@ -376,5 +396,5 @@ pub(super) async fn merge_media_items_in_tx(
         }
     }
 
-    Ok(moved_targets.into_iter().map(|(tid, _)| tid).collect())
+    Ok((moved_targets.into_iter().map(|(tid, _)| tid).collect(), hook_events))
 }

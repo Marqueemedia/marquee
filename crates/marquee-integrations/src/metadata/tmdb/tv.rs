@@ -10,9 +10,9 @@ use anyhow::{Result, bail};
 use crate::metadata::ConditionalFetch;
 
 use super::dto::{
-    TmdbCreditPerson, TmdbEpisodeGroupDetailRaw, TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason,
-    TmdbEpisodeGroupSummary, TmdbEpisodeGroupsResponse, TmdbEpisodeSummary, TmdbMovieCreditsRaw,
-    TmdbPagedTv, TmdbSearchResult, TmdbSeasonDetailRaw, TmdbSeasonSummary,
+    TmdbCreditPerson, TmdbEpisodeGroupDetailRaw, TmdbEpisodeGroupDetails, TmdbEpisodeGroupItemRaw,
+    TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeGroupsResponse, TmdbEpisodeSummary,
+    TmdbMovieCreditsRaw, TmdbPagedTv, TmdbSearchResult, TmdbSeasonDetailRaw, TmdbSeasonSummary,
     TmdbTvAggregateCreditsRaw, TmdbTvCreatorRaw, TmdbTvDetailRaw, TmdbTvDetails,
     collect_tmdb_alternative_titles, episode_group_type_label,
 };
@@ -30,6 +30,9 @@ impl TmdbClient {
         year: Option<i32>,
     ) -> Result<Vec<TmdbSearchResult>> {
         let clean_query = normalize_search_query(query);
+        if clean_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let year_str = year.map(|y| y.to_string());
         let mut params = vec![
             ("language", self.preferences.language.as_str()),
@@ -284,9 +287,16 @@ impl TmdbClient {
             return Ok(Vec::new());
         }
         let path = format!("/tv/{tmdb_id}/episode_groups");
-        let raw: TmdbEpisodeGroupsResponse = self
-            .get_json(&path, &[], "TMDB episode groups request failed")
-            .await?;
+        let Some(raw) = self
+            .get_json_opt::<TmdbEpisodeGroupsResponse>(
+                &path,
+                &[],
+                "TMDB episode groups request failed",
+            )
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
 
         Ok(raw
             .results
@@ -322,14 +332,25 @@ impl TmdbClient {
             .get_json(&path, &params, "TMDB episode group detail request failed")
             .await?;
 
-        let mut groups: Vec<TmdbEpisodeGroupSeason> = raw
-            .groups
+        // Merge community-edited episode groups that reuse the same `bucket.order` so callers
+        // never receive duplicate `season_number` entries.
+        let mut by_order: std::collections::BTreeMap<i32, (String, Vec<TmdbEpisodeGroupItemRaw>)> =
+            std::collections::BTreeMap::new();
+        for bucket in raw.groups {
+            let season_num = bucket.order.max(0);
+            let entry = by_order
+                .entry(season_num)
+                .or_insert_with(|| (bucket.name.clone(), Vec::new()));
+            if entry.0.trim().is_empty() && !bucket.name.trim().is_empty() {
+                entry.0 = bucket.name;
+            }
+            entry.1.extend(bucket.episodes);
+        }
+        let groups: Vec<TmdbEpisodeGroupSeason> = by_order
             .into_iter()
-            .map(|mut bucket| {
-                bucket.episodes.sort_by_key(|e| (e.order, e.episode_number));
-                let season_num = bucket.order.max(0);
-                let episodes = bucket
-                    .episodes
+            .map(|(season_num, (name, mut raw_eps))| {
+                raw_eps.sort_by_key(|e| (e.order, e.episode_number));
+                let episodes = raw_eps
                     .into_iter()
                     .enumerate()
                     .map(|(idx, e)| TmdbEpisodeSummary {
@@ -343,12 +364,11 @@ impl TmdbClient {
                     .collect();
                 TmdbEpisodeGroupSeason {
                     order: season_num,
-                    name: bucket.name,
+                    name,
                     episodes,
                 }
             })
             .collect();
-        groups.sort_by_key(|g| g.order);
 
         Ok(TmdbEpisodeGroupDetails {
             id: raw.id,

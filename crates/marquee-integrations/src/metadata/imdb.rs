@@ -7,7 +7,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
-use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -16,8 +15,11 @@ use reqwest::StatusCode;
 use reqwest::header::{ETAG, IF_NONE_MATCH, LOCATION};
 use url::Url;
 
-use crate::http::{HttpClientFactory, is_blocked_metadata_ip, reject_cloud_metadata_url};
-use crate::resilience::HttpResilience;
+use crate::http::{
+    HttpClientFactory, is_public_origin_url, reject_cloud_metadata_url, reject_url_credentials,
+    validate_redirect_target,
+};
+use crate::resilience::{ClassifiedHttpError, HttpResilience};
 
 pub const DEFAULT_IMDB_RATINGS_URL: &str = "https://datasets.imdbws.com/title.ratings.tsv.gz";
 const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024; // 64 MiB safety cap (~8 MiB typical)
@@ -34,32 +36,6 @@ pub enum ImdbRatingsSyncResult {
         /// `imdb_id` (`tt...`) -> `(rating, votes)`
         matched: ImdbRatingsMap,
     },
-}
-
-fn is_private_or_loopback_host(url: &Url) -> bool {
-    let Some(host) = url.host_str().map(str::trim) else {
-        return true;
-    };
-    let clean = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if clean == "localhost" || clean.ends_with(".localhost") || clean.ends_with(".local") {
-        return true;
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return is_blocked_metadata_ip(ip)
-            || match ip.to_canonical() {
-                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-                IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                }
-            };
-    }
-    false
 }
 
 #[derive(Clone)]
@@ -81,6 +57,7 @@ impl ImdbRatingsClient {
             bail!("IMDb ratings dataset URL must use http or https");
         }
         reject_cloud_metadata_url(url_str)?;
+        reject_url_credentials(&parsed)?;
         Ok(Self {
             factory,
             dataset_url: url_str.to_string(),
@@ -110,7 +87,7 @@ impl ImdbRatingsClient {
 
         let client = self.factory.get_or_build_no_redirects(false, None).await?;
         let initial_url = Url::parse(&self.dataset_url).context("Invalid IMDb dataset URL")?;
-        let initial_is_private = is_private_or_loopback_host(&initial_url);
+        let started_public = is_public_origin_url(&initial_url);
         let mut current_url = initial_url;
         let etag_hdr = cached_etag
             .map(str::trim)
@@ -137,6 +114,7 @@ impl ImdbRatingsClient {
                     make_req()
                         .send()
                         .await
+                        .map_err(|e| e.without_url())
                         .context("IMDb ratings dataset request failed")?
                 };
 
@@ -160,22 +138,10 @@ impl ImdbRatingsClient {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .context("IMDb ratings redirect missing Location header")?;
-                    if location.chars().any(char::is_control) {
-                        bail!("IMDb ratings redirect Location contains disallowed control characters");
-                    }
-                    let next_url = current_url
-                        .join(location)
-                        .context("Invalid IMDb ratings redirect Location URL")?;
-                    if !matches!(next_url.scheme(), "http" | "https") {
-                        bail!("Blocked IMDb redirect to non-HTTP scheme");
-                    }
-                    reject_cloud_metadata_url(next_url.as_str())?;
-                    if !initial_is_private && is_private_or_loopback_host(&next_url) {
-                        bail!(
-                            "Blocked IMDb redirect from public origin to private/loopback address"
-                        );
-                    }
-                    current_url = next_url;
+                    current_url =
+                        validate_redirect_target(&current_url, location, started_public)
+                            .await
+                            .context("Blocked unsafe IMDb ratings redirect")?;
                     continue;
                 }
 
@@ -188,10 +154,13 @@ impl ImdbRatingsClient {
             return Ok(ImdbRatingsSyncResult::NotModified);
         }
         if !resp.status().is_success() {
-            bail!(
-                "IMDb ratings dataset returned HTTP {}",
-                resp.status().as_u16()
-            );
+            let status = resp.status();
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                status,
+                resp.headers(),
+                format!("IMDb ratings dataset returned HTTP {}", status.as_u16()),
+            )
+            .into());
         }
         let etag = resp
             .headers()
@@ -258,7 +227,24 @@ fn parse_ratings_reader<R: BufRead>(
     targets: &HashSet<String>,
     max_decompressed_bytes: u64,
 ) -> Result<(usize, ImdbRatingsMap)> {
-    let mut matched = HashMap::with_capacity(targets.len().min(4096));
+    // Normalize target IDs only if caller passed uppercase/whitespace entries.
+    let owned_targets: Option<HashSet<String>> = if targets
+        .iter()
+        .any(|id| id.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_whitespace()))
+    {
+        Some(
+            targets
+                .iter()
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty())
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let lookup_targets = owned_targets.as_ref().unwrap_or(targets);
+
+    let mut matched = HashMap::with_capacity(lookup_targets.len().min(4096));
     let mut line_buf: Vec<u8> = Vec::with_capacity(128);
     let mut total_rows = 0usize;
     let mut total_bytes: u64 = 0;
@@ -284,8 +270,12 @@ fn parse_ratings_reader<R: BufRead>(
                 "IMDb ratings dataset exceeded maximum decompressed size ({max_decompressed_bytes} bytes)"
             );
         }
-        let line = String::from_utf8_lossy(&line_buf);
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        // Zero-alloc ASCII fast path avoids 1.5M per-line String heap allocations.
+        let line_cow = match std::str::from_utf8(&line_buf) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(&line_buf),
+        };
+        let trimmed = line_cow.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             continue;
         }
@@ -300,10 +290,18 @@ fn parse_ratings_reader<R: BufRead>(
         let Some(tconst) = parts.next() else {
             continue;
         };
-        let key = tconst.trim().to_ascii_lowercase();
-        if !targets.contains(&key) {
+        let tconst_trimmed = tconst.trim();
+        let hit_key: Option<String> = if tconst_trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            let low = tconst_trimmed.to_ascii_lowercase();
+            lookup_targets.contains(&low).then_some(low)
+        } else if lookup_targets.contains(tconst_trimmed) {
+            Some(tconst_trimmed.to_string())
+        } else {
+            None
+        };
+        let Some(key) = hit_key else {
             continue;
-        }
+        };
         let (Some(avg_str), Some(votes_str)) = (parts.next(), parts.next()) else {
             continue;
         };
@@ -315,7 +313,7 @@ fn parse_ratings_reader<R: BufRead>(
         };
         if rating.is_finite() && (0.0..=10.0).contains(&rating) && votes >= 0 {
             matched.insert(key, (rating, votes));
-            if matched.len() == targets.len() {
+            if matched.len() == lookup_targets.len() {
                 // Fast exit once every library title has been matched!
                 break;
             }
@@ -435,5 +433,17 @@ mod tests {
             err.to_string().contains("exceeded maximum allowed length"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parse_ratings_reader_matches_mixed_case_target_ids_via_ascii_fast_path() {
+        let tsv = b"tconst\taverageRating\tnumVotes\nTT0111161\t9.3\t2900000\ntt0068646\t9.2\t2000000\ntt9999999\t1.0\t5\n";
+        let targets: HashSet<String> = ["tt0111161".to_string(), "tt0068646".to_string()]
+            .into_iter()
+            .collect();
+        let (_, parsed) = parse_ratings_reader(&tsv[..], &targets, 4096).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get("tt0111161"), Some(&(9.3, 2_900_000)));
+        assert_eq!(parsed.get("tt0068646"), Some(&(9.2, 2_000_000)));
     }
 }

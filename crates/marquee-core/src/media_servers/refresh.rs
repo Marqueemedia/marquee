@@ -393,13 +393,22 @@ impl OutboxHandler for MediaServerOutboxHandler {
             return Ok(());
         }
 
-        let target_tags = self
-            .service
-            .load_refresh_target_tags(
-                payload.get("version_target_id").and_then(Value::as_i64),
-                payload.get("media_item_id").and_then(Value::as_i64),
+        // Prefer snapshotted tag_ids embedded in delete outbox payloads because the
+        // `version_target_tags` rows are already cascade-deleted when the outbox runs.
+        let target_tags = if let Some(arr) = payload.get("tag_ids").and_then(Value::as_array) {
+            Some(
+                arr.iter()
+                    .filter_map(Value::as_i64)
+                    .collect::<HashSet<i64>>(),
             )
-            .await?;
+        } else {
+            self.service
+                .load_refresh_target_tags(
+                    payload.get("version_target_id").and_then(Value::as_i64),
+                    payload.get("media_item_id").and_then(Value::as_i64),
+                )
+                .await?
+        };
         let detailed = self
             .service
             .refresh_all_detailed(path, event, target_tags, Some(cancel))

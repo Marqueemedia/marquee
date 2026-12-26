@@ -14,7 +14,6 @@ mod files;
 mod monitoring;
 mod quick_add;
 mod relocation;
-mod relocation_disk;
 mod types;
 mod validation;
 

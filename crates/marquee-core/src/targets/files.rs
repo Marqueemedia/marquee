@@ -25,7 +25,10 @@ use serde_json::json;
 use marquee_db::entities::{
     episodes, media_file_episodes, media_files, media_items, root_folders, version_targets,
 };
-use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
+use marquee_db::rollups::{
+    load_domain_quality_profile_in_tx, recompute_target_rollups,
+    recompute_target_rollups_with_options,
+};
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
@@ -443,11 +446,12 @@ impl TargetService {
 
                     media_files::Entity::delete_by_id(row.id).exec(tx).await?;
                     if let Some(ref t) = target {
-                        recompute_target_rollups(
+                        recompute_target_rollups_with_options(
                             tx,
                             VersionTargetId::new(t.id),
                             profile.as_ref(),
                             Some(ruleset.as_ref()),
+                            true,
                         )
                         .await?;
 
@@ -675,11 +679,12 @@ impl TargetService {
                             }
                             None => None,
                         };
-                        recompute_target_rollups(
+                        recompute_target_rollups_with_options(
                             tx,
                             VersionTargetId::new(t.id),
                             profile.as_ref(),
                             Some(ruleset.as_ref()),
+                            true,
                         )
                         .await?;
                     }

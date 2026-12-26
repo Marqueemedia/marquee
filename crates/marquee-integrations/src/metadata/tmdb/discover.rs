@@ -23,6 +23,9 @@ use super::{
 impl TmdbClient {
     async fn search_multi_raw(&self, query: &str) -> Result<Vec<TmdbMultiSearchResult>> {
         let clean_query = normalize_search_query(query);
+        if clean_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut params = vec![
             ("language", self.preferences.language.as_str()),
             ("query", clean_query.as_str()),
@@ -389,6 +392,9 @@ impl TmdbClient {
     /// Searches TMDB people (actors, directors, writers, etc.) by name.
     pub async fn search_person(&self, query: &str) -> Result<Vec<TmdbPersonSearchResult>> {
         let clean_query = normalize_search_query(query);
+        if clean_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut params = vec![
             ("language", self.preferences.language.as_str()),
             ("query", clean_query.as_str()),
@@ -475,7 +481,7 @@ impl TmdbClient {
     }
 }
 
-fn map_discover_raw(raw: TmdbDiscoverRaw, default_media_type: &str) -> Option<TmdbDiscoverEntry> {
+pub(super) fn map_discover_raw(raw: TmdbDiscoverRaw, default_media_type: &str) -> Option<TmdbDiscoverEntry> {
     let mt = match raw.media_type.as_deref() {
         Some("movie") => "movies",
         Some("tv") => "tv",

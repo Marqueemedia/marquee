@@ -239,18 +239,19 @@ impl TvdbClient {
             .next())
     }
 
-    async fn updates_by_type(
+    async fn updates_by_type_page(
         &self,
         since_unix: i64,
         entity_type: &str,
         max_pages: usize,
-    ) -> Result<Vec<TvdbUpdateRecord>> {
+    ) -> Result<super::dto::TvdbUpdatesPage> {
         if since_unix <= 0 {
-            return Ok(Vec::new());
+            return Ok(super::dto::TvdbUpdatesPage::default());
         }
         let capped_pages = max_pages.clamp(1, MAX_UPDATES_PAGES);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        let mut truncated = false;
         for page in 0..capped_pages {
             let query = [
                 ("page", page.to_string()),
@@ -294,18 +295,43 @@ impl TvdbClient {
                 });
                 added += 1;
             }
-            if added == 0
-                || resp
-                    .links
-                    .and_then(|l| l.next)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-            {
+            let has_next = resp
+                .links
+                .and_then(|l| l.next)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .is_some();
+            if added == 0 || !has_next {
                 break;
             }
+            if page + 1 == capped_pages {
+                truncated = true;
+            }
         }
-        Ok(out)
+        Ok(super::dto::TvdbUpdatesPage {
+            records: out,
+            truncated,
+        })
+    }
+
+    /// Fetches incremental TVDB series updates since `since_unix`, including whether `max_pages` truncated results.
+    pub async fn series_updates_page(
+        &self,
+        since_unix: i64,
+        max_pages: usize,
+    ) -> Result<super::dto::TvdbUpdatesPage> {
+        self.updates_by_type_page(since_unix, "series", max_pages)
+            .await
+    }
+
+    /// Fetches incremental TVDB episode updates since `since_unix`, including whether `max_pages` truncated results.
+    pub async fn episode_updates_page(
+        &self,
+        since_unix: i64,
+        max_pages: usize,
+    ) -> Result<super::dto::TvdbUpdatesPage> {
+        self.updates_by_type_page(since_unix, "episodes", max_pages)
+            .await
     }
 
     /// Fetches incremental TVDB series updates since `since_unix` (`GET /updates?page=...&since=...&type=series`).
@@ -314,7 +340,7 @@ impl TvdbClient {
         since_unix: i64,
         max_pages: usize,
     ) -> Result<Vec<TvdbUpdateRecord>> {
-        self.updates_by_type(since_unix, "series", max_pages).await
+        Ok(self.series_updates_page(since_unix, max_pages).await?.records)
     }
 
     /// Fetches incremental TVDB episode updates since `since_unix` (`GET /updates?page=...&since=...&type=episodes`),
@@ -324,7 +350,6 @@ impl TvdbClient {
         since_unix: i64,
         max_pages: usize,
     ) -> Result<Vec<TvdbUpdateRecord>> {
-        self.updates_by_type(since_unix, "episodes", max_pages)
-            .await
+        Ok(self.episode_updates_page(since_unix, max_pages).await?.records)
     }
 }

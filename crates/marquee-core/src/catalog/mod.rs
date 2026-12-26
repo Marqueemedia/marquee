@@ -17,7 +17,6 @@ mod anime_mappings;
 mod collections;
 mod episodes;
 mod jobs;
-mod mdblist_ratings;
 mod media_items;
 mod media_queries;
 mod merge;
@@ -30,11 +29,10 @@ mod validation;
 pub const JOB_METADATA_REFRESH: &str = "metadata_refresh";
 pub const JOB_COLLECTION_SYNC: &str = "collection_sync";
 
-pub(super) const FRIBB_INSERT_CHUNK_SIZE: usize = 1000;
+pub(super) const FRIBB_INSERT_CHUNK_SIZE: usize = 80;
 pub(super) const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
 
 pub use jobs::{CollectionSyncJobHandler, MetadataRefreshJobHandler};
-pub use mdblist_ratings::{JOB_MDBLIST_RATINGS_SYNC, MdbListRatingsSyncJobHandler};
 pub use sync_jobs::{
     AnimeMappingSyncJobHandler, ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC,
     JOB_IMDB_RATINGS_SYNC,

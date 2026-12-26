@@ -63,6 +63,42 @@ impl TargetService {
             .collect();
         let _target_locks = self.target_locks.lock_targets(target_ids_to_lock).await;
 
+        // Precompute refresh paths outside write_tx before deleting files on disk so standalone
+        // file detection never hits NotFound or runs blocking canonicalize inside write_tx.
+        let precomputed_refresh_paths: HashMap<i64, String> = {
+            let conn = self.db.read().conn();
+            let t_rows = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(id.as_i64()))
+                .all(conn)
+                .await?;
+            let rf_ids: Vec<i64> = t_rows
+                .iter()
+                .map(|t| t.root_folder_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut rf_map: HashMap<i64, String> = HashMap::with_capacity(rf_ids.len());
+            for chunk in rf_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for rf in root_folders::Entity::find()
+                    .filter(root_folders::Column::Id.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?
+                {
+                    rf_map.insert(rf.id, rf.path);
+                }
+            }
+            let mut paths = HashMap::new();
+            for t in &t_rows {
+                if let Some(root_str) = rf_map.get(&t.root_folder_id)
+                    && let Ok((target_dir, _)) =
+                        resolve_target_base_dir(Path::new(root_str), &t.folder_path)
+                {
+                    paths.insert(t.id, target_dir.to_string_lossy().to_string());
+                }
+            }
+            paths
+        };
+
         let disk_plan = if delete_files {
             let mm_cfg = load_media_management_config(&self.config_store).await?;
             if mm_cfg.read_only_mode {
@@ -85,6 +121,7 @@ impl TargetService {
             .db
             .write_tx(|tx| {
                 let target_hooks = self.target_hooks.clone();
+                let precomputed_refresh_paths = precomputed_refresh_paths.clone();
                 Box::pin(async move {
                     let Some(item) = media_items::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -123,6 +160,26 @@ impl TargetService {
                         }
                     }
 
+                    // Snapshot tag_ids before cascade delete so tag-filtered media servers still
+                    // receive delete refreshes asynchronously via OutboxDispatcher.
+                    let mut target_tags_map: HashMap<i64, Vec<i64>> = HashMap::new();
+                    let t_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+                    for chunk in t_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                        for link in marquee_db::entities::version_target_tags::Entity::find()
+                            .filter(
+                                marquee_db::entities::version_target_tags::Column::VersionTargetId
+                                    .is_in(chunk.to_vec()),
+                            )
+                            .all(tx)
+                            .await?
+                        {
+                            target_tags_map
+                                .entry(link.version_target_id)
+                                .or_default()
+                                .push(link.tag_id);
+                        }
+                    }
+
                     if add_import_exclusion {
                         record_import_exclusion_in_tx(tx, &item, now).await?;
                     }
@@ -130,22 +187,20 @@ impl TargetService {
                     media_items::Entity::delete_by_id(item.id).exec(tx).await?;
 
                     for t in &targets {
-                        if let Some(root_str) = rf_map.get(&t.root_folder_id)
-                            && let Ok((target_dir, _)) =
-                                resolve_target_base_dir(Path::new(root_str), &t.folder_path)
-                        {
-                            let path_str = target_dir.to_string_lossy().to_string();
+                        if let Some(path_str) = precomputed_refresh_paths.get(&t.id) {
+                            let tag_ids = target_tags_map.remove(&t.id).unwrap_or_default();
                             OutboxDispatcher::enqueue_in_tx_debounced(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                    dedup_key: Some(hash_dedup_key("ms_refresh:delete", &path_str)),
+                                    dedup_key: Some(hash_dedup_key("ms_refresh:delete", path_str)),
                                     payload: json!({
                                         "event": "delete",
                                         "library_id": LibraryId::new(t.library_id),
                                         "media_item_id": MediaItemId::new(item.id),
                                         "version_target_id": VersionTargetId::new(t.id),
                                         "path": path_str,
+                                        "tag_ids": tag_ids,
                                     }),
                                 },
                                 MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
@@ -197,6 +252,24 @@ impl TargetService {
         let now = Utc::now().fixed_offset();
         let _target_lock = self.target_locks.lock_target(id).await;
 
+        // Precompute refresh path outside write_tx before deleting files on disk.
+        let precomputed_refresh_path: Option<String> = {
+            let conn = self.db.read().conn();
+            if let Some(t) = version_targets::Entity::find_by_id(id.as_i64())
+                .one(conn)
+                .await?
+                && let Some(rf) = root_folders::Entity::find_by_id(t.root_folder_id)
+                    .one(conn)
+                    .await?
+            {
+                resolve_target_base_dir(Path::new(&rf.path), &t.folder_path)
+                    .ok()
+                    .map(|(dir, _)| dir.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        };
+
         let disk_plan = if delete_files {
             let mm_cfg = load_media_management_config(&self.config_store).await?;
             if mm_cfg.read_only_mode {
@@ -219,6 +292,7 @@ impl TargetService {
             .db
             .write_tx(|tx| {
                 let target_hooks = self.target_hooks.clone();
+                let refresh_path = precomputed_refresh_path.clone();
                 Box::pin(async move {
                     let Some(target) = version_targets::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -232,17 +306,16 @@ impl TargetService {
                     let item_id = target.media_item_id;
                     let target_library_id = target.library_id;
                     let target_label = target.label.clone();
-                    let refresh_path = if let Some(rf) =
-                        root_folders::Entity::find_by_id(target.root_folder_id)
-                            .one(tx)
-                            .await?
-                    {
-                        resolve_target_base_dir(Path::new(&rf.path), &target.folder_path)
-                            .ok()
-                            .map(|(dir, _)| dir.to_string_lossy().to_string())
-                    } else {
-                        None
-                    };
+                    let tag_ids: Vec<i64> = marquee_db::entities::version_target_tags::Entity::find()
+                        .select_only()
+                        .column(marquee_db::entities::version_target_tags::Column::TagId)
+                        .filter(
+                            marquee_db::entities::version_target_tags::Column::VersionTargetId
+                                .eq(id.as_i64()),
+                        )
+                        .into_tuple()
+                        .all(tx)
+                        .await?;
                     let item_opt = media_items::Entity::find_by_id(item_id).one(tx).await?;
                     let item_title = item_opt
                         .as_ref()
@@ -290,6 +363,7 @@ impl TargetService {
                                     "media_item_id": MediaItemId::new(item_id),
                                     "version_target_id": id,
                                     "path": path_str,
+                                    "tag_ids": tag_ids,
                                 }),
                             },
                             MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
@@ -457,33 +531,41 @@ pub(super) async fn delete_disk_files(
 
     tokio::task::spawn_blocking(move || {
         for d in deletions {
-            if let Ok(meta) = std::fs::symlink_metadata(&d.file_path) {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(CoreError::validation(
-                        format!(
-                            "Refusing to delete non-regular or symlink path '{}'",
-                            d.file_path.display()
-                        ),
-                        Some("delete_files"),
-                    ));
-                }
-                let safe_path = ensure_within_root(&d.root_path, &d.file_path)?;
-                if let Some(ref rb) = recycle_bin {
-                    move_to_recycle_bin(&safe_path, &d.root_path, Path::new(rb))?;
-                } else if let Err(err) = std::fs::remove_file(&safe_path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
+            let meta = match std::fs::symlink_metadata(&d.file_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
                     return Err(CoreError::Internal(anyhow::anyhow!(
-                        "Failed to delete '{}': {err}",
-                        safe_path.display()
+                        "Failed to inspect '{}' before delete: {err}",
+                        d.file_path.display()
                     )));
                 }
-                if prune_empty {
-                    if let Some(parent) = safe_path.parent() {
-                        prune_empty_dirs_up_to(parent, &d.root_path);
-                    }
-                    prune_empty_dirs_up_to(&d.target_dir, &d.root_path);
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CoreError::validation(
+                    format!(
+                        "Refusing to delete non-regular or symlink path '{}'",
+                        d.file_path.display()
+                    ),
+                    Some("delete_files"),
+                ));
+            }
+            let safe_path = ensure_within_root(&d.root_path, &d.file_path)?;
+            if let Some(ref rb) = recycle_bin {
+                move_to_recycle_bin(&safe_path, &d.root_path, Path::new(rb))?;
+            } else if let Err(err) = std::fs::remove_file(&safe_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "Failed to delete '{}': {err}",
+                    safe_path.display()
+                )));
+            }
+            if prune_empty {
+                if let Some(parent) = safe_path.parent() {
+                    prune_empty_dirs_up_to(parent, &d.root_path);
                 }
+                prune_empty_dirs_up_to(&d.target_dir, &d.root_path);
             }
         }
         Ok::<_, CoreError>(())

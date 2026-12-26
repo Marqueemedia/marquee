@@ -377,7 +377,11 @@ impl QualityProfile {
             }
             return 0;
         }
-        let has_seadex_score = seadex_active && best_bonus > 0;
+        // In Advanced mode, only bypass the unreachable positive cutoff clamp when live SeaDex
+        // matching is active on an anime profile (or an explicit SeaDex bonus was passed).
+        let has_seadex_score = seadex_active
+            && best_bonus > 0
+            && (self.media_type.eq_ignore_ascii_case("anime") || seadex_best_bonus.is_some());
         if self.cutoff_format_score > 0
             && !has_seadex_score
             && !self.format_scores.values().any(|&score| score > 0)

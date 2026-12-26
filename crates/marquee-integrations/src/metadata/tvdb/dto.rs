@@ -148,17 +148,36 @@ pub struct TvdbEpisode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TvdbUpdateRecord {
     pub entity_type: String,
-    pub record_id: i32,
+    pub record_id: i64,
     #[serde(default)]
     pub series_id: Option<i32>,
     pub method: String,
     pub timestamp: i64,
 }
 
-/// Normalizes a TVDB artwork path into an absolute HTTPS URL when needed.
+/// Paginated TVDB `/updates` response carrying whether upstream still had more pages after `max_pages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TvdbUpdatesPage {
+    pub records: Vec<TvdbUpdateRecord>,
+    pub truncated: bool,
+}
+
+/// Result of fetching paginated TVDB episodes, exposing whether pagination caps truncated the series.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TvdbEpisodesFetch {
+    pub episodes: Vec<TvdbEpisode>,
+    pub truncated: bool,
+}
+
+/// Normalizes a TVDB artwork path into an absolute HTTPS URL when needed, rejecting control
+/// characters, path traversal (`..`), and protocol-relative (`//...`) URLs.
 pub(super) fn normalize_tvdb_image_url(raw: Option<String>) -> Option<String> {
     let trimmed = raw?.trim().to_string();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.contains("..")
+        || trimmed.starts_with("//")
+    {
         return None;
     }
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
@@ -541,7 +560,7 @@ pub(super) struct TvdbUpdateRaw {
     #[serde(default)]
     pub entity_type: Option<String>,
     #[serde(default)]
-    pub record_id: Option<i32>,
+    pub record_id: Option<i64>,
     #[serde(default)]
     pub series_id: Option<i32>,
     #[serde(default)]

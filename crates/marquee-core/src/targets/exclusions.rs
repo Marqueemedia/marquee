@@ -219,6 +219,19 @@ pub(super) async fn record_import_exclusion_in_tx(
         return Ok(());
     }
 
+    // Serialize exclusion lookup+insert per external ID on PostgreSQL so a concurrent unique
+    // violation never poisons the caller's active transaction (`25P02`).
+    let mut lock_keys: Vec<String> = Vec::new();
+    if let Some(tid) = tmdb_id {
+        lock_keys.push(format!("catalog:exclusion:{}:tmdb:{tid}", item.media_type));
+    }
+    if let Some(tvdb) = tvdb_id {
+        lock_keys.push(format!("catalog:exclusion:{}:tvdb:{tvdb}", item.media_type));
+    }
+    lock_keys.sort();
+    let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+    marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
+
     // Dual SQLite/PostgreSQL safe lookup before insert (avoids partial unique index ON CONFLICT pitfalls).
     let mut id_cond = Condition::any();
     if let Some(tid) = tmdb_id {
@@ -232,11 +245,24 @@ pub(super) async fn record_import_exclusion_in_tx(
         .filter(id_cond)
         .one(tx)
         .await?;
-    if existing.is_some() {
+    if let Some(ex) = existing {
+        // Backfill missing tmdb_id / tvdb_id so future single-ID import-list syncs match it.
+        let fill_tmdb = ex.tmdb_id.is_none() && tmdb_id.is_some();
+        let fill_tvdb = ex.tvdb_id.is_none() && tvdb_id.is_some();
+        if fill_tmdb || fill_tvdb {
+            let mut active: import_exclusions::ActiveModel = ex.into();
+            if fill_tmdb {
+                active.tmdb_id = Set(tmdb_id);
+            }
+            if fill_tvdb {
+                active.tvdb_id = Set(tvdb_id);
+            }
+            active.update(tx).await?;
+        }
         return Ok(());
     }
 
-    match (import_exclusions::ActiveModel {
+    import_exclusions::ActiveModel {
         media_type: Set(item.media_type.clone()),
         tmdb_id: Set(tmdb_id),
         tvdb_id: Set(tvdb_id),
@@ -244,13 +270,9 @@ pub(super) async fn record_import_exclusion_in_tx(
         year: Set(item.year),
         created_at: Set(now),
         ..Default::default()
-    })
-    .insert(tx)
-    .await
-    {
-        Ok(_) => Ok(()),
-        Err(e) if is_unique_violation(&e) => Ok(()),
-        Err(e) => Err(e.into()),
     }
+    .insert(tx)
+    .await?;
+    Ok(())
 }
 

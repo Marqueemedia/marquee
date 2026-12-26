@@ -5,7 +5,7 @@
 //! run library browse/facet queries (`read_models::browse`).
 //! Invariant: reads exclusively from `ReadDb`; zero DB writes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use marquee_db::entities::{
@@ -18,12 +18,13 @@ use marquee_domain::{
     CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId, MediaItemId, MediaType,
     PersonId, SeasonId, SeriesType,
 };
-use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr, Order, Query};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect,
 };
 
+use super::CATALOG_BATCH_CHUNK_SIZE;
 use super::CatalogService;
 use super::types::{
     EpisodeView, ExternalIdView, GenreView, MediaAliasView, MediaCatalogFilter, MediaCreditView,
@@ -268,13 +269,6 @@ impl CatalogService {
             .to_ascii_lowercase()
             .as_str()
         {
-            "year" => {
-                query = if desc {
-                    query.order_by_desc(media_items::Column::Year)
-                } else {
-                    query.order_by_asc(media_items::Column::Year)
-                };
-            }
             "created_at" | "added" => {
                 query = if desc {
                     query.order_by_desc(media_items::Column::CreatedAt)
@@ -289,19 +283,26 @@ impl CatalogService {
                     query.order_by_asc(media_items::Column::UpdatedAt)
                 };
             }
+            "year" => {
+                query = query.order_by_with_nulls(
+                    media_items::Column::Year,
+                    if desc { Order::Desc } else { Order::Asc },
+                    sea_orm::sea_query::NullOrdering::Last,
+                );
+            }
             "rating" | "tmdb_rating" => {
-                query = if desc {
-                    query.order_by_desc(media_items::Column::TmdbRating)
-                } else {
-                    query.order_by_asc(media_items::Column::TmdbRating)
-                };
+                query = query.order_by_with_nulls(
+                    media_items::Column::TmdbRating,
+                    if desc { Order::Desc } else { Order::Asc },
+                    sea_orm::sea_query::NullOrdering::Last,
+                );
             }
             "imdb_rating" => {
-                query = if desc {
-                    query.order_by_desc(media_items::Column::ImdbRating)
-                } else {
-                    query.order_by_asc(media_items::Column::ImdbRating)
-                };
+                query = query.order_by_with_nulls(
+                    media_items::Column::ImdbRating,
+                    if desc { Order::Desc } else { Order::Asc },
+                    sea_orm::sea_query::NullOrdering::Last,
+                );
             }
             _ => {
                 query = if desc {
@@ -377,94 +378,6 @@ impl CatalogService {
         Ok((ids, has_unrated))
     }
 
-    /// Batch-updates `imdb_rating` and `imdb_votes` on `media_items` matching the provided
-    /// `imdb_id` (`tt...`) -> `(rating, votes)` map. Returns the number of items updated.
-    pub async fn apply_imdb_ratings(
-        &self,
-        ratings_by_imdb_id: &HashMap<String, (f64, i32)>,
-    ) -> Result<usize, CoreError> {
-        if ratings_by_imdb_id.is_empty() {
-            return Ok(0);
-        }
-        let ext_rows: Vec<(i64, String)> = {
-            let conn = self.db.read().conn();
-            media_external_ids::Entity::find()
-                .select_only()
-                .column(media_external_ids::Column::MediaItemId)
-                .column(media_external_ids::Column::ExternalId)
-                .filter(media_external_ids::Column::Provider.eq("imdb"))
-                .into_tuple()
-                .all(conn)
-                .await?
-        };
-        let mut updates: Vec<(i64, f64, i32)> = Vec::new();
-        for (media_item_id, external_id) in ext_rows {
-            let key = external_id.trim().to_ascii_lowercase();
-            if let Some(&(rating, votes)) = ratings_by_imdb_id.get(&key)
-                && rating.is_finite()
-                && (0.0..=10.0).contains(&rating)
-                && votes >= 0
-            {
-                updates.push((media_item_id, rating, votes));
-            }
-        }
-        if updates.is_empty() {
-            return Ok(0);
-        }
-        let now = Utc::now().fixed_offset();
-        let mut updated_count = 0usize;
-        for chunk in updates.chunks(250) {
-            let chunk_vec = chunk.to_vec();
-            let count = self
-                .db
-                .write_tx(|tx| {
-                    let chunk_vec = chunk_vec.clone();
-                    Box::pin(async move {
-                        let chunk_ids: Vec<i64> = chunk_vec.iter().map(|(id, _, _)| *id).collect();
-                        let existing_rows: Vec<(i64, Option<f64>, Option<i32>)> =
-                            media_items::Entity::find()
-                                .select_only()
-                                .column(media_items::Column::Id)
-                                .column(media_items::Column::ImdbRating)
-                                .column(media_items::Column::ImdbVotes)
-                                .filter(media_items::Column::Id.is_in(chunk_ids))
-                                .into_tuple()
-                                .all(tx)
-                                .await?;
-                        let existing_map: HashMap<i64, (Option<f64>, Option<i32>)> = existing_rows
-                            .into_iter()
-                            .map(|(id, r, v)| (id, (r, v)))
-                            .collect();
-
-                        let mut n = 0usize;
-                        for (media_id, rating, votes) in chunk_vec {
-                            if let Some(&(cur_r, cur_v)) = existing_map.get(&media_id)
-                                && (cur_r != Some(rating) || cur_v != Some(votes))
-                            {
-                                media_items::Entity::update_many()
-                                    .col_expr(
-                                        media_items::Column::ImdbRating,
-                                        Expr::value(Some(rating)),
-                                    )
-                                    .col_expr(
-                                        media_items::Column::ImdbVotes,
-                                        Expr::value(Some(votes)),
-                                    )
-                                    .col_expr(media_items::Column::UpdatedAt, Expr::value(now))
-                                    .filter(media_items::Column::Id.eq(media_id))
-                                    .exec(tx)
-                                    .await?;
-                                n += 1;
-                            }
-                        }
-                        Ok::<_, CoreError>(n)
-                    })
-                })
-                .await?;
-            updated_count += count;
-        }
-        Ok(updated_count)
-    }
 }
 
 fn model_to_item_summary(row: media_items::Model) -> MediaItemSummary {
@@ -563,14 +476,22 @@ async fn hydrate_media_item_detail(
     let credits = if credit_rows.is_empty() {
         Vec::new()
     } else {
-        let person_ids: Vec<i64> = credit_rows.iter().map(|c| c.person_id).collect();
-        let person_map: HashMap<i64, people::Model> = people::Entity::find()
-            .filter(people::Column::Id.is_in(person_ids))
-            .all(conn)
-            .await?
+        let person_ids: Vec<i64> = credit_rows
+            .iter()
+            .map(|c| c.person_id)
+            .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|p| (p.id, p))
             .collect();
+        let mut person_map: HashMap<i64, people::Model> = HashMap::with_capacity(person_ids.len());
+        for chunk in person_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            let batch = people::Entity::find()
+                .filter(people::Column::Id.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?;
+            for p in batch {
+                person_map.insert(p.id, p);
+            }
+        }
         credit_rows
             .into_iter()
             .filter_map(|c| {

@@ -325,12 +325,25 @@ impl RequestService {
                                 .map(|s| s.season_number)
                                 .chain(requested_seasons.iter().copied())
                                 .collect();
-                            let mut fetched_eps = Vec::new();
-                            for sn in seasons_to_fetch {
-                                if let Ok(eps) = client.tv_season_episodes(req.tmdb_id, sn).await {
-                                    fetched_eps.push((sn, eps));
-                                }
-                            }
+                            let sem = tokio::sync::Semaphore::new(6);
+                            let fetched_eps: Vec<(i32, Vec<TmdbEpisodeSummary>)> =
+                                futures::future::join_all(seasons_to_fetch.into_iter().map(|sn| {
+                                    let sem = &sem;
+                                    async move {
+                                        let Ok(_permit) = sem.acquire().await else {
+                                            return None;
+                                        };
+                                        client
+                                            .tv_season_episodes(req.tmdb_id, sn)
+                                            .await
+                                            .ok()
+                                            .map(|eps| (sn, eps))
+                                    }
+                                }))
+                                .await
+                                .into_iter()
+                                .flatten()
+                                .collect();
                             (Some(details), fetched_eps)
                         } else {
                             (None, Vec::new())

@@ -67,12 +67,14 @@ impl TvdbClient {
             .map(str::to_string);
 
         // Pick localized name & overview from `translations` when present.
+        // Separate `name_langs` (respecting `prefer_english_titles`) from `overview_langs`
+        // (always falling back to preferred language -> English so synopses stay readable).
         let mut localized_name: Option<String> = None;
         let mut localized_overview: Option<String> = None;
         let mut translation_aliases: Vec<String> = Vec::new();
         if let Some(tr) = &raw.translations {
-            let target_langs: Vec<&str> = match pref_lang {
-                Some("eng") => {
+            let name_langs: Vec<&str> = match pref_lang {
+                Some("eng") | None => {
                     if self.preferences.prefer_english_titles {
                         vec!["eng"]
                     } else {
@@ -86,15 +88,12 @@ impl TvdbClient {
                         vec![l]
                     }
                 }
-                None => {
-                    if self.preferences.prefer_english_titles {
-                        vec!["eng"]
-                    } else {
-                        vec![]
-                    }
-                }
             };
-            for target in &target_langs {
+            let overview_langs: Vec<&str> = match pref_lang {
+                Some("eng") | None => vec!["eng"],
+                Some(l) => vec![l, "eng"],
+            };
+            for target in &name_langs {
                 if localized_name.is_none() {
                     localized_name = tr
                         .name_translations
@@ -111,6 +110,8 @@ impl TvdbClient {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                 }
+            }
+            for target in &overview_langs {
                 if localized_overview.is_none() {
                     localized_overview = tr
                         .overview_translations
@@ -126,11 +127,30 @@ impl TvdbClient {
                         .map(str::to_string);
                 }
             }
+            let orig_lang = raw.original_language.as_deref().map(str::trim);
+            let is_alias_lang = |lang: Option<&str>| {
+                let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                l.eq_ignore_ascii_case("eng")
+                    || pref_lang.is_some_and(|p| l.eq_ignore_ascii_case(p))
+                    || orig_lang.is_some_and(|o| l.eq_ignore_ascii_case(o))
+            };
+            const MAX_TRANSLATION_ALIASES: usize = 24;
             for nt in &tr.name_translations {
+                if translation_aliases.len() >= MAX_TRANSLATION_ALIASES {
+                    break;
+                }
+                if !is_alias_lang(nt.language.as_deref()) {
+                    continue;
+                }
                 if let Some(n) = nt.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     translation_aliases.push(n.to_string());
                 }
                 for a in nt.aliases.iter().flatten() {
+                    if translation_aliases.len() >= MAX_TRANSLATION_ALIASES {
+                        break;
+                    }
                     let trimmed = a.trim();
                     if !trimmed.is_empty() {
                         translation_aliases.push(trimmed.to_string());
@@ -198,16 +218,6 @@ impl TvdbClient {
             pref_lang,
         );
 
-        let mut season_poster_by_id: HashMap<i64, String> = HashMap::new();
-        for s in &raw.seasons {
-            if let Some(sid) = s.id
-                && let Some(url) =
-                    select_best_artwork(&raw.artworks, ARTWORK_TYPE_SEASON_POSTER, Some(sid), pref_lang)
-            {
-                season_poster_by_id.insert(sid, url);
-            }
-        }
-
         // Prefer seasons matching `defaultSeasonType` (so season posters/names align with
         // `/episodes/default`), falling back to `"official"` and finally all seasons.
         let default_type_seasons: Vec<_> = match raw.default_season_type {
@@ -237,6 +247,38 @@ impl TvdbClient {
                 official_seasons
             }
         };
+
+        // Single-pass O(artworks) season poster selection restricted to `active_seasons`.
+        let active_season_ids: std::collections::HashSet<i64> =
+            active_seasons.iter().filter_map(|s| s.id).collect();
+        let mut season_poster_best: HashMap<i64, (u8, i64, &str)> = HashMap::new();
+        for art in &raw.artworks {
+            if art.kind != Some(ARTWORK_TYPE_SEASON_POSTER) {
+                continue;
+            }
+            let Some(sid) = art.season_id.filter(|id| active_season_ids.contains(id)) else {
+                continue;
+            };
+            let Some(raw_img) = art.image.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lang_rank = artwork_lang_rank(art.language.as_deref(), pref_lang);
+            let score_key = artwork_score_key(art.score);
+            let replace = match season_poster_best.get(&sid) {
+                None => true,
+                Some((b_lang, b_score, _)) => (lang_rank, score_key) > (*b_lang, *b_score),
+            };
+            if replace {
+                season_poster_best.insert(sid, (lang_rank, score_key, raw_img));
+            }
+        }
+        let season_poster_by_id: HashMap<i64, String> = season_poster_best
+            .into_iter()
+            .filter_map(|(sid, (_, _, url))| {
+                normalize_tvdb_image_url(Some(url.to_string())).map(|norm| (sid, norm))
+            })
+            .collect();
 
         let mut seasons_by_num: HashMap<i32, TvdbSeasonSummary> = HashMap::new();
         for s in active_seasons {
@@ -353,13 +395,29 @@ pub(super) fn normalize_tvdb_status(raw: Option<&str>) -> Option<String> {
     Some(normalized)
 }
 
+fn artwork_lang_rank(lang: Option<&str>, pref_lang: Option<&str>) -> u8 {
+    match lang.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) if pref_lang.is_some_and(|p| l.eq_ignore_ascii_case(p)) => 4,
+        None => 3, // language-neutral artwork (ideal for backdrops & clean posters)
+        Some(l) if l.eq_ignore_ascii_case("eng") => 2,
+        Some(_) => 1,
+    }
+}
+
+fn artwork_score_key(score: Option<f64>) -> i64 {
+    score
+        .filter(|s| s.is_finite())
+        .map(|s| (s * 100.0) as i64)
+        .unwrap_or(0)
+}
+
 fn select_best_artwork(
     artworks: &[TvdbArtworkRaw],
     kind: i32,
     season_id: Option<i64>,
     pref_lang: Option<&str>,
 ) -> Option<String> {
-    let mut best: Option<(u8, i64, String)> = None;
+    let mut best: Option<(u8, i64, &str)> = None;
     for art in artworks {
         if art.kind != Some(kind) {
             continue;
@@ -369,25 +427,20 @@ fn select_best_artwork(
         {
             continue;
         }
-        let Some(url) = normalize_tvdb_image_url(art.image.clone()) else {
+        let Some(raw_url) = art.image.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let lang_rank: u8 = match art.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(l) if pref_lang.is_some_and(|p| l.eq_ignore_ascii_case(p)) => 4,
-            None => 3, // language-neutral artwork (ideal for backdrops & clean posters)
-            Some(l) if l.eq_ignore_ascii_case("eng") => 2,
-            Some(_) => 1,
-        };
-        let score_key = art.score.map(|s| (s * 100.0) as i64).unwrap_or(0);
+        let lang_rank = artwork_lang_rank(art.language.as_deref(), pref_lang);
+        let score_key = artwork_score_key(art.score);
         let replace = match &best {
             None => true,
             Some((b_lang, b_score, _)) => (lang_rank, score_key) > (*b_lang, *b_score),
         };
         if replace {
-            best = Some((lang_rank, score_key, url));
+            best = Some((lang_rank, score_key, raw_url));
         }
     }
-    best.map(|(_, _, url)| url)
+    best.and_then(|(_, _, url)| normalize_tvdb_image_url(Some(url.to_string())))
 }
 
 fn select_content_rating(
