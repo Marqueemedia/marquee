@@ -19,7 +19,6 @@ import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import LibrariesSettingsView from '@/views/settings/LibrariesSettingsView.vue';
 import MediaManagementSettingsView from '@/views/settings/MediaManagementSettingsView.vue';
 import QualitySettingsView from '@/views/settings/QualitySettingsView.vue';
-import TagsSettingsView from '@/views/settings/TagsSettingsView.vue';
 
 
 vi.mock('@/api/settings', () => ({
@@ -417,7 +416,9 @@ describe('Settings — Media, Quality & Tags', () => {
   });
 
   it('renders GeneralSettingsView with derived OIDC & Plex/Forward-Auth endpoints', async () => {
-    const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(GeneralSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Proxy & Auth Diagnostics'));
     expect(diagTab).toBeTruthy();
@@ -429,13 +430,31 @@ describe('Settings — Media, Quality & Tags', () => {
     expect(wrapper.text()).not.toContain('Automation & Scoring');
   });
 
-  it('renders LibrariesSettingsView with libraries and root folders', async () => {
+  it('renders LibrariesSettingsView with libraries, root folders, and Tags tab', async () => {
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: 'u1',
+        username: 'admin',
+        email: null,
+        roles: ['Admin'],
+        permissions: ['system.settings', 'library.manage', 'library.delete'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(LibrariesSettingsView, {
       global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
     });
     await flushPromises();
     expect(wrapper.text()).toContain('Movies 4K');
     expect(wrapper.text()).toContain('/media/movies');
+
+    const tagsTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Tags'));
+    expect(tagsTab).toBeTruthy();
+    await tagsTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('uhd');
+    expect(wrapper.text()).toContain('Add Tag');
   });
 
   it('renders MediaManagementSettingsView naming templates, presets, and expandable all-tokens reference', async () => {
@@ -690,12 +709,27 @@ describe('Settings — Media, Quality & Tags', () => {
     wrapper.unmount();
   });
 
-  it('renders QualitySettingsView with outcome banner, stances, and live simulator', async () => {
+  it('renders QualitySettingsView unified Profiles list, opens inline editor, and shows Release & Delay tab', async () => {
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('UHD Bluray + WEB');
+    expect(wrapper.text()).toContain('New Simple');
+    expect(wrapper.text()).toContain('New Advanced');
+
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit'));
+    expect(editBtn).toBeTruthy();
+    await editBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Back to Profiles');
     expect(wrapper.text()).toContain('Grabs 4K Blu-ray and upgrades automatically.');
     expect(wrapper.text()).toContain('LIVE RELEASE SIMULATOR');
+
+    const rulesTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Release & Delay'));
+    expect(rulesTab).toBeTruthy();
+    await rulesTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Release Profiles');
+    expect(wrapper.text()).toContain('Delay Profiles');
   });
 
   it('renders Simple Mode with Step 1 Global Size Strategy, Step 2 lifecycle with approximate file size ranges, and Steps 3-4', async () => {
@@ -750,6 +784,10 @@ describe('Settings — Media, Quality & Tags', () => {
 
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit'));
+    expect(editBtn).toBeDefined();
+    await editBtn!.trigger('click');
+    await flushPromises();
 
     expect(wrapper.text()).toContain('STEP 1');
     expect(wrapper.text()).toContain('GLOBAL SIZE STRATEGY');
@@ -776,23 +814,5 @@ describe('Settings — Media, Quality & Tags', () => {
     // 15 MB/min * 120m = 1.8 GB, 85 MB/min * 120m = 10.0 GB
     expect(wrapper.text()).toContain('≈ 1.8 GB – 10.0 GB');
     wrapper.unmount();
-  });
-
-  it('renders dedicated TagsSettingsView with existing tags', async () => {
-    const auth = useAuthStore();
-    auth.$patch({
-      principal: {
-        user_id: 'u1',
-        username: 'admin',
-        email: null,
-        roles: ['Admin'],
-        permissions: ['system.settings', 'library.manage', 'library.delete'],
-        read_only_mode: false,
-      },
-    });
-    const wrapper = mount(TagsSettingsView, { global: { plugins: [i18n] } });
-    await flushPromises();
-    expect(wrapper.text()).toContain('uhd');
-    expect(wrapper.text()).toContain('Add Tag');
   });
 });

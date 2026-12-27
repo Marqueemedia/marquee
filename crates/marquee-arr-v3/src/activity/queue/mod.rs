@@ -1,109 +1,45 @@
-//! Arr v3 `/queue`, `/queue/status`, `/queue/details`, and `/queue/bulk` handlers.
+//! Arr v3 `/queue`, `/queue/status`, `/queue/details`, `/queue/bulk`, and `/queue/grab/*` handlers.
 //!
-//! Owns projecting live `AcquisitionService::list_queue` entries into Radarr/Sonarr queue DTOs
-//! and mapping single/bulk queue removals (`removeFromClient`, `blocklist`). Does *not* own
-//! CDH polling or download state transitions (`marquee-core::acquisition::cdh`).
+//! Owns HTTP handlers coordinating live `AcquisitionService::list_queue` entries with pending
+//! delayed grabs (`delayed.rs`) and DTO/sorting helpers (`mapping.rs`). Does *not* own CDH polling
+//! or download state transitions (`marquee-core::acquisition::cdh`).
 //! Invariant: respects `scoped_library_id` filtering and O(N+M) bulk lookup without SeaORM access.
+
+mod delayed;
+mod mapping;
+
+pub use delayed::{grab_queue_bulk, grab_queue_item};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::Json;
-use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, QueueEntryView};
-use marquee_domain::{DownloadState, LibraryId, MediaType};
+use marquee_domain::{LibraryId, MediaType};
 
-use crate::media::{
-    arr_quality_payload, format_single_episode_arr, load_target_detail_and_item_map,
-    movie_to_arr_json, series_to_arr_json,
-};
+use crate::media::{load_mediacover_ctx, load_target_detail_and_item_map};
 use crate::{
     ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
     ArrScopeExt,
 };
 
 use super::{EmbedOptions, arr_page_response, load_target_scope_map_for_ids};
+use delayed::{delayed_grab_id_from_queue_id, delayed_grab_to_arr, load_scoped_delayed_grabs};
+use mapping::{
+    ScopedQueueRow, filter_rows_by_query, queue_entry_to_arr, sort_scoped_queue_rows,
+    tracked_download_status_and_state,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArrQueueBulkDeleteBody {
     #[serde(default)]
     pub ids: Vec<i64>,
-}
-
-fn synthetic_queue_id(client_id: &str, external_id: &str) -> i64 {
-    // Deterministic non-zero FNV-1a hash in [1_000_000_000, 1_999_999_999] so it never
-    // collides with small DB tracked_download IDs or emits 0.
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in client_id
-        .as_bytes()
-        .iter()
-        .chain([&b':'])
-        .chain(external_id.as_bytes())
-    {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    1_000_000_000 + (hash % 1_000_000_000) as i64
-}
-
-fn format_timeleft(eta_seconds: Option<i64>) -> Option<String> {
-    let secs = eta_seconds.filter(|&s| s >= 0)?;
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hours = rem / 3600;
-    let mins = (rem % 3600) / 60;
-    let s = rem % 60;
-    if days > 0 {
-        Some(format!("{days}.{hours:02}:{mins:02}:{s:02}"))
-    } else {
-        Some(format!("{hours:02}:{mins:02}:{s:02}"))
-    }
-}
-
-fn tracked_download_status_and_state(entry: &QueueEntryView) -> (&'static str, &'static str) {
-    if let Some(td) = entry.tracked_download.as_ref() {
-        let status = match td.state {
-            DownloadState::NeedsManualImport => "warning",
-            DownloadState::Failed => "error",
-            _ => "ok",
-        };
-        let state = match td.state {
-            DownloadState::Submitting | DownloadState::Queued | DownloadState::Downloading => {
-                "downloading"
-            }
-            DownloadState::Relocating => "importPending",
-            DownloadState::Importing => "importing",
-            DownloadState::NeedsManualImport => "importBlocked",
-            DownloadState::ImportedSeeding | DownloadState::Imported => "imported",
-            DownloadState::Failed => "failed",
-            DownloadState::Removed => "ignored",
-        };
-        (status, state)
-    } else {
-        let status = if entry.item.status.eq_ignore_ascii_case("failed") {
-            "error"
-        } else if entry.item.is_stalled || entry.item.is_metadata_stalled {
-            "warning"
-        } else {
-            "ok"
-        };
-        let state = if entry.item.status.eq_ignore_ascii_case("failed") {
-            "failed"
-        } else if entry.item.status.eq_ignore_ascii_case("completed")
-            || entry.item.status.eq_ignore_ascii_case("seeding")
-        {
-            "importPending"
-        } else {
-            "downloading"
-        };
-        (status, state)
-    }
 }
 
 async fn load_target_scope_map_for_queue(
@@ -142,100 +78,6 @@ fn filter_queue_for_scope<'a>(
     out
 }
 
-fn queue_entry_to_arr(
-    entry: &QueueEntryView,
-    media_type: Option<MediaType>,
-    embed: EmbedOptions,
-    detail_map: &HashMap<i64, (marquee_core::VersionTargetDetail, marquee_core::MediaItemDetail)>,
-    rf_map: &HashMap<i64, String>,
-    cover_ctx: crate::media::MediaCoverCtx,
-) -> Value {
-    let td = entry.tracked_download.as_ref();
-    let total = entry.item.size_bytes;
-    let remaining = entry.item.remaining_bytes;
-    let target_id = td.and_then(|t| t.version_target_id).map(|v| v.as_i64());
-    let (movie_id, series_id) = match media_type {
-        Some(MediaType::Movie) => (target_id, None),
-        Some(MediaType::Series | MediaType::Anime) => (None, target_id),
-        None => (None, None),
-    };
-    let episode_id = td.and_then(|t| t.episode_ids.first()).map(|e| e.as_i64());
-    let (tracked_status, tracked_state) = tracked_download_status_and_state(entry);
-    let id = td
-        .map(|t| t.id.as_i64())
-        .filter(|&v| v > 0)
-        .unwrap_or_else(|| synthetic_queue_id(&entry.item.client_id, &entry.item.external_id));
-    let timeleft = format_timeleft(entry.item.eta_seconds);
-    let est_completion = entry
-        .item
-        .eta_seconds
-        .filter(|&s| (0..8_640_000).contains(&s))
-        .and_then(|s| Duration::try_seconds(s).and_then(|d| Utc::now().checked_add_signed(d)));
-
-    let mut obj = json!({
-        "id": id,
-        "title": entry.item.title,
-        "size": total,
-        "sizeleft": remaining,
-        "timeleft": timeleft,
-        "status": entry.item.status,
-        "trackedDownloadStatus": tracked_status,
-        "trackedDownloadState": tracked_state,
-        "statusMessages": td.and_then(|t| t.status_message.clone()).map(|m| vec![json!({ "title": m, "messages": [m] })]).unwrap_or_default(),
-        "errorMessage": entry.item.error_message.clone().unwrap_or_default(),
-        "downloadId": entry.item.external_id,
-        "protocol": entry.item.protocol.as_str(),
-        "downloadClient": entry.item.client_name,
-        "indexer": td.and_then(|t| t.indexer_name.clone()).unwrap_or_default(),
-        "outputPath": entry.item.mapped_output_path.clone().or_else(|| entry.item.remote_output_path.clone()).unwrap_or_default(),
-        "quality": arr_quality_payload(td.and_then(|t| t.quality.as_deref())),
-        "customFormats": [],
-        "customFormatScore": td.and_then(|t| t.custom_format_score).unwrap_or(0),
-        "languages": [{ "id": 1, "name": "English" }],
-    });
-    if let Some(map) = obj.as_object_mut() {
-        if let Some(mid) = movie_id {
-            map.insert("movieId".to_string(), json!(mid));
-        }
-        if let Some(sid) = series_id {
-            map.insert("seriesId".to_string(), json!(sid));
-        }
-        if let Some(eid) = episode_id {
-            map.insert("episodeId".to_string(), json!(eid));
-        }
-        if let Some(est) = est_completion {
-            map.insert("estimatedCompletionTime".to_string(), json!(est));
-        }
-        if let Some(added) = td.map(|t| t.grabbed_at) {
-            map.insert("added".to_string(), json!(added));
-        }
-        if let Some(tid) = target_id
-            && let Some((detail, item)) = detail_map.get(&tid)
-        {
-            if movie_id.is_some() && embed.include_movie {
-                map.insert("movie".to_string(), movie_to_arr_json(detail, item, rf_map, cover_ctx));
-            }
-            if series_id.is_some() && embed.include_series {
-                map.insert("series".to_string(), series_to_arr_json(detail, item, rf_map, cover_ctx));
-            }
-            if series_id.is_some()
-                && embed.include_episode
-                && let Some(eid) = episode_id
-                && let Some(ep) = format_single_episode_arr(
-                    detail,
-                    item,
-                    eid,
-                    embed.include_episode_file,
-                    Some(rf_map),
-                )
-            {
-                map.insert("episode".to_string(), ep);
-            }
-        }
-    }
-    obj
-}
-
 pub async fn list_queue(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
@@ -256,63 +98,59 @@ pub async fn list_queue(
 
     let all = runtime.acquisition.list_queue().await?;
     let target_map = load_target_scope_map_for_queue(&runtime, &all).await?;
-    let mut scoped = filter_queue_for_scope(&all, &target_map, scope, include_unknown);
-
-    scoped.retain(|(entry, mt)| {
-        let tid = entry
-            .tracked_download
-            .as_ref()
-            .and_then(|t| t.version_target_id)
-            .map(|v| v.as_i64());
-        if let Some(ref allow) = movie_ids
-            && !(*mt == Some(MediaType::Movie) && tid.is_some_and(|id| allow.contains(&id)))
-        {
-            return false;
-        }
-        if let Some(ref allow) = series_ids
-            && !(matches!(mt, Some(MediaType::Series | MediaType::Anime))
-                && tid.is_some_and(|id| allow.contains(&id)))
-        {
-            return false;
-        }
-        if let Some(ref allow) = episode_ids {
-            let matches_ep = entry
-                .tracked_download
-                .as_ref()
-                .is_some_and(|t| t.episode_ids.iter().any(|e| allow.contains(&e.as_i64())));
-            if !matches_ep {
-                return false;
-            }
-        }
-        protocol_filter.is_empty()
-            || protocol_filter.contains(&entry.item.protocol.as_str().to_ascii_lowercase())
-    });
+    let delayed = load_scoped_delayed_grabs(&runtime, scope).await?;
+    let mut rows: Vec<ScopedQueueRow<'_>> =
+        filter_queue_for_scope(&all, &target_map, scope, include_unknown)
+            .into_iter()
+            .map(|(e, mt)| ScopedQueueRow::Live(e, mt))
+            .chain(
+                delayed
+                    .iter()
+                    .map(|(d, mt)| ScopedQueueRow::Delayed(d, *mt)),
+            )
+            .collect();
+    filter_rows_by_query(
+        &mut rows,
+        &movie_ids,
+        &series_ids,
+        &episode_ids,
+        &protocol_filter,
+    );
+    sort_scoped_queue_rows(&mut rows, &q);
 
     let embed = EmbedOptions::from_query(&q);
-    let total = scoped.len() as u64;
+    let total = rows.len() as u64;
     let page = q.page().unwrap_or(1).max(1);
     let page_size = q.page_size().unwrap_or(20).clamp(1, 200);
     let offset = usize::try_from((page - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let page_slice: Vec<(&QueueEntryView, Option<MediaType>)> = scoped
+    let page_slice: Vec<ScopedQueueRow<'_>> = rows
         .into_iter()
         .skip(offset)
         .take(page_size as usize)
         .collect();
-    let (detail_map, rf_map) = if embed.any() {
+    let needs_series_meta = page_slice.iter().any(|r| match r {
+        ScopedQueueRow::Live(_, mt) => matches!(mt, Some(MediaType::Series | MediaType::Anime)),
+        ScopedQueueRow::Delayed(_, mt) => matches!(mt, MediaType::Series | MediaType::Anime),
+    });
+    let (detail_map, rf_map) = if embed.any() || needs_series_meta {
         let tids = page_slice
             .iter()
-            .filter_map(|(e, _)| e.tracked_download.as_ref().and_then(|t| t.version_target_id));
+            .filter_map(ScopedQueueRow::version_target_id);
         load_target_detail_and_item_map(&runtime, tids).await?
     } else {
         (HashMap::new(), HashMap::new())
     };
-    let cover_ctx = crate::media::MediaCoverCtx {
-        scope,
-        cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let records: Vec<Value> = page_slice
         .into_iter()
-        .map(|(entry, mt)| queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, cover_ctx))
+        .map(|row| match row {
+            ScopedQueueRow::Live(entry, mt) => {
+                queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, &cover_ctx)
+            }
+            ScopedQueueRow::Delayed(d, mt) => {
+                delayed_grab_to_arr(d, mt, embed, &detail_map, &rf_map, &cover_ctx)
+            }
+        })
         .collect();
     Ok(Json(arr_page_response(
         &q,
@@ -333,6 +171,29 @@ pub async fn delete_queue_item(
     ArrId(id): ArrId,
     q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
+    if let Some(delayed_id) = delayed_grab_id_from_queue_id(id) {
+        let scoped = load_scoped_delayed_grabs(&runtime, scope).await?;
+        if !scoped.iter().any(|(d, _)| d.id == delayed_id) {
+            return Err(ArrError::not_found(format!("Queue item {id} not found")));
+        }
+        runtime.acquisition.cancel_delayed_grab(delayed_id).await?;
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "queue.delayed_grab_cancelled",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "pending_grab_id": delayed_id.as_i64(),
+                    "via": "arr_v3",
+                    "scope": scope.scope_tag(),
+                })),
+            )
+            .await;
+        return Ok(StatusCode::OK);
+    }
+
     let remove_from_client = q.get_bool("removeFromClient").unwrap_or(true);
     let blocklist = q.get_bool("blocklist").unwrap_or(false);
     let all = runtime.acquisition.list_queue().await?;
@@ -405,10 +266,30 @@ pub async fn delete_queue_bulk(
                 .map(|td| (td.id.as_i64(), entry))
         })
         .collect();
+    let delayed_scoped_ids: HashSet<i64> = if body
+        .ids
+        .iter()
+        .any(|&id| delayed_grab_id_from_queue_id(id).is_some())
+    {
+        load_scoped_delayed_grabs(&runtime, scope)
+            .await?
+            .into_iter()
+            .map(|(d, _)| d.id.as_i64())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut seen_ids = HashSet::with_capacity(body.ids.len());
     let mut removed = 0usize;
     for id in body.ids {
         if !seen_ids.insert(id) {
+            continue;
+        }
+        if let Some(delayed_id) = delayed_grab_id_from_queue_id(id) {
+            if delayed_scoped_ids.contains(&delayed_id.as_i64()) {
+                runtime.acquisition.cancel_delayed_grab(delayed_id).await?;
+                removed += 1;
+            }
             continue;
         }
         if let Some(entry) = scoped_by_id.get(&id)
@@ -453,57 +334,46 @@ pub async fn queue_details(
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.view")?;
-    let movie_id = q.get_i64("movieId");
-    let series_id = q.get_i64("seriesId");
+    let movie_ids = q.get_i64("movieId").map(|id| HashSet::from([id]));
+    let series_ids = q.get_i64("seriesId").map(|id| HashSet::from([id]));
     let episode_ids = q.get_i64_set("episodeIds");
 
     let all = runtime.acquisition.list_queue().await?;
     let target_map = load_target_scope_map_for_queue(&runtime, &all).await?;
-    let mut scoped = filter_queue_for_scope(&all, &target_map, scope, false);
-    scoped.retain(|(entry, mt)| {
-        let tid = entry
-            .tracked_download
-            .as_ref()
-            .and_then(|t| t.version_target_id)
-            .map(|v| v.as_i64());
-        if let Some(mid) = movie_id
-            && !(*mt == Some(MediaType::Movie) && tid == Some(mid))
-        {
-            return false;
-        }
-        if let Some(sid) = series_id
-            && !(matches!(mt, Some(MediaType::Series | MediaType::Anime)) && tid == Some(sid))
-        {
-            return false;
-        }
-        if let Some(ref allow) = episode_ids {
-            let matches_ep = entry
-                .tracked_download
-                .as_ref()
-                .is_some_and(|t| t.episode_ids.iter().any(|e| allow.contains(&e.as_i64())));
-            if !matches_ep {
-                return false;
-            }
-        }
-        true
-    });
+    let delayed = load_scoped_delayed_grabs(&runtime, scope).await?;
+    let mut rows: Vec<ScopedQueueRow<'_>> =
+        filter_queue_for_scope(&all, &target_map, scope, false)
+            .into_iter()
+            .map(|(e, mt)| ScopedQueueRow::Live(e, mt))
+            .chain(
+                delayed
+                    .iter()
+                    .map(|(d, mt)| ScopedQueueRow::Delayed(d, *mt)),
+            )
+            .collect();
+    filter_rows_by_query(&mut rows, &movie_ids, &series_ids, &episode_ids, &[]);
     let embed = EmbedOptions::from_query(&q);
-    let (detail_map, rf_map) = if embed.any() {
-        let tids = scoped
-            .iter()
-            .filter_map(|(e, _)| e.tracked_download.as_ref().and_then(|t| t.version_target_id));
+    let needs_series_meta = rows.iter().any(|r| match r {
+        ScopedQueueRow::Live(_, mt) => matches!(mt, Some(MediaType::Series | MediaType::Anime)),
+        ScopedQueueRow::Delayed(_, mt) => matches!(mt, MediaType::Series | MediaType::Anime),
+    });
+    let (detail_map, rf_map) = if embed.any() || needs_series_meta {
+        let tids = rows.iter().filter_map(ScopedQueueRow::version_target_id);
         load_target_detail_and_item_map(&runtime, tids).await?
     } else {
         (HashMap::new(), HashMap::new())
     };
-    let cover_ctx = crate::media::MediaCoverCtx {
-        scope,
-        cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     Ok(Json(Value::Array(
-        scoped
-            .into_iter()
-            .map(|(entry, mt)| queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, cover_ctx))
+        rows.into_iter()
+            .map(|row| match row {
+                ScopedQueueRow::Live(entry, mt) => {
+                    queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, &cover_ctx)
+                }
+                ScopedQueueRow::Delayed(d, mt) => {
+                    delayed_grab_to_arr(d, mt, embed, &detail_map, &rf_map, &cover_ctx)
+                }
+            })
             .collect(),
     )))
 }
@@ -517,7 +387,8 @@ pub async fn queue_status(
     let all = runtime.acquisition.list_queue().await?;
     let target_map = load_target_scope_map_for_queue(&runtime, &all).await?;
     let scoped = filter_queue_for_scope(&all, &target_map, scope, false);
-    let total = scoped.len();
+    let delayed_count = load_scoped_delayed_grabs(&runtime, scope).await?.len();
+    let total = scoped.len() + delayed_count;
     let mut errors = 0usize;
     let mut warnings = 0usize;
     for (entry, _) in &scoped {
@@ -563,10 +434,12 @@ pub async fn queue_status(
 
 #[cfg(test)]
 mod tests {
+    use super::delayed::{DELAYED_QUEUE_ID_OFFSET, SYNTHETIC_QUEUE_ID_BASE};
+    use super::mapping::{format_timeleft, normalize_arr_queue_status, synthetic_queue_id};
     use super::*;
 
     #[test]
-    fn format_timeleft_and_synthetic_queue_id_are_valid() {
+    fn format_timeleft_and_queue_id_ranges_are_disjoint() {
         assert_eq!(format_timeleft(None), None);
         assert_eq!(format_timeleft(Some(-10)), None);
         assert_eq!(format_timeleft(Some(3661)).as_deref(), Some("01:01:01"));
@@ -575,8 +448,26 @@ mod tests {
         let id1 = synthetic_queue_id("1", "abc123");
         let id2 = synthetic_queue_id("1", "abc123");
         let id3 = synthetic_queue_id("1", "def456");
-        assert!(id1 > 0);
+        assert!(id1 >= SYNTHETIC_QUEUE_ID_BASE);
+        assert!(id1 < i32::MAX as i64);
         assert_eq!(id1, id2);
         assert_ne!(id1, id3);
+
+        assert_eq!(
+            delayed_grab_id_from_queue_id(DELAYED_QUEUE_ID_OFFSET + 7).map(|id| id.as_i64()),
+            Some(7)
+        );
+        assert!(delayed_grab_id_from_queue_id(7).is_none());
+        assert!(delayed_grab_id_from_queue_id(id1).is_none());
+    }
+
+    #[test]
+    fn queue_status_normalization_matches_arr_v3_enum() {
+        assert_eq!(normalize_arr_queue_status("seeding"), "completed");
+        assert_eq!(normalize_arr_queue_status("moving"), "downloading");
+        assert_eq!(normalize_arr_queue_status("verifying"), "downloading");
+        assert_eq!(normalize_arr_queue_status("checking"), "downloading");
+        assert_eq!(normalize_arr_queue_status("stalled"), "queued");
+        assert_eq!(normalize_arr_queue_status("error"), "failed");
     }
 }

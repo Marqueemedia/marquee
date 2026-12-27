@@ -48,7 +48,7 @@ const PUBLIC_API_DESCRIPTION: &str = "\
 Curated external integration API for **Marquee v2**.
 
 ### Authentication
-Authenticate requests using a scoped API key created under **Settings → Security** in either header:
+Authenticate requests using a scoped API key created under **Settings → API & External Apps** in either header:
 - `X-Api-Key: mqk_...`
 - `Authorization: Bearer mqk_...`
 

@@ -4,14 +4,14 @@
 //! `episode_file_to_arr_json`. Does *not* own database loading (`scope_queries.rs`) or route handlers.
 //! Invariant: emits consistent Radarr/Sonarr v3 `mediaInfo`, `images[]`, and `statistics` shapes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Utc;
 use serde_json::{Value, json};
 
 use marquee_core::{MediaFileView, MediaItemDetail, VersionTargetDetail};
 use marquee_domain::parser::strip_known_extension;
-use marquee_domain::{ExternalIdProvider, MinimumAvailability};
+use marquee_domain::{ExternalIdProvider, MinimumAvailability, RatingSource};
 
 use super::formatting::{
     arr_languages_from_audio, arr_original_language, arr_quality_payload,
@@ -22,11 +22,33 @@ use super::formatting::{
 };
 use super::mediacover::{arr_season_images_json, arr_target_images_json};
 use crate::ArrScope;
+use crate::quality::indexer_flag_name_to_id;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct MediaCoverCtx {
     pub scope: ArrScope,
+    pub base_path: String,
     pub cache_enabled: bool,
+}
+
+fn file_indexer_flags_mask(flags: &[String]) -> i64 {
+    flags
+        .iter()
+        .filter_map(|f| indexer_flag_name_to_id(f))
+        .fold(0, |acc, bit| acc | bit)
+}
+
+fn build_alternate_titles_json(item: &MediaItemDetail) -> Vec<Value> {
+    item.aliases
+        .iter()
+        .map(|a| {
+            json!({
+                "sourceType": "tmdb",
+                "title": a.alias,
+                "cleanTitle": make_clean_title(&a.alias),
+            })
+        })
+        .collect()
 }
 
 fn build_media_info_json(file: &MediaFileView) -> Value {
@@ -54,6 +76,7 @@ pub(crate) fn movie_file_to_arr_json(
     file: &MediaFileView,
     target_id: i64,
     folder_abs: &str,
+    cutoff_met: bool,
 ) -> Value {
     let full_path = join_abs_path(folder_abs, &file.relative_path);
     let original_path = file.original_filename.clone().unwrap_or_default();
@@ -75,7 +98,10 @@ pub(crate) fn movie_file_to_arr_json(
         "releaseGroup": file.release_group.clone().unwrap_or_default(),
         "edition": file.edition.clone().unwrap_or_default(),
         "quality": arr_quality_payload(file.quality_tier.as_deref()),
+        "customFormats": [],
         "customFormatScore": file.custom_format_score.unwrap_or(0),
+        "indexerFlags": file_indexer_flags_mask(&file.indexer_flags),
+        "qualityCutoffNotMet": !cutoff_met,
         "languages": arr_languages_from_audio(file.audio_languages.as_deref()),
         "mediaInfo": build_media_info_json(file),
     })
@@ -86,6 +112,7 @@ pub(crate) fn episode_file_to_arr_json(
     target_id: i64,
     season_number: i32,
     folder_abs: &str,
+    cutoff_met: bool,
 ) -> Value {
     let full_path = join_abs_path(folder_abs, &file.relative_path);
     let original_path = file.original_filename.clone().unwrap_or_default();
@@ -107,7 +134,10 @@ pub(crate) fn episode_file_to_arr_json(
         "originalFilePath": original_path,
         "releaseGroup": file.release_group.clone().unwrap_or_default(),
         "quality": arr_quality_payload(file.quality_tier.as_deref()),
+        "customFormats": [],
         "customFormatScore": file.custom_format_score.unwrap_or(0),
+        "indexerFlags": file_indexer_flags_mask(&file.indexer_flags),
+        "qualityCutoffNotMet": !cutoff_met,
         "languages": arr_languages_from_audio(file.audio_languages.as_deref()),
         "mediaInfo": build_media_info_json(file),
     })
@@ -117,7 +147,7 @@ pub(crate) fn movie_to_arr_json(
     target: &VersionTargetDetail,
     item: &MediaItemDetail,
     rf_map: &HashMap<i64, String>,
-    cover_ctx: MediaCoverCtx,
+    cover_ctx: &MediaCoverCtx,
 ) -> Value {
     let s = &target.summary;
     let root_path = rf_map
@@ -128,7 +158,7 @@ pub(crate) fn movie_to_arr_json(
     let primary_file = target
         .files
         .first()
-        .map(|f| movie_file_to_arr_json(f, s.id.as_i64(), &folder_abs));
+        .map(|f| movie_file_to_arr_json(f, s.id.as_i64(), &folder_abs, s.cutoff_met));
     let min_avail = match s.minimum_availability {
         MinimumAvailability::Announced => "announced",
         MinimumAvailability::InCinemas => "inCinemas",
@@ -137,6 +167,7 @@ pub(crate) fn movie_to_arr_json(
     let last_write = item.artwork_updated_at.unwrap_or(item.updated_at);
     let images = arr_target_images_json(
         cover_ctx.scope,
+        &cover_ctx.base_path,
         cover_ctx.cache_enabled,
         s.id.as_i64(),
         item.poster_url.as_deref(),
@@ -154,14 +185,66 @@ pub(crate) fn movie_to_arr_json(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
+
+    let mut ratings = json!({
+        "imdb": {
+            "votes": item.imdb_votes.unwrap_or(0),
+            "value": item.imdb_rating.unwrap_or(0.0),
+            "type": "user",
+        },
+        "tmdb": {
+            "votes": item.tmdb_votes.unwrap_or(0),
+            "value": item.tmdb_rating.unwrap_or(0.0),
+            "type": "user",
+        },
+    });
+    if let Some(rmap) = ratings.as_object_mut() {
+        for r in &item.ratings {
+            match r.source {
+                RatingSource::RtCritics => {
+                    rmap.insert(
+                        "rottenTomatoes".to_string(),
+                        json!({
+                            "votes": r.votes.unwrap_or(0),
+                            "value": r.normalized_score,
+                            "type": "critic",
+                        }),
+                    );
+                }
+                RatingSource::Metacritic => {
+                    rmap.insert(
+                        "metacritic".to_string(),
+                        json!({
+                            "votes": r.votes.unwrap_or(0),
+                            "value": r.normalized_score,
+                            "type": "user",
+                        }),
+                    );
+                }
+                RatingSource::Trakt => {
+                    rmap.insert(
+                        "trakt".to_string(),
+                        json!({
+                            "votes": r.votes.unwrap_or(0),
+                            "value": r.score,
+                            "type": "user",
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 
     let mut obj = json!({
         "id": s.id.as_i64(),
         "title": item.title,
         "originalTitle": item.title,
         "originalLanguage": arr_original_language(item.original_language.as_deref()),
-        "alternateTitles": [],
+        "alternateTitles": build_alternate_titles_json(item),
         "sortTitle": item.sort_title,
         "cleanTitle": make_clean_title(&item.title),
         "titleSlug": make_title_slug(&item.title),
@@ -186,18 +269,7 @@ pub(crate) fn movie_to_arr_json(
         "studio": "",
         "youTubeTrailerId": "",
         "popularity": 0.0,
-        "ratings": {
-            "imdb": {
-                "votes": item.imdb_votes.unwrap_or(0),
-                "value": item.imdb_rating.unwrap_or(0.0),
-                "type": "user",
-            },
-            "tmdb": {
-                "votes": item.tmdb_votes.unwrap_or(0),
-                "value": item.tmdb_rating.unwrap_or(0.0),
-                "type": "user",
-            },
-        },
+        "ratings": ratings,
         "genres": item.genres.iter().map(|g| g.name.clone()).collect::<Vec<_>>(),
         "tags": s.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
         "added": s.created_at,
@@ -211,26 +283,43 @@ pub(crate) fn movie_to_arr_json(
         if let Some(mf) = primary_file {
             map.insert("movieFile".to_string(), mf);
         }
-        if let Some(dt) = format_arr_utc_datetime(
+        if item.collection_id.is_some()
+            && let Some(cname) = item.collection_name.as_deref().filter(|n| !n.trim().is_empty())
+        {
+            map.insert(
+                "collection".to_string(),
+                json!({
+                    "title": cname,
+                    "name": cname,
+                }),
+            );
+        }
+        let in_cinemas = format_arr_utc_datetime(
             item.movie_details
                 .as_ref()
                 .and_then(|d| d.in_cinemas_date.as_deref()),
-        ) {
-            map.insert("inCinemas".to_string(), json!(dt));
-        }
-        if let Some(dt) = format_arr_utc_datetime(
+        );
+        let digital_rel = format_arr_utc_datetime(
             item.movie_details
                 .as_ref()
                 .and_then(|d| d.digital_release_date.as_deref()),
-        ) {
-            map.insert("digitalRelease".to_string(), json!(dt));
-        }
-        if let Some(dt) = format_arr_utc_datetime(
+        );
+        let physical_rel = format_arr_utc_datetime(
             item.movie_details
                 .as_ref()
                 .and_then(|d| d.physical_release_date.as_deref()),
-        ) {
+        );
+        if let Some(dt) = in_cinemas.clone() {
+            map.insert("inCinemas".to_string(), json!(dt));
+        }
+        if let Some(dt) = digital_rel.clone() {
+            map.insert("digitalRelease".to_string(), json!(dt));
+        }
+        if let Some(dt) = physical_rel.clone() {
             map.insert("physicalRelease".to_string(), json!(dt));
+        }
+        if let Some(rel) = digital_rel.or(physical_rel).or(in_cinemas) {
+            map.insert("releaseDate".to_string(), json!(rel));
         }
     }
     obj
@@ -240,7 +329,7 @@ pub(crate) fn series_to_arr_json(
     target: &VersionTargetDetail,
     item: &MediaItemDetail,
     rf_map: &HashMap<i64, String>,
-    cover_ctx: MediaCoverCtx,
+    cover_ctx: &MediaCoverCtx,
 ) -> Value {
     let s = &target.summary;
     let root_path = rf_map
@@ -249,37 +338,104 @@ pub(crate) fn series_to_arr_json(
         .unwrap_or_default();
     let folder_abs = join_abs_path(&root_path, &s.folder_path);
 
-    // Aggregate per-season stats including disk usage from target files
-    let mut ep_to_season: HashMap<i64, i32> = HashMap::with_capacity(target.episodes.len());
-    // (total, monitored, files, monitored_with_file, any_mon, size_bytes)
-    let mut season_stats: BTreeMap<i32, (i32, i32, i32, i32, bool, i64)> = BTreeMap::new();
-    let mut series_mon_with_file: i32 = 0;
-    for ep in &target.episodes {
-        ep_to_season.insert(ep.episode_id.as_i64(), ep.season_number);
-        let entry = season_stats
-            .entry(ep.season_number)
-            .or_insert((0, 0, 0, 0, false, 0));
-        entry.0 += 1; // total
-        if ep.monitored {
-            entry.1 += 1; // monitored
-            entry.4 = true;
-            if ep.has_file {
-                entry.3 += 1; // monitored with file
-                series_mon_with_file += 1;
+    let now_utc = Utc::now();
+    let mut ep_air_map: HashMap<i64, Option<chrono::DateTime<Utc>>> = HashMap::new();
+    let mut first_aired: Option<chrono::DateTime<Utc>> = None;
+    let mut last_aired: Option<chrono::DateTime<Utc>> = None;
+    let mut prev_airing: Option<chrono::DateTime<Utc>> = None;
+    let mut next_airing: Option<chrono::DateTime<Utc>> = None;
+    for season in &item.seasons {
+        for ep in &season.episodes {
+            let dt = ep.air_timestamp.or_else(|| {
+                parse_iso_date(ep.air_date.as_deref())
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|ndt| chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+            });
+            ep_air_map.insert(ep.id.as_i64(), dt);
+            if season.season_number > 0
+                && let Some(dt) = dt
+            {
+                first_aired = Some(first_aired.map_or(dt, |cur| cur.min(dt)));
+                last_aired = Some(last_aired.map_or(dt, |cur| cur.max(dt)));
+                if dt <= now_utc {
+                    prev_airing = Some(prev_airing.map_or(dt, |cur| cur.max(dt)));
+                } else {
+                    next_airing = Some(next_airing.map_or(dt, |cur| cur.min(dt)));
+                }
             }
         }
+    }
+
+    #[derive(Default)]
+    struct SeasonAcc {
+        total: i32,
+        episode_count: i32,
+        files: i32,
+        any_mon: bool,
+        size_bytes: i64,
+        prev_airing: Option<chrono::DateTime<Utc>>,
+        next_airing: Option<chrono::DateTime<Utc>>,
+        release_groups: BTreeSet<String>,
+    }
+
+    // Aggregate per-season stats using Sonarr v4 unaired-episode exclusion:
+    // `episodeCount` only counts episodes that already have a file OR are monitored and aired.
+    let mut ep_to_season: HashMap<i64, i32> = HashMap::with_capacity(target.episodes.len());
+    let mut season_stats: BTreeMap<i32, SeasonAcc> = BTreeMap::new();
+    let mut series_episode_count: i32 = 0;
+    let mut series_file_count: i32 = 0;
+    let mut series_release_groups: BTreeSet<String> = BTreeSet::new();
+    for ep in &target.episodes {
+        ep_to_season.insert(ep.episode_id.as_i64(), ep.season_number);
+        let entry = season_stats.entry(ep.season_number).or_default();
+        entry.total += 1;
+        if ep.monitored {
+            entry.any_mon = true;
+        }
+        let air_dt = ep_air_map.get(&ep.episode_id.as_i64()).copied().flatten();
+        if let Some(dt) = air_dt {
+            if dt <= now_utc {
+                entry.prev_airing = Some(entry.prev_airing.map_or(dt, |cur| cur.max(dt)));
+            } else {
+                entry.next_airing = Some(entry.next_airing.map_or(dt, |cur| cur.min(dt)));
+            }
+        }
+        let is_aired = air_dt.is_some_and(|dt| dt <= now_utc);
         if ep.has_file {
-            entry.2 += 1; // file count
+            entry.files += 1;
+        }
+        let counts_in_ep_count = ep.has_file || (ep.monitored && is_aired);
+        if counts_in_ep_count {
+            entry.episode_count += 1;
+        }
+        if ep.season_number > 0 {
+            if ep.has_file {
+                series_file_count += 1;
+            }
+            if counts_in_ep_count {
+                series_episode_count += 1;
+            }
         }
     }
     for f in &target.files {
+        let rg = f
+            .release_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        if let Some(g) = rg {
+            series_release_groups.insert(g.to_string());
+        }
         if let Some(sn) = f
             .episode_ids
             .first()
             .and_then(|eid| ep_to_season.get(&eid.as_i64()).copied())
             && let Some(entry) = season_stats.get_mut(&sn)
         {
-            entry.5 = entry.5.saturating_add(f.size_bytes);
+            entry.size_bytes = entry.size_bytes.saturating_add(f.size_bytes);
+            if let Some(g) = rg {
+                entry.release_groups.insert(g.to_string());
+            }
         }
     }
 
@@ -298,29 +454,37 @@ pub(crate) fn series_to_arr_json(
     let regular_season_count = season_stats.keys().filter(|&&sn| sn > 0).count();
     let seasons: Vec<Value> = season_stats
         .into_iter()
-        .map(|(sn, (total, mon, files, mon_files, any_mon, size_bytes))| {
-            // Sonarr computes percentOfEpisodes against monitored episodes (or 100% if none monitored and none missing).
-            let pct = if mon > 0 {
-                (f64::from(mon_files) / f64::from(mon)) * 100.0
-            } else if total > 0 {
-                (f64::from(files) / f64::from(total)) * 100.0
+        .map(|(sn, acc)| {
+            let pct = if acc.episode_count > 0 {
+                (f64::from(acc.files) / f64::from(acc.episode_count)) * 100.0
             } else {
                 0.0
             };
+            let mut stats = json!({
+                "episodeFileCount": acc.files,
+                "episodeCount": acc.episode_count,
+                "totalEpisodeCount": acc.total,
+                "sizeOnDisk": acc.size_bytes,
+                "releaseGroups": acc.release_groups.into_iter().collect::<Vec<_>>(),
+                "percentOfEpisodes": pct,
+            });
+            if let Some(sm) = stats.as_object_mut() {
+                if let Some(dt) = acc.prev_airing {
+                    sm.insert("previousAiring".to_string(), json!(dt));
+                }
+                if let Some(dt) = acc.next_airing {
+                    sm.insert("nextAiring".to_string(), json!(dt));
+                }
+            }
             let mut season_obj = json!({
                 "seasonNumber": sn,
-                "monitored": any_mon,
-                "statistics": {
-                    "episodeFileCount": files,
-                    "episodeCount": mon,
-                    "totalEpisodeCount": total,
-                    "sizeOnDisk": size_bytes,
-                    "percentOfEpisodes": pct,
-                }
+                "monitored": acc.any_mon,
+                "statistics": stats,
             });
             if let Some(poster) = season_poster_map.get(&sn).copied()
                 && let Some(imgs) = arr_season_images_json(
                     cover_ctx.scope,
+                    &cover_ctx.base_path,
                     cover_ctx.cache_enabled,
                     s.id.as_i64(),
                     sn,
@@ -342,6 +506,7 @@ pub(crate) fn series_to_arr_json(
         .unwrap_or("standard");
     let images = arr_target_images_json(
         cover_ctx.scope,
+        &cover_ctx.base_path,
         cover_ctx.cache_enabled,
         s.id.as_i64(),
         item.poster_url.as_deref(),
@@ -351,45 +516,30 @@ pub(crate) fn series_to_arr_json(
         last_write,
     );
     let total_eps = target.episodes.len() as i32;
-    let pct = if s.monitored_episode_count > 0 {
-        (f64::from(series_mon_with_file) / f64::from(s.monitored_episode_count)) * 100.0
-    } else if total_eps > 0 {
-        (f64::from(s.available_episode_count) / f64::from(total_eps)) * 100.0
+    let pct = if series_episode_count > 0 {
+        (f64::from(series_file_count) / f64::from(series_episode_count)) * 100.0
     } else {
         0.0
     };
     let norm_status = normalize_sonarr_status(&item.status);
-    let now_utc = Utc::now();
-    let mut first_aired: Option<chrono::DateTime<Utc>> = None;
-    let mut last_aired: Option<chrono::DateTime<Utc>> = None;
-    let mut prev_airing: Option<chrono::DateTime<Utc>> = None;
-    let mut next_airing: Option<chrono::DateTime<Utc>> = None;
-    for season in &item.seasons {
-        if season.season_number <= 0 {
-            continue;
-        }
-        for ep in &season.episodes {
-            let dt = ep.air_timestamp.or_else(|| {
-                parse_iso_date(ep.air_date.as_deref())
-                    .and_then(|d| d.and_hms_opt(0, 0, 0))
-                    .map(|ndt| chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
-            });
-            if let Some(dt) = dt {
-                first_aired = Some(first_aired.map_or(dt, |cur| cur.min(dt)));
-                last_aired = Some(last_aired.map_or(dt, |cur| cur.max(dt)));
-                if dt <= now_utc {
-                    prev_airing = Some(prev_airing.map_or(dt, |cur| cur.max(dt)));
-                } else {
-                    next_airing = Some(next_airing.map_or(dt, |cur| cur.min(dt)));
-                }
-            }
-        }
-    }
 
+    let ratings = json!({
+        "votes": item.imdb_votes.or(item.tmdb_votes).unwrap_or(0),
+        "value": item.imdb_rating.or(item.tmdb_rating).unwrap_or(0.0),
+    });
+    let statistics = json!({
+        "seasonCount": regular_season_count,
+        "episodeFileCount": series_file_count,
+        "episodeCount": series_episode_count,
+        "totalEpisodeCount": total_eps,
+        "sizeOnDisk": s.total_size_bytes,
+        "releaseGroups": series_release_groups.into_iter().collect::<Vec<_>>(),
+        "percentOfEpisodes": pct,
+    });
     let mut obj = json!({
         "id": s.id.as_i64(),
         "title": item.title,
-        "alternateTitles": [],
+        "alternateTitles": build_alternate_titles_json(item),
         "sortTitle": item.sort_title,
         "cleanTitle": make_clean_title(&item.title),
         "titleSlug": make_title_slug(&item.title),
@@ -416,22 +566,12 @@ pub(crate) fn series_to_arr_json(
         "tvMazeId": ext_id_int(item, ExternalIdProvider::Tvmaze).unwrap_or(0),
         "imdbId": ext_id_str(item, ExternalIdProvider::Imdb).unwrap_or_default(),
         "certification": item.content_rating.clone().unwrap_or_default(),
-        "ratings": {
-            "votes": item.imdb_votes.or(item.tmdb_votes).unwrap_or(0),
-            "value": item.imdb_rating.or(item.tmdb_rating).unwrap_or(0.0),
-        },
+        "ratings": ratings,
         "seriesType": series_type,
         "genres": item.genres.iter().map(|g| g.name.clone()).collect::<Vec<_>>(),
         "tags": s.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
         "added": s.created_at,
-        "statistics": {
-            "seasonCount": regular_season_count,
-            "episodeFileCount": s.available_episode_count,
-            "episodeCount": s.monitored_episode_count,
-            "totalEpisodeCount": total_eps,
-            "sizeOnDisk": s.total_size_bytes,
-            "percentOfEpisodes": pct,
-        },
+        "statistics": statistics,
     });
     if let Some(map) = obj.as_object_mut() {
         if let Some(dt) = first_aired {

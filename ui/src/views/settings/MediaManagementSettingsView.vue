@@ -2,8 +2,8 @@
 /**
  * Media management settings view for naming, importing safety, bulk organize, and exclusions (`/settings/media-management`).
  *
- * Uses `useAuthStore` (refreshing Read-Only Safe Mode state on save) and `useJobsStore`
- * across Naming Templates, Importing & Safety, Bulk Organize, and Import Exclusions tabs.
+ * Uses `useAuthStore` (refreshing Read-Only Safe Mode state on save), `useJobsStore`, and
+ * `useSettingsTab` across Naming Templates, Importing & Safety, and Bulk Organize tabs.
  * Route requires `system.settings`.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -11,7 +11,6 @@ import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import BulkOrganizeTab from '@/components/settings/media-management/BulkOrganizeTab.vue';
-import ImportExclusionsTab from '@/components/settings/media-management/ImportExclusionsTab.vue';
 import ImportingSafetyTab from '@/components/settings/media-management/ImportingSafetyTab.vue';
 import NamingTemplatesTab from '@/components/settings/media-management/NamingTemplatesTab.vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
@@ -19,10 +18,8 @@ import {
   cleanupRecycleBin,
   getMediaManagementConfig,
   getNamingReference,
-  listImportExclusions,
   previewNaming,
   putMediaManagementConfig,
-  type ImportExclusionResponse,
   type MediaManagementConfig,
   type NamingPresetsResponse,
   type NamingPreviewSet,
@@ -34,6 +31,7 @@ import {
   type AutomationSettingsDto,
 } from '@/api/settings';
 import { triggerArtworkSync } from '@/api/system';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt } from '@/lib/formUtils';
 import { useAuthStore } from '@/stores/auth';
@@ -48,7 +46,11 @@ const PRESET_LABELS: Record<'trash' | 'plex' | 'jellyfin', string> = {
 const auth = useAuthStore();
 const jobsStore = useJobsStore();
 
-const activeTab = ref<'naming' | 'importing' | 'organize' | 'exclusions'>('naming');
+const MEDIA_MGMT_TAB_IDS = ['naming', 'importing', 'organize'] as const;
+const activeTab = useSettingsTab<'naming' | 'importing' | 'organize'>(
+  () => MEDIA_MGMT_TAB_IDS,
+  'naming',
+);
 const loading = ref(true);
 const saving = ref(false);
 const error = ref('');
@@ -64,7 +66,6 @@ const tokens = ref<TokenDoc[]>([]);
 const presets = ref<NamingPresetsResponse | null>(null);
 const ffprobeAvailable = ref(false);
 const readOnlyEnvLocked = ref(false);
-const exclusions = ref<ImportExclusionResponse[]>([]);
 const libraries = ref<LibraryResponse[]>([]);
 
 const confirmCleanupOpen = ref(false);
@@ -102,16 +103,14 @@ const tabs = computed(() => [
   { id: 'naming', label: 'Naming & Folders' },
   { id: 'importing', label: 'Importing & Safety' },
   { id: 'organize', label: 'Bulk Organize' },
-  { id: 'exclusions', label: 'Import Exclusions', count: exclusions.value.length },
 ]);
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [cfg, exc, libs, auto, namingRef] = await Promise.all([
+    const [cfg, libs, auto, namingRef] = await Promise.all([
       getMediaManagementConfig(),
-      listImportExclusions({ page: 1, page_size: 100 }),
       listLibraries(),
       getAutomationSettings().catch(() => null),
       getNamingReference().catch(() => null),
@@ -129,7 +128,6 @@ async function loadAll(): Promise<void> {
       ffprobeAvailable.value = namingRef.ffprobe_available;
       readOnlyEnvLocked.value = namingRef.read_only_env_locked;
     }
-    exclusions.value = exc.items;
     libraries.value = libs;
     preview.value = await previewNaming(cfg).catch(() => null);
   } catch (err) {
@@ -293,7 +291,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Configure file &amp; folder naming templates, hardlinks, Recycle Bin, Read-Only Safe Mode, bulk renaming, and import exclusions.
+      Configure file &amp; folder naming templates, hardlinks, Recycle Bin, sidecars, Read-Only Safe Mode, and bulk renaming.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Media management sections" />
@@ -346,16 +344,9 @@ onBeforeUnmount(() => {
     />
 
     <BulkOrganizeTab
-      v-else-if="activeTab === 'organize'"
+      v-else
       :libraries="libraries"
       :is-read-only-effective="isReadOnlyEffective"
-      @feedback="feedback = $event"
-      @error="error = $event"
-    />
-
-    <ImportExclusionsTab
-      v-else-if="activeTab === 'exclusions'"
-      v-model:exclusions="exclusions"
       @feedback="feedback = $event"
       @error="error = $event"
     />

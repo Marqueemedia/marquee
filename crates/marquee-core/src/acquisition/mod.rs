@@ -45,9 +45,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use marquee_db::entities::{anime_id_mappings, media_external_ids, media_items};
 use marquee_db::DbPools;
-use marquee_domain::{IndexerId, MediaType};
+use marquee_domain::{DownloadProtocol, EpisodeId, IndexerId, MediaType, VersionTargetId};
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::indexers::IndexerCapabilities;
 use marquee_integrations::quality_sync::{
@@ -102,6 +103,27 @@ impl Expiry<(i64, i64), Option<IndexerCapabilities>> for IndexerCapsExpiry {
     }
 }
 
+/// Snapshot of an evaluated indexer search result stored in the instance-owned GUID cache so
+/// standard Arr `POST /release { guid, indexerId }` grabs succeed without requiring a second live
+/// indexer search or `movieId`/`seriesId` fields.
+#[derive(Debug, Clone)]
+pub struct CachedSearchRelease {
+    pub version_target_id: VersionTargetId,
+    pub episode_ids: Vec<EpisodeId>,
+    pub is_movie: bool,
+    pub title: String,
+    pub download_url_redacted: String,
+    pub protocol: DownloadProtocol,
+    pub indexer_id: IndexerId,
+    pub indexer_name: String,
+    pub quality: String,
+    pub custom_format_score: i32,
+    pub size_bytes: Option<i64>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub info_hash: Option<String>,
+    pub is_season_pack: bool,
+}
+
 #[derive(Clone)]
 pub struct AcquisitionService {
     pub(crate) db: DbPools,
@@ -114,6 +136,7 @@ pub struct AcquisitionService {
     pub(crate) http_resilience: HttpResilience,
     pub(crate) seadex: SeaDexClient,
     pub(crate) grab_url_cache: moka::future::Cache<String, SecretString>,
+    pub(crate) release_guid_cache: moka::future::Cache<String, CachedSearchRelease>,
     pub(crate) indexer_caps_cache: moka::future::Cache<(i64, i64), Option<IndexerCapabilities>>,
     pub(crate) data_dir: Option<PathBuf>,
 }
@@ -134,6 +157,10 @@ impl AcquisitionService {
             .max_capacity(20_000)
             .time_to_live(Duration::from_secs(30 * 60))
             .build();
+        let release_guid_cache = moka::future::Cache::builder()
+            .max_capacity(2_000)
+            .time_to_live(Duration::from_secs(30 * 60))
+            .build();
         let indexer_caps_cache = moka::future::Cache::builder()
             .max_capacity(500)
             .expire_after(IndexerCapsExpiry)
@@ -152,6 +179,7 @@ impl AcquisitionService {
             http_resilience,
             seadex,
             grab_url_cache,
+            release_guid_cache,
             indexer_caps_cache,
             data_dir: None,
         }
@@ -280,6 +308,65 @@ impl AcquisitionService {
         self.grab_url_cache
             .insert(redacted.to_string(), real_secret)
             .await;
+    }
+
+    /// Caches evaluated search results by GUID (and `indexer_id:guid`) in the instance-owned
+    /// `release_guid_cache` so standard Arr `{ guid, indexerId }` grabs work immediately.
+    pub async fn remember_search_releases(
+        &self,
+        target_id: VersionTargetId,
+        is_movie: bool,
+        releases: &[EvaluatedReleaseView],
+    ) {
+        for r in releases {
+            let guid = r.guid.trim();
+            if guid.is_empty() {
+                continue;
+            }
+            let entry = CachedSearchRelease {
+                version_target_id: target_id,
+                episode_ids: r.matched_episode_ids.clone(),
+                is_movie,
+                title: r.title.clone(),
+                download_url_redacted: r.download_url_redacted.clone(),
+                protocol: r.protocol,
+                indexer_id: r.indexer_id,
+                indexer_name: r.indexer_name.clone(),
+                quality: r.quality.clone(),
+                custom_format_score: r.custom_format_score,
+                size_bytes: r.size_bytes.and_then(|s| i64::try_from(s).ok()),
+                published_at: r.published_at,
+                info_hash: r.info_hash.clone(),
+                is_season_pack: r.is_season_pack,
+            };
+            self.release_guid_cache
+                .insert(format!("{}:{guid}", r.indexer_id.as_i64()), entry.clone())
+                .await;
+            self.release_guid_cache
+                .insert(guid.to_string(), entry)
+                .await;
+        }
+    }
+
+    /// Looks up a previously searched release by GUID (preferring exact `indexer_id:guid` match).
+    pub async fn lookup_cached_release_by_guid(
+        &self,
+        indexer_id: Option<IndexerId>,
+        guid: &str,
+    ) -> Option<CachedSearchRelease> {
+        let trimmed = guid.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(iid) = indexer_id
+            && let Some(hit) = self
+                .release_guid_cache
+                .get(&format!("{}:{trimmed}", iid.as_i64()))
+                .await
+        {
+            return Some(hit);
+        }
+        self.release_guid_cache.get(trimmed).await
     }
 
     /// Resolve a grab request's `download_url`, swapping any cached redacted URL back to its

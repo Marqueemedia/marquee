@@ -117,16 +117,23 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await flushPromises();
     expect(wrapper.find('[data-readonly-banner]').exists()).toBe(true);
 
-    // Switch to Settings Mode and filter live
+    // Switch to Settings Mode and verify 4 groups (no PERSONAL group in admin rail) + live filter
     await router.push('/settings/general');
     await flushPromises();
     expect(wrapper.text()).toContain('Back to Marquee');
+    const settingsNavText = wrapper.find('nav').text();
+    expect(settingsNavText).toContain('MEDIA & LIBRARIES');
+    expect(settingsNavText).toContain('ACQUISITION');
+    expect(settingsNavText).toContain('CONNECTIONS');
+    expect(settingsNavText).toContain('ACCESS & SYSTEM');
+    expect(settingsNavText).not.toContain('PERSONAL');
+    expect(settingsNavText).not.toContain('Appearance & Theme');
     const filterInput = wrapper.find('input[placeholder="Filter settings…"]');
     expect(filterInput.exists()).toBe(true);
     await filterInput.setValue('qbittorrent');
     await flushPromises();
     expect(wrapper.find('nav').text()).toContain('Download Clients');
-    expect(wrapper.find('nav').text()).not.toContain('Users & Roles');
+    expect(wrapper.find('nav').text()).not.toContain('Users & Access');
   });
 
   it('GlobalSearch renders media before people and opens full-page /search on Enter', async () => {
@@ -293,6 +300,10 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await input.trigger('focus');
     // Empty query surfaces quick actions immediately
     expect(searchWrapper.text()).toContain('QUICK ACTIONS');
+
+    await input.setValue('> appearance');
+    await flushPromises();
+    expect(searchWrapper.text()).toContain('Appearance & Theme');
 
     await input.setValue('> qbittorrent');
     await flushPromises();

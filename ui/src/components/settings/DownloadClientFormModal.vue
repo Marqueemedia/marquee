@@ -589,7 +589,7 @@ async function submit(): Promise<void> {
           </button>
         </div>
         <p class="text-[11px] text-muted">
-          {{ tags.length > 0 ? 'Leave empty for a general-purpose client, or select tags to route matching titles here.' : 'No tags configured yet. Create tags in Settings → Libraries to route downloads by tag.' }}
+          {{ tags.length > 0 ? 'Leave empty for a general-purpose client, or select tags to route matching titles here.' : 'No tags configured yet. Create tags in Settings → Libraries → Tags to route downloads by tag.' }}
         </p>
       </div>
 

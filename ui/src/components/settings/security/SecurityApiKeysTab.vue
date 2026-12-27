@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * API Keys tab panel for `/settings/security`.
+ * API Keys tab panel for `/settings/integrations?tab=keys`.
  *
  * Owns least-privilege scope presets, key creation form, dismissible one-time revealed key banner
- * (with timer cleanup), key list rows, and pointer to External Apps URLs.
+ * (with timer cleanup), key list rows, and pointer to `*arr v3` / native API endpoints.
  */
 import { computed, onBeforeUnmount, ref } from 'vue';
 import { Check, Copy, KeyRound, Link2, Pencil, Plus, Trash2, X } from 'lucide-vue-next';
@@ -367,7 +367,7 @@ async function copyRevealed(): Promise<void> {
       <div class="flex items-center gap-2 min-w-0 text-muted">
         <Link2 class="h-3.5 w-3.5 text-accent shrink-0" />
         <span>
-          Need Radarr/Sonarr v3 shims, Native API v1, or Cross-Seed connection URLs?
+          Need Radarr/Sonarr v3 shims, per-library endpoints, or Native API v1 URLs?
         </span>
       </div>
       <button
@@ -375,7 +375,7 @@ async function copyRevealed(): Promise<void> {
         class="btn btn-sm shrink-0"
         @click="emit('openIntegrations')"
       >
-        <span>Open External Apps →</span>
+        <span>View *arr &amp; API Endpoints →</span>
       </button>
     </div>
   </section>

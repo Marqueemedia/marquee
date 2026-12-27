@@ -11,14 +11,15 @@ use std::sync::Arc;
 use axum::{Json, extract::State, http::StatusCode};
 use serde_json::Value;
 
-use marquee_core::{AppRuntime, TargetListFilter, UpdateVersionTargetInput};
+use marquee_core::{AppRuntime, TargetListFilter, UpdateMediaItemInput, UpdateVersionTargetInput};
 use marquee_domain::{
-    ExternalIdProvider, MediaType, MonitorNewItems, QualityProfileId, TagId, VersionTargetId,
+    ExternalIdProvider, MediaType, MonitorNewItems, QualityProfileId, SeriesType, TagId,
+    VersionTargetId,
 };
 
 use super::super::{
-    MediaCoverCtx, list_scoped_targets, list_targets_with_filter, load_scoped_target_and_item,
-    mediacover_cache_enabled, root_folder_path_map, series_to_arr_json,
+    list_scoped_targets, list_targets_with_filter, load_mediacover_ctx,
+    load_scoped_target_and_item, root_folder_path_map, series_to_arr_json,
 };
 use crate::{
     ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrRequireLibraryManage,
@@ -49,10 +50,7 @@ pub async fn list_series(
         return Ok(Json(Value::Array(Vec::new())));
     }
 
-    let cover_ctx = MediaCoverCtx {
-        scope,
-        cache_enabled: mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
 
     // Fast path when ?tvdbId= is supplied: indexed lookup instead of scanning all targets.
     let target_ids: Vec<VersionTargetId> = if let Some(tvdb) = q.get_i32("tvdbId") {
@@ -100,7 +98,7 @@ pub async fn list_series(
         if !matches!(item.media_type, MediaType::Series | MediaType::Anime) {
             continue;
         }
-        out.push(series_to_arr_json(&detail, &item, &rf_map, cover_ctx));
+        out.push(series_to_arr_json(&detail, &item, &rf_map, &cover_ctx));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -117,15 +115,8 @@ pub async fn get_series(
             .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    Ok(Json(series_to_arr_json(
-        &detail,
-        &item,
-        &rf_map,
-        MediaCoverCtx {
-            scope,
-            cache_enabled: mediacover_cache_enabled(&runtime).await,
-        },
-    )))
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    Ok(Json(series_to_arr_json(&detail, &item, &rf_map, &cover_ctx)))
 }
 
 pub async fn update_series_by_path(
@@ -157,9 +148,32 @@ async fn update_series_inner(
     id: i64,
     body: Value,
 ) -> Result<Json<Value>, ArrError> {
-    let (_existing, _existing_item) =
+    let (existing, _existing_item) =
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
             .await?;
+
+    if let Some(raw_st) = body.get("seriesType").and_then(Value::as_str) {
+        let parsed = match raw_st.trim().to_ascii_lowercase().as_str() {
+            "standard" => SeriesType::Standard,
+            "daily" => SeriesType::Daily,
+            "anime" => SeriesType::Anime,
+            other => {
+                return Err(ArrError::bad_request(format!(
+                    "Invalid seriesType '{other}'; expected 'standard', 'daily', or 'anime'"
+                )));
+            }
+        };
+        let _ = runtime
+            .catalog
+            .update_media_item(
+                existing.summary.media_item_id,
+                UpdateMediaItemInput {
+                    series_type: Some(parsed),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
 
     let qp = body
         .get("qualityProfileId")
@@ -239,15 +253,8 @@ async fn update_series_inner(
         .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    Ok(Json(series_to_arr_json(
-        &updated,
-        &item,
-        &rf_map,
-        MediaCoverCtx {
-            scope,
-            cache_enabled: mediacover_cache_enabled(&runtime).await,
-        },
-    )))
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    Ok(Json(series_to_arr_json(&updated, &item, &rf_map, &cover_ctx)))
 }
 
 pub async fn delete_series(

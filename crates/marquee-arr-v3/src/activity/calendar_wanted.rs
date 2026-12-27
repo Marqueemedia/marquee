@@ -4,6 +4,7 @@
 //! with shared pagination (`list_wanted_inner`). Does *not* own SQL read models (`marquee-core`).
 //! Invariant: read-only `GET` handlers respecting `scoped_library_id`; zero direct SeaORM queries.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -15,9 +16,8 @@ use marquee_core::{AppRuntime, AuthPrincipal, WantedFilter};
 use marquee_domain::MediaType;
 
 use crate::media::{
-    MediaCoverCtx, format_arr_utc_datetime, format_single_episode_arr,
-    load_target_detail_and_item_map, mediacover_cache_enabled, movie_to_arr_json,
-    series_to_arr_json,
+    format_arr_utc_datetime, format_single_episode_arr, load_mediacover_ctx,
+    load_target_detail_and_item_map, movie_to_arr_json, series_to_arr_json,
 };
 use crate::{ArrError, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
 
@@ -62,25 +62,39 @@ pub async fn list_calendar(
         .filter(|e| scope.allows_library(e.library_id, e.media_type))
         .collect();
 
-    let cover_ctx = MediaCoverCtx {
-        scope,
-        cache_enabled: mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let (detail_map, rf_map) = load_target_detail_and_item_map(
         &runtime,
         entries.iter().map(|e| e.version_target_id),
     )
     .await?;
+    let tags_filter = q.get_i64_set("tags");
+    let mut seen_movie_targets: HashSet<i64> = HashSet::new();
 
     let out: Vec<Value> = entries
         .into_iter()
-        .map(|e| {
+        .filter_map(|e| {
             let utc_date = format_arr_utc_datetime(Some(&e.date))
                 .unwrap_or_else(|| format!("{}T00:00:00Z", e.date));
             let tid = e.version_target_id.as_i64();
+            if let Some(ref req_tags) = tags_filter {
+                let matches_tag = detail_map.get(&tid).is_some_and(|(detail, _)| {
+                    detail
+                        .summary
+                        .tag_ids
+                        .iter()
+                        .any(|t| req_tags.contains(&t.as_i64()))
+                });
+                if !matches_tag {
+                    return None;
+                }
+            }
             if e.media_type == MediaType::Movie {
+                if !seen_movie_targets.insert(tid) {
+                    return None;
+                }
                 if let Some((detail, item)) = detail_map.get(&tid) {
-                    let mut movie_json = movie_to_arr_json(detail, item, &rf_map, cover_ctx);
+                    let mut movie_json = movie_to_arr_json(detail, item, &rf_map, &cover_ctx);
                     if let Some(map) = movie_json.as_object_mut()
                         && !map.contains_key("digitalRelease")
                         && !map.contains_key("physicalRelease")
@@ -88,7 +102,7 @@ pub async fn list_calendar(
                     {
                         map.insert("digitalRelease".to_string(), json!(utc_date));
                     }
-                    movie_json
+                    Some(movie_json)
                 } else {
                     let mut obj = json!({
                         "id": tid,
@@ -111,7 +125,7 @@ pub async fn list_calendar(
                             map.insert("physicalRelease".to_string(), json!(utc_date));
                         }
                     }
-                    obj
+                    Some(obj)
                 }
             } else {
                 let ep_id = e.episode_id.map(|id| id.as_i64()).unwrap_or(0);
@@ -141,7 +155,7 @@ pub async fn list_calendar(
                             Some(&rf_map),
                         )
                         .unwrap_or_else(fallback_ep);
-                        (ep, series_to_arr_json(detail, item, &rf_map, cover_ctx))
+                        (ep, series_to_arr_json(detail, item, &rf_map, &cover_ctx))
                     } else {
                         (
                             fallback_ep(),
@@ -163,7 +177,7 @@ pub async fn list_calendar(
                         .or_insert_with(|| json!(utc_date));
                     map.insert("series".to_string(), series_json);
                 }
-                ep_json
+                Some(ep_json)
             }
         })
         .collect();
@@ -177,10 +191,7 @@ async fn format_wanted_records(
     is_missing: bool,
     embed: EmbedOptions,
 ) -> Result<Vec<Value>, ArrError> {
-    let cover_ctx = MediaCoverCtx {
-        scope,
-        cache_enabled: mediacover_cache_enabled(runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(runtime, scope).await;
     let has_file = !is_missing;
     let (detail_map, rf_map) = load_target_detail_and_item_map(
         runtime,
@@ -194,7 +205,7 @@ async fn format_wanted_records(
             let tid = w.version_target_id.as_i64();
             if w.media_type == MediaType::Movie {
                 if let Some((detail, item)) = detail_map.get(&tid) {
-                    movie_to_arr_json(detail, item, &rf_map, cover_ctx)
+                    movie_to_arr_json(detail, item, &rf_map, &cover_ctx)
                 } else {
                     json!({
                         "id": tid,
@@ -238,7 +249,7 @@ async fn format_wanted_records(
                             Some(&rf_map),
                         )
                         .unwrap_or_else(fallback_ep);
-                        (ep, Some(series_to_arr_json(detail, item, &rf_map, cover_ctx)))
+                        (ep, Some(series_to_arr_json(detail, item, &rf_map, &cover_ctx)))
                     } else {
                         (fallback_ep(), None)
                     };
@@ -263,6 +274,62 @@ async fn format_wanted_records(
         .collect())
 }
 
+fn sort_wanted_records(records: &mut [Value], q: &ArrQuery) {
+    let key = q
+        .sort_key()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if key.is_empty() {
+        return;
+    }
+    let asc = matches!(
+        q.sort_direction()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("ascending" | "asc")
+    );
+    records.sort_by(|a, b| {
+        let ord = match key.as_str() {
+            "airdateutc" | "airdate" => a
+                .get("airDateUtc")
+                .or_else(|| a.get("airDate"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(
+                    b.get("airDateUtc")
+                        .or_else(|| b.get("airDate"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                ),
+            "title" | "sorttitle" | "series.sorttitle" => a
+                .get("sortTitle")
+                .or_else(|| a.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(
+                    &b.get("sortTitle")
+                        .or_else(|| b.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                ),
+            "year" => a
+                .get("year")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .cmp(&b.get("year").and_then(Value::as_i64).unwrap_or(0)),
+            "status" => a
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("status").and_then(Value::as_str).unwrap_or("")),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+}
+
 async fn list_wanted_inner(
     runtime: &AppRuntime,
     scope: ArrScope,
@@ -284,8 +351,15 @@ async fn list_wanted_inner(
     } else {
         runtime.read_models.wanted_cutoff(filter).await?
     };
-    let records =
-        format_wanted_records(runtime, scope, res.items, is_missing, EmbedOptions::from_query(&q)).await?;
+    let mut records = format_wanted_records(
+        runtime,
+        scope,
+        res.items,
+        is_missing,
+        EmbedOptions::from_query(&q),
+    )
+    .await?;
+    sort_wanted_records(&mut records, &q);
     Ok(Json(arr_page_response(
         &q,
         res.page,

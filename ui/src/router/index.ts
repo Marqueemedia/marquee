@@ -180,10 +180,6 @@ export const routes: RouteRecordRaw[] = [
     'system.settings',
     'library.manage',
   ]),
-  settings('tags', 'tags', () => import('@/views/settings/TagsSettingsView.vue'), [
-    'system.settings',
-    'library.manage',
-  ]),
   settings('versions', 'versions', () => import('@/views/settings/VersionsSettingsView.vue'), [
     'system.settings',
     'library.manage',
@@ -192,29 +188,65 @@ export const routes: RouteRecordRaw[] = [
     import('@/views/settings/MediaManagementSettingsView.vue'),
   ),
   settings('quality', 'quality', () => import('@/views/settings/QualitySettingsView.vue')),
+  settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('indexers', 'indexers', () => import('@/views/settings/IndexersSettingsView.vue')),
   settings('downloads', 'downloads', () => import('@/views/settings/DownloadsSettingsView.vue')),
-  settings('media-servers', 'media-servers', () => import('@/views/settings/MediaServersSettingsView.vue')),
-  settings('integrations', 'integrations', () => import('@/views/settings/IntegrationsSettingsView.vue')),
-  settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('import-lists', 'import-lists', () => import('@/views/settings/ImportListsSettingsView.vue'), [
     'system.settings',
   ]),
+  settings('media-servers', 'media-servers', () => import('@/views/settings/MediaServersSettingsView.vue')),
   settings('notifications', 'notifications', () => import('@/views/settings/NotificationsSettingsView.vue')),
-  settings('auth', 'auth', () => import('@/views/settings/AuthSettingsView.vue')),
-  settings('requests', 'requests', () => import('@/views/settings/RequestsSettingsView.vue'), [
-    'system.settings',
-    'requests.manage',
+  settings('integrations', 'integrations', () => import('@/views/settings/IntegrationsSettingsView.vue')),
+  settings('users', 'users', () => import('@/views/settings/UsersAccessSettingsView.vue'), [
     'system.users',
+    'requests.manage',
+    'system.settings',
   ]),
-  settings('iam', 'iam', () => import('@/views/settings/IamSettingsView.vue'), ['system.users']),
-  settings('security', 'security', () => import('@/views/settings/SecuritySettingsView.vue'), [
+  settings('auth', 'auth', () => import('@/views/settings/AuthSettingsView.vue')),
+  settings('general', 'general', () => import('@/views/settings/GeneralSettingsView.vue')),
+  settings('system', 'system', () => import('@/views/settings/SystemSettingsView.vue'), [
     'system.settings',
     'system.audit',
-    'system.users',
   ]),
-  settings('general', 'general', () => import('@/views/settings/GeneralSettingsView.vue')),
-  settings('system', 'system', () => import('@/views/settings/SystemSettingsView.vue')),
+
+  // Backwards-compatible redirects for retired settings routes.
+  {
+    path: '/settings/tags',
+    redirect: () => ({ path: '/settings/libraries', query: { tab: 'tags' } }),
+  },
+  {
+    path: '/settings/iam',
+    redirect: (to) => ({
+      path: '/settings/users',
+      query: { tab: to.query.tab === 'roles' ? 'roles' : 'users' },
+    }),
+  },
+  {
+    path: '/settings/requests',
+    redirect: (to) => ({
+      path: '/settings/users',
+      query: { tab: to.query.tab === 'defaults' ? 'defaults' : 'users' },
+    }),
+  },
+  {
+    path: '/settings/security',
+    redirect: (to) => {
+      const auth = useAuthStore();
+      if (to.query.tab === 'audit' && auth.hasPermission('system.audit')) {
+        return { path: '/settings/system', query: { tab: 'audit' } };
+      }
+      if (to.query.tab === 'sessions') {
+        return '/account/profile';
+      }
+      if (auth.hasPermission('system.audit') && !auth.hasPermission('system.settings')) {
+        return { path: '/settings/system', query: { tab: 'audit' } };
+      }
+      if (auth.hasPermission('system.settings')) {
+        return { path: '/settings/integrations', query: { tab: 'keys' } };
+      }
+      return '/account/profile';
+    },
+  },
 
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ];

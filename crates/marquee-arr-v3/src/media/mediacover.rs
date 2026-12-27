@@ -24,22 +24,42 @@ use marquee_domain::{
 
 use crate::{ArrError, ArrQuery, ArrScope, ArrScopeExt};
 
+/// Extracts the normalized subpath prefix (e.g. `"/marquee"` or `""`) from `PUBLIC_URL`.
+pub(crate) fn extract_public_base_path(public_url: &str) -> String {
+    let trimmed = public_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = url::Url::parse(trimmed)
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|_| String::new());
+    let cleaned = path.trim_matches('/');
+    if cleaned.is_empty() || cleaned.contains("//") {
+        String::new()
+    } else {
+        format!("/{cleaned}")
+    }
+}
+
 /// Canonical Arr v3 mount prefix for the active scope (matches `/api/v3/system/status` `urlBase`).
-pub(crate) fn arr_scope_prefix(scope: ArrScope) -> String {
-    match scope {
+pub(crate) fn arr_scope_prefix_with_base(scope: ArrScope, base_path: &str) -> String {
+    let clean_base = base_path.trim_end_matches('/');
+    let scope_part = match scope {
         ArrScope::Unified => String::new(),
         ArrScope::Radarr => "/radarr".to_string(),
         ArrScope::Sonarr => "/sonarr".to_string(),
         ArrScope::Library(lib_id) => format!("/arr/library/{}", lib_id.as_i64()),
-    }
+    };
+    format!("{clean_base}{scope_part}")
 }
 
 /// Builds Arr v3 `images[]` entries for a catalog `version_target` (movie or series).
-/// Emits `{scope}/MediaCover/{target_id}/{cover}.{ext}?lastWrite={ticks}` when local caching is
-/// enabled, preserving `remoteUrl` for upstream parity.
+/// Emits `{base}{scope}/MediaCover/{target_id}/{cover}.{ext}?lastWrite={ticks}` when local
+/// caching is enabled, preserving `remoteUrl` for upstream parity.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn arr_target_images_json(
     scope: ArrScope,
+    base_path: &str,
     cache_enabled: bool,
     target_id: i64,
     poster_url: Option<&str>,
@@ -48,7 +68,7 @@ pub(crate) fn arr_target_images_json(
     clearlogo_url: Option<&str>,
     last_write_utc: DateTime<Utc>,
 ) -> Vec<Value> {
-    let prefix = arr_scope_prefix(scope);
+    let prefix = arr_scope_prefix_with_base(scope, base_path);
     let ticks = dotnet_ticks_from_unix_millis(last_write_utc.timestamp_millis());
     let mut images = Vec::new();
     for (cover_type, url_opt, filename) in [
@@ -74,15 +94,16 @@ pub(crate) fn arr_target_images_json(
 }
 
 /// Builds Arr v3 `images[]` entries for unadded lookup previews, signing allowlisted CDN URLs
-/// into `{scope}/MediaCoverProxy/{token}/{filename}` when local artwork caching is enabled.
+/// into `{base}{scope}/MediaCoverProxy/{token}/{filename}` when local artwork caching is enabled.
 pub(crate) fn arr_lookup_images_json(
     runtime: &AppRuntime,
     scope: ArrScope,
+    base_path: &str,
     cache_enabled: bool,
     poster_url: Option<&str>,
     backdrop_url: Option<&str>,
 ) -> Vec<Value> {
-    let prefix = arr_scope_prefix(scope);
+    let prefix = arr_scope_prefix_with_base(scope, base_path);
     let mut images = Vec::new();
     for (cover_type, url_opt, filename) in [
         ("poster", poster_url, "poster.jpg"),
@@ -109,6 +130,7 @@ pub(crate) fn arr_lookup_images_json(
 /// Builds Arr v3 season `images[]` entry when a season poster URL is present.
 pub(crate) fn arr_season_images_json(
     scope: ArrScope,
+    base_path: &str,
     cache_enabled: bool,
     target_id: i64,
     season_number: i32,
@@ -116,7 +138,7 @@ pub(crate) fn arr_season_images_json(
     last_write_utc: DateTime<Utc>,
 ) -> Option<Vec<Value>> {
     let u = poster_url.map(str::trim).filter(|s| !s.is_empty())?;
-    let prefix = arr_scope_prefix(scope);
+    let prefix = arr_scope_prefix_with_base(scope, base_path);
     let ticks = dotnet_ticks_from_unix_millis(last_write_utc.timestamp_millis());
     let local_url = if cache_enabled {
         format!("{prefix}/MediaCover/{target_id}/season-{season_number}-poster.jpg?lastWrite={ticks}")
@@ -133,13 +155,14 @@ pub(crate) fn arr_season_images_json(
 /// Builds Arr v3 `images[]` entries for a movie collection.
 pub(crate) fn arr_collection_images_json(
     scope: ArrScope,
+    base_path: &str,
     cache_enabled: bool,
     collection_id: i64,
     poster_url: Option<&str>,
     backdrop_url: Option<&str>,
     last_write_utc: DateTime<Utc>,
 ) -> Vec<Value> {
-    let prefix = arr_scope_prefix(scope);
+    let prefix = arr_scope_prefix_with_base(scope, base_path);
     let ticks = dotnet_ticks_from_unix_millis(last_write_utc.timestamp_millis());
     let mut images = Vec::new();
     if let Some(u) = poster_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -399,4 +422,26 @@ pub async fn get_mediacover_proxy(
 /// emitted in `images[]` responses.
 pub(crate) async fn mediacover_cache_enabled(runtime: &AppRuntime) -> bool {
     runtime.artwork.is_cache_enabled().await
+}
+
+/// Resolves the configured `PUBLIC_URL` subpath prefix (e.g. `"/marquee"` or `""`).
+pub(crate) async fn mediacover_base_path(runtime: &AppRuntime) -> String {
+    runtime
+        .settings
+        .get_general()
+        .await
+        .map(|g| extract_public_base_path(&g.public_url))
+        .unwrap_or_default()
+}
+
+/// Loads a request-scoped [`super::MediaCoverCtx`] including subpath prefix and cache state.
+pub(crate) async fn load_mediacover_ctx(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+) -> super::MediaCoverCtx {
+    super::MediaCoverCtx {
+        scope,
+        base_path: mediacover_base_path(runtime).await,
+        cache_enabled: mediacover_cache_enabled(runtime).await,
+    }
 }

@@ -13,9 +13,14 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, BlocklistEntryView, BlocklistFilter, PageRequest, TargetListFilter};
-use marquee_domain::{BlocklistId, DownloadProtocol, LibraryId, MediaItemId, MediaType};
+use marquee_domain::parser::parse_release_name;
+use marquee_domain::quality::resolve_quality_name;
+use marquee_domain::{BlocklistId, DownloadProtocol, LibraryId, MediaItemId, MediaType, VersionTargetId};
 
-use crate::media::{arr_quality_payload, list_targets_with_filter};
+use crate::media::{
+    arr_quality_payload, list_targets_with_filter, load_mediacover_ctx,
+    load_target_detail_and_item_map, movie_to_arr_json, series_to_arr_json,
+};
 use crate::{
     ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
     ArrScopeExt, resolve_scope_media_types,
@@ -77,27 +82,103 @@ fn blocklist_entry_to_arr(
     entry: &BlocklistEntryView,
     target_id: Option<i64>,
     media_type: Option<MediaType>,
+    detail_map: &HashMap<i64, (marquee_core::VersionTargetDetail, marquee_core::MediaItemDetail)>,
+    rf_map: &HashMap<i64, String>,
+    cover_ctx: &crate::media::MediaCoverCtx,
 ) -> Value {
     let (movie_id, series_id) = match media_type {
         Some(MediaType::Movie) => (target_id, None),
         Some(MediaType::Series | MediaType::Anime) => (None, target_id),
         None => (None, None),
     };
-    json!({
+    let parsed = parse_release_name(&entry.release_title);
+    let qname = resolve_quality_name(&parsed);
+    let mut obj = json!({
         "id": entry.id.as_i64(),
         "movieId": movie_id,
         "seriesId": series_id,
         "episodeIds": [],
         "sourceTitle": entry.release_title,
         "languages": [{ "id": 1, "name": "English" }],
-        "quality": arr_quality_payload(None),
+        "quality": arr_quality_payload(Some(&qname)),
         "customFormats": [],
         "date": entry.created_at,
         "protocol": entry.protocol.as_str(),
         "indexer": entry.indexer_name.clone().unwrap_or_default(),
         "message": entry.reason,
         "downloadId": entry.download_id,
-    })
+    });
+    if let Some(map) = obj.as_object_mut()
+        && let Some(tid) = target_id
+        && let Some((detail, item)) = detail_map.get(&tid)
+    {
+        if movie_id.is_some() {
+            map.insert(
+                "movie".to_string(),
+                movie_to_arr_json(detail, item, rf_map, cover_ctx),
+            );
+        } else if series_id.is_some() {
+            map.insert(
+                "series".to_string(),
+                series_to_arr_json(detail, item, rf_map, cover_ctx),
+            );
+        }
+    }
+    obj
+}
+
+fn sort_blocklist_records(records: &mut [Value], q: &ArrQuery) {
+    let key = q
+        .sort_key()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if key.is_empty() {
+        return;
+    }
+    let asc = matches!(
+        q.sort_direction()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("ascending" | "asc")
+    );
+    records.sort_by(|a, b| {
+        let ord = match key.as_str() {
+            "date" => a
+                .get("date")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("date").and_then(Value::as_str).unwrap_or("")),
+            "sourcetitle" => a
+                .get("sourceTitle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(
+                    &b.get("sourceTitle")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                ),
+            "indexer" => a
+                .get("indexer")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(
+                    &b.get("indexer")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                ),
+            "protocol" => a
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("protocol").and_then(Value::as_str).unwrap_or("")),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if asc { ord } else { ord.reverse() }
+    });
 }
 
 pub async fn list_blocklist(
@@ -132,7 +213,12 @@ pub async fn list_blocklist(
         )
         .await?;
     let target_map = resolve_blocklist_targets(&runtime, scope, &page.items).await?;
-    let records: Vec<Value> = page
+    let target_ids = target_map
+        .values()
+        .filter_map(|v| v.map(|(tid, _)| VersionTargetId::new(tid)));
+    let (detail_map, rf_map) = load_target_detail_and_item_map(&runtime, target_ids).await?;
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    let mut records: Vec<Value> = page
         .items
         .iter()
         .map(|entry| {
@@ -140,9 +226,10 @@ pub async fn list_blocklist(
                 .media_item_id
                 .and_then(|mid| target_map.get(&mid).copied().flatten())
                 .map_or((None, None), |(t, m)| (Some(t), Some(m)));
-            blocklist_entry_to_arr(entry, tid, mt)
+            blocklist_entry_to_arr(entry, tid, mt, &detail_map, &rf_map, &cover_ctx)
         })
         .collect();
+    sort_blocklist_records(&mut records, &q);
     Ok(Json(arr_page_response(
         &q,
         page.page,

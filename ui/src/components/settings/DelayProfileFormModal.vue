@@ -304,7 +304,7 @@ async function handleSave(): Promise<void> {
           </button>
         </div>
         <p v-else class="text-xs text-muted">
-          No tags configured yet. Create tags in Settings → Libraries to scope delay profiles to tagged titles.
+          No tags configured yet. Create tags in Settings → Libraries → Tags to scope delay profiles to tagged titles.
         </p>
       </div>
 

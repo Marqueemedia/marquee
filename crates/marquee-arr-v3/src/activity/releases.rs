@@ -18,6 +18,7 @@ use marquee_core::{
 use marquee_domain::{
     DownloadClientId, DownloadProtocol, EpisodeId, IndexerId, MediaType, VersionTargetId,
 };
+use marquee_domain::parser::parse_release_name;
 
 use super::scope_media_types;
 use crate::media::{arr_quality_payload, find_scoped_episode_target, load_scoped_target_and_item};
@@ -31,9 +32,11 @@ fn evaluated_release_to_arr(r: &EvaluatedReleaseView, target_id: i64, is_movie: 
         .filter_map(|f| indexer_flag_name_to_id(f))
         .fold(0, |acc, bit| acc | bit);
     let age_hours = r.age_hours.unwrap_or(0.0);
+    let parsed = parse_release_name(&r.title);
     json!({
         "guid": r.guid,
         "quality": arr_quality_payload(Some(&r.quality)),
+        "languages": [{ "id": 1, "name": "English" }],
         "customFormats": r.matched_formats.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect::<Vec<_>>(),
         "customFormatScore": r.custom_format_score,
         "qualityWeight": r.quality_rank.unwrap_or(0),
@@ -44,7 +47,14 @@ fn evaluated_release_to_arr(r: &EvaluatedReleaseView, target_id: i64, is_movie: 
         "indexerId": r.indexer_id.as_i64(),
         "indexer": r.indexer_name,
         "title": r.title,
+        "releaseGroup": parsed.release_group,
+        "releaseHash": r.info_hash,
+        "infoHash": r.info_hash,
         "fullSeason": r.is_season_pack,
+        "seasonNumber": parsed.season,
+        "episodeNumbers": parsed.episodes,
+        "absoluteEpisodeNumbers": parsed.absolute_episode.into_iter().collect::<Vec<_>>(),
+        "downloadAllowed": true,
         "approved": r.accepted,
         "rejected": !r.accepted,
         "rejections": r.rejection_reasons,
@@ -120,82 +130,124 @@ pub async fn grab_release(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
 
-    let (target_id, is_movie, season, episode, explicit_ep_ids) = if let Some(mid) = body
-        .get("movieId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-    {
-        let (detail, _) =
-            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(mid), true, "Movie")
-                .await?;
-        (detail.summary.id, true, None, None, Vec::new())
-    } else if let Some(eid) = body
-        .get("episodeId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-    {
-        let (detail, _, sn, en) =
-            find_scoped_episode_target(&runtime, scope, EpisodeId::new(eid))
-                .await?
-                .ok_or_else(|| ArrError::not_found(format!("Episode {eid} not found")))?;
-        (
-            detail.summary.id,
-            false,
-            Some(sn),
-            Some(en),
-            vec![EpisodeId::new(eid)],
-        )
-    } else if let Some(sid) = body
-        .get("seriesId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-    {
-        let (detail, _) = load_scoped_target_and_item(
-            &runtime,
-            scope,
-            VersionTargetId::new(sid),
-            false,
-            "Series",
-        )
-        .await?;
-        let sn = match body.get("seasonNumber") {
-            None | Some(Value::Null) => None,
-            Some(v) => {
-                let parsed = v
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .filter(|&n| n >= 0)
-                    .ok_or_else(|| ArrError::bad_request("seasonNumber must be a non-negative integer"))?;
-                Some(parsed)
-            }
-        };
-        let ep_ids: Vec<EpisodeId> = match body.get("episodeIds").and_then(Value::as_array) {
-            Some(arr) => {
-                if arr.len() > 500 {
-                    return Err(ArrError::bad_request(
-                        "episodeIds cannot exceed 500 entries",
-                    ));
-                }
-                arr.iter()
-                    .filter_map(Value::as_i64)
-                    .filter(|v| *v > 0)
-                    .map(EpisodeId::new)
-                    .collect()
-            }
-            None => Vec::new(),
-        };
-        (detail.summary.id, false, sn, None, ep_ids)
-    } else {
-        return Err(ArrError::bad_request(
-            "POST /release requires movieId, episodeId, or seriesId",
-        ));
-    };
-
     let indexer_id = body
         .get("indexerId")
         .and_then(Value::as_i64)
         .filter(|v| *v > 0)
         .map(IndexerId::new);
+    let download_client_id = body
+        .get("downloadClientId")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .map(DownloadClientId::new);
+
+    let (target_id, is_movie, season, episode, explicit_ep_ids, cached_by_guid) =
+        if let Some(mid) = body
+            .get("movieId")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        {
+            let (detail, _) = load_scoped_target_and_item(
+                &runtime,
+                scope,
+                VersionTargetId::new(mid),
+                true,
+                "Movie",
+            )
+            .await?;
+            (detail.summary.id, true, None, None, Vec::new(), None)
+        } else if let Some(eid) = body
+            .get("episodeId")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        {
+            let (detail, _, sn, en) =
+                find_scoped_episode_target(&runtime, scope, EpisodeId::new(eid))
+                    .await?
+                    .ok_or_else(|| ArrError::not_found(format!("Episode {eid} not found")))?;
+            (
+                detail.summary.id,
+                false,
+                Some(sn),
+                Some(en),
+                vec![EpisodeId::new(eid)],
+                None,
+            )
+        } else if let Some(sid) = body
+            .get("seriesId")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        {
+            let (detail, _) = load_scoped_target_and_item(
+                &runtime,
+                scope,
+                VersionTargetId::new(sid),
+                false,
+                "Series",
+            )
+            .await?;
+            let sn = match body.get("seasonNumber") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let parsed = v
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|&n| n >= 0)
+                        .ok_or_else(|| {
+                            ArrError::bad_request("seasonNumber must be a non-negative integer")
+                        })?;
+                    Some(parsed)
+                }
+            };
+            let ep_ids: Vec<EpisodeId> = match body.get("episodeIds").and_then(Value::as_array) {
+                Some(arr) => {
+                    if arr.len() > 500 {
+                        return Err(ArrError::bad_request(
+                            "episodeIds cannot exceed 500 entries",
+                        ));
+                    }
+                    arr.iter()
+                        .filter_map(Value::as_i64)
+                        .filter(|v| *v > 0)
+                        .map(EpisodeId::new)
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            (detail.summary.id, false, sn, None, ep_ids, None)
+        } else {
+            // Standard Arr interactive-search grab sends only { guid, indexerId }.
+            let guid = body
+                .get("guid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ArrError::bad_request(
+                        "POST /release requires movieId, episodeId, seriesId, or a recently searched guid",
+                    )
+                })?;
+            let cached = runtime
+                .acquisition
+                .lookup_cached_release_by_guid(indexer_id, guid)
+                .await
+                .ok_or_else(|| {
+                    ArrError::bad_request(
+                        "Release guid was not found in the recent search cache; re-run search or include movieId/seriesId/episodeId",
+                    )
+                })?;
+            let label = if cached.is_movie { "Movie" } else { "Series" };
+            let (detail, _) = load_scoped_target_and_item(
+                &runtime,
+                scope,
+                cached.version_target_id,
+                cached.is_movie,
+                label,
+            )
+            .await?;
+            let ep_ids = cached.episode_ids.clone();
+            (detail.summary.id, cached.is_movie, None, None, ep_ids, Some(cached))
+        };
 
     let grab_req = if let (Some(download_url), Some(title)) = (
         body.get("downloadUrl")
@@ -237,7 +289,7 @@ pub async fn grab_release(
                 .get("indexer")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            download_client_id: None,
+            download_client_id,
             quality: body
                 .get("quality")
                 .and_then(|q| q.get("quality"))
@@ -265,6 +317,29 @@ pub async fn grab_release(
             bypass_delay: true,
             fallback_triggered: false,
         }
+    } else if let Some(cached) = cached_by_guid {
+        GrabReleaseRequest {
+            version_target_id: target_id,
+            episode_ids: if explicit_ep_ids.is_empty() {
+                cached.episode_ids
+            } else {
+                explicit_ep_ids
+            },
+            release_title: cached.title,
+            download_url: cached.download_url_redacted,
+            protocol: cached.protocol,
+            indexer_id: Some(cached.indexer_id),
+            indexer_name: Some(cached.indexer_name),
+            download_client_id,
+            quality: Some(cached.quality),
+            custom_format_score: Some(cached.custom_format_score),
+            size_bytes: cached.size_bytes,
+            published_at: cached.published_at,
+            info_hash: cached.info_hash,
+            is_season_pack: cached.is_season_pack,
+            bypass_delay: true,
+            fallback_triggered: false,
+        }
     } else {
         let guid = body
             .get("guid")
@@ -274,37 +349,67 @@ pub async fn grab_release(
             .ok_or_else(|| {
                 ArrError::bad_request("POST /release requires 'guid' (or 'downloadUrl' + 'title')")
             })?;
-        let search = runtime
+        if let Some(cached) = runtime
             .acquisition
-            .search_target(target_id, season, episode, true)
-            .await?;
-        let matched = search
-            .releases
-            .into_iter()
-            .find(|r| r.guid == guid && indexer_id.is_none_or(|iid| r.indexer_id == iid))
-            .ok_or_else(|| ArrError::not_found(format!("Release '{guid}' not found")))?;
-        let ep_ids = if explicit_ep_ids.is_empty() {
-            matched.matched_episode_ids
+            .lookup_cached_release_by_guid(indexer_id, guid)
+            .await
+            .filter(|c| c.version_target_id == target_id)
+        {
+            GrabReleaseRequest {
+                version_target_id: target_id,
+                episode_ids: if explicit_ep_ids.is_empty() {
+                    cached.episode_ids
+                } else {
+                    explicit_ep_ids
+                },
+                release_title: cached.title,
+                download_url: cached.download_url_redacted,
+                protocol: cached.protocol,
+                indexer_id: Some(cached.indexer_id),
+                indexer_name: Some(cached.indexer_name),
+                download_client_id,
+                quality: Some(cached.quality),
+                custom_format_score: Some(cached.custom_format_score),
+                size_bytes: cached.size_bytes,
+                published_at: cached.published_at,
+                info_hash: cached.info_hash,
+                is_season_pack: cached.is_season_pack,
+                bypass_delay: true,
+                fallback_triggered: false,
+            }
         } else {
-            explicit_ep_ids
-        };
-        GrabReleaseRequest {
-            version_target_id: target_id,
-            episode_ids: ep_ids,
-            release_title: matched.title,
-            download_url: matched.download_url,
-            protocol: matched.protocol,
-            indexer_id: Some(matched.indexer_id),
-            indexer_name: Some(matched.indexer_name),
-            download_client_id: None,
-            quality: Some(matched.quality),
-            custom_format_score: Some(matched.custom_format_score),
-            size_bytes: matched.size_bytes.and_then(|s| i64::try_from(s).ok()),
-            published_at: matched.published_at,
-            info_hash: matched.info_hash,
-            is_season_pack: matched.is_season_pack,
-            bypass_delay: true,
-            fallback_triggered: false,
+            let search = runtime
+                .acquisition
+                .search_target(target_id, season, episode, true)
+                .await?;
+            let matched = search
+                .releases
+                .into_iter()
+                .find(|r| r.guid == guid && indexer_id.is_none_or(|iid| r.indexer_id == iid))
+                .ok_or_else(|| ArrError::not_found(format!("Release '{guid}' not found")))?;
+            let ep_ids = if explicit_ep_ids.is_empty() {
+                matched.matched_episode_ids
+            } else {
+                explicit_ep_ids
+            };
+            GrabReleaseRequest {
+                version_target_id: target_id,
+                episode_ids: ep_ids,
+                release_title: matched.title,
+                download_url: matched.download_url,
+                protocol: matched.protocol,
+                indexer_id: Some(matched.indexer_id),
+                indexer_name: Some(matched.indexer_name),
+                download_client_id,
+                quality: Some(matched.quality),
+                custom_format_score: Some(matched.custom_format_score),
+                size_bytes: matched.size_bytes.and_then(|s| i64::try_from(s).ok()),
+                published_at: matched.published_at,
+                info_hash: matched.info_hash,
+                is_season_pack: matched.is_season_pack,
+                bypass_delay: true,
+                fallback_triggered: false,
+            }
         }
     };
 

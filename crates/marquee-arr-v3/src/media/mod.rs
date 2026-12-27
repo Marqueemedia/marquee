@@ -1,10 +1,11 @@
-//! Arr v3 media resource bridge (`/movie`, `/series`, `/episode`, `/moviefile`, `/episodefile`, `*/lookup`).
+//! Arr v3 media resource bridge (`/movie`, `/series`, `/episode`, `/moviefile`, `/episodefile`, `/credit`, `*/lookup`).
 //!
 //! Owns module wiring and re-exports across `formatting`, `mappers`, `scope_queries`, and resource
-//! handler submodules (`movies`, `series`, `episodes`, `files`, `lookup`, `mediacover`).
+//! handler submodules (`movies`, `series`, `episodes`, `files`, `lookup`, `credits`, `mediacover`).
 //! Does *not* own catalog persistence or filesystem scanning (`marquee-core::catalog` / `targets`).
 //! Invariant: every submodule enforces `ArrScope` boundaries and delegates strictly to `marquee-core`.
 
+mod credits;
 mod episodes;
 mod files;
 mod formatting;
@@ -15,11 +16,12 @@ mod movies;
 mod scope_queries;
 mod series;
 
-pub(crate) use episodes::format_single_episode_arr;
+pub use credits::list_credits;
+pub(crate) use episodes::{format_single_episode_arr, format_target_episodes_arr};
 pub use episodes::{get_episode, list_episodes, monitor_episodes, update_episode};
 pub use files::{
-    delete_episode_file, delete_movie_file, get_episode_file, get_movie_file, list_episode_files,
-    list_movie_files,
+    bulk_delete_episode_files, bulk_delete_movie_files, delete_episode_file, delete_movie_file,
+    get_episode_file, get_movie_file, list_episode_files, list_extra_files, list_movie_files,
 };
 pub(crate) use formatting::{
     arr_original_language, arr_quality_payload, ext_id_int, format_arr_utc_datetime,
@@ -32,7 +34,8 @@ pub(crate) use mappers::{
     series_to_arr_json,
 };
 pub(crate) use mediacover::{
-    arr_collection_images_json, arr_lookup_images_json, mediacover_cache_enabled,
+    arr_collection_images_json, arr_lookup_images_json, arr_scope_prefix_with_base,
+    extract_public_base_path, load_mediacover_ctx,
 };
 pub use mediacover::{
     get_collection_mediacover, get_mediacover, get_mediacover_proxy, serve_collection_mediacover,

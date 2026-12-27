@@ -51,6 +51,28 @@ vi.mock('@/api/iam', () => ({
   listUsers: (...args: unknown[]) => listUsersMock(...args),
 }));
 
+vi.mock('@/api/mediaManagement', () => ({
+  listImportExclusions: vi.fn().mockResolvedValue({
+    items: [
+      {
+        id: 'ex-1',
+        media_type: 'movie',
+        tmdb_id: 603,
+        tvdb_id: null,
+        title: 'The Matrix',
+        year: 1999,
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ],
+    total: 1,
+    page: 1,
+    page_size: 100,
+    has_more: false,
+  }),
+  addImportExclusion: vi.fn(),
+  removeImportExclusion: vi.fn(),
+}));
+
 const ADMIN_ID = '00000000-0000-0000-0000-000000000001';
 const REQUESTER_ID = '00000000-0000-0000-0000-000000000002';
 
@@ -932,5 +954,28 @@ describe('ImportListsSettingsView', () => {
     await flushPromises();
 
     expect(applyImportListMultiUserSharingMock).toHaveBeenCalledWith('share_all');
+  });
+
+  it('switches to Import Exclusions tab and displays excluded titles', async () => {
+    seedAuth(['system.settings']);
+    listImportListsMock.mockResolvedValue([sampleList()]);
+
+    const wrapper = mount(ImportListsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    const tabs = wrapper.findAll('[role="tab"]').map((t) => t.text());
+    expect(tabs.some((t) => t.includes('Import Lists'))).toBe(true);
+    expect(tabs.some((t) => t.includes('Import Exclusions'))).toBe(true);
+
+    const exclusionsTab = wrapper
+      .findAll('[role="tab"]')
+      .find((t) => t.text().includes('Import Exclusions'));
+    await exclusionsTab!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('The Matrix');
+    expect(wrapper.text()).toContain('TMDB #603');
   });
 });

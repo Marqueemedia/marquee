@@ -7,6 +7,7 @@ mod audit_hardening;
 mod autobrr_and_unpackerr;
 mod core_parity;
 mod ecosystem_and_rbac;
+mod nzb360_parity;
 
 use std::sync::Arc;
 

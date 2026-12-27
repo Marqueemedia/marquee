@@ -55,8 +55,9 @@ describe('navigation security & RBAC helpers', () => {
 
     expect(firstAccessibleSettingsPath(permSet(['system.settings']))).toBe('/settings/libraries');
     expect(firstAccessibleSettingsPath(permSet(['library.manage']))).toBe('/settings/libraries');
-    expect(firstAccessibleSettingsPath(permSet(['system.users']))).toBe('/settings/iam');
-    expect(firstAccessibleSettingsPath(permSet(['system.audit']))).toBe('/settings/security');
+    expect(firstAccessibleSettingsPath(permSet(['system.users']))).toBe('/settings/users');
+    expect(firstAccessibleSettingsPath(permSet(['requests.manage']))).toBe('/settings/users');
+    expect(firstAccessibleSettingsPath(permSet(['system.audit']))).toBe('/settings/system');
     expect(firstAccessibleSettingsPath(permSet(['library.view']))).toBeNull();
     expect(
       firstAccessibleSettingsPath(permSet(['library.view']), '/account/appearance'),
@@ -72,6 +73,51 @@ describe('navigation security & RBAC helpers', () => {
     expect(
       firstAccessibleSettingsPath(permSet(['system.settings']), '/settings/does-not-exist'),
     ).toBe('/settings/libraries');
+  });
+
+  it('redirects retired /settings/* routes to their new canonical tab locations', async () => {
+    setActivePinia(createPinia());
+    const auth = useAuthStore();
+    auth.ready = true;
+    auth.initialized = true;
+    auth.principal = {
+      user_id: 'u1',
+      username: 'admin',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['system.settings', 'library.manage', 'system.users', 'system.audit'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
+
+    const router = createAppRouter();
+    await router.push('/settings/tags');
+    expect(router.currentRoute.value.fullPath).toBe('/settings/libraries?tab=tags');
+
+    await router.push('/settings/iam?tab=roles');
+    expect(router.currentRoute.value.fullPath).toBe('/settings/users?tab=roles');
+
+    await router.push('/settings/requests?tab=defaults');
+    expect(router.currentRoute.value.fullPath).toBe('/settings/users?tab=defaults');
+
+    await router.push('/settings/security');
+    expect(router.currentRoute.value.fullPath).toBe('/settings/integrations?tab=keys');
+
+    await router.push('/settings/security?tab=audit');
+    expect(router.currentRoute.value.fullPath).toBe('/settings/system?tab=audit');
+
+    // Audit-only principal redirects /settings/security directly to System Audit Log
+    auth.principal = {
+      user_id: 'u2',
+      username: 'auditor',
+      email: null,
+      roles: ['Auditor'],
+      permissions: ['system.audit'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
+    await router.push('/settings/security');
+    expect(router.currentRoute.value.fullPath).toBe('/settings/system?tab=audit');
   });
 });
 

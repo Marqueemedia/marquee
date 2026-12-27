@@ -108,13 +108,14 @@ pub(super) async fn handle_rename_command(
             "Read-Only Safe Mode is enabled; organize renames are blocked".to_string(),
         ));
     }
-    let is_movie = name == "RenameMovie";
+    let movie_ids = collect_body_i64_ids(body_obj, "movieId", "movieIds");
+    let series_ids = collect_body_i64_ids(body_obj, "seriesId", "seriesIds");
+    let is_movie = name == "RenameMovie"
+        || (name == "RenameFiles"
+            && (!movie_ids.is_empty()
+                || (series_ids.is_empty() && scope == ArrScope::Radarr)));
     let label = if is_movie { "Movie" } else { "Series" };
-    let target_ids = if is_movie {
-        collect_body_i64_ids(body_obj, "movieId", "movieIds")
-    } else {
-        collect_body_i64_ids(body_obj, "seriesId", "seriesIds")
-    };
+    let target_ids = if is_movie { movie_ids } else { series_ids };
     if target_ids.is_empty() {
         return Err(ArrError::bad_request(
             "Rename command requires movieId/movieIds or seriesId",

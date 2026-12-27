@@ -7,6 +7,8 @@
 //! Invariants: read queries use `ReadDb`; case-insensitive download ID matching stays
 //! SQLite/PostgreSQL portable; `mark_tracked_download_failed` locks rows and rejects imported rows.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::Utc;
 use marquee_db::PgLockExt;
 use marquee_db::entities::{
@@ -360,7 +362,14 @@ impl AcquisitionService {
                         .eq(download_id.to_ascii_lowercase()),
                 )
                 .to_owned();
-            cond = cond.add(activity_history::Column::TrackedDownloadId.in_subquery(td_sub));
+            let mut dl_cond =
+                Condition::any().add(activity_history::Column::TrackedDownloadId.in_subquery(td_sub));
+            if let Ok(td_id) = download_id.parse::<i64>()
+                && td_id > 0
+            {
+                dl_cond = dl_cond.add(activity_history::Column::TrackedDownloadId.eq(td_id));
+            }
+            cond = cond.add(dl_cond);
         }
         if let Some(lib_id) = filter.library_id {
             let mut sub = Query::select();
@@ -412,7 +421,47 @@ impl AcquisitionService {
             .limit(norm.page_size)
             .all(conn)
             .await?;
-        let items = rows.into_iter().map(model_to_history_view).collect();
+        let mut items: Vec<ActivityHistoryView> =
+            rows.into_iter().map(model_to_history_view).collect();
+        let mut seen_td_ids = HashSet::new();
+        let td_ids: Vec<i64> = items
+            .iter()
+            .filter_map(|v| v.tracked_download_id.map(|id| id.as_i64()))
+            .filter(|&id| seen_td_ids.insert(id))
+            .collect();
+        if !td_ids.is_empty() {
+            let mut ext_by_td: HashMap<i64, String> = HashMap::new();
+            for chunk in td_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                let pairs: Vec<(i64, Option<String>)> = tracked_downloads::Entity::find()
+                    .select_only()
+                    .column(tracked_downloads::Column::Id)
+                    .column(tracked_downloads::Column::ExternalId)
+                    .filter(tracked_downloads::Column::Id.is_in(chunk.iter().copied()))
+                    .into_tuple()
+                    .all(conn)
+                    .await?;
+                for (id, ext_opt) in pairs {
+                    if let Some(ext) = ext_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    {
+                        ext_by_td.insert(id, ext);
+                    }
+                }
+            }
+            for view in &mut items {
+                if let Some(td_id) = view.tracked_download_id.map(|id| id.as_i64())
+                    && let Some(ext) = ext_by_td.get(&td_id)
+                    && let Some(obj) = view.details.as_object_mut()
+                {
+                    let has_non_empty = obj
+                        .get("external_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_non_empty {
+                        obj.insert("external_id".to_string(), json!(ext));
+                    }
+                }
+            }
+        }
         Ok(Paginated::new(items, norm, total))
     }
 

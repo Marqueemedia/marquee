@@ -49,9 +49,9 @@ pub use marquee_integrations::http::{
 pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
-    AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, CdhCycleSummary, DelayedProcessSummary,
-    DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView, GrabOutcome,
-    GrabReleaseRequest,
+    AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, CachedSearchRelease, CdhCycleSummary,
+    DelayedProcessSummary, DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView,
+    GrabOutcome, GrabReleaseRequest,
     IndexerSearchTelemetry, IndexerView,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
     JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView,

@@ -16,6 +16,7 @@ vi.mock('vue-router', async (importOriginal) => {
 });
 import IndexersSettingsView from '@/views/settings/IndexersSettingsView.vue';
 import DownloadsSettingsView from '@/views/settings/DownloadsSettingsView.vue';
+import QualitySettingsView from '@/views/settings/QualitySettingsView.vue';
 
 vi.mock('@/api/settings', () => ({
   getGeneralSettings: vi.fn().mockResolvedValue({
@@ -117,6 +118,19 @@ vi.mock('@/api/mediaManagement', () => ({
 }));
 
 vi.mock('@/api/quality', () => ({
+  listQualityProfiles: vi.fn().mockResolvedValue([]),
+  listCustomFormats: vi.fn().mockResolvedValue([]),
+  listQualityDefinitions: vi.fn().mockResolvedValue([]),
+  listSyncSources: vi.fn().mockResolvedValue([]),
+  getSimpleCatalog: vi.fn().mockResolvedValue({
+    movie_stages: [],
+    series_stages: [],
+    anime_stages: [],
+    movie_presets: [],
+    series_presets: [],
+    anime_presets: [],
+    quick_fill_templates: [],
+  }),
   listReleaseProfiles: vi.fn().mockResolvedValue([]),
   createReleaseProfile: vi.fn(),
   updateReleaseProfile: vi.fn(),
@@ -250,7 +264,7 @@ describe('Settings — Indexers & Downloads', () => {
     setActivePinia(createPinia());
   });
 
-  it('renders IndexersSettingsView indexers list and search automation tab', async () => {
+  it('renders IndexersSettingsView indexers list and Search & RSS tab without Release/Delay tabs', async () => {
     const wrapper = mount(IndexersSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('Prowlarr Torrent');
@@ -262,16 +276,17 @@ describe('Settings — Indexers & Downloads', () => {
     expect(wrapper.text()).toContain('newznab');
     expect(wrapper.html()).toContain('text-info');
     expect(wrapper.html()).toContain('text-warn');
-    expect(wrapper.text()).toContain('Search & Automation');
+    expect(wrapper.text()).toContain('Search & RSS');
+    expect(wrapper.text()).not.toContain('Release Profiles');
+    expect(wrapper.text()).not.toContain('Delay Profiles');
 
-    // Switch to Search & Automation and confirm Protocol Preference was moved to Delay Profiles
-    const autoTab = wrapper.findAll('button').find((b) => b.text().includes('Search & Automation'));
+    const autoTab = wrapper.findAll('button').find((b) => b.text().includes('Search & RSS'));
     await autoTab!.trigger('click');
     expect(wrapper.text()).toContain('RSS SYNC, SWEEP CADENCE');
     expect(wrapper.text()).not.toContain('Protocol Preference');
   });
 
-  it('renders Delay Profiles tab with Global Hybrid Protocol Preference, profile boxes, and full-parity modal', async () => {
+  it('renders Release & Delay tab in QualitySettingsView with Global Hybrid Protocol Preference, profile boxes, and full-parity modal', async () => {
     const qualityApi = await import('@/api/quality');
     const settingsApi = await import('@/api/settings');
     vi.mocked(qualityApi.listDelayProfiles).mockResolvedValue([
@@ -337,14 +352,16 @@ describe('Settings — Indexers & Downloads', () => {
       updated_at: '2026-01-01T00:00:00Z',
     });
 
-    const wrapper = mount(IndexersSettingsView, {
+    const wrapper = mount(QualitySettingsView, {
       attachTo: document.body,
       global: { plugins: [i18n] },
     });
     await flushPromises();
 
-    const delayTab = wrapper.findAll('button').find((b) => b.text().includes('Delay Profiles'));
+    const delayTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Release & Delay'));
+    expect(delayTab).toBeDefined();
     await delayTab!.trigger('click');
+    await flushPromises();
 
     // Global Hybrid Protocol Preference card is present
     expect(wrapper.text()).toContain('GLOBAL HYBRID PROTOCOL PREFERENCE');
@@ -543,18 +560,25 @@ describe('Settings — Indexers & Downloads', () => {
     );
   });
 
-  it('renders Download Hygiene Policy inside DownloadsSettingsView Download Handling tab', async () => {
+  it('renders Cross-Seed in Download Handling and Download Hygiene Policy in dedicated File Hygiene tab', async () => {
     const mmApi = await import('@/api/mediaManagement');
     const wrapper = mount(DownloadsSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
-    const handlingTab = wrapper.findAll('button').find((b) => b.text().includes('Download Handling'));
+    const handlingTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Download Handling'));
     expect(handlingTab).toBeDefined();
     await handlingTab!.trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('DOWNLOAD HYGIENE POLICY');
+    expect(wrapper.text()).toContain('CROSS-SEED WEBHOOK INTEGRATION');
     expect(wrapper.text()).toContain('Min Speed Floor');
     expect(wrapper.text()).toContain('Max ETA Ceiling');
     expect(wrapper.text()).toContain('H&R Progress Guard');
+    expect(wrapper.text()).not.toContain('DOWNLOAD HYGIENE POLICY');
+
+    const hygieneTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('File Hygiene'));
+    expect(hygieneTab).toBeDefined();
+    await hygieneTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('DOWNLOAD HYGIENE POLICY');
     expect(wrapper.text()).toContain('Blocked Filename Patterns');
     expect(wrapper.text()).toContain('Allowed Exceptions');
     expect(wrapper.text()).toContain('Packed Archive Unpack Wait');

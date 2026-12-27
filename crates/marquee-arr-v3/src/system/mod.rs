@@ -4,6 +4,7 @@
 
 mod config;
 mod exclusions;
+mod ops;
 mod tags_roots;
 
 pub use config::{
@@ -14,6 +15,10 @@ pub use config::{
 pub use exclusions::{
     create_import_exclusion, delete_import_exclusion, get_import_exclusion, list_import_exclusions,
     list_import_exclusions_paged,
+};
+pub use ops::{
+    browse_filesystem, filesystem_type, get_log_file, get_task, list_backups, list_log_files,
+    list_logs, list_tasks, list_updates,
 };
 pub use tags_roots::{
     create_root_folder, create_tag, delete_root_folder, delete_tag, get_root_folder, get_tag,
@@ -88,7 +93,8 @@ pub async fn system_status(
     let general = runtime.settings.get_general().await?;
     let is_admin = principal.has_permission("system.settings");
 
-    let (app_name, version, url_base) = match scope {
+    let base_path = crate::media::extract_public_base_path(&general.public_url);
+    let (app_name, version, scope_prefix) = match scope {
         ArrScope::Sonarr => ("Sonarr", "4.0.10.2544", "/sonarr".to_string()),
         ArrScope::Radarr => ("Radarr", "5.14.0.9383", "/radarr".to_string()),
         ArrScope::Unified => ("Radarr", "5.14.0.9383", String::new()),
@@ -101,6 +107,7 @@ pub async fn system_status(
             (name, ver, format!("/arr/library/{}", lib_id.as_i64()))
         }
     };
+    let url_base = format!("{base_path}{scope_prefix}");
 
     Ok(Json(json!({
         "appName": app_name,

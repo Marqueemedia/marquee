@@ -492,6 +492,27 @@ where
     }
 }
 
+/// Nested-router-safe extractor for `{filename}` path parameters (e.g. `/log/file/{filename}`).
+pub struct ArrFilenamePath(pub String);
+
+impl<S> FromRequestParts<S> for ArrFilenamePath
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ArrError::bad_request("Invalid path parameters"))?;
+        let filename = params
+            .get("filename")
+            .cloned()
+            .ok_or_else(|| ArrError::bad_request("Missing 'filename' path parameter"))?;
+        Ok(Self(filename))
+    }
+}
+
 /// Nested-router-safe extractor for the `{id}` integer path parameter.
 pub struct ArrId(pub i64);
 

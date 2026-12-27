@@ -18,18 +18,19 @@ use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use marquee_core::jobs::{
-    DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_RSS_SYNC, is_library_job_kind,
-    is_queue_job_kind, library_scan_dedup_key,
+    DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_RSS_SYNC,
+    JOB_HOUSEKEEPING_PRUNING, is_library_job_kind, is_queue_job_kind, library_scan_dedup_key,
 };
 use marquee_core::{
-    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
-    JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_RSS_SYNC, JobView, PageRequest,
+    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COLLECTION_SYNC,
+    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN,
+    JOB_RECYCLE_BIN_CLEANUP, JOB_RSS_SYNC, JobView, PageRequest,
 };
 use marquee_domain::{JobId, JobState, LibraryId, QueueClass};
 
 use crate::{
-    ArrError, ArrId, ArrRequireAnyCommandPermission, ArrRequireCommandRead, ArrScope, ArrScopeExt,
-    resolve_scope_media_types,
+    ArrAuditContext, ArrError, ArrId, ArrRequireAnyCommandPermission, ArrRequireCommandRead,
+    ArrScope, ArrScopeExt, resolve_scope_media_types,
 };
 
 use self::downloaded_scan::handle_downloaded_scan_command;
@@ -190,8 +191,13 @@ pub(super) async fn enqueue_arr_command_job(
 fn canonical_arr_command_name(raw: &str) -> Option<&'static str> {
     const KNOWN: &[&str] = &[
         "Backup",
+        "CheckHealth",
+        "CleanUpRecycleBin",
         "DownloadedMoviesScan",
         "DownloadedEpisodesScan",
+        "Housekeeping",
+        "ManualImport",
+        "RefreshCollections",
         "RefreshMonitoredDownloads",
         "RssSync",
         "MoviesSearch",
@@ -219,7 +225,9 @@ fn canonical_arr_command_name(raw: &str) -> Option<&'static str> {
 
 fn require_command_permission(name: &str, principal: &AuthPrincipal) -> Result<(), ArrError> {
     match name {
-        "Backup" => principal.require_permission("system.settings")?,
+        "Backup" | "CheckHealth" | "CleanUpRecycleBin" | "Housekeeping" => {
+            principal.require_permission("system.settings")?;
+        }
         "DownloadedMoviesScan"
         | "DownloadedEpisodesScan"
         | "RefreshMonitoredDownloads"
@@ -235,7 +243,9 @@ fn require_command_permission(name: &str, principal: &AuthPrincipal) -> Result<(
         | "ClearBlocklist" => {
             principal.require_permission("queue.manage")?;
         }
-        "RefreshMovie"
+        "ManualImport"
+        | "RefreshCollections"
+        | "RefreshMovie"
         | "RescanMovie"
         | "RefreshSeries"
         | "RescanSeries"
@@ -256,8 +266,12 @@ async fn build_sanitized_command_payload(
     body_obj: &Map<String, Value>,
 ) -> Result<(Map<String, Value>, Option<i64>), ArrError> {
     let is_downloaded_scan = matches!(name, "DownloadedMoviesScan" | "DownloadedEpisodesScan");
+    let allows_import_mode = is_downloaded_scan || name == "ManualImport";
     if !is_downloaded_scan {
         for field in DOWNLOADED_SCAN_ONLY_FIELDS {
+            if *field == "importMode" && allows_import_mode {
+                continue;
+            }
             if body_obj.contains_key(*field) {
                 return Err(ArrError::bad_request(format!(
                     "Field '{field}' is only supported for DownloadedMoviesScan and DownloadedEpisodesScan"
@@ -324,6 +338,7 @@ async fn inject_scope_media_types(
 pub async fn run_command(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrRequireAnyCommandPermission(principal): ArrRequireAnyCommandPermission,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
@@ -353,6 +368,82 @@ pub async fn run_command(
 
     match name {
         "ClearBlocklist" => handle_clear_blocklist_command(&runtime, scope, scoped_library_id).await,
+        "CheckHealth" => {
+            let checks = runtime.system.health().await?;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": 0,
+                    "name": "CheckHealth",
+                    "commandName": "Check Health",
+                    "message": format!("Health check completed ({} notice(s))", checks.len()),
+                    "status": "completed",
+                    "result": "successful",
+                })),
+            ))
+        }
+        "ManualImport" => {
+            let files = body_obj
+                .get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ArrError::bad_request("ManualImport command requires 'files' array"))?;
+            let refs: Vec<&Value> = files.iter().collect();
+            let default_mode = body_obj.get("importMode").and_then(Value::as_str);
+            let imported = super::manual_import::execute_manual_import_batch(
+                &runtime,
+                scope,
+                audit_ctx,
+                &principal,
+                refs,
+                default_mode,
+            )
+            .await?;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": 0,
+                    "name": "ManualImport",
+                    "commandName": "Manual Import",
+                    "message": format!("Imported {} file(s)", imported.len()),
+                    "body": { "files": imported },
+                    "status": "completed",
+                    "result": "successful",
+                })),
+            ))
+        }
+        "RefreshCollections" => {
+            enqueue_arr_command_job(
+                &runtime,
+                &principal,
+                JOB_COLLECTION_SYNC,
+                QueueClass::ExternalApi,
+                Some("collection_sync".to_string()),
+                Value::Object(base_payload),
+            )
+            .await
+        }
+        "CleanUpRecycleBin" => {
+            enqueue_arr_command_job(
+                &runtime,
+                &principal,
+                JOB_RECYCLE_BIN_CLEANUP,
+                QueueClass::DiskIo,
+                Some("recycle_bin_cleanup".to_string()),
+                Value::Object(base_payload),
+            )
+            .await
+        }
+        "Housekeeping" => {
+            enqueue_arr_command_job(
+                &runtime,
+                &principal,
+                JOB_HOUSEKEEPING_PRUNING,
+                QueueClass::DiskIo,
+                Some("housekeeping_pruning".to_string()),
+                Value::Object(base_payload),
+            )
+            .await
+        }
         "RenameFiles" | "RenameMovie" => {
             handle_rename_command(&runtime, scope, &principal, name, body_obj, scoped_library_id)
                 .await
@@ -521,4 +612,25 @@ pub async fn get_command(
         return Err(ArrError::not_found(format!("Command {id} not found")));
     }
     Ok(Json(job_to_arr_command(&job)))
+}
+
+pub async fn cancel_command(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireAnyCommandPermission(principal): ArrRequireAnyCommandPermission,
+    ArrId(id): ArrId,
+) -> Result<StatusCode, ArrError> {
+    let job = runtime.jobs.get(JobId::new(id)).await?;
+    if !job_visible_in_scope(&job, scope) {
+        return Err(ArrError::not_found(format!("Command {id} not found")));
+    }
+    if is_library_job_kind(&job.kind) {
+        principal.require_permission("library.manage")?;
+    } else if is_queue_job_kind(&job.kind) {
+        principal.require_permission("queue.manage")?;
+    } else {
+        principal.require_permission("system.settings")?;
+    }
+    runtime.jobs.cancel(JobId::new(id)).await?;
+    Ok(StatusCode::OK)
 }

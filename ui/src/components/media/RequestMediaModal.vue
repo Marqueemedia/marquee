@@ -449,7 +449,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
             class="rounded-lg border border-border bg-obi/60 p-3 text-xs text-muted"
           >
             You don't have access to request any quality profiles for this media type. Ask an
-            administrator to grant a profile in Settings → Requests.
+            administrator to grant a profile in Settings → Users &amp; Access.
           </div>
 
           <div v-else class="grid grid-cols-1 gap-2 sm:grid-cols-2">

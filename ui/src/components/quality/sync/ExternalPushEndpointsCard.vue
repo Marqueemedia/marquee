@@ -117,7 +117,7 @@ onMounted(() => {
             Public URL
           </button>
         </div>
-        <RouterLink to="/settings/integrations" class="font-mono text-[11px] text-accent hover:underline">
+        <RouterLink to="/settings/integrations?tab=arr" class="font-mono text-[11px] text-accent hover:underline">
           All Connection URLs →
         </RouterLink>
       </div>

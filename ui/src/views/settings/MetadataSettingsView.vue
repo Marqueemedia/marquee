@@ -1,19 +1,32 @@
 <script setup lang="ts">
 /**
- * Metadata providers and rating/anime sync settings view (`/settings/metadata`).
- * Thin shell orchestrating `MetadataProvidersCard`, `MetadataPreferencesCard`, `ArtworkCacheCard`,
- * and TVDB/TMDB config modals with isolated `modalSaveError`. Route requires `system.settings`.
+ * Metadata providers, catalog preferences, and local artwork cache settings view (`/settings/metadata`).
+ * Orchestrates `MetadataProvidersCard`, `MetadataPreferencesCard`, `ArtworkCacheCard`,
+ * and TVDB/TMDB config modals across URL-synced tabs. Route requires `system.settings`.
  */
 import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
+import PageTabs from '@/components/primitives/PageTabs.vue';
 import ArtworkCacheCard from '@/components/settings/metadata/ArtworkCacheCard.vue';
 import MetadataPreferencesCard from '@/components/settings/metadata/MetadataPreferencesCard.vue';
 import MetadataProvidersCard from '@/components/settings/metadata/MetadataProvidersCard.vue';
 import TmdbConfigModal from '@/components/settings/metadata/TmdbConfigModal.vue';
 import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
+import { useSettingsTab } from '@/composables/useSettingsTab';
+
+const METADATA_TAB_IDS = ['providers', 'preferences', 'artwork'] as const;
+const activeTab = useSettingsTab<'providers' | 'preferences' | 'artwork'>(
+  () => METADATA_TAB_IDS,
+  'providers',
+);
+const tabs = computed(() => [
+  { id: 'providers', label: 'Providers' },
+  { id: 'preferences', label: 'Preferences' },
+  { id: 'artwork', label: 'Artwork Cache' },
+]);
 
 const tmdbModalOpen = ref(false);
 const tvdbModalOpen = ref(false);
@@ -177,8 +190,10 @@ onMounted(() => {
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Manage TheTVDB (TV &amp; Anime), TMDB (Movies &amp; Discover), built-in Marquee Relay, enrichment sources, and global catalog metadata defaults. API keys are encrypted at rest and never returned in plaintext.
+      Manage TheTVDB (TV &amp; Anime), TMDB (Movies &amp; Discover), built-in Marquee Relay, enrichment sources, catalog defaults, and local artwork caching. API keys are encrypted at rest and never returned in plaintext.
     </p>
+
+    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Metadata and artwork sections" />
 
     <div
       v-if="feedback"
@@ -192,7 +207,7 @@ onMounted(() => {
 
     <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading metadata settings…</div>
 
-    <template v-else>
+    <template v-else-if="activeTab === 'providers'">
       <MetadataProvidersCard
         :relay-available="relayAvailable"
         :use-marquee-relay="form.use_marquee_relay"
@@ -214,30 +229,31 @@ onMounted(() => {
         @sync-anime="handleSyncAnime"
         @sync-imdb="handleSyncImdbRatings"
       />
-
-      <MetadataPreferencesCard
-        v-model:language="form.language"
-        v-model:region="form.region"
-        v-model:default-episode-ordering="form.default_episode_ordering"
-        v-model:prefer-english-titles="form.prefer_english_titles"
-        v-model:include-adult="form.include_adult"
-        :saving="saving"
-        @save="saveSection('preferences')"
-      />
-
-      <ArtworkCacheCard
-        ref="artworkCardRef"
-        v-model:enabled="form.artwork_cache_enabled"
-        v-model:season-posters="form.artwork_cache_season_posters"
-        v-model:max-mb="form.artwork_cache_max_mb"
-        :saving="saving"
-        @save="handleSaveArtwork"
-        @feedback="feedback = $event"
-        @error="error = $event"
-      />
+      <DataAttributionsCard />
     </template>
 
-    <DataAttributionsCard />
+    <MetadataPreferencesCard
+      v-else-if="activeTab === 'preferences'"
+      v-model:language="form.language"
+      v-model:region="form.region"
+      v-model:default-episode-ordering="form.default_episode_ordering"
+      v-model:prefer-english-titles="form.prefer_english_titles"
+      v-model:include-adult="form.include_adult"
+      :saving="saving"
+      @save="saveSection('preferences')"
+    />
+
+    <ArtworkCacheCard
+      v-else
+      ref="artworkCardRef"
+      v-model:enabled="form.artwork_cache_enabled"
+      v-model:season-posters="form.artwork_cache_season_posters"
+      v-model:max-mb="form.artwork_cache_max_mb"
+      :saving="saving"
+      @save="handleSaveArtwork"
+      @feedback="feedback = $event"
+      @error="error = $event"
+    />
 
     <TvdbConfigModal
       :open="tvdbModalOpen"

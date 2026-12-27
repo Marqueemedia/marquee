@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * Physical libraries and virtual smart-libraries settings view (`/settings/libraries`).
+ * Physical libraries, virtual smart-libraries, and cross-cutting tags settings view (`/settings/libraries`).
  *
- * Uses `useAuthStore`, `useShellStore`, `useJobsStore`, and `useSseEvent` to manage library CRUD,
- * root folders, scans, and virtual library rules.
+ * Uses `useAuthStore`, `useShellStore`, `useJobsStore`, `useSettingsTab`, and `useSseEvent` to manage
+ * library CRUD, root folders, scans, virtual library rules, and reusable tags.
  * Route requires `system.settings` or `library.manage`; deletions require `library.delete`.
  */
 import { computed, onMounted, ref } from 'vue';
@@ -12,6 +12,7 @@ import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import LibraryFormModal from '@/components/settings/LibraryFormModal.vue';
 import LibrariesListTab from '@/components/settings/libraries/LibrariesListTab.vue';
+import TagsTab from '@/components/settings/libraries/TagsTab.vue';
 import VirtualLibrariesTab from '@/components/settings/libraries/VirtualLibrariesTab.vue';
 import VirtualLibraryFormModal from '@/components/settings/libraries/VirtualLibraryFormModal.vue';
 import {
@@ -29,7 +30,8 @@ import {
 import { listGenres, type GenreResponse } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { cancelJob } from '@/api/system';
-import { listTags, type TagResponse } from '@/api/tags';
+import { deleteTag, listTags, type TagResponse } from '@/api/tags';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
@@ -42,7 +44,11 @@ const auth = useAuthStore();
 const canManage = computed(() => auth.hasPermission('library.manage'));
 const canDelete = computed(() => auth.hasPermission('library.delete'));
 
-const activeTab = ref<'libraries' | 'virtual'>('libraries');
+const LIBRARY_TAB_IDS = ['libraries', 'virtual', 'tags'] as const;
+const activeTab = useSettingsTab<'libraries' | 'virtual' | 'tags'>(
+  () => LIBRARY_TAB_IDS,
+  'libraries',
+);
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
@@ -66,7 +72,7 @@ const vlibEditing = ref<VirtualLibraryResponse | null>(null);
 const togglingVlibId = ref<string | null>(null);
 
 const deleteTarget = ref<{
-  kind: 'library' | 'vlib';
+  kind: 'library' | 'vlib' | 'tag';
   id: string;
   label: string;
   rootFolderCount?: number;
@@ -77,6 +83,7 @@ const deleteError = ref<string | null>(null);
 const deleteModalTitle = computed(() => {
   if (!deleteTarget.value) return 'Confirm Deletion';
   if (deleteTarget.value.kind === 'library') return 'Delete Library';
+  if (deleteTarget.value.kind === 'tag') return 'Delete Tag';
   return 'Delete Virtual Library';
 });
 
@@ -89,11 +96,14 @@ const deleteModalMessage = computed(() => {
       roots > 0 ? ` and its ${roots} configured root folder${roots === 1 ? '' : 's'}` : '';
     return `Delete library '${target.label}'? This removes the library${rootsNote} along with all tracked titles, version targets, and metadata links from Marquee. Media files on disk are not deleted.`;
   }
+  if (target.kind === 'tag') {
+    return `Delete tag '${target.label}'? It will be unassigned from any matching titles and rules.`;
+  }
   return `Delete virtual library '${target.label}'? Underlying libraries and media items will not be affected.`;
 });
 
 function requestDelete(target: {
-  kind: 'library' | 'vlib';
+  kind: 'library' | 'vlib' | 'tag';
   id: string;
   label: string;
   rootFolderCount?: number;
@@ -111,6 +121,7 @@ function closeDeleteModal(): void {
 const tabs = computed(() => [
   { id: 'libraries', label: 'Libraries & Roots', count: libraries.value.length },
   { id: 'virtual', label: 'Virtual Libraries', count: virtualLibraries.value.length },
+  { id: 'tags', label: 'Tags', count: tags.value.length },
 ]);
 
 async function loadAll(): Promise<void> {
@@ -289,16 +300,25 @@ async function toggleVlibEnabled(v: VirtualLibraryResponse): Promise<void> {
   }
 }
 
+async function onTagCreated(): Promise<void> {
+  feedback.value = 'Tag created.';
+  await loadAll();
+}
+
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value || !canDelete.value) return;
   deleting.value = true;
   deleteError.value = null;
   try {
-    const { kind, id } = deleteTarget.value;
+    const { kind, id, label } = deleteTarget.value;
     if (kind === 'library') await deleteLibrary(id);
     else if (kind === 'vlib') await deleteVirtualLibrary(id);
+    else if (kind === 'tag') {
+      await deleteTag(id);
+      feedback.value = `Deleted tag "${label}".`;
+    }
     closeDeleteModal();
-    await Promise.all([loadAll(), shell.refreshLibraries()]);
+    await Promise.all([loadAll(), ...(kind !== 'tag' ? [shell.refreshLibraries()] : [])]);
   } catch (err) {
     deleteError.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
@@ -316,7 +336,7 @@ onMounted(() => {
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Manage physical media libraries, root storage folders, and smart virtual libraries.
+      Manage physical media libraries, root storage folders, smart virtual libraries, and cross-cutting tags.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Libraries sections" />
@@ -399,7 +419,7 @@ onMounted(() => {
     />
 
     <VirtualLibrariesTab
-      v-else
+      v-else-if="activeTab === 'virtual'"
       :virtual-libraries="virtualLibraries"
       :libraries="libraries"
       :profiles="profiles"
@@ -413,6 +433,27 @@ onMounted(() => {
       @toggle="toggleVlibEnabled"
       @delete="(v) => requestDelete({ kind: 'vlib', id: String(v.id), label: v.name })"
     />
+
+    <div v-else class="space-y-4">
+      <div v-if="loading && tags.length === 0" class="py-12 text-center text-xs font-mono text-muted">
+        Loading tags…
+      </div>
+      <TagsTab
+        v-else
+        :tags="tags"
+        :can-manage="canManage"
+        :can-delete="canDelete"
+        @created="onTagCreated"
+        @delete="(tag) => requestDelete({ kind: 'tag', id: String(tag.id), label: tag.name })"
+        @error="(msg) => (error = msg)"
+      />
+      <div
+        v-if="!loading && tags.length === 0"
+        class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted"
+      >
+        No tags created yet. Add a tag above to organize titles, routing rules, indexers, and delay profiles.
+      </div>
+    </div>
 
     <LibraryFormModal
       :open="libModalOpen"

@@ -4,6 +4,7 @@
 //! inspection DTOs. Does *not* perform filesystem transfers or DB imports directly (`marquee-core`).
 //! Invariant: pure DTO translation; zero direct SeaORM queries.
 
+use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -11,10 +12,16 @@ use axum::extract::State;
 use axum::Json;
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, ImportFileRequest, ImportMode};
+use marquee_core::{
+    AppRuntime, AuditContext, AuthPrincipal, ImportFileRequest, ImportMode,
+};
 use marquee_domain::{EpisodeId, MediaType, VersionTargetId};
 
-use crate::media::{arr_quality_payload, load_scoped_target_and_item};
+use crate::media::{
+    arr_quality_payload, format_target_episodes_arr, load_mediacover_ctx,
+    load_scoped_target_and_item, load_target_detail_and_item_map, movie_to_arr_json,
+    series_to_arr_json,
+};
 use crate::{
     ArrAuditContext, ArrError, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScope,
     ArrScopeExt,
@@ -54,10 +61,53 @@ pub async fn manual_import_scan(
     query: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
-    let folder = query
-        .get_non_empty_str("folder")
-        .ok_or_else(|| ArrError::bad_request("Query parameter 'folder' is required"))?;
-    let folder_path = validate_manual_import_path(folder)?;
+    let download_id_param = query.get_non_empty_str("downloadId").map(str::to_string);
+    let mut resolved_folder: Option<String> = query.get_non_empty_str("folder").map(str::to_string);
+    let mut queue_target_id: Option<VersionTargetId> = None;
+
+    if resolved_folder.is_none()
+        && let Some(ref dl_id) = download_id_param
+    {
+        let queue = runtime.acquisition.list_queue().await?;
+        let matched = queue.into_iter().find(|entry| {
+            entry.item.external_id.eq_ignore_ascii_case(dl_id)
+                || entry
+                    .tracked_download
+                    .as_ref()
+                    .is_some_and(|td| td.id.as_i64().to_string() == *dl_id)
+        });
+        let Some(entry) = matched else {
+            return Err(ArrError::not_found(format!(
+                "Queue item for downloadId '{dl_id}' not found"
+            )));
+        };
+        if let Some(ref td) = entry.tracked_download
+            && let Some(tid) = td.version_target_id
+        {
+            if scope != ArrScope::Unified {
+                let sm = load_target_scope_map_for_ids(&runtime, std::iter::once(tid)).await?;
+                if !sm
+                    .get(&tid.as_i64())
+                    .is_some_and(|&(lib_id, mt)| scope.allows_library(lib_id, mt))
+                {
+                    return Err(ArrError::not_found(format!(
+                        "Queue item for downloadId '{dl_id}' not found"
+                    )));
+                }
+            }
+            queue_target_id = Some(tid);
+        }
+        resolved_folder = entry
+            .item
+            .mapped_output_path
+            .or(entry.item.remote_output_path)
+            .filter(|p| !p.trim().is_empty());
+    }
+
+    let folder = resolved_folder.ok_or_else(|| {
+        ArrError::bad_request("Query parameter 'folder' or valid 'downloadId' is required")
+    })?;
+    let folder_path = validate_manual_import_path(&folder)?;
     runtime
         .ensure_path_within_configured_roots(
             &principal,
@@ -88,13 +138,13 @@ pub async fn manual_import_scan(
         .await?;
         Some(VersionTargetId::new(sid))
     } else {
-        None
+        queue_target_id
     };
     let filter_existing = query.get_bool("filterExistingFiles").unwrap_or(true);
 
     let mut candidates = runtime
         .importer
-        .scan_manual_import(std::path::Path::new(folder), target_id, filter_existing)
+        .scan_manual_import(std::path::Path::new(&folder), target_id, filter_existing)
         .await?;
 
     let target_map = load_target_scope_map_for_ids(
@@ -112,6 +162,13 @@ pub async fn manual_import_scan(
         });
     }
 
+    let (detail_map, rf_map) = load_target_detail_and_item_map(
+        &runtime,
+        candidates.iter().filter_map(|c| c.version_target_id),
+    )
+    .await?;
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+
     let items: Vec<Value> = candidates
         .into_iter()
         .enumerate()
@@ -121,59 +178,124 @@ pub async fn manual_import_scan(
                 .into_iter()
                 .map(|r| json!({ "reason": r, "type": "permanent" }))
                 .collect();
-            let media_type = c
-                .version_target_id
-                .and_then(|tid| target_map.get(&tid.as_i64()).map(|&(_, mt)| mt));
+            let tid_opt = c.version_target_id.map(|t| t.as_i64());
+            let media_type = tid_opt
+                .and_then(|tid| target_map.get(&tid).map(|&(_, mt)| mt));
             let movie_id = match media_type {
-                Some(MediaType::Movie) => c.version_target_id.map(|t| t.as_i64()),
+                Some(MediaType::Movie) => tid_opt,
                 _ => None,
             };
             let series_id = match media_type {
-                Some(MediaType::Series | MediaType::Anime) => {
-                    c.version_target_id.map(|t| t.as_i64())
-                }
+                Some(MediaType::Series | MediaType::Anime) => tid_opt,
                 _ => None,
             };
-            json!({
+            let folder_name = Path::new(&c.path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            let episodes_json: Vec<Value> = if let Some(tid) = tid_opt
+                && let Some((detail, item)) = detail_map.get(&tid)
+                && !c.episode_ids.is_empty()
+            {
+                let ep_filter: HashSet<i64> = c.episode_ids.iter().map(|e| e.as_i64()).collect();
+                let rich = format_target_episodes_arr(
+                    detail,
+                    item,
+                    None,
+                    Some(&ep_filter),
+                    None,
+                    false,
+                    None,
+                    None,
+                );
+                if rich.is_empty() {
+                    c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect()
+                } else {
+                    rich
+                }
+            } else {
+                c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect()
+            };
+
+            let mut obj = json!({
                 "id": (idx as i64) + 1,
                 "path": c.path,
                 "relativePath": c.relative_path,
+                "folderName": folder_name,
                 "name": c.name,
                 "size": c.size_bytes,
                 "movieId": movie_id,
                 "seriesId": series_id,
                 "seasonNumber": c.parsed.season,
-                "episodes": c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect::<Vec<_>>(),
+                "episodes": episodes_json,
+                "languages": [{ "id": 1, "name": "English" }],
                 "quality": arr_quality_payload(Some(&c.quality)),
+                "customFormats": [],
+                "customFormatScore": 0,
+                "indexerFlags": 0,
                 "releaseGroup": c.parsed.release_group,
                 "rejections": rejections,
-            })
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(ref dl_id) = download_id_param {
+                    map.insert("downloadId".to_string(), json!(dl_id));
+                }
+                if let Some(tid) = tid_opt
+                    && let Some((detail, item)) = detail_map.get(&tid)
+                {
+                    if movie_id.is_some() {
+                        map.insert(
+                            "movie".to_string(),
+                            movie_to_arr_json(detail, item, &rf_map, &cover_ctx),
+                        );
+                    } else if series_id.is_some() {
+                        map.insert(
+                            "series".to_string(),
+                            series_to_arr_json(detail, item, &rf_map, &cover_ctx),
+                        );
+                    }
+                }
+            }
+            obj
         })
         .collect();
     Ok(Json(Value::Array(items)))
 }
 
-pub async fn manual_import_execute(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrScopeExt(scope): ArrScopeExt,
-    ArrAuditContext(audit_ctx): ArrAuditContext,
-    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ArrError> {
-    let items: Vec<&Value> = if let Some(arr) = body.as_array() {
-        arr.iter().collect()
-    } else if body.is_object() {
-        vec![&body]
-    } else {
-        return Err(ArrError::bad_request(
-            "Expected JSON array or object for manual import",
-        ));
+fn parse_import_mode(raw: Option<&str>) -> Result<ImportMode, ArrError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ImportMode::Auto);
     };
+    if s.eq_ignore_ascii_case("copy") {
+        Ok(ImportMode::Copy)
+    } else if s.eq_ignore_ascii_case("move") {
+        Ok(ImportMode::Move)
+    } else if s.eq_ignore_ascii_case("auto") {
+        Ok(ImportMode::Auto)
+    } else {
+        Err(ArrError::bad_request(format!(
+            "Invalid importMode '{s}'; expected 'Auto', 'Move', or 'Copy'"
+        )))
+    }
+}
+
+pub(super) async fn execute_manual_import_batch(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    audit_ctx: AuditContext,
+    principal: &AuthPrincipal,
+    items: Vec<&Value>,
+    default_import_mode: Option<&str>,
+) -> Result<Vec<Value>, ArrError> {
+    principal.require_permission("library.manage")?;
     if items.len() > MAX_COMMAND_TARGET_IDS {
         return Err(ArrError::bad_request(format!(
             "Manual import batch cannot exceed {MAX_COMMAND_TARGET_IDS} items"
         )));
     }
+    let fallback_mode = parse_import_mode(default_import_mode)?;
 
     let mut validated_requests = Vec::with_capacity(items.len());
     for item in items {
@@ -207,7 +329,7 @@ pub async fn manual_import_execute(
                     ArrScope::Sonarr => false,
                     _ => {
                         let scope_map = load_target_scope_map_for_ids(
-                            &runtime,
+                            runtime,
                             std::iter::once(VersionTargetId::new(mid)),
                         )
                         .await?;
@@ -226,7 +348,7 @@ pub async fn manual_import_execute(
             }
         };
         let _ = load_scoped_target_and_item(
-            &runtime,
+            runtime,
             scope,
             VersionTargetId::new(target_id),
             is_movie,
@@ -250,22 +372,12 @@ pub async fn manual_import_execute(
             ));
         }
         let mode = match obj.get("importMode") {
-            None | Some(Value::Null) => ImportMode::Auto,
+            None | Some(Value::Null) => fallback_mode,
             Some(v) => {
-                let raw = v.as_str().map(str::trim).ok_or_else(|| {
+                let raw = v.as_str().ok_or_else(|| {
                     ArrError::bad_request("importMode must be 'Auto', 'Move', or 'Copy'")
                 })?;
-                if raw.eq_ignore_ascii_case("copy") {
-                    ImportMode::Copy
-                } else if raw.eq_ignore_ascii_case("move") {
-                    ImportMode::Move
-                } else if raw.eq_ignore_ascii_case("auto") {
-                    ImportMode::Auto
-                } else {
-                    return Err(ArrError::bad_request(format!(
-                        "Invalid importMode '{raw}'; expected 'Auto', 'Move', or 'Copy'"
-                    )));
-                }
+                parse_import_mode(Some(raw))?
             }
         };
         let replace_existing = obj
@@ -277,7 +389,7 @@ pub async fn manual_import_execute(
         }
         runtime
             .ensure_path_within_configured_roots(
-                &principal,
+                principal,
                 source_path,
                 "Importing files outside configured library root folders or remote path mappings requires system.settings permission",
             )
@@ -324,6 +436,27 @@ pub async fn manual_import_execute(
             Some(json!({ "count": results.len(), "via": "arr_v3", "scope": scope.scope_tag() })),
         )
         .await;
+    Ok(results)
+}
+
+pub async fn manual_import_execute(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    let items: Vec<&Value> = if let Some(arr) = body.as_array() {
+        arr.iter().collect()
+    } else if body.is_object() {
+        vec![&body]
+    } else {
+        return Err(ArrError::bad_request(
+            "Expected JSON array or object for manual import",
+        ));
+    };
+    let results =
+        execute_manual_import_batch(&runtime, scope, audit_ctx, &principal, items, None).await?;
     Ok(Json(Value::Array(results)))
 }
 

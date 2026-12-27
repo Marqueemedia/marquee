@@ -23,9 +23,9 @@ use marquee_domain::{
 };
 
 use super::{
-    MediaCoverCtx, derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
-    list_targets_with_filter, load_scoped_target_and_item, mediacover_cache_enabled,
-    movie_to_arr_json, resolve_exact_scoped_root_folder, resolve_routed_target_placement,
+    load_mediacover_ctx, derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
+    list_targets_with_filter, load_scoped_target_and_item, movie_to_arr_json,
+    resolve_exact_scoped_root_folder, resolve_routed_target_placement,
     resolve_scoped_root_folder, root_folder_path_map,
 };
 use crate::{
@@ -57,10 +57,7 @@ pub async fn list_movies(
         return Ok(Json(Value::Array(Vec::new())));
     }
 
-    let cover_ctx = MediaCoverCtx {
-        scope,
-        cache_enabled: mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
 
     // Fast path when ?tmdbId= is supplied (common Seerr/Bazarr/Maintainerr lookup):
     // resolve the single MediaItemId via indexed external ID instead of scanning all targets.
@@ -109,7 +106,7 @@ pub async fn list_movies(
         if item.media_type != MediaType::Movie {
             continue;
         }
-        out.push(movie_to_arr_json(&detail, &item, &rf_map, cover_ctx));
+        out.push(movie_to_arr_json(&detail, &item, &rf_map, &cover_ctx));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -126,11 +123,8 @@ pub async fn get_movie(
             .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    let cover_ctx = crate::media::MediaCoverCtx {
-        scope,
-        cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
-    };
-    Ok(Json(movie_to_arr_json(&detail, &item, &rf_map, cover_ctx)))
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    Ok(Json(movie_to_arr_json(&detail, &item, &rf_map, &cover_ctx)))
 }
 
 pub async fn add_movie(
@@ -414,17 +408,10 @@ pub async fn add_movie(
 
     let mut rf_map = HashMap::new();
     rf_map.insert(rf_id.as_i64(), root_path);
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     Ok((
         StatusCode::CREATED,
-        Json(movie_to_arr_json(
-            &detail,
-            &item,
-            &rf_map,
-            crate::media::MediaCoverCtx {
-                scope,
-                cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
-            },
-        )),
+        Json(movie_to_arr_json(&detail, &item, &rf_map, &cover_ctx)),
     ))
 }
 
@@ -501,15 +488,8 @@ async fn update_movie_inner(
         .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    Ok(Json(movie_to_arr_json(
-        &updated,
-        &item,
-        &rf_map,
-        crate::media::MediaCoverCtx {
-            scope,
-            cache_enabled: crate::media::mediacover_cache_enabled(&runtime).await,
-        },
-    )))
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    Ok(Json(movie_to_arr_json(&updated, &item, &rf_map, &cover_ctx)))
 }
 
 pub async fn delete_movie(
@@ -638,10 +618,7 @@ pub async fn bulk_edit_movies(
 
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    let cover_ctx = MediaCoverCtx {
-        scope,
-        cache_enabled: mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let mut out = Vec::with_capacity(loaded.len());
 
     for (detail, item) in loaded {
@@ -678,7 +655,7 @@ pub async fn bulk_edit_movies(
                 },
             )
             .await?;
-        out.push(movie_to_arr_json(&updated, &item, &rf_map, cover_ctx));
+        out.push(movie_to_arr_json(&updated, &item, &rf_map, &cover_ctx));
     }
 
     Ok(Json(Value::Array(out)))

@@ -380,3 +380,49 @@ pub async fn indexer_schema(
     ])))
 }
 
+/// `GET /indexer/status` — reports indexers currently failing or in backoff.
+pub async fn list_indexer_statuses(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+) -> Result<Json<Value>, ArrError> {
+    let rows = runtime.acquisition.list_indexers().await?;
+    let statuses: Vec<Value> = rows
+        .into_iter()
+        .filter(|idx| idx.consecutive_failures > 0 || idx.backoff_until.is_some())
+        .map(|idx| {
+            let most_recent = idx.last_checked_at.unwrap_or(idx.updated_at);
+            json!({
+                "indexerId": idx.id.as_i64(),
+                "initialFailure": most_recent,
+                "mostRecentFailure": most_recent,
+                "escalationLevel": idx.consecutive_failures.max(0),
+                "disabledTill": idx.backoff_until,
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(statuses)))
+}
+
+/// `GET /indexerflag` — returns the Arr v3 indexer flag bitmask catalog.
+pub async fn list_indexer_flags(
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
+) -> Result<Json<Value>, ArrError> {
+    const FLAGS: &[(i64, &str)] = &[
+        (1, "G_Freeleech"),
+        (2, "G_Halfleech"),
+        (4, "G_DoubleUpload"),
+        (8, "PTP_Golden"),
+        (16, "PTP_Approved"),
+        (32, "H_Internal"),
+        (64, "G_Scene"),
+        (128, "G_Freeleech75"),
+        (256, "G_Freeleech25"),
+        (512, "Nuked"),
+    ];
+    let items: Vec<Value> = FLAGS
+        .iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    Ok(Json(Value::Array(items)))
+}
+

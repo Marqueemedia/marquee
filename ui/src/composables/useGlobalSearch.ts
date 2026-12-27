@@ -18,7 +18,7 @@ import {
   type PersonSearchMatch,
 } from '@/api/search';
 import { errorMessage } from '@/lib/api';
-import { ACTIVITY_NAV_ITEMS, SETTINGS_NAV_GROUPS } from '@/lib/navigation';
+import { ACCOUNT_NAV_ITEMS, ACTIVITY_NAV_ITEMS, SETTINGS_NAV_GROUPS } from '@/lib/navigation';
 import { useAppearanceStore } from '@/stores/appearance';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
@@ -259,6 +259,28 @@ export function useGlobalSearch(options: UseGlobalSearchOptions) {
           },
         });
       }
+    }
+
+    for (const item of ACCOUNT_NAV_ITEMS) {
+      const label = t(item.labelKey);
+      const desc = t(item.descKey);
+      list.push({
+        id: `nav-acc-${item.id}`,
+        label,
+        subtitle: 'Account',
+        kind: 'navigate',
+        icon: 'settings',
+        keywords: [
+          label.toLowerCase(),
+          desc.toLowerCase(),
+          'account',
+          'personal',
+          ...item.keywords,
+        ],
+        run: () => {
+          void router.push(item.to);
+        },
+      });
     }
 
     return list;

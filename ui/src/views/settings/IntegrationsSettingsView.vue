@@ -1,58 +1,57 @@
 <script setup lang="ts">
 /**
- * External API, Arr v3 compatibility bridges, and Cross-Seed integration setup view (`/settings/integrations`).
+ * API & External Apps settings view (`/settings/integrations`).
  *
- * Uses `useConnectionOrigin` to render copyable Radarr/Sonarr/per-library Arr v3 endpoints,
- * Cross-Seed webhook snippets, and native OpenAPI docs links. Route requires `system.settings`.
+ * Pairs scoped API keys (with integration presets) right next to the `*arr v3` compatibility
+ * shims and native OpenAPI v1 / Homepage widget endpoints they authenticate.
+ * Cross-Seed webhook configuration lives under Download Clients → Download Handling.
+ * Route requires `system.settings`.
  */
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
-import {
-  Check,
-  CheckCircle2,
-  Copy,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Link2,
-  Loader2,
-  Save,
-  Trash2,
-  Webhook,
-} from 'lucide-vue-next';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { Check, CheckCircle2, Copy, ExternalLink, KeyRound, Link2 } from 'lucide-vue-next';
 import { RouterLink } from 'vue-router';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import ApiKeyEditModal from '@/components/settings/security/ApiKeyEditModal.vue';
+import SecurityApiKeysTab from '@/components/settings/security/SecurityApiKeysTab.vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
-import {
-  getAutomationSettings,
-  getGeneralSettings,
-  putAutomationSettings,
-  type AutomationSettingsDto,
-  type UpdateAutomationSettingsBody,
-} from '@/api/settings';
+import { getGeneralSettings } from '@/api/settings';
+import { useApiKeysTab } from '@/composables/useApiKeysTab';
+import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
-import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
 
-type TabId = 'arr' | 'cross_seed' | 'native_api';
+const INTEGRATIONS_TAB_IDS = ['keys', 'arr', 'native_api'] as const;
+type TabId = (typeof INTEGRATIONS_TAB_IDS)[number];
 
-const activeTab = ref<TabId>('arr');
+const activeTab = useSettingsTab<TabId>(() => INTEGRATIONS_TAB_IDS, 'keys');
 const loading = ref(true);
-const savingCrossSeed = ref(false);
-const error = ref('');
-const feedback = ref('');
+const loadError = ref('');
 const copiedKey = ref<string | null>(null);
 
 const publicUrl = ref('');
 const libraries = ref<LibraryResponse[]>([]);
-const automation = ref<AutomationSettingsDto | null>(null);
 
-const crossSeedForm = reactive({
-  webhook_url: '',
-  api_key: '',
-  clear_api_key: false,
-  show_api_key: false,
-});
+const {
+  apiKeys,
+  loading: keysLoading,
+  error: keysError,
+  feedback: keysFeedback,
+  revealedKey,
+  editingKey,
+  revokeTarget,
+  revoking,
+  revokeError,
+  canViewSettings,
+  availableScopes,
+  clearRevealedKey,
+  requestRevoke,
+  closeRevokeModal,
+  onKeyCreated,
+  onKeyUpdated,
+  confirmRevoke,
+} = useApiKeysTab();
 
 const {
   originMode,
@@ -62,10 +61,12 @@ const {
 } = useConnectionOrigin({ externalPublicUrl: publicUrl });
 
 const tabs = computed(() => [
+  { id: 'keys', label: 'API Keys', count: apiKeys.value.length },
   { id: 'arr', label: '*arr v3 Shims', count: libraries.value.length + 3 },
-  { id: 'cross_seed', label: 'Cross-Seed Webhook' },
   { id: 'native_api', label: 'Native API & Homepage' },
 ]);
+
+const activeError = computed(() => (activeTab.value === 'keys' ? keysError.value : loadError.value));
 
 const coreArrEndpoints = computed(() => [
   {
@@ -116,6 +117,10 @@ async function copyText(key: string, text: string): Promise<void> {
   }
 }
 
+watch(activeTab, () => {
+  clearRevealedKey();
+});
+
 onUnmounted(() => {
   if (copyTimer) {
     clearTimeout(copyTimer);
@@ -125,49 +130,16 @@ onUnmounted(() => {
 
 async function load(): Promise<void> {
   loading.value = true;
-  error.value = '';
+  loadError.value = '';
   try {
-    const [gen, libs, auto] = await Promise.all([
-      getGeneralSettings(),
-      listLibraries(),
-      getAutomationSettings(),
-    ]);
+    const [gen, libs] = await Promise.all([getGeneralSettings(), listLibraries()]);
     publicUrl.value = gen.public_url ?? '';
     libraries.value = libs;
-    automation.value = auto;
-    crossSeedForm.webhook_url = auto.cross_seed_webhook_url ?? '';
-    crossSeedForm.api_key = '';
-    crossSeedForm.clear_api_key = false;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load integration settings.';
+    loadError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to load integration settings.';
   } finally {
     loading.value = false;
-  }
-}
-
-async function saveCrossSeed(): Promise<void> {
-  if (!automation.value) return;
-  savingCrossSeed.value = true;
-  error.value = '';
-  feedback.value = '';
-  try {
-    const payload: UpdateAutomationSettingsBody = {
-      ...automation.value,
-      cross_seed_webhook_url: crossSeedForm.webhook_url.trim() || null,
-      cross_seed_api_key: crossSeedForm.clear_api_key
-        ? ''
-        : crossSeedForm.api_key.trim() || null,
-    };
-    const saved = await putAutomationSettings(payload);
-    automation.value = saved;
-    crossSeedForm.webhook_url = saved.cross_seed_webhook_url ?? '';
-    crossSeedForm.api_key = '';
-    crossSeedForm.clear_api_key = false;
-    feedback.value = 'Cross-Seed webhook settings saved.';
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save Cross-Seed settings.';
-  } finally {
-    savingCrossSeed.value = false;
   }
 }
 
@@ -177,25 +149,42 @@ onMounted(() => void load());
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Connect Seerr / Jellyseerr, Bazarr, Recyclarr, Cross-Seed, Homepage, and custom scripts using Marquee's built-in
-      <code>*arr v3</code> shims and native OpenAPI v1 endpoints.
+      Manage scoped API keys alongside Marquee's built-in <code>*arr v3</code> shims and native OpenAPI v1 endpoints for Seerr, Bazarr, Recyclarr, Homepage, and custom scripts.
     </p>
 
-    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="External integration sections" />
+    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="API and external apps sections" />
 
     <div
-      v-if="feedback"
+      v-if="keysFeedback && activeTab === 'keys'"
       class="flex items-center gap-2 border border-ok/40 bg-ok-soft text-ok px-3.5 py-2 rounded-ui text-xs font-mono"
       role="status"
     >
       <CheckCircle2 class="h-4 w-4 shrink-0" />
-      <span>{{ feedback }}</span>
+      <span>{{ keysFeedback }}</span>
     </div>
-    <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
+    <p v-if="activeError" class="alert alert-err" role="alert">{{ activeError }}</p>
 
-    <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading integrations…</div>
+    <!-- Tab 1: API Keys -->
+    <SecurityApiKeysTab
+      v-if="activeTab === 'keys'"
+      :api-keys="apiKeys"
+      :loading="keysLoading"
+      :available-scopes="availableScopes"
+      :can-view-settings="canViewSettings"
+      :revealed-key="revealedKey"
+      @created="onKeyCreated"
+      @dismiss-revealed="clearRevealedKey"
+      @edit="editingKey = $event"
+      @revoke="requestRevoke"
+      @open-integrations="activeTab = 'arr'"
+      @error="keysError = $event"
+    />
 
-    <!-- Tab 1: *arr v3 Shims -->
+    <div v-else-if="loading" class="py-12 text-center text-xs font-mono text-muted">
+      Loading integrations…
+    </div>
+
+    <!-- Tab 2: *arr v3 Shims -->
     <template v-else-if="activeTab === 'arr'">
       <section class="border border-border bg-card rounded-ui overflow-hidden">
         <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
@@ -227,10 +216,10 @@ onMounted(() => void load());
                 Local / LAN
               </button>
             </div>
-            <RouterLink to="/settings/security" class="btn btn-sm">
+            <button type="button" class="btn btn-sm" @click="activeTab = 'keys'">
               <KeyRound class="h-3.5 w-3.5" />
               <span>Create Scoped API Key</span>
-            </RouterLink>
+            </button>
           </div>
         </header>
 
@@ -302,91 +291,16 @@ onMounted(() => void load());
 
       <section class="border border-border bg-card rounded-ui p-4 flex flex-wrap items-center justify-between gap-3">
         <div class="space-y-0.5 text-xs">
-          <div class="font-semibold text-fg">Looking for Prowlarr or Download Clients?</div>
-          <p class="text-muted">Prowlarr sync lives under Settings → Indexers; qBittorrent/SABnzbd/NZBGet live under Settings → Download Clients.</p>
+          <div class="font-semibold text-fg">Looking for Prowlarr, Download Clients, or Cross-Seed?</div>
+          <p class="text-muted">Prowlarr sync lives under Settings → Indexers; qBittorrent/SABnzbd/NZBGet and Cross-Seed live under Settings → Download Clients.</p>
         </div>
         <div class="flex flex-wrap gap-2">
           <RouterLink to="/settings/indexers" class="btn btn-sm">Indexers &amp; Prowlarr</RouterLink>
-          <RouterLink to="/settings/downloads" class="btn btn-sm">Download Clients</RouterLink>
+          <RouterLink to="/settings/downloads?tab=handling" class="btn btn-sm">Downloads &amp; Cross-Seed</RouterLink>
           <RouterLink to="/settings/notifications" class="btn btn-sm">Notifications</RouterLink>
         </div>
       </section>
     </template>
-
-    <!-- Tab 2: Cross-Seed Webhook -->
-    <form
-      v-else-if="activeTab === 'cross_seed'"
-      class="border border-border bg-card rounded-ui overflow-hidden"
-      @submit.prevent="saveCrossSeed"
-    >
-      <header class="flex items-center gap-2 border-b border-border bg-obi px-4 py-2.5">
-        <Webhook class="h-3.5 w-3.5 text-accent" />
-        <span class="micro-label">CROSS-SEED WEBHOOK INTEGRATION</span>
-      </header>
-      <div class="p-4 space-y-4">
-        <p class="text-xs text-muted">
-          Automatically notify your Cross-Seed instance when Marquee imports a release so it can search matching trackers
-          without re-downloading.
-        </p>
-
-        <label class="block space-y-1">
-          <span class="micro-label">Cross-Seed Webhook URL</span>
-          <input
-            v-model="crossSeedForm.webhook_url"
-            type="url"
-            class="field font-mono text-base sm:text-sm"
-            placeholder="http://cross-seed:2468/api/webhook"
-          />
-        </label>
-
-        <div class="space-y-1">
-          <div class="flex items-center justify-between gap-2">
-            <span class="micro-label">
-              Cross-Seed API Key (optional)
-              <span v-if="automation?.has_cross_seed_api_key && !crossSeedForm.clear_api_key" class="text-ok ml-1">
-                (Configured)
-              </span>
-              <span v-else-if="crossSeedForm.clear_api_key" class="text-warn ml-1">(Will clear on save)</span>
-            </span>
-            <button
-              v-if="automation?.has_cross_seed_api_key && !crossSeedForm.clear_api_key"
-              type="button"
-              class="text-xs font-mono text-err hover:underline inline-flex items-center gap-1"
-              @click="crossSeedForm.clear_api_key = true; crossSeedForm.api_key = ''"
-            >
-              <Trash2 class="h-3 w-3" />
-              <span>Clear saved key</span>
-            </button>
-          </div>
-          <div class="relative">
-            <input
-              v-model="crossSeedForm.api_key" aria-label="Cross-Seed API key"
-              :type="crossSeedForm.show_api_key ? 'text' : 'password'"
-              class="field font-mono text-base sm:text-sm pr-10"
-              :placeholder="automation?.has_cross_seed_api_key ? '•••••••• (leave blank to keep)' : 'Enter X-Api-Key'"
-              autocomplete="new-password"
-              @input="crossSeedForm.clear_api_key = false"
-            />
-            <button
-              type="button"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
-              :aria-label="crossSeedForm.show_api_key ? 'Hide API key' : 'Show API key'"
-              @click="crossSeedForm.show_api_key = !crossSeedForm.show_api_key"
-            >
-              <EyeOff v-if="crossSeedForm.show_api_key" class="h-4 w-4" />
-              <Eye v-else class="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      </div>
-      <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
-        <button type="submit" class="btn btn-primary" :disabled="savingCrossSeed">
-          <Loader2 v-if="savingCrossSeed" class="h-3.5 w-3.5 animate-spin" />
-          <Save v-else class="h-3.5 w-3.5" />
-          <span>Save Cross-Seed Settings</span>
-        </button>
-      </footer>
-    </form>
 
     <!-- Tab 3: Native API & Homepage -->
     <section v-else class="space-y-4">
@@ -479,11 +393,30 @@ onMounted(() => void load());
         <div class="p-4 space-y-2">
           <pre class="font-mono text-xs bg-bg border border-border rounded-ui p-3 overflow-x-auto text-fg">{{ homepageYaml }}</pre>
           <p class="text-xs text-muted">
-            Tip: Generate a restricted API key with the <strong>Homepage</strong> preset under
-            <RouterLink to="/settings/security" class="text-accent hover:underline">Settings → Security</RouterLink>.
+            Tip: Generate a restricted API key with the <strong>Homepage</strong> preset in the
+            <button type="button" class="text-accent hover:underline font-medium" @click="activeTab = 'keys'">API Keys tab</button>.
           </p>
         </div>
       </div>
     </section>
+
+    <ApiKeyEditModal
+      :api-key="editingKey"
+      :available-scopes="availableScopes"
+      @close="editingKey = null"
+      @saved="onKeyUpdated"
+    />
+
+    <ConfirmModal
+      :open="Boolean(revokeTarget)"
+      title="Revoke API Key"
+      :message="revokeTarget ? `Revoke '${revokeTarget.name}'?` : null"
+      confirm-label="Revoke"
+      danger
+      :busy="revoking"
+      :error="revokeError"
+      @close="closeRevokeModal"
+      @confirm="confirmRevoke"
+    />
   </div>
 </template>

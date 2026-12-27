@@ -42,6 +42,11 @@ pub async fn api_version_info() -> Json<ArrVersionInfo> {
     })
 }
 
+/// Standard Radarr/Sonarr `/ping` liveness probe payload.
+pub async fn arr_ping() -> Json<Value> {
+    Json(json!({ "status": "OK" }))
+}
+
 async fn arr_v3_not_found() -> (StatusCode, Json<Value>) {
     (
         StatusCode::NOT_FOUND,
@@ -84,6 +89,15 @@ fn normalize_arr_uri(uri: &Uri) -> Option<Uri> {
 fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
     Router::new()
         .route("/system/status", get(system::system_status))
+        .route("/system/task", get(system::list_tasks))
+        .route("/system/task/{id}", get(system::get_task))
+        .route("/system/backup", get(system::list_backups))
+        .route("/log", get(system::list_logs))
+        .route("/log/file", get(system::list_log_files))
+        .route("/log/file/{filename}", get(system::get_log_file))
+        .route("/update", get(system::list_updates))
+        .route("/filesystem", get(system::browse_filesystem))
+        .route("/filesystem/type", get(system::filesystem_type))
         .route("/health", get(system::list_health))
         .route("/diskspace", get(system::list_diskspace))
         .route("/tag", get(system::list_tags).post(system::create_tag))
@@ -224,10 +238,13 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
                 .delete(media::delete_movie),
         )
         .route("/moviefile", get(media::list_movie_files))
+        .route("/moviefile/bulk", delete(media::bulk_delete_movie_files))
         .route(
             "/moviefile/{id}",
             get(media::get_movie_file).delete(media::delete_movie_file),
         )
+        .route("/credit", get(media::list_credits))
+        .route("/extrafile", get(media::list_extra_files))
         .route("/series/lookup", get(media::lookup_series))
         .route(
             "/series",
@@ -252,6 +269,7 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
             get(media::get_episode).put(media::update_episode),
         )
         .route("/episodefile", get(media::list_episode_files))
+        .route("/episodefile/bulk", delete(media::bulk_delete_episode_files))
         .route(
             "/episodefile/{id}",
             get(media::get_episode_file).delete(media::delete_episode_file),
@@ -269,9 +287,14 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
             "/command",
             get(activity::list_commands).post(activity::run_command),
         )
-        .route("/command/{id}", get(activity::get_command))
+        .route(
+            "/command/{id}",
+            get(activity::get_command).delete(activity::cancel_command),
+        )
         .route("/queue", get(activity::list_queue))
         .route("/queue/bulk", delete(activity::delete_queue_bulk))
+        .route("/queue/grab/bulk", post(activity::grab_queue_bulk))
+        .route("/queue/grab/{id}", post(activity::grab_queue_item))
         .route("/queue/details", get(activity::queue_details))
         .route("/queue/status", get(activity::queue_status))
         .route("/queue/{id}", delete(activity::delete_queue_item))
@@ -297,6 +320,8 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
         .route("/wanted/missing", get(activity::list_wanted_missing))
         .route("/wanted/cutoff", get(activity::list_wanted_cutoff))
         .route("/indexer/schema", get(integrations::indexer_schema))
+        .route("/indexer/status", get(integrations::list_indexer_statuses))
+        .route("/indexerflag", get(integrations::list_indexer_flags))
         .route("/indexer/test", post(integrations::test_indexer))
         .route(
             "/indexer",
@@ -351,7 +376,10 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
                 .put(integrations::update_notification)
                 .delete(integrations::delete_notification),
         )
-        .route("/collection", get(integrations::list_collections))
+        .route(
+            "/collection",
+            get(integrations::list_collections).put(integrations::bulk_update_collections),
+        )
         .route(
             "/collection/{id}",
             get(integrations::get_collection).put(integrations::update_collection),

@@ -2,12 +2,13 @@
 /**
  * Settings view managing outbound SMTP settings and notification channel targets
  * (Discord, Email, ntfy, Gotify, Pushover, Telegram, Apprise, Webhook, Custom Script).
- * Delegates SMTP transport configuration to `SmtpSettingsCard.vue` and create/edit/unsaved-test
- * forms to `NotificationChannelModal.vue`; requires `system.settings` (with `custom_script` gated on `Admin`).
+ * Separates Channels and SMTP Email into URL-synced tabs; requires `system.settings` (with
+ * `custom_script` gated on `Admin`).
  */
 import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, Power, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import PageTabs from '@/components/primitives/PageTabs.vue';
 import NotificationChannelModal from '@/components/settings/NotificationChannelModal.vue';
 import SmtpSettingsCard from '@/components/settings/SmtpSettingsCard.vue';
 import {
@@ -18,6 +19,7 @@ import {
   type NotificationChannelResponse,
 } from '@/api/integrations';
 import { listTags, type TagResponse } from '@/api/tags';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { NOTIFICATION_CHANNEL_PROVIDERS } from '@/lib/integrationDescriptors';
@@ -25,6 +27,12 @@ import { useAuthStore } from '@/stores/auth';
 
 const auth = useAuthStore();
 const isAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
+
+const NOTIFICATION_TAB_IDS = ['channels', 'smtp'] as const;
+const activeTab = useSettingsTab<'channels' | 'smtp'>(
+  () => NOTIFICATION_TAB_IDS,
+  'channels',
+);
 
 function canManageChannel(c: NotificationChannelResponse): boolean {
   return c.channel_type !== 'custom_script' || isAdmin.value;
@@ -35,6 +43,10 @@ const error = ref('');
 const feedback = ref('');
 const channels = ref<NotificationChannelResponse[]>([]);
 const tags = ref<TagResponse[]>([]);
+const tabs = computed(() => [
+  { id: 'channels', label: 'Channels', count: channels.value.length },
+  { id: 'smtp', label: 'SMTP Email' },
+]);
 const tagNameMap = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {};
   for (const t of tags.value) map[String(t.id)] = t.name;
@@ -176,14 +188,17 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div class="space-y-6 min-w-0">
-    <SmtpSettingsCard />
+  <div class="space-y-4 min-w-0">
+    <p class="text-sm text-muted">
+      Configure outbound SMTP email delivery (used by Email alerts and user invites) and alert channels for Discord, ntfy, Gotify, Pushover, Telegram, Apprise, webhooks, and scripts.
+    </p>
 
-    <div class="space-y-4 min-w-0">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="text-sm text-muted">
-          Send alerts to Discord, Email, ntfy, Gotify, Pushover, Telegram, Apprise, custom HTTP webhooks, or local scripts on acquisition, request, and health events.
-        </p>
+    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Notification sections" />
+
+    <SmtpSettingsCard v-if="activeTab === 'smtp'" />
+
+    <div v-else class="space-y-4 min-w-0">
+      <div class="flex flex-wrap items-center justify-end gap-2">
         <button type="button" class="btn btn-primary shrink-0" @click="openCreate">
           <Plus class="h-3.5 w-3.5" />
           <span>Add Channel</span>

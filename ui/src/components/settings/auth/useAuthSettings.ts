@@ -31,6 +31,7 @@ import {
   type AuthSettingsResponse,
   type UpdateAuthSettingsBody,
 } from '@/api/settings';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { resolvePublicOrigin, toFiniteInt } from '@/lib/formUtils';
 import { useAuthStore } from '@/stores/auth';
@@ -49,7 +50,8 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   );
   const canManageUsers = canEditAuthSettings;
 
-  const activeTab = ref<AuthTab>('local');
+  const AUTH_TAB_IDS = ['local', 'sso', 'plex', 'jellyfin'] as const;
+  const activeTab = useSettingsTab<AuthTab>(() => AUTH_TAB_IDS, 'local');
   const loading = ref(true);
   const saving = ref(false);
   const error = ref('');

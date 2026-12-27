@@ -16,7 +16,7 @@ use marquee_domain::{MediaType, QualityProfileId, TagId, VersionTargetId};
 
 use super::MAX_EDITOR_IDS;
 use super::super::{
-    MediaCoverCtx, load_scoped_target_and_item, mediacover_cache_enabled,
+    load_mediacover_ctx, load_scoped_target_and_item,
     resolve_exact_scoped_root_folder, root_folder_path_map, series_to_arr_json,
 };
 use crate::{ArrError, ArrRequireLibraryDelete, ArrRequireLibraryManage, ArrScopeExt};
@@ -119,10 +119,7 @@ pub async fn bulk_edit_series(
 
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    let cover_ctx = MediaCoverCtx {
-        scope,
-        cache_enabled: mediacover_cache_enabled(&runtime).await,
-    };
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let mut out = Vec::with_capacity(loaded.len());
 
     for (detail, item) in loaded {
@@ -159,7 +156,7 @@ pub async fn bulk_edit_series(
                 },
             )
             .await?;
-        out.push(series_to_arr_json(&updated, &item, &rf_map, cover_ctx));
+        out.push(series_to_arr_json(&updated, &item, &rf_map, &cover_ctx));
     }
 
     Ok(Json(Value::Array(out)))

@@ -24,7 +24,7 @@ use marquee_domain::{
 
 use super::METADATA_SYNC_TIMEOUT_SECS;
 use super::super::{
-    MediaCoverCtx, derive_root_and_folder_from_path, ext_id_int, mediacover_cache_enabled,
+    derive_root_and_folder_from_path, ext_id_int, load_mediacover_ctx,
     resolve_routed_target_placement, resolve_scoped_root_folder, series_to_arr_json,
 };
 use crate::{ArrError, ArrRequireLibraryManage, ArrScopeExt};
@@ -434,16 +434,9 @@ pub async fn add_series(
 
     let mut rf_map = HashMap::new();
     rf_map.insert(rf_id.as_i64(), root_path);
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     Ok((
         StatusCode::CREATED,
-        Json(series_to_arr_json(
-            &detail,
-            &item,
-            &rf_map,
-            MediaCoverCtx {
-                scope,
-                cache_enabled: mediacover_cache_enabled(&runtime).await,
-            },
-        )),
+        Json(series_to_arr_json(&detail, &item, &rf_map, &cover_ctx)),
     ))
 }

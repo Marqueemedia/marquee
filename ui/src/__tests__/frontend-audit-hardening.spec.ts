@@ -9,7 +9,7 @@ import { useDashboardStore } from '@/stores/dashboard';
 import { usePreferencesStore } from '@/stores/preferences';
 import { useToastStore } from '@/stores/toasts';
 import { useImportListOAuth } from '@/composables/useImportListOAuth';
-import { useIamSettings } from '@/composables/useIamSettings';
+import { useUsersAccessSettings } from '@/composables/useUsersAccessSettings';
 import SecurityApiKeysTab from '@/components/settings/security/SecurityApiKeysTab.vue';
 import SystemLogsTab from '@/components/settings/system/SystemLogsTab.vue';
 import MediaManualImportModal from '@/components/media/detail/MediaManualImportModal.vue';
@@ -85,6 +85,7 @@ vi.mock('@/api/accountLists', () => ({
 }));
 
 vi.mock('@/api/acquisition', () => ({
+  listIndexers: vi.fn().mockResolvedValue([]),
   listDownloadClients: (...args: unknown[]) => listDownloadClientsMock(...args),
   updateDownloadClient: (...args: unknown[]) => updateDownloadClientMock(...args),
   testDownloadClient: vi.fn(),
@@ -111,6 +112,8 @@ vi.mock('@/api/quality', () => ({
   listCustomFormats: vi.fn().mockResolvedValue([]),
   listQualityDefinitions: vi.fn().mockResolvedValue([]),
   listSyncSources: vi.fn().mockResolvedValue([]),
+  listReleaseProfiles: vi.fn().mockResolvedValue([]),
+  listDelayProfiles: vi.fn().mockResolvedValue([]),
   getSimpleCatalog: vi.fn().mockResolvedValue({
     presets: [],
     codecs: [],
@@ -354,10 +357,6 @@ describe('Frontend audit hardening regressions', () => {
     });
     await flushPromises();
 
-    const savedTab = qWrapper.findAll('[role="tab"]').find((b) => b.text().includes('Saved Profiles'));
-    await savedTab!.trigger('click');
-    await flushPromises();
-
     const toggleBtn = qWrapper.findAll('button').find((b) => b.text().includes('To Advanced'));
     await toggleBtn!.trigger('click');
     await flushPromises();
@@ -422,7 +421,7 @@ describe('Frontend audit hardening regressions', () => {
       recycle_bin_path: null,
     };
 
-    const iam = useIamSettings();
+    const iam = useUsersAccessSettings();
     expect(iam.canAssignRole({ id: '1', name: 'Admin', is_system: true, permissions: [] } as never)).toBe(false);
     expect(iam.canGrantPermission('system.users')).toBe(false);
     expect(iam.canManageTargetUser({ id: '1', username: 'admin', roles: ['Admin'] } as never)).toBe(false);

@@ -102,7 +102,7 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
 ];
 
 /**
- * All 6 groups (16 settings pages + 2 personal account shortcuts) for Settings Mode.
+ * All 4 groups (15 settings pages) for Settings Mode.
  */
 export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   {
@@ -114,25 +114,22 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/libraries',
         labelKey: 'nav.settingsPages.libraries.label',
         descKey: 'nav.settingsPages.libraries.desc',
-        keywords: ['libraries', 'root', 'folders', 'scan', 'virtual', 'paths', 'monitor', 'availability'],
+        keywords: [
+          'libraries', 'root', 'folders', 'scan', 'virtual', 'paths', 'monitor', 'availability',
+          'tags', 'labels', 'organize',
+        ],
         permissions: ['system.settings', 'library.manage'],
         actionPrefixes: ['/settings/libraries'],
-      },
-      {
-        id: 'tags',
-        to: '/settings/tags',
-        labelKey: 'nav.settingsPages.tags.label',
-        descKey: 'nav.settingsPages.tags.desc',
-        keywords: ['tags', 'labels', 'organize', 'routing', 'delay', 'indexers', 'clients'],
-        permissions: ['system.settings', 'library.manage'],
-        actionPrefixes: ['/settings/tags'],
       },
       {
         id: 'versions',
         to: '/settings/versions',
         labelKey: 'nav.settingsPages.versions.label',
         descKey: 'nav.settingsPages.versions.desc',
-        keywords: ['versions', 'routing', 'rules', 'multi-library', 'reconcile', '4k', 'kids', 'folder', 'layout', 'simulator'],
+        keywords: [
+          'versions', 'routing', 'rules', 'multi-library', 'reconcile', '4k', 'kids', 'folder',
+          'layout', 'simulator',
+        ],
         permissions: ['system.settings', 'library.manage'],
         actionPrefixes: ['/settings/versions'],
       },
@@ -143,7 +140,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         descKey: 'nav.settingsPages.mediaManagement.desc',
         keywords: [
           'naming', 'rename', 'hardlink', 'import', 'recycle', 'readonly', 'safe mode',
-          'organize', 'bulk', 'exclusions', 'subtitles', 'sidecar', 'ffprobe', 'mediainfo',
+          'organize', 'bulk', 'subtitles', 'sidecar', 'nfo', 'ffprobe', 'mediainfo',
           'chmod', 'permissions', 'free space', 'empty folders',
         ],
         permissions: ['system.settings'],
@@ -154,9 +151,25 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/quality',
         labelKey: 'nav.settingsPages.quality.label',
         descKey: 'nav.settingsPages.quality.desc',
-        keywords: ['quality', 'profiles', 'custom formats', 'trash', 'profilarr', '4k', 'hdr', 'bad groups', 'seadex', 'scoring', 'size limits'],
+        keywords: [
+          'quality', 'profiles', 'custom formats', 'trash', 'profilarr', '4k', 'hdr',
+          'bad groups', 'seadex', 'scoring', 'size limits', 'release profiles', 'delay',
+          'delay profiles', 'protocol',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/quality'],
+      },
+      {
+        id: 'metadata',
+        to: '/settings/metadata',
+        labelKey: 'nav.settingsPages.metadata.label',
+        descKey: 'nav.settingsPages.metadata.desc',
+        keywords: [
+          'tmdb', 'tvdb', 'relay', 'tvmaze', 'anime', 'fribb', 'imdb', 'ratings', 'posters',
+          'metadata', 'language', 'region', 'adult', 'episode ordering', 'artwork', 'cache', 'covers',
+        ],
+        permissions: ['system.settings'],
+        actionPrefixes: ['/settings/metadata'],
       },
     ],
   },
@@ -169,7 +182,10 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/indexers',
         labelKey: 'nav.settingsPages.indexers.label',
         descKey: 'nav.settingsPages.indexers.desc',
-        keywords: ['indexers', 'prowlarr', 'torznab', 'newznab', 'rss', 'sweep', 'automation', 'protocol', 'tracker', 'release profiles', 'delay', 'backoff', 'search'],
+        keywords: [
+          'indexers', 'prowlarr', 'torznab', 'newznab', 'rss', 'sweep', 'automation',
+          'tracker', 'backoff', 'search',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/indexers'],
       },
@@ -181,16 +197,29 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         keywords: [
           'download', 'clients', 'qbittorrent', 'sabnzbd', 'nzbget', 'transmission', 'deluge',
           'rtorrent', 'remote path', 'cdh', 'stalled', 'seed', 'blocklist', 'hygiene',
-          'blocked extensions', 'extensions', 'no video',
+          'blocked extensions', 'extensions', 'no video', 'cross-seed', 'webhook',
         ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/downloads'],
       },
+      {
+        id: 'import-lists',
+        to: '/settings/import-lists',
+        labelKey: 'nav.settingsPages.importLists.label',
+        descKey: 'nav.settingsPages.importLists.desc',
+        keywords: [
+          'import', 'lists', 'mdblist', 'trakt', 'tmdb', 'plex', 'letterboxd', 'simkl',
+          'anilist', 'myanimelist', 'json', 'rss', 'discover', 'shelves', 'auto-add', 'sync',
+          'exclusions',
+        ],
+        permissions: ['system.settings'],
+        actionPrefixes: ['/settings/import-lists'],
+      },
     ],
   },
   {
-    id: 'integrations',
-    labelKey: 'nav.settingsGroups.integrations',
+    id: 'connections',
+    labelKey: 'nav.settingsGroups.connections',
     items: [
       {
         id: 'media-servers',
@@ -202,95 +231,70 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         actionPrefixes: ['/settings/media-servers'],
       },
       {
-        id: 'integrations',
-        to: '/settings/integrations',
-        labelKey: 'nav.settingsPages.integrations.label',
-        descKey: 'nav.settingsPages.integrations.desc',
-        keywords: ['recyclarr', 'profilarr', 'cross-seed', 'webhook', 'arr', 'seerr', 'jellyseerr', 'bazarr', 'homepage', 'external', 'openapi', 'radarr', 'sonarr'],
-        permissions: ['system.settings'],
-        actionPrefixes: ['/settings/integrations'],
-      },
-      {
-        id: 'metadata',
-        to: '/settings/metadata',
-        labelKey: 'nav.settingsPages.metadata.label',
-        descKey: 'nav.settingsPages.metadata.desc',
-        keywords: ['tmdb', 'tvdb', 'relay', 'tvmaze', 'anime', 'fribb', 'imdb', 'mdblist', 'trakt', 'ratings', 'posters', 'metadata', 'language', 'region', 'adult', 'episode ordering'],
-        permissions: ['system.settings'],
-        actionPrefixes: ['/settings/metadata'],
-      },
-      {
-        id: 'import-lists',
-        to: '/settings/import-lists',
-        labelKey: 'nav.settingsPages.importLists.label',
-        descKey: 'nav.settingsPages.importLists.desc',
-        keywords: ['import', 'lists', 'mdblist', 'trakt', 'tmdb', 'plex', 'letterboxd', 'json', 'rss', 'discover', 'shelves', 'auto-add', 'sync', 'exclusions'],
-        permissions: ['system.settings'],
-        actionPrefixes: ['/settings/import-lists'],
-      },
-      {
         id: 'notifications',
         to: '/settings/notifications',
         labelKey: 'nav.settingsPages.notifications.label',
         descKey: 'nav.settingsPages.notifications.desc',
-        keywords: ['notifications', 'discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts'],
+        keywords: [
+          'notifications', 'discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook',
+          'alerts', 'email', 'smtp', 'apprise', 'script',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/notifications'],
+      },
+      {
+        id: 'integrations',
+        to: '/settings/integrations',
+        labelKey: 'nav.settingsPages.integrations.label',
+        descKey: 'nav.settingsPages.integrations.desc',
+        keywords: [
+          'recyclarr', 'profilarr', 'arr', 'seerr', 'jellyseerr', 'bazarr', 'homepage',
+          'external', 'openapi', 'radarr', 'sonarr', 'api keys', 'tokens', 'presets',
+          'nzb360', 'lunasea', 'maintainerr', 'huntarr',
+        ],
+        permissions: ['system.settings'],
+        actionPrefixes: ['/settings/integrations'],
       },
     ],
   },
   {
-    id: 'access-identity',
-    labelKey: 'nav.settingsGroups.accessIdentity',
+    id: 'access-system',
+    labelKey: 'nav.settingsGroups.accessSystem',
     items: [
+      {
+        id: 'users',
+        to: '/settings/users',
+        labelKey: 'nav.settingsPages.users.label',
+        descKey: 'nav.settingsPages.users.desc',
+        keywords: [
+          'users', 'roles', 'rbac', 'permissions', 'admin', 'iam', 'accounts', 'requests',
+          'invites', 'watchlist', 'quotas', 'limits', 'profiles', 'auto-approve', 'requester',
+          'plex',
+        ],
+        permissions: ['system.users', 'requests.manage', 'system.settings'],
+        actionPrefixes: ['/settings/users'],
+      },
       {
         id: 'auth',
         to: '/settings/auth',
         labelKey: 'nav.settingsPages.auth.label',
         descKey: 'nav.settingsPages.auth.desc',
-        keywords: ['auth', 'oidc', 'sso', 'plex', 'jellyfin', 'emby', 'forward auth', 'authelia', 'authentik', 'session lifetime', 'login'],
+        keywords: [
+          'auth', 'oidc', 'sso', 'plex', 'jellyfin', 'emby', 'forward auth', 'authelia',
+          'authentik', 'session lifetime', 'login',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/auth'],
       },
-      {
-        id: 'iam',
-        to: '/settings/iam',
-        labelKey: 'nav.settingsPages.iam.label',
-        descKey: 'nav.settingsPages.iam.desc',
-        keywords: ['users', 'roles', 'rbac', 'permissions', 'admin', 'iam', 'accounts'],
-        permissions: ['system.users'],
-        actionPrefixes: ['/settings/iam'],
-      },
-      {
-        id: 'requests',
-        to: '/settings/requests',
-        labelKey: 'nav.settingsPages.requests.label',
-        descKey: 'nav.settingsPages.requests.desc',
-        keywords: ['requests', 'watchlist', 'quotas', 'limits', 'profiles', 'auto-approve', 'requester', 'plex'],
-        permissions: ['system.settings', 'requests.manage', 'system.users'],
-        actionPrefixes: ['/settings/requests'],
-      },
-      {
-        id: 'security',
-        to: '/settings/security',
-        labelKey: 'nav.settingsPages.security.label',
-        descKey: 'nav.settingsPages.security.desc',
-        keywords: ['security', 'api keys', 'sessions', 'audit', 'tokens', 'presets'],
-        permissions: ['system.settings', 'system.audit', 'system.users'],
-        actionPrefixes: ['/settings/security'],
-      },
-    ],
-  },
-  {
-    id: 'system',
-    labelKey: 'nav.settingsGroups.system',
-    items: [
       {
         id: 'general',
         to: '/settings/general',
         labelKey: 'nav.settingsPages.general.label',
         descKey: 'nav.settingsPages.general.desc',
-        keywords: ['general', 'instance', 'name', 'timezone', 'log', 'log level', 'network', 'urls', 'public_url', 'proxy', 'trusted', 'headers', 'diagnostics', 'csp', 'iframe', 'frame'],
+        keywords: [
+          'general', 'instance', 'name', 'timezone', 'network', 'urls', 'public_url', 'proxy',
+          'trusted', 'headers', 'diagnostics', 'csp', 'iframe', 'frame',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/general'],
       },
@@ -299,35 +303,39 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/system',
         labelKey: 'nav.settingsPages.system.label',
         descKey: 'nav.settingsPages.system.desc',
-        keywords: ['system', 'health', 'logs', 'backups', 'restore', 'tasks', 'schedules', 'cron', 'disk', 'sse', 'ffprobe', 'version', 'database'],
-        permissions: ['system.settings'],
+        keywords: [
+          'system', 'health', 'logs', 'log level', 'backups', 'restore', 'tasks', 'schedules',
+          'cron', 'disk', 'sse', 'ffprobe', 'version', 'database', 'audit', 'audit log', 'security',
+        ],
+        permissions: ['system.settings', 'system.audit'],
         actionPrefixes: ['/settings/system'],
       },
     ],
   },
+];
+
+/**
+ * Personal account shortcuts indexed in GlobalSearch (accessible via the topbar user menu
+ * rather than cluttering the admin Settings sidebar).
+ */
+export const ACCOUNT_NAV_ITEMS: SettingsNavItem[] = [
   {
-    id: 'account',
-    labelKey: 'nav.settingsGroups.account',
-    items: [
-      {
-        id: 'account-appearance',
-        to: '/account/appearance',
-        labelKey: 'nav.settingsPages.appearance.label',
-        descKey: 'nav.settingsPages.appearance.desc',
-        keywords: ['appearance', 'theme', 'dark', 'light', 'color', 'radius', 'language', 'locale', 'ui'],
-        permissions: [],
-        actionPrefixes: [],
-      },
-      {
-        id: 'account-profile',
-        to: '/account/profile',
-        labelKey: 'nav.settingsPages.profile.label',
-        descKey: 'nav.settingsPages.profile.desc',
-        keywords: ['profile', 'account', 'password', 'change password', 'sessions', 'personal', 'api keys'],
-        permissions: [],
-        actionPrefixes: [],
-      },
-    ],
+    id: 'account-appearance',
+    to: '/account/appearance',
+    labelKey: 'nav.settingsPages.appearance.label',
+    descKey: 'nav.settingsPages.appearance.desc',
+    keywords: ['appearance', 'theme', 'dark', 'light', 'color', 'radius', 'language', 'locale', 'ui'],
+    permissions: [],
+    actionPrefixes: [],
+  },
+  {
+    id: 'account-profile',
+    to: '/account/profile',
+    labelKey: 'nav.settingsPages.profile.label',
+    descKey: 'nav.settingsPages.profile.desc',
+    keywords: ['profile', 'account', 'password', 'change password', 'sessions', 'personal', 'api keys', 'lists'],
+    permissions: [],
+    actionPrefixes: [],
   },
 ];
 

@@ -1,13 +1,13 @@
 <script setup lang="ts">
 /**
- * Import Lists Settings view (MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON, and Custom RSS
- * subscriptions for Discover shelves, direct library additions, and delegated media requests).
+ * Import Lists & Exclusions Settings view (MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON,
+ * and Custom RSS subscriptions plus TMDB/TVDB import exclusions).
  *
  * Layout orchestration only; list CRUD, test/browse workflows, and form state live in
  * `useImportListsSettings.ts`, with provider-specific fields modularized under
  * `components/settings/import-lists/`. Route requires `system.settings`.
  */
-import { ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import {
   CheckCircle2,
   Compass,
@@ -21,6 +21,8 @@ import {
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import PageTabs from '@/components/primitives/PageTabs.vue';
+import ImportExclusionsTab from '@/components/settings/media-management/ImportExclusionsTab.vue';
 import AniListImportListFields from '@/components/settings/import-lists/AniListImportListFields.vue';
 import CustomJsonImportListFields from '@/components/settings/import-lists/CustomJsonImportListFields.vue';
 import CustomRssImportListFields from '@/components/settings/import-lists/CustomRssImportListFields.vue';
@@ -31,7 +33,9 @@ import PlexImportListFields from '@/components/settings/import-lists/PlexImportL
 import SimklImportListFields from '@/components/settings/import-lists/SimklImportListFields.vue';
 import TmdbImportListFields from '@/components/settings/import-lists/TmdbImportListFields.vue';
 import TraktImportListFields from '@/components/settings/import-lists/TraktImportListFields.vue';
+import { listImportExclusions, type ImportExclusionResponse } from '@/api/mediaManagement';
 import { useImportListsSettings } from '@/composables/useImportListsSettings';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 
 const {
   providers,
@@ -91,6 +95,28 @@ const {
   providerBadge,
 } = useImportListsSettings();
 
+const IMPORT_LIST_TAB_IDS = ['lists', 'exclusions'] as const;
+const activeTab = useSettingsTab<'lists' | 'exclusions'>(() => IMPORT_LIST_TAB_IDS, 'lists');
+const exclusions = ref<ImportExclusionResponse[]>([]);
+
+const tabs = computed(() => [
+  { id: 'lists', label: 'Import Lists', count: lists.value.length },
+  { id: 'exclusions', label: 'Import Exclusions', count: exclusions.value.length },
+]);
+
+async function loadExclusions(): Promise<void> {
+  try {
+    const res = await listImportExclusions({ page: 1, page_size: 100 });
+    exclusions.value = res.items;
+  } catch {
+    // Non-fatal; list tab stays usable even if exclusions fetch fails.
+  }
+}
+
+onMounted(() => {
+  void loadExclusions();
+});
+
 const formEl = ref<HTMLFormElement | null>(null);
 
 function requestSave(): void {
@@ -103,9 +129,9 @@ function requestSave(): void {
   <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <p class="text-sm text-muted">
-        Subscribe to MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON, and RSS lists for automated library additions, delegated requests, or custom browseable shelves on Discover.
+        Subscribe to MDBList, Trakt, TMDB, Plex, Letterboxd, Custom JSON, and RSS lists for automated library additions, delegated requests, or Discover shelves, and manage import exclusions.
       </p>
-      <div class="flex flex-wrap items-center gap-2">
+      <div v-if="activeTab === 'lists'" class="flex flex-wrap items-center gap-2">
         <button type="button" class="btn btn-sm" :disabled="syncingAll" @click="handleSyncAll">
           <Loader2 v-if="syncingAll" class="h-3.5 w-3.5 animate-spin" />
           <RefreshCw v-else class="h-3.5 w-3.5" />
@@ -118,8 +144,10 @@ function requestSave(): void {
       </div>
     </div>
 
+    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Import lists sections" />
+
     <div
-      v-if="multiUserStatus.show_banner"
+      v-if="activeTab === 'lists' && multiUserStatus.show_banner"
       data-testid="multi-user-sharing-banner"
       class="rounded-ui border border-accent/40 bg-accent/10 p-4 space-y-3"
       role="region"
@@ -171,7 +199,14 @@ function requestSave(): void {
     </div>
     <p v-if="error" class="alert alert-err break-words [overflow-wrap:anywhere]" role="alert">{{ error }}</p>
 
-    <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading import lists…</div>
+    <ImportExclusionsTab
+      v-if="activeTab === 'exclusions'"
+      v-model:exclusions="exclusions"
+      @feedback="error = ''; feedback = $event"
+      @error="feedback = ''; error = $event"
+    />
+
+    <div v-else-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading import lists…</div>
 
     <div
       v-else-if="lists.length === 0"

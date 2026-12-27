@@ -397,6 +397,10 @@ impl AcquisitionService {
             protocol_ranking,
         );
 
+        let is_movie = ctx.item.media_type == MediaType::Movie.as_str();
+        self.remember_search_releases(target_id, is_movie, &evaluated)
+            .await;
+
         Ok(TargetSearchResult {
             version_target_id: target_id,
             query_used,

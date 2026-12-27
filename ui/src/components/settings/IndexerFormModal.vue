@@ -576,7 +576,7 @@ async function submit(): Promise<void> {
           </button>
         </div>
         <p class="text-[11px] text-muted">
-          {{ tags.length > 0 ? 'Leave empty to use this indexer for all titles, or select tags to restrict it to matching titles.' : 'No tags configured yet. Create tags in Settings → Libraries to route indexers by tag.' }}
+          {{ tags.length > 0 ? 'Leave empty to use this indexer for all titles, or select tags to restrict it to matching titles.' : 'No tags configured yet. Create tags in Settings → Libraries → Tags to route indexers by tag.' }}
         </p>
       </div>
 

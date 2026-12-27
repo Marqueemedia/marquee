@@ -29,6 +29,7 @@ const props = defineProps<{
   savingGeneral: boolean;
   canEditSettings: boolean;
   canWritePolicies: boolean;
+  showRoleCards?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -173,7 +174,7 @@ const plexSyncIntervalMinutes = computed({
     </form>
 
     <!-- Requester Role Policy Templates -->
-    <section class="space-y-2.5">
+    <section v-if="showRoleCards !== false" class="space-y-2.5">
       <div class="micro-label">REQUESTER ROLE TEMPLATES</div>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div

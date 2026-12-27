@@ -1,33 +1,43 @@
 <script setup lang="ts">
 /**
- * Quality engine settings view (`/settings/quality`).
+ * Quality & Profiles settings view (`/settings/quality`).
  *
- * Orchestrates Simple/Advanced quality profiles (`QualityProfileEditor`), saved profile list
- * (`SavedProfilesTab`), custom formats (`CustomFormatsTab`), quality tier size definitions,
- * and TRaSH/catalog sync sources. Route requires `system.settings`.
+ * Unifies Simple & Advanced quality profiles under a single `Profiles` tab (list + inline editor
+ * + create modal), alongside Custom Formats, Size Limits, Release & Delay Profiles, and
+ * Community Sync. Route requires `system.settings`.
  */
 import { computed, defineAsyncComponent, onMounted, ref } from 'vue';
-import { CheckCircle2, RefreshCw } from 'lucide-vue-next';
+import { ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import CustomFormatsTab from '@/components/quality/CustomFormatsTab.vue';
-import QualityProfileEditor from '@/components/quality/QualityProfileEditor.vue';
-import SavedProfilesTab from '@/components/quality/SavedProfilesTab.vue';
+import CreateProfileModal from '@/components/quality/editor/CreateProfileModal.vue';
 import { ensureSimpleCatalog } from '@/components/quality/editor/presets';
+import QualityProfileEditor from '@/components/quality/QualityProfileEditor.vue';
+import ReleaseAndDelayTab from '@/components/quality/ReleaseAndDelayTab.vue';
+import SavedProfilesTab from '@/components/quality/SavedProfilesTab.vue';
+import { listIndexers, type IndexerResponse } from '@/api/acquisition';
 import {
   cloneProfileToAdvanced,
   deleteCustomFormat,
   deleteQualityProfile,
   listCustomFormats,
+  listDelayProfiles,
   listQualityDefinitions,
   listQualityProfiles,
+  listReleaseProfiles,
   listSyncSources,
   updateQualityProfile,
   type CustomFormatResponse,
+  type DelayProfileResponse,
   type QualityDefinitionResponse,
   type QualityProfileResponse,
+  type ReleaseProfileResponse,
   type SyncSourceWithPolicy,
 } from '@/api/quality';
+import { getAutomationSettings, type AutomationSettingsDto } from '@/api/settings';
+import { listTags, type TagResponse } from '@/api/tags';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 
 const CommunitySyncTab = defineAsyncComponent(
@@ -37,20 +47,27 @@ const FileSizeLimitsTab = defineAsyncComponent(
   () => import('@/components/quality/FileSizeLimitsTab.vue'),
 );
 
-type QualityTabId = 'simple' | 'advanced' | 'saved' | 'formats' | 'definitions' | 'sync';
+const QUALITY_TAB_IDS = ['profiles', 'formats', 'definitions', 'rules', 'sync'] as const;
+type QualityTabId = (typeof QUALITY_TAB_IDS)[number];
 
-const activeTab = ref<QualityTabId>('simple');
-const focusProfileId = ref<string | null>(null);
+const activeTab = useSettingsTab<QualityTabId>(() => QUALITY_TAB_IDS, 'profiles');
+const editingProfileId = ref<string | null>(null);
+const createModalOpen = ref(false);
+const createMode = ref<'simple' | 'advanced'>('simple');
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 let loadSeq = 0;
-let hasLoadedOnce = false;
 
 const profiles = ref<QualityProfileResponse[]>([]);
 const formats = ref<CustomFormatResponse[]>([]);
 const definitions = ref<QualityDefinitionResponse[]>([]);
 const syncSources = ref<SyncSourceWithPolicy[]>([]);
+const releaseProfiles = ref<ReleaseProfileResponse[]>([]);
+const delayProfiles = ref<DelayProfileResponse[]>([]);
+const indexers = ref<IndexerResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
+const automation = ref<AutomationSettingsDto | null>(null);
 
 const togglingModeId = ref<string | null>(null);
 const cloningProfileId = ref<string | null>(null);
@@ -61,15 +78,24 @@ const deleteTarget = ref<{ kind: 'profile' | 'format'; id: string; label: string
 const deleting = ref(false);
 const deleteError = ref<string | null>(null);
 
-const simpleCount = computed(() => profiles.value.filter((p) => p.mode === 'simple').length);
-const advancedCount = computed(() => profiles.value.filter((p) => p.mode !== 'simple').length);
+const editingProfile = computed(() =>
+  editingProfileId.value
+    ? profiles.value.find((p) => String(p.id) === editingProfileId.value) ?? null
+    : null,
+);
+const editingMode = computed<'simple' | 'advanced'>(() =>
+  editingProfile.value?.mode === 'simple' ? 'simple' : 'advanced',
+);
 
 const tabs = computed(() => [
-  { id: 'simple', label: 'Simple Mode', count: simpleCount.value },
-  { id: 'advanced', label: 'Advanced (TRaSH / Profilarr)', count: advancedCount.value },
-  { id: 'saved', label: 'Saved Profiles', count: profiles.value.length },
+  { id: 'profiles', label: 'Profiles', count: profiles.value.length },
   { id: 'formats', label: 'Custom Formats', count: formats.value.length },
   { id: 'definitions', label: 'Size Limits', count: definitions.value.length },
+  {
+    id: 'rules',
+    label: 'Release & Delay',
+    count: releaseProfiles.value.length + delayProfiles.value.length,
+  },
   { id: 'sync', label: 'Community Sync', count: syncSources.value.length },
 ]);
 
@@ -83,9 +109,21 @@ function showError(msg: string): void {
   error.value = msg;
 }
 
-function openProfileInTab(p: QualityProfileResponse): void {
-  focusProfileId.value = String(p.id);
-  activeTab.value = p.mode === 'simple' ? 'simple' : 'advanced';
+function openCreateModal(mode: 'simple' | 'advanced'): void {
+  createMode.value = mode;
+  createModalOpen.value = true;
+}
+
+function openProfileEditor(p: QualityProfileResponse): void {
+  editingProfileId.value = String(p.id);
+  activeTab.value = 'profiles';
+}
+
+async function onProfileCreated(id: string, name: string): Promise<void> {
+  createModalOpen.value = false;
+  showNotice(`Created "${name}".`);
+  await loadAll();
+  editingProfileId.value = id;
 }
 
 function requestDelete(target: { kind: 'profile' | 'format'; id: string; label: string }): void {
@@ -103,11 +141,16 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [p, f, d, s] = await Promise.all([
+    const [p, f, d, s, rp, dp, idx, tagList, auto] = await Promise.all([
       listQualityProfiles(),
       listCustomFormats(),
       listQualityDefinitions(),
       listSyncSources(),
+      listReleaseProfiles().catch(() => [] as ReleaseProfileResponse[]),
+      listDelayProfiles().catch(() => [] as DelayProfileResponse[]),
+      listIndexers().catch(() => [] as IndexerResponse[]),
+      listTags().catch(() => [] as TagResponse[]),
+      getAutomationSettings().catch(() => null),
       ensureSimpleCatalog(),
     ]);
     if (seq !== loadSeq) return;
@@ -115,15 +158,14 @@ async function loadAll(): Promise<void> {
     formats.value = f;
     definitions.value = d;
     syncSources.value = s;
-    if (
-      !hasLoadedOnce &&
-      activeTab.value === 'simple' &&
-      !p.some((prof) => prof.mode === 'simple') &&
-      p.some((prof) => prof.mode !== 'simple')
-    ) {
-      activeTab.value = 'advanced';
+    releaseProfiles.value = rp;
+    delayProfiles.value = dp;
+    indexers.value = idx;
+    tags.value = tagList;
+    automation.value = auto;
+    if (editingProfileId.value && !p.some((item) => String(item.id) === editingProfileId.value)) {
+      editingProfileId.value = null;
     }
-    hasLoadedOnce = true;
   } catch (err) {
     if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load quality settings.';
@@ -150,7 +192,7 @@ async function handleCloneToAdvanced(p: QualityProfileResponse): Promise<void> {
       `Cloned "${p.name}" to Advanced profile "${cloned.name}" with translated Custom Formats.`,
     );
     await loadAll();
-    openProfileInTab(cloned);
+    openProfileEditor(cloned);
   } catch (err) {
     showError(
       err instanceof ApiClientError ? err.message : 'Failed to clone profile to Advanced Mode.',
@@ -206,7 +248,9 @@ async function toggleProfileMode(p: QualityProfileResponse): Promise<boolean> {
             }
           : null,
     });
-    showNotice(`Switched "${p.name}" to ${nextMode === 'simple' ? 'Simple Mode' : 'Advanced (TRaSH / Profilarr)'}.`);
+    showNotice(
+      `Switched "${p.name}" to ${nextMode === 'simple' ? 'Simple Mode' : 'Advanced (TRaSH / Profilarr)'}.`,
+    );
     await loadAll();
     return true;
   } catch (err) {
@@ -224,8 +268,12 @@ async function confirmDelete(): Promise<void> {
   deleteError.value = null;
   try {
     const { kind, id, label } = deleteTarget.value;
-    if (kind === 'profile') await deleteQualityProfile(id);
-    else await deleteCustomFormat(id);
+    if (kind === 'profile') {
+      await deleteQualityProfile(id);
+      if (editingProfileId.value === id) editingProfileId.value = null;
+    } else {
+      await deleteCustomFormat(id);
+    }
     closeDeleteModal();
     showNotice(`Deleted "${label}".`);
     await loadAll();
@@ -243,7 +291,7 @@ onMounted(() => void loadAll());
   <div class="space-y-4 min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
-        Choose Plain-English Simple Lifecycle profiles or full TRaSH Guides / Profilarr Custom Format scoring.
+        Manage quality profiles, TRaSH/Profilarr custom formats, size limits, release &amp; delay profiles, and community sync.
       </p>
       <button type="button" class="btn btn-sm" :disabled="loading" @click="loadAll">
         <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
@@ -267,44 +315,48 @@ onMounted(() => void loadAll());
       Loading quality configuration…
     </div>
 
-    <QualityProfileEditor
-      v-else-if="activeTab === 'simple'"
-      mode="simple"
-      :profiles="profiles"
-      :formats="formats"
-      :definitions="definitions"
-      :initial-profile-id="focusProfileId"
-      @reload="loadAll"
-      @open-sync="activeTab = 'sync'"
-      @open-size-limits="activeTab = 'definitions'"
-      @definitions-updated="(defs) => { definitions = defs }"
-      @notify="showNotice"
-      @error="showError"
-    />
+    <template v-else-if="activeTab === 'profiles'">
+      <div v-if="editingProfile" class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <button type="button" class="btn btn-sm" @click="editingProfileId = null">
+            <ArrowLeft class="h-3.5 w-3.5" />
+            <span>Back to Profiles</span>
+          </button>
+          <span
+            class="chip"
+            :class="editingMode === 'simple' ? 'text-ok' : 'text-info'"
+          >
+            {{ editingMode === 'simple' ? 'SIMPLE LIFECYCLE MODE' : 'TRASH / ADVANCED MODE' }}
+          </span>
+        </div>
 
-    <QualityProfileEditor
-      v-else-if="activeTab === 'advanced'"
-      mode="advanced"
-      :profiles="profiles"
-      :formats="formats"
-      :definitions="definitions"
-      :initial-profile-id="focusProfileId"
-      @reload="loadAll"
-      @open-sync="activeTab = 'sync'"
-      @notify="showNotice"
-      @error="showError"
-    />
+        <QualityProfileEditor
+          :mode="editingMode"
+          :profiles="profiles"
+          :formats="formats"
+          :definitions="definitions"
+          :initial-profile-id="editingProfileId"
+          @reload="loadAll"
+          @open-sync="activeTab = 'sync'"
+          @open-size-limits="activeTab = 'definitions'"
+          @definitions-updated="(defs) => { definitions = defs }"
+          @notify="showNotice"
+          @error="showError"
+        />
+      </div>
 
-    <SavedProfilesTab
-      v-else-if="activeTab === 'saved'"
-      :profiles="profiles"
-      :toggling-mode-id="togglingModeId"
-      :cloning-profile-id="cloningProfileId"
-      @edit="openProfileInTab"
-      @clone-to-advanced="handleCloneToAdvanced"
-      @toggle-mode="requestToggleProfileMode"
-      @delete-profile="(p) => requestDelete({ kind: 'profile', id: String(p.id), label: p.name })"
-    />
+      <SavedProfilesTab
+        v-else
+        :profiles="profiles"
+        :toggling-mode-id="togglingModeId"
+        :cloning-profile-id="cloningProfileId"
+        @create="openCreateModal"
+        @edit="openProfileEditor"
+        @clone-to-advanced="handleCloneToAdvanced"
+        @toggle-mode="requestToggleProfileMode"
+        @delete-profile="(p) => requestDelete({ kind: 'profile', id: String(p.id), label: p.name })"
+      />
+    </template>
 
     <CustomFormatsTab
       v-else-if="activeTab === 'formats'"
@@ -322,11 +374,32 @@ onMounted(() => void loadAll());
       @error="showError"
     />
 
+    <ReleaseAndDelayTab
+      v-else-if="activeTab === 'rules'"
+      :release-profiles="releaseProfiles"
+      :delay-profiles="delayProfiles"
+      :indexers="indexers"
+      :tags="tags"
+      :automation="automation"
+      @update:automation="automation = $event"
+      @reload="loadAll"
+      @notify="showNotice"
+      @error="showError"
+    />
+
     <CommunitySyncTab
       v-else
       :sync-sources="syncSources"
       @reload="loadAll"
       @notify="showNotice"
+      @error="showError"
+    />
+
+    <CreateProfileModal
+      :open="createModalOpen"
+      :mode="createMode"
+      @close="createModalOpen = false"
+      @created="onProfileCreated"
       @error="showError"
     />
 

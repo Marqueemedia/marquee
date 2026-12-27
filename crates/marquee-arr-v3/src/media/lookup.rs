@@ -16,13 +16,14 @@ use marquee_core::{AppRuntime, LookupResultView, TargetListFilter};
 use marquee_domain::MediaType;
 
 use super::{
-    arr_lookup_images_json, arr_original_language, list_targets_with_filter, make_clean_title,
-    make_title_slug, mediacover_cache_enabled, movie_to_arr_json, normalize_sonarr_status,
-    root_folder_path_map, series_to_arr_json,
+    MediaCoverCtx, arr_lookup_images_json, arr_original_language, list_targets_with_filter,
+    load_mediacover_ctx, make_clean_title, make_title_slug, movie_to_arr_json,
+    normalize_sonarr_status, root_folder_path_map, series_to_arr_json,
 };
 use crate::{ArrError, ArrPrincipal, ArrScope, ArrScopeExt};
 
-const LOOKUP_TMDB_DETAIL_TIMEOUT_SECS: u64 = 5;
+const LOOKUP_TMDB_DETAIL_TIMEOUT_SECS: u64 = 3;
+const MAX_CONCURRENT_LOOKUP_ENRICHMENTS: usize = 5;
 const MAX_LOOKUP_TERM_LEN: usize = 256;
 
 fn validate_lookup_term(raw: Option<&str>) -> Result<Option<&str>, ArrError> {
@@ -102,6 +103,7 @@ async fn try_enrich_local_hit(
     scope: ArrScope,
     allowed_lib_ids: &HashSet<i64>,
     rf_map: &HashMap<i64, String>,
+    cover_ctx: &MediaCoverCtx,
     hit: &LookupResultView,
     expect_movie: bool,
 ) -> Result<Option<Value>, ArrError> {
@@ -128,10 +130,6 @@ async fn try_enrich_local_hit(
     };
     let detail = runtime.targets.get_target(summary.id).await?;
     let item = runtime.catalog.get_item(item_id).await?;
-    let cover_ctx = crate::media::MediaCoverCtx {
-        scope,
-        cache_enabled: crate::media::mediacover_cache_enabled(runtime).await,
-    };
     let json_val = if expect_movie {
         movie_to_arr_json(&detail, &item, rf_map, cover_ctx)
     } else {
@@ -142,16 +140,16 @@ async fn try_enrich_local_hit(
 
 fn unadded_movie_lookup_json(
     runtime: &AppRuntime,
-    scope: ArrScope,
-    cache_enabled: bool,
+    cover_ctx: &MediaCoverCtx,
     h: LookupResultView,
     fallback_tmdb: Option<i32>,
     fallback_imdb: Option<&str>,
 ) -> Value {
     let images = arr_lookup_images_json(
         runtime,
-        scope,
-        cache_enabled,
+        cover_ctx.scope,
+        &cover_ctx.base_path,
+        cover_ctx.cache_enabled,
         h.poster_url.as_deref(),
         None,
     );
@@ -212,18 +210,18 @@ pub async fn lookup_movies(
         .map(|l| l.id.as_i64())
         .collect();
 
-    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
         if let Some(enriched) =
-            try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &h, true).await?
+            try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &cover_ctx, &h, true)
+                .await?
         {
             out.push(enriched);
         } else {
             out.push(unadded_movie_lookup_json(
                 &runtime,
-                scope,
-                cache_enabled,
+                &cover_ctx,
                 h,
                 None,
                 None,
@@ -261,16 +259,16 @@ pub async fn lookup_movie_by_tmdb(
         .map(|l| l.id.as_i64())
         .collect();
 
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     if let Some(enriched) =
-        try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &first, true).await?
+        try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &cover_ctx, &first, true)
+            .await?
     {
         return Ok(Json(enriched));
     }
-    let cache_enabled = mediacover_cache_enabled(&runtime).await;
     Ok(Json(unadded_movie_lookup_json(
         &runtime,
-        scope,
-        cache_enabled,
+        &cover_ctx,
         first,
         Some(tid),
         None,
@@ -304,16 +302,16 @@ pub async fn lookup_movie_by_imdb(
         .map(|l| l.id.as_i64())
         .collect();
 
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     if let Some(enriched) =
-        try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &first, true).await?
+        try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &cover_ctx, &first, true)
+            .await?
     {
         return Ok(Json(enriched));
     }
-    let cache_enabled = mediacover_cache_enabled(&runtime).await;
     Ok(Json(unadded_movie_lookup_json(
         &runtime,
-        scope,
-        cache_enabled,
+        &cover_ctx,
         first,
         None,
         Some(imdb),
@@ -331,7 +329,6 @@ pub async fn lookup_series(
     let req_tvdb = q.get_i32("tvdbId").filter(|v| *v > 0).or(parsed.tvdb_id);
     let req_tmdb = q.get_i32("tmdbId").filter(|v| *v > 0).or(parsed.tmdb_id);
     let req_imdb = q.get_non_empty_str("imdbId").or(parsed.imdb_id.as_deref());
-    let is_id_lookup = req_tvdb.is_some() || req_tmdb.is_some() || req_imdb.is_some();
 
     let hits = runtime
         .read_models
@@ -349,14 +346,61 @@ pub async fn lookup_series(
         .map(|l| l.id.as_i64())
         .collect();
 
-    let enrich_tmdb_details = is_id_lookup || hits.len() == 1;
-    let cache_enabled = mediacover_cache_enabled(&runtime).await;
+    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    let mut local_enriched: Vec<Option<Value>> = Vec::with_capacity(hits.len());
+    let mut local_items: Vec<Option<marquee_core::MediaItemDetail>> =
+        Vec::with_capacity(hits.len());
+    let mut remote_join = tokio::task::JoinSet::new();
+    let mut queued_enrichments = 0usize;
+
+    for (idx, h) in hits.iter().enumerate() {
+        if let Some(enriched) =
+            try_enrich_local_hit(&runtime, scope, &episodic_lib_ids, &rf_map, &cover_ctx, h, false)
+                .await?
+        {
+            local_enriched.push(Some(enriched));
+            local_items.push(None);
+            continue;
+        }
+        local_enriched.push(None);
+        if let Some(item_id) = h.local_media_item_id {
+            local_items.push(runtime.catalog.get_item(item_id).await.ok());
+            continue;
+        }
+        local_items.push(None);
+        let tmdb_id = h.tmdb_id.unwrap_or(0);
+        let tvdb_id = h.tvdb_id.unwrap_or(0);
+        if queued_enrichments < MAX_CONCURRENT_LOOKUP_ENRICHMENTS && (tmdb_id > 0 || tvdb_id > 0) {
+            queued_enrichments += 1;
+            let rt = Arc::clone(&runtime);
+            remote_join.spawn(async move {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(LOOKUP_TMDB_DETAIL_TIMEOUT_SECS),
+                    rt.read_models.fetch_tv_lookup_enrichment_by_ids(
+                        (tmdb_id > 0).then_some(tmdb_id),
+                        (tvdb_id > 0).then_some(tvdb_id),
+                    ),
+                )
+                .await;
+                let details = match res {
+                    Ok(Ok(d)) => d,
+                    _ => None,
+                };
+                (idx, details)
+            });
+        }
+    }
+
+    let mut remote_details: HashMap<usize, _> = HashMap::new();
+    while let Some(joined) = remote_join.join_next().await {
+        if let Ok((idx, Some(details))) = joined {
+            remote_details.insert(idx, details);
+        }
+    }
 
     let mut out = Vec::with_capacity(hits.len());
-    for h in hits {
-        if let Some(enriched) =
-            try_enrich_local_hit(&runtime, scope, &episodic_lib_ids, &rf_map, &h, false).await?
-        {
+    for (idx, h) in hits.into_iter().enumerate() {
+        if let Some(enriched) = local_enriched[idx].take() {
             out.push(enriched);
             continue;
         }
@@ -370,10 +414,7 @@ pub async fn lookup_series(
         let mut genres: Vec<String> = Vec::new();
         let mut seasons: Vec<Value> = Vec::new();
 
-        // Populate seasons from local catalog item if it exists outside this scope.
-        if let Some(item_id) = h.local_media_item_id
-            && let Ok(local_item) = runtime.catalog.get_item(item_id).await
-        {
+        if let Some(local_item) = local_items[idx].take() {
             status = normalize_sonarr_status(&local_item.status).to_string();
             network = local_item
                 .series_details
@@ -392,17 +433,7 @@ pub async fn lookup_series(
                     })
                 })
                 .collect();
-        } else if enrich_tmdb_details
-            && (tmdb_id > 0 || tvdb_id > 0)
-            && let Ok(Ok(Some(details))) = tokio::time::timeout(
-                Duration::from_secs(LOOKUP_TMDB_DETAIL_TIMEOUT_SECS),
-                runtime.read_models.fetch_tv_lookup_enrichment_by_ids(
-                    (tmdb_id > 0).then_some(tmdb_id),
-                    (tvdb_id > 0).then_some(tvdb_id),
-                ),
-            )
-            .await
-        {
+        } else if let Some(details) = remote_details.remove(&idx) {
             if tvdb_id == 0
                 && let Some(ext_tvdb) = details.tvdb_id
             {
@@ -429,8 +460,9 @@ pub async fn lookup_series(
 
         let images = arr_lookup_images_json(
             &runtime,
-            scope,
-            cache_enabled,
+            cover_ctx.scope,
+            &cover_ctx.base_path,
+            cover_ctx.cache_enabled,
             h.poster_url.as_deref(),
             None,
         );

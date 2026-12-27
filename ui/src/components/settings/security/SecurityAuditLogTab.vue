@@ -1,13 +1,13 @@
 <script setup lang="ts">
 /**
- * Paginated security audit log tab panel for `/settings/security`.
+ * Paginated security audit log tab panel for `/settings/system?tab=audit`.
  * Provides category chips, user filter, client-side search, raw JSON disclosure, and pagination.
  */
 import { computed, ref, watch } from 'vue';
 import { RefreshCw, Search } from 'lucide-vue-next';
 import type { UserResponse } from '@/api/iam';
 import type { AuditLogResponse } from '@/api/security';
-import type { AuditCategory } from '@/composables/useSecuritySettings';
+import type { AuditCategory } from '@/composables/useAuditLogTab';
 import { formatAuditEvent, type FormattedAuditEvent } from '@/lib/auditFormat';
 import { formatDateTime } from '@/lib/format';
 

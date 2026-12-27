@@ -6,7 +6,7 @@
  * Mode Toggle, and Delete actions.
  */
 import { computed, ref } from 'vue';
-import { ArrowRightLeft, Copy, Pencil, Trash2 } from 'lucide-vue-next';
+import { ArrowRightLeft, Copy, Pencil, Plus, Trash2 } from 'lucide-vue-next';
 import type { QualityProfileResponse } from '@/api/quality';
 import { qualityDisplayLabel } from '@/lib/quality';
 
@@ -17,6 +17,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  create: [mode: 'simple' | 'advanced'];
   edit: [profile: QualityProfileResponse];
   cloneToAdvanced: [profile: QualityProfileResponse];
   toggleMode: [profile: QualityProfileResponse];
@@ -72,13 +73,23 @@ function targetSummary(p: QualityProfileResponse): string {
           {{ pill.label }}
         </button>
       </div>
-      <input
-        v-model="savedSearch"
-        type="text"
-        aria-label="Search saved profiles"
-        placeholder="Search saved profiles…"
-        class="field w-full sm:w-64 text-base sm:text-xs"
-      />
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          v-model="savedSearch"
+          type="text"
+          aria-label="Search saved profiles"
+          placeholder="Search profiles…"
+          class="field w-full sm:w-52 text-base sm:text-xs"
+        />
+        <button type="button" class="btn btn-sm btn-primary" @click="emit('create', 'simple')">
+          <Plus class="h-3.5 w-3.5" />
+          <span>New Simple</span>
+        </button>
+        <button type="button" class="btn btn-sm" @click="emit('create', 'advanced')">
+          <Plus class="h-3.5 w-3.5" />
+          <span>New Advanced</span>
+        </button>
+      </div>
     </div>
 
     <div v-if="!filteredSavedProfiles.length" class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted">

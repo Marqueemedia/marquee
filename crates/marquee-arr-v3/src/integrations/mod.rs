@@ -2,13 +2,17 @@
 //! notification channels, and Radarr collections.
 //!
 //! Shared Arr `fields[]` parsing helpers live here; resource handlers are split into
-//! `indexers`, `download_clients`, and `notifications_collections`. All handlers delegate
+//! `indexers`, `download_clients`, `notifications`, and `collections`. All handlers delegate
 //! exclusively to `marquee-core` services (zero direct SeaORM queries).
 
+mod collections;
 mod download_clients;
 mod indexers;
-mod notifications_collections;
+mod notifications;
 
+pub use collections::{
+    bulk_update_collections, get_collection, list_collections, update_collection,
+};
 pub use download_clients::{
     create_download_client, create_remote_path_mapping, delete_download_client,
     delete_remote_path_mapping, download_client_schema, get_download_client,
@@ -16,13 +20,12 @@ pub use download_clients::{
     update_download_client, update_remote_path_mapping,
 };
 pub use indexers::{
-    create_indexer, delete_indexer, get_indexer, indexer_schema, list_indexers, test_indexer,
-    update_indexer,
+    create_indexer, delete_indexer, get_indexer, indexer_schema, list_indexer_flags,
+    list_indexer_statuses, list_indexers, test_indexer, update_indexer,
 };
-pub use notifications_collections::{
-    create_notification, delete_notification, get_collection, get_notification, list_collections,
-    list_notifications, notification_schema, test_notification, update_collection,
-    update_notification,
+pub use notifications::{
+    create_notification, delete_notification, get_notification, list_notifications,
+    notification_schema, test_notification, update_notification,
 };
 
 pub(super) use std::sync::Arc;

@@ -26,6 +26,7 @@ import {
 } from '@/api/settings';
 import { ApiClientError, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { useAuthStore } from '@/stores/auth';
 
 const { t } = useI18n();
@@ -96,7 +97,8 @@ const tabs = computed<PageTabItem[]>(() => [
   { id: 'diagnostics', label: t('settingsNetwork.tabDiagnostics'), icon: Activity },
 ]);
 
-const activeTab = ref<NetworkTabId>('proxy');
+const GENERAL_TAB_IDS = ['proxy', 'diagnostics'] as const;
+const activeTab = useSettingsTab<NetworkTabId>(() => GENERAL_TAB_IDS, 'proxy');
 const loading = ref(true);
 const refreshing = ref(false);
 const savingProxy = ref(false);
@@ -143,8 +145,7 @@ const isInstanceDirty = computed(() => {
   return (
     instanceForm.instance_name.trim() !== s.instance_name ||
     instanceForm.timezone.trim() !== s.timezone ||
-    instanceForm.language.trim() !== s.language ||
-    instanceForm.log_level !== s.log_level
+    instanceForm.language.trim() !== s.language
   );
 });
 
@@ -352,7 +353,7 @@ async function saveInstance(): Promise<void> {
       instance_name: instanceForm.instance_name.trim(),
       timezone: instanceForm.timezone.trim(),
       language: instanceForm.language.trim(),
-      log_level: instanceForm.log_level,
+      log_level: savedGeneral.value.log_level,
       analytics_enabled: instanceForm.analytics_enabled,
     });
     savedGeneral.value = saved;
@@ -430,6 +431,13 @@ onMounted(() => void load(false));
       </div>
 
       <div v-if="activeTab === 'proxy'" class="space-y-4">
+        <InstanceIdentityCard
+          :form="instanceForm"
+          :is-dirty="isInstanceDirty"
+          :saving="savingInstance"
+          @save="saveInstance"
+        />
+
         <ProxyConfigCard
           v-model:selected-preset="selectedPreset"
           v-model:public-url-input="publicUrlInput"
@@ -448,13 +456,6 @@ onMounted(() => void load(false));
           @copy-snippet="(snippet) => copyText('snippet', snippet)"
           @discard="discardProxyChanges"
           @save="saveProxy"
-        />
-
-        <InstanceIdentityCard
-          :form="instanceForm"
-          :is-dirty="isInstanceDirty"
-          :saving="savingInstance"
-          @save="saveInstance"
         />
       </div>
 

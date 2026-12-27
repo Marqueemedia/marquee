@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Download hygiene policy tab for `DownloadsSettingsView`.
+ *
+ * Configures blocked extensions, glob patterns, allowed exceptions, no-video rejection,
+ * and packed-archive wait windows via `/api/v1/media-management/hygiene`.
+ */
 import { Save } from 'lucide-vue-next';
 import type { HygienePolicy } from '@/api/mediaManagement';
 

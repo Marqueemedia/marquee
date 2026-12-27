@@ -297,6 +297,13 @@ fn build_router_with_concurrency_semaphore(
         TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(30));
 
     let core_app = Router::new()
+        .route("/ping", get(marquee_arr_v3::arr_ping))
+        .route("/radarr/ping", get(marquee_arr_v3::arr_ping))
+        .route("/sonarr/ping", get(marquee_arr_v3::arr_ping))
+        .route(
+            "/arr/library/{library_id}/ping",
+            get(marquee_arr_v3::arr_ping),
+        )
         .route("/api", get(marquee_arr_v3::api_version_info))
         .route("/api/", get(marquee_arr_v3::api_version_info))
         .route("/api/docs", get(crate::docs_ui::api_docs_html))

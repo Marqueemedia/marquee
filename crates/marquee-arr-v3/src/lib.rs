@@ -19,16 +19,16 @@ mod system;
 
 pub use auth::{ArrClientIp, FailedCredentialLimiter};
 pub use extractors::{
-    ArrAuditContext, ArrError, ArrId, ArrMediaCoverPath, ArrPrincipal, ArrProxyCoverPath,
-    ArrQuery, ArrRequireAnyCommandPermission, ArrRequireCommandRead, ArrRequireLibraryDelete,
-    ArrRequireLibraryManage, ArrRequireLibraryManageAndSystemSettings, ArrRequireLibraryView,
-    ArrRequireQueueManage, ArrRequireSystemSettings, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrFilenamePath, ArrId, ArrMediaCoverPath, ArrPrincipal,
+    ArrProxyCoverPath, ArrQuery, ArrRequireAnyCommandPermission, ArrRequireCommandRead,
+    ArrRequireLibraryDelete, ArrRequireLibraryManage, ArrRequireLibraryManageAndSystemSettings,
+    ArrRequireLibraryView, ArrRequireQueueManage, ArrRequireSystemSettings, ArrScope, ArrScopeExt,
 };
 pub(crate) use extractors::{resolve_scope_media_types, scope_is_sonarr};
 pub use media::{
     serve_collection_mediacover, serve_proxy_mediacover, serve_scoped_mediacover,
 };
 pub use router::{
-    ArrVersionInfo, api_version_info, library_scoped_router, library_scoped_router_with_limiter,
-    router, router_with_limiter,
+    ArrVersionInfo, api_version_info, arr_ping, library_scoped_router,
+    library_scoped_router_with_limiter, router, router_with_limiter,
 };

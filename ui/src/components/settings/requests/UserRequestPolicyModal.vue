@@ -129,10 +129,10 @@ async function saveUserPolicy(): Promise<void> {
           </span>
         </div>
         <RouterLink
-          to="/settings/iam"
+          to="/settings/users?tab=roles"
           class="text-[11px] text-accent hover:underline shrink-0"
         >
-          Manage roles in IAM →
+          Manage roles →
         </RouterLink>
       </div>
 

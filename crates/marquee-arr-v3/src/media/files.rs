@@ -59,6 +59,7 @@ pub async fn list_movie_files(
                 f,
                 detail.summary.id.as_i64(),
                 &folder_abs,
+                detail.summary.cutoff_met,
             ));
         }
     } else {
@@ -87,7 +88,12 @@ pub async fn list_movie_files(
                     {
                         continue;
                     }
-                    out.push(movie_file_to_arr_json(f, s.id.as_i64(), &folder_abs));
+                    out.push(movie_file_to_arr_json(
+                        f,
+                        s.id.as_i64(),
+                        &folder_abs,
+                        s.cutoff_met,
+                    ));
                 }
             }
         }
@@ -127,6 +133,7 @@ pub async fn get_movie_file(
         &file,
         target.summary.id.as_i64(),
         &folder_abs,
+        target.summary.cutoff_met,
     )))
 }
 
@@ -208,6 +215,7 @@ pub async fn list_episode_files(
                 detail.summary.id.as_i64(),
                 season_num,
                 &folder_abs,
+                detail.summary.cutoff_met,
             ));
         }
     } else {
@@ -266,6 +274,7 @@ pub async fn list_episode_files(
                     s.id.as_i64(),
                     season_num,
                     &folder_abs,
+                    s.cutoff_met,
                 ));
             }
         }
@@ -317,6 +326,7 @@ pub async fn get_episode_file(
         target.summary.id.as_i64(),
         season_num,
         &folder_abs,
+        target.summary.cutoff_met,
     )))
 }
 
@@ -345,4 +355,110 @@ pub async fn delete_episode_file(
         .remove_media_file(MediaFileId::new(id))
         .await?;
     Ok(StatusCode::OK)
+}
+
+const MAX_BULK_FILE_IDS: usize = 200;
+
+fn parse_bulk_file_ids(body: &Value, field: &str) -> Result<Vec<i64>, ArrError> {
+    let ids: Vec<i64> = body
+        .get(field)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .filter(|&v| v > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(ArrError::bad_request(format!(
+            "{field} must be a non-empty array"
+        )));
+    }
+    if ids.len() > MAX_BULK_FILE_IDS {
+        return Err(ArrError::bad_request(format!(
+            "{field} cannot exceed {MAX_BULK_FILE_IDS} entries"
+        )));
+    }
+    Ok(ids)
+}
+
+/// `DELETE /moviefile/bulk`
+pub async fn bulk_delete_movie_files(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ArrError> {
+    let ids = parse_bulk_file_ids(&body, "movieFileIds")?;
+    let mut validated = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let file = runtime
+            .targets
+            .get_media_file(MediaFileId::new(id))
+            .await
+            .map_err(|_| not_found_media_file(id))?;
+        let _ = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            file.version_target_id,
+            true,
+            "Media file",
+        )
+        .await
+        .map_err(|_| not_found_media_file(id))?;
+        validated.push(MediaFileId::new(id));
+    }
+    for fid in validated {
+        runtime.targets.remove_media_file(fid).await?;
+    }
+    Ok(StatusCode::OK)
+}
+
+/// `DELETE /episodefile/bulk`
+pub async fn bulk_delete_episode_files(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ArrError> {
+    let ids = parse_bulk_file_ids(&body, "episodeFileIds")?;
+    let mut validated = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let file = runtime
+            .targets
+            .get_media_file(MediaFileId::new(id))
+            .await
+            .map_err(|_| not_found_media_file(id))?;
+        let _ = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            file.version_target_id,
+            false,
+            "Media file",
+        )
+        .await
+        .map_err(|_| not_found_media_file(id))?;
+        validated.push(MediaFileId::new(id));
+    }
+    for fid in validated {
+        runtime.targets.remove_media_file(fid).await?;
+    }
+    Ok(StatusCode::OK)
+}
+
+/// `GET /extrafile` (returns empty list; Marquee tracks sidecars separately from Arr extra files).
+pub async fn list_extra_files(
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    Ok(Json(Value::Array(Vec::new())))
 }

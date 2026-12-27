@@ -46,7 +46,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
         <div class="quickstart-grid">
           <div class="qs-box">
             <div class="qs-title">Authentication</div>
-            <p>Generate a scoped key in <strong>Settings → Security</strong> and pass either <code>X-Api-Key: mqk_...</code> or <code>Authorization: Bearer mqk_...</code>.</p>
+            <p>Generate a scoped key in <strong>Settings → API &amp; External Apps</strong> and pass either <code>X-Api-Key: mqk_...</code> or <code>Authorization: Bearer mqk_...</code>.</p>
           </div>
           <div class="qs-box">
             <div class="qs-title">Async Jobs &amp; SSE</div>

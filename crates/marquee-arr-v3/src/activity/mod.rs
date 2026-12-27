@@ -23,13 +23,14 @@ use crate::{ArrError, ArrQuery, ArrScope};
 
 pub use blocklist::{delete_blocklist_bulk, delete_blocklist_item, list_blocklist};
 pub use calendar_wanted::{list_calendar, list_wanted_cutoff, list_wanted_missing};
-pub use commands::{get_command, list_commands, run_command};
+pub use commands::{cancel_command, get_command, list_commands, run_command};
 pub use history::{
     list_history, list_history_movie, list_history_series, list_history_since, mark_history_failed,
 };
 pub use manual_import::{manual_import_execute, manual_import_scan, rename_preview};
 pub use queue::{
-    delete_queue_bulk, delete_queue_item, list_queue, queue_details, queue_status,
+    delete_queue_bulk, delete_queue_item, grab_queue_bulk, grab_queue_item, list_queue,
+    queue_details, queue_status,
 };
 pub use releases::{grab_release, list_releases, push_release};
 
@@ -102,7 +103,7 @@ fn sanitize_sort_direction<'a>(raw: Option<&'a str>, default: &'a str) -> &'a st
     }
 }
 
-pub(super) fn arr_page_response(
+pub(crate) fn arr_page_response(
     q: &ArrQuery,
     page: u64,
     page_size: u64,

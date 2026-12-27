@@ -1,20 +1,18 @@
 <script setup lang="ts">
 /**
- * Indexers and release-filtering settings view (`/settings/indexers`).
+ * Indexers and RSS/search automation settings view (`/settings/indexers`).
  *
- * Coordinates Indexers, Prowlarr Sync, Release Profiles, Delay Profiles, and Search Automation
- * tabs along with indexer and delay-profile form modals. Route requires `system.settings`.
+ * Coordinates Indexers, Prowlarr Sync, and Search & RSS tabs along with the indexer form modal
+ * and delete confirmation. Release & Delay Profiles live under `/settings/quality?tab=rules`.
+ * Route requires `system.settings`.
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
-import DelayProfileFormModal from '@/components/settings/DelayProfileFormModal.vue';
 import IndexerFormModal from '@/components/settings/IndexerFormModal.vue';
-import DelayProfilesTab from '@/components/settings/indexers/DelayProfilesTab.vue';
 import IndexersListTab from '@/components/settings/indexers/IndexersListTab.vue';
 import ProwlarrSyncTab from '@/components/settings/indexers/ProwlarrSyncTab.vue';
-import ReleaseProfilesTab from '@/components/settings/indexers/ReleaseProfilesTab.vue';
 import SearchAutomationTab, { type SearchAutoForm } from '@/components/settings/indexers/SearchAutomationTab.vue';
 import {
   deleteIndexer,
@@ -26,31 +24,26 @@ import {
   type ProwlarrConfigResponse,
 } from '@/api/acquisition';
 import {
-  deleteDelayProfile,
-  deleteReleaseProfile,
-  listDelayProfiles,
-  listReleaseProfiles,
-  type DelayProfileResponse,
-  type ReleaseProfileResponse,
-} from '@/api/quality';
-import {
   getAutomationSettings,
   putAutomationSettings,
   type AutomationSettingsDto,
 } from '@/api/settings';
 import { listTags, type TagResponse } from '@/api/tags';
+import { useSettingsTab } from '@/composables/useSettingsTab';
 import { ApiClientError } from '@/lib/api';
 import { toFiniteInt } from '@/lib/formUtils';
 
-const activeTab = ref<'indexers' | 'prowlarr' | 'release' | 'delay' | 'automation'>('indexers');
+const INDEXER_TAB_IDS = ['indexers', 'prowlarr', 'automation'] as const;
+const activeTab = useSettingsTab<'indexers' | 'prowlarr' | 'automation'>(
+  () => INDEXER_TAB_IDS,
+  'indexers',
+);
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 
 const indexers = ref<IndexerResponse[]>([]);
 const downloadClients = ref<DownloadClientResponse[]>([]);
-const releaseProfiles = ref<ReleaseProfileResponse[]>([]);
-const delayProfiles = ref<DelayProfileResponse[]>([]);
 const tags = ref<TagResponse[]>([]);
 const prowlarrConfig = ref<ProwlarrConfigResponse | null>(null);
 
@@ -62,15 +55,12 @@ const tagNameMap = computed<Record<string, string>>(() => {
 
 const idxModalOpen = ref(false);
 const idxEditing = ref<IndexerResponse | null>(null);
-const dpModalOpen = ref(false);
-const dpEditing = ref<DelayProfileResponse | null>(null);
-const savingProtocolPref = ref(false);
 
-const deleteTarget = ref<{ kind: 'indexer' | 'rp' | 'dp'; id: string; label: string } | null>(null);
+const deleteTarget = ref<{ id: string; label: string } | null>(null);
 const deleting = ref(false);
 const deleteError = ref<string | null>(null);
 
-function requestDelete(target: { kind: 'indexer' | 'rp' | 'dp'; id: string; label: string }): void {
+function requestDelete(target: { id: string; label: string }): void {
   deleteError.value = null;
   deleteTarget.value = target;
 }
@@ -97,27 +87,21 @@ const searchAuto = reactive<SearchAutoForm>({
 const tabs = computed(() => [
   { id: 'indexers', label: 'Indexers', count: indexers.value.length },
   { id: 'prowlarr', label: 'Prowlarr Sync' },
-  { id: 'release', label: 'Release Profiles', count: releaseProfiles.value.length },
-  { id: 'delay', label: 'Delay Profiles', count: delayProfiles.value.length },
-  { id: 'automation', label: 'Search & Automation' },
+  { id: 'automation', label: 'Search & RSS' },
 ]);
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [idx, rp, dp, clients, prow, auto, tagList] = await Promise.all([
+    const [idx, clients, prow, auto, tagList] = await Promise.all([
       listIndexers(),
-      listReleaseProfiles(),
-      listDelayProfiles(),
       listDownloadClients().catch(() => [] as DownloadClientResponse[]),
       getProwlarrConfig().catch(() => null),
       getAutomationSettings().catch(() => null),
       listTags().catch(() => [] as TagResponse[]),
     ]);
     indexers.value = idx;
-    releaseProfiles.value = rp;
-    delayProfiles.value = dp;
     downloadClients.value = clients;
     tags.value = tagList;
     if (prow) prowlarrConfig.value = prow;
@@ -172,40 +156,12 @@ async function handleSaveSearchAuto(): Promise<void> {
   }
 }
 
-async function handleSaveProtocolPreference(): Promise<void> {
-  savingProtocolPref.value = true;
-  error.value = '';
-  feedback.value = '';
-  try {
-    const current = automationBase.value ?? (await getAutomationSettings());
-    const saved = await putAutomationSettings({
-      ...current,
-      protocol_preference: searchAuto.protocol_preference,
-      cross_seed_api_key: null,
-    });
-    automationBase.value = saved;
-    feedback.value = 'Global protocol preference saved.';
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save protocol preference.';
-  } finally {
-    savingProtocolPref.value = false;
-  }
-}
-
-function onSavedWithMessage(message: string): void {
-  feedback.value = message;
-  void loadAll();
-}
-
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
   deleteError.value = null;
   try {
-    const { kind, id } = deleteTarget.value;
-    if (kind === 'indexer') await deleteIndexer(id);
-    else if (kind === 'rp') await deleteReleaseProfile(id);
-    else await deleteDelayProfile(id);
+    await deleteIndexer(deleteTarget.value.id);
     closeDeleteModal();
     await loadAll();
   } catch (err) {
@@ -221,7 +177,7 @@ onMounted(() => void loadAll());
 <template>
   <div class="space-y-4 min-w-0">
     <p class="text-sm text-muted">
-      Configure Newznab/Torznab indexers, Prowlarr sync, release &amp; delay profiles, and RSS/search automation.
+      Configure Newznab/Torznab indexers, Prowlarr sync, and RSS/search automation.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Indexers sections" />
@@ -245,7 +201,7 @@ onMounted(() => void loadAll());
       :tag-name-map="tagNameMap"
       @add="idxEditing = null; idxModalOpen = true"
       @edit="idxEditing = $event; idxModalOpen = true"
-      @delete="requestDelete({ kind: 'indexer', id: String($event.id), label: $event.name })"
+      @delete="requestDelete({ id: String($event.id), label: $event.name })"
       @reload="loadAll()"
       @feedback="feedback = $event"
       @error="error = $event"
@@ -256,28 +212,6 @@ onMounted(() => void loadAll());
       v-model:config="prowlarrConfig"
       @feedback="feedback = $event"
       @error="error = $event"
-    />
-
-    <ReleaseProfilesTab
-      v-else-if="activeTab === 'release'"
-      :release-profiles="releaseProfiles"
-      :indexers="indexers"
-      :tags="tags"
-      :tag-name-map="tagNameMap"
-      @delete="requestDelete({ kind: 'rp', id: String($event.id), label: $event.name })"
-      @saved="onSavedWithMessage"
-    />
-
-    <DelayProfilesTab
-      v-else-if="activeTab === 'delay'"
-      v-model:protocol-preference="searchAuto.protocol_preference"
-      :delay-profiles="delayProfiles"
-      :tag-name-map="tagNameMap"
-      :saving-protocol-pref="savingProtocolPref"
-      @save-protocol-preference="handleSaveProtocolPreference"
-      @create="dpEditing = null; dpModalOpen = true"
-      @edit="dpEditing = $event; dpModalOpen = true"
-      @delete="requestDelete({ kind: 'dp', id: String($event.id), label: $event.name })"
     />
 
     <SearchAutomationTab
@@ -294,14 +228,6 @@ onMounted(() => void loadAll());
       :tags="tags"
       @close="idxModalOpen = false"
       @saved="loadAll()"
-    />
-
-    <DelayProfileFormModal
-      :open="dpModalOpen"
-      :editing="dpEditing"
-      :tags="tags"
-      @close="dpModalOpen = false"
-      @saved="onSavedWithMessage"
     />
 
     <ConfirmModal

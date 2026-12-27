@@ -45,6 +45,19 @@ fn is_api_path(path: &str) -> bool {
         || p.starts_with("mediacoverproxy/")
         || p.starts_with("radarr/mediacover")
         || p.starts_with("sonarr/mediacover")
+        || p == "ping"
+        || p == "radarr/ping"
+        || p == "sonarr/ping"
+        || p == "signalr"
+        || p.starts_with("signalr/")
+        || p.starts_with("radarr/signalr/")
+        || p.starts_with("sonarr/signalr/")
+        || p.starts_with("feed/calendar/")
+        || p.starts_with("radarr/feed/")
+        || p.starts_with("sonarr/feed/")
+        || p == "initialize.json"
+        || p == "radarr/initialize.json"
+        || p == "sonarr/initialize.json"
         || p == "healthz"
 }
 

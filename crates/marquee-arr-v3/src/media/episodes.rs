@@ -16,14 +16,16 @@ use marquee_core::{AppRuntime, MediaFileView, MediaItemDetail, VersionTargetDeta
 use marquee_domain::{EpisodeId, MediaFileId, MediaType, VersionTargetId};
 
 use super::{
-    episode_file_to_arr_json, find_scoped_episode_target, format_arr_utc_datetime, join_abs_path,
-    load_scoped_target_and_item, root_folder_path_map,
+    MediaCoverCtx, episode_file_to_arr_json, find_scoped_episode_target, format_arr_utc_datetime,
+    join_abs_path, load_mediacover_ctx, load_scoped_target_and_item, root_folder_path_map,
+    series_to_arr_json,
 };
 use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScopeExt};
 
 const MAX_EPISODE_IDS: usize = 500;
 
-fn format_target_episodes_arr(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_target_episodes_arr(
     target: &VersionTargetDetail,
     item: &MediaItemDetail,
     season_filter: Option<i32>,
@@ -31,6 +33,7 @@ fn format_target_episodes_arr(
     episode_file_id_filter: Option<i64>,
     include_episode_file: bool,
     rf_map: Option<&HashMap<i64, String>>,
+    series_json: Option<&Value>,
 ) -> Vec<Value> {
     let mut ep_meta: HashMap<i64, &marquee_core::EpisodeView> = HashMap::new();
     for season in &item.seasons {
@@ -87,12 +90,24 @@ fn format_target_episodes_arr(
             "episodeNumber": tep.episode_number,
             "title": meta.and_then(|m| m.title.clone()).unwrap_or_default(),
             "overview": meta.and_then(|m| m.overview.clone()).unwrap_or_default(),
+            "runtime": meta.and_then(|m| m.runtime_mins).or(item.runtime_mins).unwrap_or(0),
+            "grabbed": false,
+            "unverifiedSceneNumbering": false,
             "hasFile": tep.has_file,
             "monitored": tep.monitored,
         });
         if let Some(map) = obj.as_object_mut() {
             if let Some(abs_num) = meta.and_then(|m| m.absolute_number) {
                 map.insert("absoluteEpisodeNumber".to_string(), json!(abs_num));
+            }
+            if let Some(sn) = meta.and_then(|m| m.scene_season_number) {
+                map.insert("sceneSeasonNumber".to_string(), json!(sn));
+            }
+            if let Some(en) = meta.and_then(|m| m.scene_episode_number) {
+                map.insert("sceneEpisodeNumber".to_string(), json!(en));
+            }
+            if let Some(an) = meta.and_then(|m| m.scene_absolute_number) {
+                map.insert("sceneAbsoluteEpisodeNumber".to_string(), json!(an));
             }
             if let Some(ad) = air_date_str {
                 map.insert("airDate".to_string(), json!(ad));
@@ -108,8 +123,12 @@ fn format_target_episodes_arr(
                         target.summary.id.as_i64(),
                         tep.season_number,
                         &folder_abs,
+                        tep.cutoff_met,
                     ),
                 );
+            }
+            if let Some(sj) = series_json {
+                map.insert("series".to_string(), sj.clone());
             }
         }
         out.push(obj);
@@ -133,6 +152,7 @@ pub(crate) fn format_single_episode_arr(
         None,
         include_episode_file,
         rf_map,
+        None,
     )
     .into_iter()
     .next()
@@ -150,6 +170,7 @@ pub async fn list_episodes(
     let ep_filter = q.get_i64_set("episodeIds");
     let episode_file_id = q.get_i64("episodeFileId").filter(|v| *v > 0);
     let include_episode_file = q.get_bool("includeEpisodeFile").unwrap_or(false);
+    let include_series = q.get_bool("includeSeries").unwrap_or(false);
 
     if let Some(ref allow) = ep_filter
         && allow.len() > MAX_EPISODE_IDS
@@ -159,9 +180,14 @@ pub async fn list_episodes(
         )));
     }
 
-    let rf_map = if include_episode_file {
+    let rf_map = if include_episode_file || include_series {
         let libs = runtime.libraries.list().await?;
         Some(root_folder_path_map(&libs))
+    } else {
+        None
+    };
+    let cover_ctx: Option<MediaCoverCtx> = if include_series {
+        Some(load_mediacover_ctx(&runtime, scope).await)
     } else {
         None
     };
@@ -170,6 +196,10 @@ pub async fn list_episodes(
         let (target, item) =
             load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(sid), false, "Series")
                 .await?;
+        let sj = cover_ctx
+            .as_ref()
+            .zip(rf_map.as_ref())
+            .map(|(ctx, rfm)| series_to_arr_json(&target, &item, rfm, ctx));
         let out = format_target_episodes_arr(
             &target,
             &item,
@@ -178,6 +208,7 @@ pub async fn list_episodes(
             episode_file_id,
             include_episode_file,
             rf_map.as_ref(),
+            sj.as_ref(),
         );
         return Ok(Json(Value::Array(out)));
     }
@@ -213,6 +244,10 @@ pub async fn list_episodes(
             }
             Err(e) => return Err(e),
         };
+        let sj = cover_ctx
+            .as_ref()
+            .zip(rf_map.as_ref())
+            .map(|(ctx, rfm)| series_to_arr_json(&target, &item, rfm, ctx));
         let out = format_target_episodes_arr(
             &target,
             &item,
@@ -221,6 +256,7 @@ pub async fn list_episodes(
             Some(ef_id),
             include_episode_file,
             rf_map.as_ref(),
+            sj.as_ref(),
         );
         return Ok(Json(Value::Array(out)));
     }
@@ -256,6 +292,10 @@ pub async fn list_episodes(
         .await?;
     let mut out = Vec::new();
     for (detail, item) in pairs {
+        let sj = cover_ctx
+            .as_ref()
+            .zip(rf_map.as_ref())
+            .map(|(ctx, rfm)| series_to_arr_json(&detail, &item, rfm, ctx));
         out.extend(format_target_episodes_arr(
             &detail,
             &item,
@@ -264,6 +304,7 @@ pub async fn list_episodes(
             None,
             include_episode_file,
             rf_map.as_ref(),
+            sj.as_ref(),
         ));
     }
     Ok(Json(Value::Array(out)))
@@ -278,6 +319,7 @@ pub async fn get_episode(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let include_episode_file = q.get_bool("includeEpisodeFile").unwrap_or(false);
+    let include_series = q.get_bool("includeSeries").unwrap_or(false);
     let (target, item) = if let Some(sid) = q.get_i64("seriesId").filter(|v| *v > 0) {
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(sid), false, "Series")
             .await?
@@ -287,9 +329,17 @@ pub async fn get_episode(
             .ok_or_else(|| ArrError::not_found(format!("Episode {id} not found")))?;
         (t, it)
     };
-    let rf_map = if include_episode_file {
+    let rf_map = if include_episode_file || include_series {
         let libs = runtime.libraries.list().await?;
         Some(root_folder_path_map(&libs))
+    } else {
+        None
+    };
+    let sj = if include_series {
+        let ctx = load_mediacover_ctx(&runtime, scope).await;
+        rf_map
+            .as_ref()
+            .map(|rfm| series_to_arr_json(&target, &item, rfm, &ctx))
     } else {
         None
     };
@@ -302,6 +352,7 @@ pub async fn get_episode(
         None,
         include_episode_file,
         rf_map.as_ref(),
+        sj.as_ref(),
     )
     .into_iter()
     .next()
@@ -341,7 +392,7 @@ pub async fn update_episode(
             .await?;
     }
     let filter = HashSet::from([id]);
-    let ep = format_target_episodes_arr(&target, &item, None, Some(&filter), None, false, None)
+    let ep = format_target_episodes_arr(&target, &item, None, Some(&filter), None, false, None, None)
         .into_iter()
         .next()
         .ok_or_else(|| ArrError::not_found(format!("Episode {id} not found")))?;
@@ -402,6 +453,7 @@ pub async fn monitor_episodes(
             None,
             false,
             None,
+            None,
         );
         return Ok(Json(Value::Array(out)));
     }
@@ -440,6 +492,7 @@ pub async fn monitor_episodes(
             Some(&ep_id_set),
             None,
             false,
+            None,
             None,
         ));
     }

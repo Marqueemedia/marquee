@@ -1,5 +1,26 @@
 [
   {
+    "version": "2.0.0-rc.28",
+    "date": "2026-12-27",
+    "title": "Settings IA Revamp & nzb360 Arr v3 Compatibility",
+    "new": [
+      "Added Arr v3 operational endpoints for nzb360 and companion apps: /ping probes across all Arr scopes, /credit, /extrafile, DELETE /moviefile/bulk and /episodefile/bulk, POST /queue/grab/{id} and /queue/grab/bulk, DELETE /command/{id}, PUT /collection bulk editor, /indexer/status, /indexerflag, /system/task, /system/task/{id}, /system/backup, /log, /log/file, /log/file/{filename}, local-only /update, /filesystem, and /filesystem/type",
+      "Added pending delayed-grab visibility in Arr v3 /queue and /queue/status with cancellation on DELETE /queue/* and instant dispatch via /queue/grab/*",
+      "Added an instance-owned in-memory release GUID cache in marquee-core so standard Arr POST /release grabs ({ guid, indexerId, downloadClientId }) work without requiring movieId or seriesId"
+    ],
+    "improved": [
+      "Reorganized Settings into a cleaner 4-group, 15-page information architecture with consolidated tabs (Profiles, Release & Delay, Download Handling, File Hygiene, Import Exclusions, Users & Access, and RBAC-isolated Audit Log), legacy route redirects, and removal of 14 retired UI files",
+      "Enriched Arr v3 movie, series, episode, calendar, history, blocklist, manual import, and collection payloads: movie alternateTitles, RT/Metacritic/Trakt ratings, collection, and releaseDate; episode runtime, scene numbers, and ?includeSeries=true; bounded concurrent /series/lookup enrichment; calendar movie deduplication and ?tags= filter; history data.* fields, sorting, and ?downloadId= lookup; and collection movies[], rootFolderPath resolution, and tags",
+      "Split oversized Arr v3 modules into cohesive submodules (activity/queue/{mod,delayed,mapping}, integrations/{notifications,collections}, media/credits, system/ops) and added comprehensive nzb360 parity and negative RBAC integration tests"
+    ],
+    "fixed": [
+      "Fixed Sonarr v4 unaired-episode counting so future un-aired monitored episodes no longer deflate series completion percentages or appear missing in nzb360",
+      "Fixed /ping and /signalr/* requests falling through to SPA 200 HTML instead of JSON probe responses or 404 Not Found, and prefixed urlBase and MediaCover image URLs with the configured PUBLIC_URL subpath",
+      "Fixed activity history queries not hydrating tracked_downloads.external_id into details or matching numeric tracked_download_id values on ?downloadId= filters",
+      "Fixed Radarr RenameFiles command detection for movieIds, PUT /series/{id} seriesType updates, raw torrent client status normalization in /queue, and /manualimport ?downloadId= resolution"
+    ]
+  },
+  {
     "version": "2.0.0-rc.27",
     "date": "2026-12-27",
     "title": "Rust Module Splits & MediaFS, Scanner & Acquisition Hardening",

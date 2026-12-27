@@ -78,10 +78,10 @@ const canSendInviteEmail = computed(
 const inviteEmailDisabledReason = computed(() => {
   if (!emailStatusChecked.value) return 'Checking outbound email availability…';
   if (!smtpConfigured.value) {
-    return 'Enable and configure Outbound Email (SMTP) in Settings → Notifications to send invite emails.';
+    return 'Enable and configure Outbound Email (SMTP) in Settings → Notifications & Email to send invite emails.';
   }
   if (!publicUrlConfigured.value) {
-    return 'Configure Public URL in Settings → General to send invite emails.';
+    return 'Configure Public URL in Settings → General & Network to send invite emails.';
   }
   return undefined;
 });
@@ -437,7 +437,7 @@ watch(
             <label
               class="flex items-center gap-2 text-xs"
               :class="plexAuthEnabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
-              :title="plexAuthEnabled ? undefined : 'Enable Plex Auth in Settings → Auth to allow Plex sign-up'"
+              :title="plexAuthEnabled ? undefined : 'Enable Plex Auth in Settings → Authentication to allow Plex sign-up'"
             >
               <input
                 v-model="draft.allow_plex"
@@ -450,7 +450,7 @@ watch(
             <label
               class="flex items-center gap-2 text-xs"
               :class="localAuthEnabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
-              :title="localAuthEnabled ? undefined : 'Local password auth is disabled in Settings → Auth'"
+              :title="localAuthEnabled ? undefined : 'Local password auth is disabled in Settings → Authentication'"
             >
               <input
                 v-model="draft.allow_local"
