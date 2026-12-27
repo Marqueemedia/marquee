@@ -9071,7 +9071,6 @@ export interface components {
             default_seed_ratio_limit?: number | null;
             /** Format: int32 */
             default_seed_time_limit_mins?: number | null;
-            has_cross_seed_api_key?: boolean;
             /** Format: int32 */
             max_auto_grabs_per_hour?: number;
             /** Format: int32 */

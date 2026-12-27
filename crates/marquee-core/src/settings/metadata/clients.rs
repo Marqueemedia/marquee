@@ -20,8 +20,7 @@ use super::SettingsService;
 
 impl SettingsService {
     pub async fn trakt_client(&self) -> Result<TraktClient, CoreError> {
-        let meta = self.get_metadata().await?;
-        let secrets = self.get_metadata_secrets().await?;
+        let (meta, secrets) = self.get_metadata_with_secrets().await?;
         let client_id = meta.settings.trakt_client_id.trim();
         if client_id.is_empty() {
             return Err(CoreError::validation(
@@ -36,7 +35,12 @@ impl SettingsService {
             secrets.trakt_client_secret.clone().map(SecretString::from),
         )
         .map(|c| c.with_resilience(self.http_resilience.clone()))
-        .map_err(|e| CoreError::validation(e.to_string(), Some("trakt_client_id")))
+        .map_err(|e| {
+            CoreError::validation(
+                redact_secrets_in_text(&e.to_string()),
+                Some("trakt_client_id"),
+            )
+        })
     }
 
     /// Builds a [`RelayOAuthClient`] for the configured metadata relay when `use_marquee_relay`
@@ -67,18 +71,15 @@ impl SettingsService {
         &self,
         override_api_key: Option<&str>,
     ) -> Result<MdbListClient, CoreError> {
-        let meta = self.get_metadata().await?;
+        let (meta, secrets) = self.get_metadata_with_secrets().await?;
         let key = match override_api_key.map(str::trim).filter(|s| !s.is_empty()) {
             Some(k) => k.to_string(),
-            None => {
-                let secrets = self.get_metadata_secrets().await?;
-                secrets.mdblist_api_key.clone().ok_or_else(|| {
-                    CoreError::validation(
-                        "MDBList API key is not configured",
-                        Some("mdblist_api_key"),
-                    )
-                })?
-            }
+            None => secrets.mdblist_api_key.clone().ok_or_else(|| {
+                CoreError::validation(
+                    "MDBList API key is not configured",
+                    Some("mdblist_api_key"),
+                )
+            })?,
         };
         // OAuth-connected MDBList lists store a JSON bundle `{"access_token": "..."}` in `secret_enc`
         // and authenticate via `Authorization: Bearer` instead of `?apikey=`.
@@ -96,7 +97,12 @@ impl SettingsService {
                 SecretString::from(token.to_string()),
             )
             .map(|c| c.with_resilience(self.http_resilience.clone()))
-            .map_err(|e| CoreError::validation(e.to_string(), Some("mdblist_api_key")));
+            .map_err(|e| {
+                CoreError::validation(
+                    redact_secrets_in_text(&e.to_string()),
+                    Some("mdblist_api_key"),
+                )
+            });
         }
         MdbListClient::new(
             self.http.clone(),
@@ -104,12 +110,16 @@ impl SettingsService {
             SecretString::from(key),
         )
         .map(|c| c.with_resilience(self.http_resilience.clone()))
-        .map_err(|e| CoreError::validation(e.to_string(), Some("mdblist_api_key")))
+        .map_err(|e| {
+            CoreError::validation(
+                redact_secrets_in_text(&e.to_string()),
+                Some("mdblist_api_key"),
+            )
+        })
     }
 
     pub(crate) async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
-        let meta = self.get_metadata().await?;
-        let secrets = self.get_metadata_secrets().await?;
+        let (meta, secrets) = self.get_metadata_with_secrets().await?;
         let prefs = TmdbPreferences {
             language: meta.settings.language.clone(),
             region: meta.settings.region.clone(),
@@ -127,13 +137,23 @@ impl SettingsService {
                 prefs,
             )
             .map(|c| c.with_resilience(self.http_resilience.clone()))
-            .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")));
+            .map_err(|e| {
+                CoreError::validation(
+                    redact_secrets_in_text(&e.to_string()),
+                    Some("tmdb_api_key"),
+                )
+            });
         }
         let custom_url = meta.settings.tmdb_base_url.trim();
         if !custom_url.is_empty() && !same_url_origin(custom_url, DEFAULT_TMDB_BASE_URL) {
             return TmdbClient::new_relay(self.http.clone(), custom_url, prefs)
                 .map(|c| c.with_resilience(self.http_resilience.clone()))
-                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")));
+                .map_err(|e| {
+                    CoreError::validation(
+                        redact_secrets_in_text(&e.to_string()),
+                        Some("tmdb_base_url"),
+                    )
+                });
         }
         if meta.settings.use_marquee_relay
             && let Some(relay_root) = self.metadata_relay_url.as_deref()
@@ -144,7 +164,12 @@ impl SettingsService {
                     c.with_relay_bearer_token((*self.metadata_relay_token).clone())
                         .with_resilience(self.http_resilience.clone())
                 })
-                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")));
+                .map_err(|e| {
+                    CoreError::validation(
+                        redact_secrets_in_text(&e.to_string()),
+                        Some("tmdb_base_url"),
+                    )
+                });
         }
         Err(CoreError::validation(
             "TMDB API key is not configured",
@@ -153,8 +178,7 @@ impl SettingsService {
     }
 
     pub(crate) async fn tvdb_client(&self) -> Result<TvdbClient, CoreError> {
-        let meta = self.get_metadata().await?;
-        let secrets = self.get_metadata_secrets().await?;
+        let (meta, secrets) = self.get_metadata_with_secrets().await?;
         let prefs = TvdbPreferences {
             language: meta.settings.language.clone(),
             region: meta.settings.region.clone(),
@@ -175,13 +199,23 @@ impl SettingsService {
                 c.with_preferences(prefs)
                     .with_resilience(self.http_resilience.clone())
             })
-            .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")));
+            .map_err(|e| {
+                CoreError::validation(
+                    redact_secrets_in_text(&e.to_string()),
+                    Some("tvdb_api_key"),
+                )
+            });
         }
         let custom_url = meta.settings.tvdb_base_url.trim();
         if !custom_url.is_empty() && !same_url_origin(custom_url, DEFAULT_TVDB_BASE_URL) {
             return TvdbClient::new_relay(self.http.clone(), custom_url, prefs)
                 .map(|c| c.with_resilience(self.http_resilience.clone()))
-                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")));
+                .map_err(|e| {
+                    CoreError::validation(
+                        redact_secrets_in_text(&e.to_string()),
+                        Some("tvdb_base_url"),
+                    )
+                });
         }
         if meta.settings.use_marquee_relay
             && let Some(relay_root) = self.metadata_relay_url.as_deref()
@@ -192,7 +226,12 @@ impl SettingsService {
                     c.with_relay_bearer_token((*self.metadata_relay_token).clone())
                         .with_resilience(self.http_resilience.clone())
                 })
-                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")));
+                .map_err(|e| {
+                    CoreError::validation(
+                        redact_secrets_in_text(&e.to_string()),
+                        Some("tvdb_base_url"),
+                    )
+                });
         }
         Err(CoreError::validation(
             "TVDB API key is not configured",

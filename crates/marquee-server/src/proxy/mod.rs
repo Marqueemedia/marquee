@@ -122,6 +122,72 @@ fn build_csp_headers(frame_ancestors: &str) -> (HeaderValue, Option<HeaderValue>
     (csp_header, frame_options_header)
 }
 
+fn resolve_effective_proxy_fields(
+    env_trusted_proxies: &[IpNet],
+    env_public_origin: &Option<String>,
+    env_base_path: &str,
+    env_public_is_https: bool,
+    env_frame_ancestors: &str,
+    general: &GeneralSettings,
+    context: &str,
+) -> (Vec<IpNet>, Option<String>, String, bool, String) {
+    let trusted = if general.trusted_proxies.iter().all(|s| s.trim().is_empty()) {
+        env_trusted_proxies.to_vec()
+    } else {
+        match parse_trusted_proxies_strict(&general.trusted_proxies) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => env_trusted_proxies.to_vec(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Ignoring invalid persisted trusted_proxies {context}; keeping env defaults"
+                );
+                env_trusted_proxies.to_vec()
+            }
+        }
+    };
+    let (origin, bp, is_https) = if general.public_url.trim().is_empty() {
+        (
+            env_public_origin.clone(),
+            env_base_path.to_string(),
+            env_public_is_https,
+        )
+    } else {
+        match parse_public_url_strict(&general.public_url) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Ignoring invalid persisted public_url {context}; keeping env defaults"
+                );
+                (
+                    env_public_origin.clone(),
+                    env_base_path.to_string(),
+                    env_public_is_https,
+                )
+            }
+        }
+    };
+    // Only fall back to env_frame_ancestors when persisted value is empty, so an
+    // explicit "'self'" tightens framing policy even when env var is set (M-18).
+    let g_fa = general.frame_ancestors.trim();
+    let fa = if g_fa.is_empty() {
+        env_frame_ancestors.to_string()
+    } else {
+        match validate_frame_ancestors(g_fa) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Ignoring invalid persisted frame_ancestors {context}; keeping env defaults"
+                );
+                env_frame_ancestors.to_string()
+            }
+        }
+    };
+    (trusted, origin, bp, is_https, fa)
+}
+
 impl ProxyConfig {
     pub fn from_env() -> Self {
         Self::from_env_and_general(None)
@@ -180,61 +246,15 @@ impl ProxyConfig {
 
         let (trusted_proxies, public_origin, base_path, public_is_https, frame_ancestors) =
             if let Some(g) = general {
-                let trusted = if g.trusted_proxies.iter().all(|s| s.trim().is_empty()) {
-                    env_trusted_proxies.clone()
-                } else {
-                    match parse_trusted_proxies_strict(&g.trusted_proxies) {
-                        Ok(v) if !v.is_empty() => v,
-                        Ok(_) => env_trusted_proxies.clone(),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Ignoring invalid persisted trusted_proxies on startup; keeping env defaults"
-                            );
-                            env_trusted_proxies.clone()
-                        }
-                    }
-                };
-                let (origin, bp, is_https) = if g.public_url.trim().is_empty() {
-                    (
-                        env_public_origin.clone(),
-                        env_base_path.clone(),
-                        env_public_is_https,
-                    )
-                } else {
-                    match parse_public_url_strict(&g.public_url) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Ignoring invalid persisted public_url on startup; keeping env defaults"
-                            );
-                            (
-                                env_public_origin.clone(),
-                                env_base_path.clone(),
-                                env_public_is_https,
-                            )
-                        }
-                    }
-                };
-                // Only fall back to env_frame_ancestors when persisted value is empty, so an
-                // explicit "'self'" tightens framing policy even when env var is set (M-18).
-                let g_fa_trimmed = g.frame_ancestors.trim();
-                let fa = if g_fa_trimmed.is_empty() {
-                    effective_env_fa
-                } else {
-                    match validate_frame_ancestors(g_fa_trimmed) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Ignoring invalid persisted frame_ancestors on startup; keeping env defaults"
-                            );
-                            effective_env_fa
-                        }
-                    }
-                };
-                (trusted, origin, bp, is_https, fa)
+                resolve_effective_proxy_fields(
+                    &env_trusted_proxies,
+                    &env_public_origin,
+                    &env_base_path,
+                    env_public_is_https,
+                    &effective_env_fa,
+                    g,
+                    "on startup",
+                )
             } else {
                 (
                     env_trusted_proxies.clone(),
@@ -248,6 +268,12 @@ impl ProxyConfig {
         if public_is_https && trusted_proxies.is_empty() {
             tracing::warn!(
                 "PUBLIC_URL is https:// but TRUSTED_PROXIES is empty; proxy X-Forwarded-Proto headers will be ignored and session cookies may omit Secure"
+            );
+        }
+
+        if trust_cf_connecting_ip && has_broad_private_proxy_cidr(&trusted_proxies) {
+            tracing::warn!(
+                "TRUST_CF_CONNECTING_IP is enabled alongside broad private TRUSTED_PROXIES CIDRs; ensure non-Cloudflare reverse proxies strip CF-Connecting-IP or restrict TRUSTED_PROXIES to Cloudflare/tunnel peers"
             );
         }
 
@@ -275,62 +301,20 @@ impl ProxyConfig {
     /// preserving the startup `mounted_base_path`, `trust_cf_connecting_ip`, and any
     /// non-empty environment defaults when the corresponding persisted field is empty or invalid.
     pub fn apply_general(&self, general: &GeneralSettings) -> Self {
-        let trusted_proxies = if general.trusted_proxies.iter().all(|s| s.trim().is_empty()) {
-            self.env_trusted_proxies.clone()
-        } else {
-            match parse_trusted_proxies_strict(&general.trusted_proxies) {
-                Ok(v) if !v.is_empty() => v,
-                Ok(_) => self.env_trusted_proxies.clone(),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Ignoring invalid trusted_proxies in live reload; preserving env defaults"
-                    );
-                    self.env_trusted_proxies.clone()
-                }
-            }
-        };
-        let (public_origin, base_path, public_is_https) = if general.public_url.trim().is_empty() {
-            (
-                self.env_public_origin.clone(),
-                self.env_base_path.clone(),
-                self.env_public_is_https,
-            )
-        } else {
-            match parse_public_url_strict(&general.public_url) {
-                Ok(v) => v,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Ignoring invalid public_url in live reload; preserving env defaults"
-                    );
-                    (
-                        self.env_public_origin.clone(),
-                        self.env_base_path.clone(),
-                        self.env_public_is_https,
-                    )
-                }
-            }
-        };
         let env_fa_fallback = self
             .env_frame_ancestors
             .clone()
             .unwrap_or_else(|| "'self'".to_string());
-        let g_fa = general.frame_ancestors.trim();
-        let frame_ancestors = if g_fa.is_empty() {
-            env_fa_fallback
-        } else {
-            match validate_frame_ancestors(g_fa) {
-                Ok(v) => v,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Ignoring invalid frame_ancestors in live reload; preserving env defaults"
-                    );
-                    env_fa_fallback
-                }
-            }
-        };
+        let (trusted_proxies, public_origin, base_path, public_is_https, frame_ancestors) =
+            resolve_effective_proxy_fields(
+                &self.env_trusted_proxies,
+                &self.env_public_origin,
+                &self.env_base_path,
+                self.env_public_is_https,
+                &env_fa_fallback,
+                general,
+                "in live reload",
+            );
         if public_is_https && trusted_proxies.is_empty() {
             tracing::warn!(
                 "PUBLIC_URL is https:// but trusted_proxies is empty; proxy X-Forwarded-Proto headers will be ignored and session cookies may omit Secure"
@@ -402,4 +386,13 @@ impl ProxyConfig {
             &self.mounted_base_path
         }
     }
+}
+
+/// Returns `true` when `nets` includes a broad private/RFC 1918/ULA CIDR where untrusted
+/// downstream proxies might forward unstripped `CF-Connecting-IP` headers.
+fn has_broad_private_proxy_cidr(nets: &[IpNet]) -> bool {
+    nets.iter().any(|net| match net {
+        IpNet::V4(v4) => v4.prefix_len() <= 24 && (v4.addr().is_private() || v4.addr().is_link_local()),
+        IpNet::V6(v6) => v6.prefix_len() <= 64 && v6.addr().is_unique_local(),
+    })
 }

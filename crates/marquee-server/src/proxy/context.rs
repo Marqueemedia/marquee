@@ -246,7 +246,11 @@ fn sanitize_host(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = Url::parse(&format!("http://{trimmed}")).ok()?;
-    if parsed.host_str().is_none() || parsed.path() != "/" || !parsed.username().is_empty() {
+    if parsed.host_str().is_none()
+        || parsed.path() != "/"
+        || !parsed.username().is_empty()
+        || parsed.port() == Some(0)
+    {
         return None;
     }
     Some(trimmed.to_string())

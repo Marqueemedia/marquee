@@ -95,9 +95,9 @@ impl FromRequestParts<Arc<ServerState>> for MediaCoverAuth {
                     .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
             });
         if parts.headers.contains_key(API_KEY_HEADER_NAME) || has_bearer {
-            return AuthUser::from_request_parts(parts, state)
-                .await
-                .map(|u| Self(u.0));
+            let principal = AuthUser::from_request_parts(parts, state).await?.0;
+            principal.require_permission("library.view")?;
+            return Ok(Self(principal));
         }
         let query = MediaCoverQuery::from_raw_query(parts.uri.query());
         if query.apikey_present {
@@ -128,9 +128,19 @@ impl FromRequestParts<Arc<ServerState>> for MediaCoverAuth {
                             auth_method: principal.auth_method,
                         });
                     }
+                    principal.require_permission("library.view")?;
                     Ok(Self(principal))
                 }
-                Err(marquee_core::CoreError::Forbidden(msg)) => Err(ApiError::Forbidden(msg)),
+                Err(marquee_core::CoreError::Forbidden(msg)) => {
+                    Err(check_failed_credential_rate_limit(
+                        state,
+                        req_ctx.as_ref(),
+                        "query",
+                        &req_path,
+                        ApiError::Forbidden(msg),
+                    )
+                    .await)
+                }
                 Err(marquee_core::CoreError::Internal(err)) => {
                     let safe = marquee_core::redact_secrets_in_text(&format!("{err:?}"));
                     tracing::error!(error = %safe, "mediacover API key auth internal error");
@@ -146,9 +156,9 @@ impl FromRequestParts<Arc<ServerState>> for MediaCoverAuth {
                 .await),
             };
         }
-        AuthUser::from_request_parts(parts, state)
-            .await
-            .map(|u| Self(u.0))
+        let principal = AuthUser::from_request_parts(parts, state).await?.0;
+        principal.require_permission("library.view")?;
+        Ok(Self(principal))
     }
 }
 

@@ -520,9 +520,8 @@ impl AppRuntime {
             .into_iter()
             .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
             .collect();
-        if let Ok(mappings) = self.acquisition.list_remote_path_mappings().await {
-            allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
-        }
+        let mappings = self.acquisition.list_remote_path_mappings().await?;
+        allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
         let check_path = target_path.to_path_buf();
         let within_allowed = tokio::task::spawn_blocking(move || {
             if crate::media_fs::reject_ancestor_symlinks(&check_path).is_err() {

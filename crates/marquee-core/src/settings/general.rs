@@ -10,7 +10,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use marquee_db::acquire_tx_advisory_locks;
 use url::Url;
 
@@ -58,6 +58,9 @@ pub fn parse_public_url_strict(raw: &str) -> Result<(Option<String>, String, boo
     if trimmed.is_empty() {
         return Ok((None, String::new(), false));
     }
+    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return Err("public_url must be at most 512 characters without control characters".to_string());
+    }
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid public_url '{trimmed}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("public_url must use http:// or https://".to_string());
@@ -73,13 +76,54 @@ pub fn parse_public_url_strict(raw: &str) -> Result<(Option<String>, String, boo
         return Err("public_url must have a valid host".to_string());
     }
     let public_is_https = parsed.scheme() == "https";
+    // Inspect the raw input path before `url::Url::parse` collapses dot-segments (`/app/..` -> `/`)
+    // or empty interior slashes (`//`).
+    if let Some((_, after_scheme)) = trimmed.split_once("://")
+        && let Some((_, raw_after_authority)) = after_scheme.split_once('/')
+    {
+        let raw_path = format!("/{}", raw_after_authority.trim_end_matches('/'));
+        if raw_path.contains("//") || raw_path.contains('%') {
+            return Err(
+                "public_url subpath must not contain empty ('//') or percent-encoded segments"
+                    .to_string(),
+            );
+        }
+        if raw_path
+            .trim_start_matches('/')
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
+        {
+            return Err("public_url subpath must not contain '.' or '..' segments".to_string());
+        }
+    }
     let base_path = normalize_base_path(parsed.path());
+    if !base_path.is_empty() {
+        for segment in base_path.trim_start_matches('/').split('/') {
+            if segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(format!(
+                    "Invalid public_url subpath segment '{segment}': only ASCII letters, digits, '.', '_', and '-' are allowed"
+                ));
+            }
+        }
+    }
     Ok((Some(origin), base_path, public_is_https))
 }
 
 /// Validates, canonicalizes, and deduplicates a list of IP addresses or CIDR ranges for
 /// `trusted_proxies`, rejecting wildcard `/0` ranges (including IPv4-mapped `::ffff:0.0.0.0/96`).
 pub fn parse_trusted_proxies_strict(entries: &[String]) -> Result<Vec<IpNet>, String> {
+    if entries.len() > MAX_TRUSTED_PROXIES * 4 {
+        return Err(format!(
+            "trusted_proxies input cannot exceed {} entries",
+            MAX_TRUSTED_PROXIES * 4
+        ));
+    }
     let mut nets = Vec::with_capacity(entries.len().min(MAX_TRUSTED_PROXIES));
     for raw in entries {
         let t = raw.trim();
@@ -103,6 +147,16 @@ pub fn parse_trusted_proxies_strict(entries: &[String]) -> Result<Vec<IpNet>, St
         if net.prefix_len() == 0 {
             return Err(format!(
                 "Wildcard CIDR '{t}' (/0) is not permitted in trusted_proxies"
+            ));
+        }
+        if let IpNet::V6(v6) = net
+            && v6.prefix_len() < 96
+            && let Ok(mapped_space) =
+                Ipv6Net::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96)
+            && v6.contains(&mapped_space)
+        {
+            return Err(format!(
+                "IPv6 CIDR '{t}' spans the entire IPv4-mapped address space (::ffff:0:0/96) and is not permitted in trusted_proxies"
             ));
         }
         if !nets.contains(&net) {
@@ -251,8 +305,11 @@ pub fn validate_and_normalize_general_settings(input: &mut GeneralSettings) -> R
     }
     input.public_url = input.public_url.trim().trim_end_matches('/').to_string();
     if !input.public_url.is_empty() {
-        parse_public_url_strict(&input.public_url)
+        let (origin_opt, base_path, _) = parse_public_url_strict(&input.public_url)
             .map_err(|msg| CoreError::validation(msg, Some("public_url")))?;
+        if let Some(origin) = origin_opt {
+            input.public_url = format!("{origin}{base_path}");
+        }
     }
     let parsed_proxies = parse_trusted_proxies_strict(&input.trusted_proxies)
         .map_err(|msg| CoreError::validation(msg, Some("trusted_proxies")))?;
@@ -267,14 +324,24 @@ pub fn validate_and_normalize_general_settings(input: &mut GeneralSettings) -> R
     if input.timezone.is_empty() {
         input.timezone = "UTC".to_string();
     }
-    if input.timezone.len() > 64 || input.timezone.chars().any(char::is_control) {
+    if input.timezone.len() > 64
+        || !input
+            .timezone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+    {
         return Err(CoreError::validation("Invalid timezone", Some("timezone")));
     }
     input.language = input.language.trim().to_string();
     if input.language.is_empty() {
         input.language = "en".to_string();
     }
-    if input.language.len() > 32 || input.language.chars().any(char::is_control) {
+    if input.language.len() > 32
+        || !input
+            .language
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return Err(CoreError::validation("Invalid language", Some("language")));
     }
     input.log_level = match input.log_level.trim().to_ascii_lowercase().as_str() {
@@ -325,6 +392,41 @@ impl SettingsService {
         Ok(input)
     }
 
+    /// Atomically updates `GeneralSettings` while preserving the live persisted `update_branch`
+    /// inside a single `write_tx_retry`, preventing lost updates against concurrent
+    /// `update_update_branch` writes.
+    pub async fn update_general_preserving_branch(
+        &self,
+        mut input: GeneralSettings,
+    ) -> Result<GeneralSettings, CoreError> {
+        validate_and_normalize_general_settings(&mut input)?;
+        let config = self.config.clone();
+        let persisted = self
+            .config
+            .db()
+            .write_tx_retry(|tx| {
+                let config = config.clone();
+                let mut next = input.clone();
+                Box::pin(async move {
+                    let lock_key = format!("setting:{CONFIG_KEY_GENERAL}");
+                    acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+                    if let Some(existing) = config
+                        .get_json_tx::<GeneralSettings>(tx, CONFIG_KEY_GENERAL)
+                        .await?
+                    {
+                        next.update_branch = existing.update_branch;
+                    }
+                    config
+                        .upsert_json_tx(tx, CONFIG_KEY_GENERAL, &next, SCHEMA_VERSION)
+                        .await?;
+                    Ok::<GeneralSettings, CoreError>(next)
+                })
+            })
+            .await?;
+        self.config.invalidate_key(CONFIG_KEY_GENERAL).await;
+        Ok(persisted)
+    }
+
     /// Atomically updates only `update_branch` inside `GeneralSettings` within a single
     /// `write_tx` so concurrent `PUT /settings/general` edits cannot be clobbered.
     pub async fn update_update_branch(&self, branch: &str) -> Result<String, CoreError> {
@@ -334,7 +436,7 @@ impl SettingsService {
         let norm_owned = normalized.clone();
         self.config
             .db()
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let config = config.clone();
                 let norm_owned = norm_owned.clone();
                 Box::pin(async move {
@@ -381,12 +483,64 @@ mod tests {
         }
 
         let mut ok = GeneralSettings {
+            public_url: "HTTPS://Example.COM/marquee/".to_string(),
             trusted_proxies: vec!["10.0.0.5/8".to_string()],
             frame_ancestors: "'self' https://dashboard.example.com:8443".to_string(),
             update_branch: "develop".to_string(),
             ..Default::default()
         };
         validate_and_normalize_general_settings(&mut ok).unwrap();
+        assert_eq!(ok.public_url, "https://example.com/marquee");
         assert_eq!(ok.trusted_proxies, vec!["10.0.0.0/8"]);
+
+        // Broader IPv6 prefix covering all IPv4-mapped addresses must be rejected.
+        let mut g_broad_v6 = GeneralSettings {
+            trusted_proxies: vec!["::ffff:0.0.0.0/95".to_string()],
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_general_settings(&mut g_broad_v6).is_err());
+
+        // Protocol-relative / unsafe subpath segments in public_url must be rejected.
+        for bad_url in [
+            "https://example.com//evil.com",
+            "https://example.com/a//b",
+            "https://example.com/my%20app",
+            "https://example.com/app/..",
+        ] {
+            assert!(
+                parse_public_url_strict(bad_url).is_err(),
+                "expected rejection for {bad_url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_general_preserving_branch_keeps_concurrent_branch_update() {
+        use std::sync::Arc;
+        use marquee_db::DbPools;
+        use marquee_integrations::http::HttpClientFactory;
+        use tempfile::TempDir;
+        use crate::config_store::ConfigStore;
+        use crate::crypto::SecretKey;
+
+        let dir = TempDir::new().unwrap();
+        let url = marquee_db::pools::sqlite_url_for_path(&dir.path().join("gen_branch.sqlite"));
+        let db = DbPools::connect_and_migrate(&url).await.unwrap();
+        let config = ConfigStore::new(db, Arc::new(SecretKey::ephemeral_for_tests()));
+        let svc = SettingsService::new(config, HttpClientFactory::new_default());
+
+        svc.update_update_branch("develop").await.unwrap();
+
+        let stale = GeneralSettings {
+            instance_name: "Home Media".to_string(),
+            update_branch: "main".to_string(),
+            ..Default::default()
+        };
+        let persisted = svc.update_general_preserving_branch(stale).await.unwrap();
+        assert_eq!(persisted.instance_name, "Home Media");
+        assert_eq!(persisted.update_branch, "develop");
+
+        let reloaded = svc.get_general().await.unwrap();
+        assert_eq!(reloaded.update_branch, "develop");
     }
 }

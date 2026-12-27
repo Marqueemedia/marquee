@@ -131,15 +131,17 @@ pub(super) fn detect_sqlite_network_fs(db_path: &Path) -> Option<String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let resolved = std::fs::canonicalize(probe_dir).unwrap_or_else(|_| {
-        if probe_dir.is_absolute() {
-            probe_dir.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(probe_dir))
-                .unwrap_or_else(|_| probe_dir.to_path_buf())
-        }
-    });
+    let resolved = std::fs::canonicalize(db_path)
+        .or_else(|_| std::fs::canonicalize(probe_dir))
+        .unwrap_or_else(|_| {
+            if probe_dir.is_absolute() {
+                probe_dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(probe_dir))
+                    .unwrap_or_else(|_| probe_dir.to_path_buf())
+            }
+        });
     if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
         && let Some(fs_type) = detect_network_fs_from_mountinfo(&mountinfo, &resolved)
     {
@@ -268,6 +270,26 @@ pub(super) async fn precreate_sqlite_file_0600(db_path: &Path) {
                 error = %err,
                 "unable to pre-create SQLite database file with 0600 permissions"
             );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+}
+
+/// Best-effort tightens a single SQLite file (e.g. a `VACUUM INTO` snapshot) to `0600` on Unix
+/// (ignoring symlinks and filesystems that disallow chmod such as SMB/FAT).
+pub(super) async fn tighten_sqlite_file_0600(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(meta) = tokio::fs::symlink_metadata(db_path).await
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let _ = tokio::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600)).await;
         }
     }
     #[cfg(not(unix))]

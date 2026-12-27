@@ -23,8 +23,10 @@ use marquee_core::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
 use crate::middleware::{
-    AdminSessionSystemSettingsAndUsers, ServerState, SessionSystemSettingsAndUsers, SessionUser,
+    AdminSessionSystemSettingsAndUsers, ServerState, SessionSystemSettings,
+    SessionSystemSettingsAndUsers,
 };
 use crate::proxy::RequestContext;
 
@@ -373,9 +375,8 @@ impl fmt::Debug for UpdateAuthSettingsBody {
 )]
 async fn get_auth(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettings(_principal): SessionSystemSettings,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_auth().await?;
     let trusted_proxies_configured = !state.proxy.snapshot().trusted_proxies.is_empty();
     Ok(Json(AuthSettingsResponse::from_view(
@@ -399,7 +400,7 @@ async fn update_auth(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
-    Json(body): Json<UpdateAuthSettingsBody>,
+    JsonObject(body): JsonObject<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     if body.plex.allowed_machine_ids.len() > MAX_ALLOWED_MACHINE_IDS {
         return Err(ApiError::validation(
@@ -498,16 +499,30 @@ async fn update_auth(
 )]
 async fn test_oidc_discovery(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
-    Json(body): Json<TestOidcDiscoveryBody>,
+    JsonObject(body): JsonObject<TestOidcDiscoveryBody>,
 ) -> Result<Json<TestOidcDiscoveryResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
+    state
+        .check_ops_rate_limit("settings.auth_test", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .external_auth
         .test_oidc_discovery(&body.issuer_url, body.allow_insecure_tls)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.auth_tested",
+            Some("oidc"),
+            &ctx,
+            json!({
+                "ok": true,
+                "allow_insecure_tls": body.allow_insecure_tls,
+            }),
+        )
+        .await;
     Ok(Json(TestOidcDiscoveryResponse {
         issuer: res.issuer,
         authorization_endpoint: res.authorization_endpoint,
@@ -529,16 +544,30 @@ async fn test_oidc_discovery(
 )]
 async fn test_jellyfin_auth(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
-    Json(body): Json<TestJellyfinAuthBody>,
+    JsonObject(body): JsonObject<TestJellyfinAuthBody>,
 ) -> Result<Json<TestJellyfinAuthResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
+    state
+        .check_ops_rate_limit("settings.auth_test", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .external_auth
         .test_jellyfin_connection(&body.server_url, body.allow_insecure_tls)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.auth_tested",
+            Some("jellyfin"),
+            &ctx,
+            json!({
+                "ok": true,
+                "allow_insecure_tls": body.allow_insecure_tls,
+            }),
+        )
+        .await;
     Ok(Json(TestJellyfinAuthResponse {
         server_name: res.server_name,
         version: res.version,

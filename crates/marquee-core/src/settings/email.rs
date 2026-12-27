@@ -284,7 +284,7 @@ impl SettingsService {
         let (secret_changed, final_secrets) = self
             .config
             .db()
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let config = config.clone();
                 let next = next.clone();
                 let incoming_user = incoming_user.clone();
@@ -422,7 +422,7 @@ impl SettingsService {
             Err(err) => Ok(EmailTestOutcome {
                 ok: false,
                 latency_ms,
-                message: err.to_string(),
+                message: marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
             }),
         }
     }

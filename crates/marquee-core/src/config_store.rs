@@ -313,7 +313,7 @@ impl ConfigStore {
         let sec_k = secret_key_name.to_string();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let pub_k = pub_k.clone();
                 let public_raw = public_raw.clone();
                 let sec_k = sec_k.clone();
@@ -348,7 +348,7 @@ impl ConfigStore {
     pub async fn delete(&self, key: &str) -> Result<(), CoreError> {
         let key_owned = key.to_string();
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let k = key_owned.clone();
                 Box::pin(async move {
                     let lock_key = format!("setting:{k}");
@@ -502,7 +502,7 @@ impl ConfigStore {
         let key_owned = key.to_string();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let k = key_owned.clone();
                 let v = value_text.clone();
                 Box::pin(async move {
@@ -534,6 +534,7 @@ pub(crate) async fn get_instance_client_id_readonly_db(
         && let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
             .one(db.read().conn())
             .await?
+        && !row.encrypted
     {
         let trimmed = row.value_text.trim();
         if !trimmed.is_empty() {
@@ -561,6 +562,7 @@ pub(crate) async fn get_or_create_instance_client_id_db(
         && let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
             .one(db.read().conn())
             .await?
+        && !row.encrypted
     {
         let trimmed = row.value_text.trim();
         if !trimmed.is_empty() {
@@ -571,7 +573,7 @@ pub(crate) async fn get_or_create_instance_client_id_db(
     let generated = format!("marquee-auth-{}", Uuid::new_v4());
     let now = Utc::now().fixed_offset();
     let stored = db
-        .write_tx(|tx| {
+        .write_tx_retry(|tx| {
             let generated = generated.clone();
             Box::pin(async move {
                 let lock_key = format!("setting:{INSTANCE_CLIENT_ID_SETTING_KEY}");

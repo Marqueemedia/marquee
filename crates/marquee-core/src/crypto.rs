@@ -3,6 +3,8 @@
 //! Owns [`SecretKey`] (including optional `MARQUEE_PREVIOUS_SECRET_KEY` decryption fallback for
 //! zero-downtime key rotation), Argon2id password hashing, and CSPRNG token helpers.
 //! Does *not* own database row re-encryption (`system::backups::rotate_database_secret_key`).
+//! Invariants: new AEAD ciphertexts use `v3:` (domain-separated subkey + 24-byte `SysRng` nonce),
+//! keeping `v1:` and `v2:` decrypt-compatible; keys are zeroized on drop and redacted in `Debug`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,8 +29,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 const CIPHER_PREFIX_V1: &str = "v1:";
 const CIPHER_PREFIX_V2: &str = "v2:";
+const CIPHER_PREFIX_V3: &str = "v3:";
+const AEAD_DOMAIN_V3: &[u8] = b"marquee:aead:v3";
 const NONCE_LEN_V1: usize = 12;
 const NONCE_LEN_V2: usize = 24;
+const AEAD_TAG_LEN: usize = 16;
+const MIN_DOMAIN_HMAC_HEX_LEN: usize = 16;
 
 /// Upper bound on password byte length to prevent Argon2id CPU/memory DoS.
 pub const MAX_PASSWORD_BYTES: usize = 256;
@@ -117,13 +123,33 @@ impl SecretKey {
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let loaded = read_existing_secret_file(&key_path)?
-                    .context("secret.key vanished concurrently")?;
-                Ok(Self {
-                    bytes: Arc::new(loaded),
-                    previous: None,
-                    source: SecretKeySource::File,
-                })
+                // Retry briefly in case a concurrent process hit the FUSE/SMB `create_new` fallback
+                // and has not finished flushing key bytes yet.
+                let mut last_err = None;
+                for attempt in 0..5 {
+                    match read_existing_secret_file(&key_path) {
+                        Ok(Some(loaded)) => {
+                            return Ok(Self {
+                                bytes: Arc::new(loaded),
+                                previous: None,
+                                source: SecretKeySource::File,
+                            });
+                        }
+                        Ok(None) => {
+                            last_err = None;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+                bail!("secret.key vanished concurrently")
             }
             Err(err) => Err(err).with_context(|| format!("Failed to create {}", key_path.display())),
         }
@@ -147,11 +173,20 @@ impl SecretKey {
     /// Attaches an optional fallback decryption key (`MARQUEE_PREVIOUS_SECRET_KEY`) used only when
     /// decrypting ciphertexts that have not yet been rotated onto the primary key.
     pub fn with_previous_env(mut self, env_value: Option<&str>) -> Result<Self> {
+        use subtle::ConstantTimeEq;
+
         if let Some(raw) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
             let bytes = decode_key_material(raw).context(
                 "Invalid MARQUEE_PREVIOUS_SECRET_KEY (expected 32-byte base64 or 64-char hex)",
             )?;
-            self.previous = Some(Arc::new(bytes));
+            if bool::from(bytes.as_slice().ct_eq(self.bytes.as_slice())) {
+                tracing::warn!(
+                    "MARQUEE_PREVIOUS_SECRET_KEY matches the primary secret key; ignoring redundant fallback"
+                );
+                self.previous = None;
+            } else {
+                self.previous = Some(Arc::new(bytes));
+            }
         }
         Ok(self)
     }
@@ -186,12 +221,14 @@ impl SecretKey {
         }
     }
 
-    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
+    #[cfg(test)]
+    pub(crate) fn encrypt(&self, plaintext: &str) -> Result<String> {
         self.encrypt_with_aad(plaintext, b"")
     }
 
     pub fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String> {
-        let cipher = XChaCha20Poly1305::new_from_slice(self.bytes.as_slice())
+        let subkey = derive_domain_subkey(self.bytes.as_slice(), AEAD_DOMAIN_V3);
+        let cipher = XChaCha20Poly1305::new_from_slice(subkey.as_slice())
             .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
         let mut nonce_bytes = [0u8; NONCE_LEN_V2];
         SysRng
@@ -213,14 +250,15 @@ impl SecretKey {
         payload.extend_from_slice(&nonce_bytes);
         payload.extend_from_slice(&ciphertext);
 
-        Ok(format!("{CIPHER_PREFIX_V2}{}", STANDARD.encode(payload)))
+        Ok(format!("{CIPHER_PREFIX_V3}{}", STANDARD.encode(payload)))
     }
 
-    pub fn encrypt_secret(&self, secret: &SecretString) -> Result<String> {
-        self.encrypt(secret.expose_secret())
+    pub fn encrypt_secret_with_aad(&self, secret: &SecretString, aad: &[u8]) -> Result<String> {
+        self.encrypt_with_aad(secret.expose_secret(), aad)
     }
 
-    pub fn decrypt(&self, encoded: &str) -> Result<SecretString> {
+    #[cfg(test)]
+    pub(crate) fn decrypt(&self, encoded: &str) -> Result<SecretString> {
         self.decrypt_with_aad(encoded, b"")
     }
 
@@ -255,8 +293,7 @@ impl SecretKey {
         use subtle::ConstantTimeEq;
 
         if provided_hex.len() != hex_len
-            || hex_len == 0
-            || hex_len > 64
+            || !(MIN_DOMAIN_HMAC_HEX_LEN..=64).contains(&hex_len)
             || !provided_hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return false;
@@ -274,26 +311,62 @@ impl SecretKey {
     }
 }
 
-fn compute_domain_hmac_hex(master_key: &[u8], domain: &[u8], data: &[u8]) -> String {
+fn derive_domain_subkey(master_key: &[u8], domain: &[u8]) -> Zeroizing<[u8; 32]> {
     use hmac::{Hmac, KeyInit, Mac};
 
     type HmacSha256 = Hmac<Sha256>;
     let mut kdf = HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key length");
     kdf.update(domain);
+    let mut raw = kdf.finalize().into_bytes();
     let mut subkey = Zeroizing::new([0u8; 32]);
-    subkey.copy_from_slice(kdf.finalize().into_bytes().as_slice());
+    subkey.copy_from_slice(raw.as_slice());
+    raw.zeroize();
+    subkey
+}
 
+fn compute_domain_hmac_hex(master_key: &[u8], domain: &[u8], data: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    type HmacSha256 = Hmac<Sha256>;
+    let subkey = derive_domain_subkey(master_key, domain);
     let mut mac = HmacSha256::new_from_slice(subkey.as_slice()).expect("HMAC accepts any key length");
     mac.update(data);
-    hex::encode(mac.finalize().into_bytes())
+    let mut digest = mac.finalize().into_bytes();
+    let out = hex::encode(digest);
+    digest.zeroize();
+    out
 }
 
 fn decrypt_with_key_bytes(key_bytes: &[u8], encoded: &str, aad: &[u8]) -> Result<SecretString> {
-    let plaintext = if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V2) {
+    let plaintext = if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V3) {
         let payload = STANDARD
             .decode(b64)
             .context("Failed to decode base64 ciphertext")?;
-        if payload.len() <= NONCE_LEN_V2 {
+        if payload.len() < NONCE_LEN_V2 + AEAD_TAG_LEN {
+            bail!("Ciphertext payload too short");
+        }
+        let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V2);
+        let subkey = derive_domain_subkey(key_bytes, AEAD_DOMAIN_V3);
+        let cipher = XChaCha20Poly1305::new_from_slice(subkey.as_slice())
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
+        let nonce = XNonce::try_from(nonce_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
+            })?
+    } else if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V2) {
+        let payload = STANDARD
+            .decode(b64)
+            .context("Failed to decode base64 ciphertext")?;
+        if payload.len() < NONCE_LEN_V2 + AEAD_TAG_LEN {
             bail!("Ciphertext payload too short");
         }
         let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V2);
@@ -316,7 +389,7 @@ fn decrypt_with_key_bytes(key_bytes: &[u8], encoded: &str, aad: &[u8]) -> Result
         let payload = STANDARD
             .decode(b64)
             .context("Failed to decode base64 ciphertext")?;
-        if payload.len() <= NONCE_LEN_V1 {
+        if payload.len() < NONCE_LEN_V1 + AEAD_TAG_LEN {
             bail!("Ciphertext payload too short");
         }
         let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V1);
@@ -485,8 +558,14 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
                 opts.mode(0o600);
             }
             let mut file = opts.open(&target_path)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
+            if let Err(err) = file
+                .write_all(content.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&target_path);
+                return Err(err);
+            }
             let _ = crate::media_fs::sync_parent_dir(&target_path);
             Ok(())
         }
@@ -611,5 +690,77 @@ mod tests {
         assert!(rotating.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..32], 32));
         assert!(!rotating.verify_domain_hmac_hex(b"domain-a", b"tampered", &old_tag[..32], 32));
         assert!(!rotating.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..16], 32));
+        // Short truncation lengths below the 16-hex-char (64-bit) floor are rejected.
+        assert!(!old_key.verify_domain_hmac_hex(b"domain-a", b"payload", &old_tag[..8], 8));
+    }
+
+    #[test]
+    fn v3_encrypt_uses_domain_subkey_and_preserves_v1_v2_decrypt_compat() {
+        let key = SecretKey::from_bytes([0x55; 32], SecretKeySource::EnvVar);
+        let secret = SecretString::from("my-api-secret".to_string());
+        let v3 = key
+            .encrypt_secret_with_aad(&secret, b"setting:test")
+            .unwrap();
+        assert!(v3.starts_with(CIPHER_PREFIX_V3));
+        assert_eq!(
+            key.decrypt_with_aad(&v3, b"setting:test")
+                .unwrap()
+                .expose_secret(),
+            "my-api-secret"
+        );
+        assert!(key.decrypt_with_aad(&v3, b"setting:other").is_err());
+
+        // Legacy v2 (raw master key, 24-byte nonce) remains decryptable.
+        let v2_cipher = XChaCha20Poly1305::new_from_slice(key.bytes.as_slice()).unwrap();
+        let v2_nonce = [0x02u8; NONCE_LEN_V2];
+        let v2_ct = v2_cipher
+            .encrypt(
+                &XNonce::from(v2_nonce),
+                Payload {
+                    msg: b"legacy-v2",
+                    aad: b"setting:test",
+                },
+            )
+            .unwrap();
+        let mut v2_payload = Vec::from(v2_nonce);
+        v2_payload.extend_from_slice(&v2_ct);
+        let v2_encoded = format!("{CIPHER_PREFIX_V2}{}", STANDARD.encode(v2_payload));
+        assert_eq!(
+            key.decrypt_with_aad(&v2_encoded, b"setting:test")
+                .unwrap()
+                .expose_secret(),
+            "legacy-v2"
+        );
+
+        // Legacy v1 (raw master key, 12-byte nonce) remains decryptable.
+        let v1_cipher = ChaCha20Poly1305::new_from_slice(key.bytes.as_slice()).unwrap();
+        let v1_nonce = [0x01u8; NONCE_LEN_V1];
+        let v1_ct = v1_cipher
+            .encrypt(
+                &Nonce::from(v1_nonce),
+                Payload {
+                    msg: b"legacy-v1",
+                    aad: b"setting:test",
+                },
+            )
+            .unwrap();
+        let mut v1_payload = Vec::from(v1_nonce);
+        v1_payload.extend_from_slice(&v1_ct);
+        let v1_encoded = format!("{CIPHER_PREFIX_V1}{}", STANDARD.encode(v1_payload));
+        assert_eq!(
+            key.decrypt_with_aad(&v1_encoded, b"setting:test")
+                .unwrap()
+                .expose_secret(),
+            "legacy-v1"
+        );
+
+        // Empty-AAD encrypt/decrypt helper still works in unit tests.
+        let empty = key.encrypt("unit-test").unwrap();
+        assert_eq!(key.decrypt(&empty).unwrap().expose_secret(), "unit-test");
+
+        // Identical previous env key is deduplicated.
+        let hex_key = hex::encode([0x55; 32]);
+        let deduped = key.clone().with_previous_env(Some(&hex_key)).unwrap();
+        assert!(!deduped.has_previous());
     }
 }

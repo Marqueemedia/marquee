@@ -38,6 +38,8 @@ pub struct HousekeepingPruneSummary {
     pub delayed_grabs_pruned: u64,
     pub orphaned_media_items_pruned: u64,
     pub orphaned_artwork_dirs_pruned: u64,
+    #[serde(default)]
+    pub http_cache_pruned: u64,
 }
 
 /// Registered `JobHandler` for `JOB_HOUSEKEEPING_PRUNING`.
@@ -320,6 +322,11 @@ impl JobEngine {
             if batch_len < HOUSEKEEPING_BATCH_SIZE {
                 break;
             }
+        }
+
+        // 6. Expired HTTP ETag cache entries
+        if !cancel.is_cancelled() {
+            summary.http_cache_pruned = crate::http_cache::prune_expired(&self.db, cancel).await?;
         }
 
         Ok(summary)

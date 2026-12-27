@@ -158,6 +158,10 @@ pub(super) async fn error_request_id_middleware(
         return res;
     };
     let (mut parts, body) = res.into_parts();
+    if is_head {
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, axum::body::Body::empty());
+    }
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.insert(
@@ -259,9 +263,9 @@ fn is_low_signal_http_path(path: &str) -> bool {
         || path == "/api"
         || path.contains("/api/v1/")
         || path.contains("/api/v3/")
-        || path.starts_with("/radarr/api")
-        || path.starts_with("/sonarr/api")
-        || path.starts_with("/arr/");
+        || path.contains("/radarr/api")
+        || path.contains("/sonarr/api")
+        || path.contains("/arr/");
     !is_api
 }
 

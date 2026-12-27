@@ -18,8 +18,8 @@ use marquee_core::{AutomationSettings, AutomationSettingsView, UpdateAutomationS
 
 use super::default_true_dto;
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 fn default_max_stalled_mins_dto() -> i32 {
@@ -142,8 +142,6 @@ pub struct UpdateAutomationSettingsBody {
     pub warn_on_copy_fallback: bool,
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
-    #[serde(default)]
-    pub has_cross_seed_api_key: bool,
     /// Optional secret update on PUT (`None` preserves existing, `Some("")` clears).
     #[serde(default)]
     #[schema(value_type = Option<String>)]
@@ -156,7 +154,6 @@ impl fmt::Debug for UpdateAutomationSettingsBody {
             .field("rss_sync_interval_minutes", &self.rss_sync_interval_minutes)
             .field("max_concurrent_downloads", &self.max_concurrent_downloads)
             .field("cross_seed_webhook_url", &self.cross_seed_webhook_url)
-            .field("has_cross_seed_api_key", &self.has_cross_seed_api_key)
             .field(
                 "cross_seed_api_key",
                 &self.cross_seed_api_key.as_ref().map(|_| "[REDACTED]"),
@@ -245,9 +242,8 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
 )]
 async fn get_automation(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_automation_view().await?;
     Ok(Json(cfg.into()))
 }
@@ -264,9 +260,8 @@ async fn update_automation(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<UpdateAutomationSettingsBody>,
+    JsonObject(body): JsonObject<UpdateAutomationSettingsBody>,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cross_seed_key_updated = body.cross_seed_api_key.is_some();
     let updated = state
         .runtime

@@ -2384,6 +2384,23 @@ async fn local_artwork_cache_v1_and_mediacover_end_to_end() {
         .unwrap();
     assert_eq!(proxy_forbidden.status(), StatusCode::FORBIDDEN);
 
+    // Library-scoped MediaCoverProxy must enforce library.view BEFORE checking library existence (no 404 oracle).
+    let scoped_proxy_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/arr/library/999999/MediaCoverProxy/{valid_token}/poster.jpg"
+                ))
+                .header("X-Api-Key", &narrow_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_proxy_forbidden.status(), StatusCode::FORBIDDEN);
+
     let mut bad_token = valid_token.clone();
     bad_token.replace_range(0..1, if bad_token.starts_with('0') { "1" } else { "0" });
     let proxy_tampered = app

@@ -88,7 +88,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
         .unwrap()
         .unwrap();
     let enc_secret = raw_dc.secret_enc.unwrap();
-    assert!(enc_secret.starts_with("v2:"));
+    assert!(enc_secret.starts_with("v3:"));
     assert!(!enc_secret.contains("qbit-bearer-token"));
 
     // Preserve existing secret when updating with secret: None
@@ -178,7 +178,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
         .await
         .unwrap()
         .unwrap();
-    assert!(raw_idx.api_key_enc.as_deref().unwrap().starts_with("v2:"));
+    assert!(raw_idx.api_key_enc.as_deref().unwrap().starts_with("v3:"));
 
     let caps = rt.acquisition.test_indexer(idx.id).await.unwrap();
     assert_eq!(caps.server_title.as_deref(), Some("TestTorznab"));

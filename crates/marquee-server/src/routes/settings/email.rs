@@ -19,7 +19,8 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState, SessionSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState, SessionSystemSettings};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -174,9 +175,8 @@ impl From<EmailTestOutcome> for TestEmailSettingsResponse {
 )]
 async fn get_email(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<EmailSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let view = state.runtime.settings.get_email().await?;
     Ok(Json(view.into()))
 }
@@ -196,9 +196,8 @@ async fn update_email(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionSystemSettings(principal): SessionSystemSettings,
-    Json(body): Json<UpdateEmailSettingsBody>,
+    JsonObject(body): JsonObject<UpdateEmailSettingsBody>,
 ) -> Result<Json<EmailSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let username_updated = body.username.is_some();
     let password_updated = body.password.is_some();
     let updated = state.runtime.settings.update_email(body.into()).await?;
@@ -238,9 +237,8 @@ async fn test_email(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionSystemSettings(principal): SessionSystemSettings,
-    Json(body): Json<TestEmailSettingsBody>,
+    JsonObject(body): JsonObject<TestEmailSettingsBody>,
 ) -> Result<Json<TestEmailSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     state
         .check_ops_rate_limit("settings.email_test", principal.user_id)
         .await?;

@@ -36,7 +36,12 @@ pub fn validate_and_normalize_metadata_settings(
     if settings.language.is_empty() {
         settings.language = "en-US".to_string();
     }
-    if settings.language.len() > 32 || settings.language.chars().any(char::is_control) {
+    if settings.language.len() > 32
+        || !settings
+            .language
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return Err(CoreError::validation(
             "Invalid metadata language",
             Some("language"),
@@ -47,7 +52,12 @@ pub fn validate_and_normalize_metadata_settings(
     if settings.region.is_empty() {
         settings.region = "US".to_string();
     }
-    if settings.region.len() > 16 || settings.region.chars().any(char::is_control) {
+    if settings.region.len() > 16
+        || !settings
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return Err(CoreError::validation(
             "Invalid metadata region",
             Some("region"),
@@ -280,7 +290,9 @@ impl SettingsService {
             .unwrap_or_default())
     }
 
-    pub async fn get_metadata(&self) -> Result<MetadataSettingsView, CoreError> {
+    pub(super) async fn get_metadata_with_secrets(
+        &self,
+    ) -> Result<(MetadataSettingsView, MetadataSecrets), CoreError> {
         let saved = self
             .config
             .get_json::<MetadataSettings>(CONFIG_KEY_METADATA)
@@ -298,7 +310,12 @@ impl SettingsService {
         {
             settings.default_episode_ordering = EpisodeOrdering::TvdbAired.as_str().to_string();
         }
-        Ok(self.build_metadata_view(settings, &secrets))
+        let view = self.build_metadata_view(settings, &secrets);
+        Ok((view, secrets))
+    }
+
+    pub async fn get_metadata(&self) -> Result<MetadataSettingsView, CoreError> {
+        Ok(self.get_metadata_with_secrets().await?.0)
     }
 
     /// Resolves the instance's configured default episode ordering for newly added TV/Anime items.
@@ -346,7 +363,7 @@ impl SettingsService {
         let (secrets_changed, final_secrets) = self
             .config
             .db()
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let config = config.clone();
                 let next = next.clone();
                 let tmdb_in = tmdb_in.clone();

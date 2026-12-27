@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -24,8 +25,8 @@ use marquee_core::{
 use marquee_domain::MediaServerId;
 
 use crate::error::ApiError;
-use crate::middleware::{ServerState, SessionUser};
-use crate::middleware::{SessionSystemSettingsAndUsers};
+use crate::extractors::{JsonObject, parse_optional_json_object};
+use crate::middleware::{ServerState, SessionSystemSettingsAndUsers};
 use crate::proxy::RequestContext;
 
 const MAX_EXTERNAL_ID_LEN: usize = 256;
@@ -200,12 +201,13 @@ async fn list_plex_auth_users(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
-    body: Option<Json<Option<PlexAuthUsersBody>>>,
+    raw_body: Bytes,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
-    let (discovery_token, machine_id) = match body {
-        Some(Json(Some(b))) => (b.discovery_token, b.machine_id),
-        _ => (None, None),
-    };
+    state
+        .check_ops_rate_limit("settings.auth_users_discovery", principal.user_id)
+        .await?;
+    let parsed: PlexAuthUsersBody = parse_optional_json_object(&raw_body)?;
+    let (discovery_token, machine_id) = (parsed.discovery_token, parsed.machine_id);
     let res = state
         .runtime
         .external_auth
@@ -230,9 +232,12 @@ async fn list_plex_auth_users(
 )]
 async fn list_jellyfin_auth_users(
     State(state): State<Arc<ServerState>>,
-    SessionSystemSettingsAndUsers(_principal): SessionSystemSettingsAndUsers,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Query(q): Query<JellyfinAuthUsersQuery>,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
+    state
+        .check_ops_rate_limit("settings.auth_users_discovery", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .external_auth
@@ -255,10 +260,8 @@ async fn grant_external_auth_user(
     Extension(ctx): Extension<RequestContext>,
     SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Path(provider): Path<String>,
-    Json(body): Json<GrantExternalUserBody>,
+    JsonObject(body): JsonObject<GrantExternalUserBody>,
 ) -> Result<Json<ExternalLinkedUserResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
     validate_bounded_text("external_id", &body.external_id, MAX_EXTERNAL_ID_LEN, true)?;
     validate_bounded_text(
         "external_username",
@@ -303,11 +306,9 @@ async fn grant_external_auth_user(
 async fn revoke_external_auth_user(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Path((provider, external_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
-    principal.require_permission("system.users")?;
     validate_bounded_text("external_id", &external_id, MAX_EXTERNAL_ID_LEN, true)?;
     state
         .runtime

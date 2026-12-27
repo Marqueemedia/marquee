@@ -613,7 +613,10 @@ textarea { width: 100%; min-height: 110px; background: var(--code-bg); color: va
 pub async fn api_docs_html() -> impl IntoResponse {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
         DOCS_HTML,
     )
 }
@@ -625,7 +628,10 @@ pub async fn api_docs_trailing_slash_redirect() -> impl IntoResponse {
 pub async fn api_docs_css() -> impl IntoResponse {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
         DOCS_CSS,
     )
 }
@@ -633,10 +639,10 @@ pub async fn api_docs_css() -> impl IntoResponse {
 pub async fn api_docs_js() -> impl IntoResponse {
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
         DOCS_JS,
     )
 }

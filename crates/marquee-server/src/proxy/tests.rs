@@ -400,3 +400,12 @@ fn obs_text_bytes_on_left_do_not_poison_rightmost_proxy_xff_or_xfp() {
         "must stop at obs-text byte rather than walking past into spoofed 9.9.9.9"
     );
 }
+
+#[test]
+fn host_rejects_port_zero() {
+    let cfg = ProxyConfig::default();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "example.com:0".parse().unwrap());
+    let ctx = RequestContext::from_headers(&cfg, IpAddr::V4(Ipv4Addr::LOCALHOST), &headers);
+    assert_eq!(ctx.effective_host, None);
+}

@@ -235,29 +235,15 @@ impl SettingsService {
 
     pub async fn update_automation(
         &self,
-        mut input: AutomationSettings,
+        input: AutomationSettings,
     ) -> Result<AutomationSettings, CoreError> {
-        validate_and_normalize_automation(&mut input)?;
-        let config = self.config.clone();
-        let next = input.clone();
-        self.config
-            .db()
-            .write_tx(|tx| {
-                let config = config.clone();
-                let next = next.clone();
-                Box::pin(async move {
-                    let lock_key = format!("setting:{CONFIG_KEY_AUTOMATION}");
-                    acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
-                    config
-                        .upsert_json_tx(tx, CONFIG_KEY_AUTOMATION, &next, SCHEMA_VERSION)
-                        .await?;
-                    sync_automation_schedules_tx(tx, &next).await?;
-                    Ok::<(), CoreError>(())
-                })
+        let view = self
+            .update_automation_with_secrets(UpdateAutomationSettingsInput {
+                settings: input,
+                cross_seed_api_key: None,
             })
             .await?;
-        self.config.invalidate_key(CONFIG_KEY_AUTOMATION).await;
-        Ok(input)
+        Ok(view.settings)
     }
 
     pub async fn get_automation_secrets(&self) -> Result<AutomationSecrets, CoreError> {
@@ -297,7 +283,7 @@ impl SettingsService {
         let (secret_changed, has_key) = self
             .config
             .db()
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let config = config.clone();
                 let next = next.clone();
                 let incoming_key = incoming_key.clone();

@@ -10,6 +10,10 @@ use sea_orm_migration::sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, V
 /// 3. Restores `sqlite_sequence` high-water marks so deleted IDs are never reused.
 /// 4. Unconditionally re-enables `PRAGMA foreign_keys = ON`.
 /// 5. Verifies `PRAGMA foreign_key_check` returns zero violations.
+///
+/// Precondition: `db` must execute all statements on the same SQLite connection (for example,
+/// `DbPools`'s `max_connections(1)` SQLite writer pool), because `PRAGMA foreign_keys = OFF` and
+/// `BEGIN IMMEDIATE` are connection-scoped session commands.
 pub(crate) async fn run_sqlite_table_rebuild<C, F, Fut>(
     db: &C,
     rebuilt_tables: &[&str],

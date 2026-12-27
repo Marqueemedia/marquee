@@ -31,8 +31,30 @@ fn normalize_group_role_map(map: BTreeMap<String, String>) -> BTreeMap<String, S
         .collect()
 }
 
+fn validate_group_role_map_keys(
+    map: &BTreeMap<String, String>,
+    field: &'static str,
+) -> Result<(), CoreError> {
+    if map.len() > 128 {
+        return Err(CoreError::validation(
+            format!("{field} cannot exceed 128 entries"),
+            Some(field),
+        ));
+    }
+    for key in map.keys() {
+        if key.len() > 256 || key.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                format!("{field} keys must be at most 256 bytes without control characters"),
+                Some(field),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_forward_auth_header_name(name: &str, field: &'static str) -> Result<(), CoreError> {
-    if name.len() > 128
+    if name.is_empty()
+        || name.len() > 128
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -59,8 +81,14 @@ pub fn validate_forward_auth_header_name(name: &str, field: &'static str) -> Res
             | "x-forwarded-for"
             | "x-forwarded-host"
             | "x-forwarded-proto"
+            | "x-forwarded-port"
+            | "x-forwarded-prefix"
+            | "x-forwarded-server"
+            | "forwarded"
             | "x-real-ip"
             | "cf-connecting-ip"
+            | "true-client-ip"
+            | "proxy-authorization"
             | "x-api-key"
             | "x-requested-with"
     ) {
@@ -85,30 +113,78 @@ pub fn validate_and_normalize_auth_settings(
     }
 
     settings.oidc.display_name = settings.oidc.display_name.trim().to_string();
+    if settings.oidc.display_name.len() > 64 || settings.oidc.display_name.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "oidc.display_name must be at most 64 characters without control characters",
+            Some("oidc.display_name"),
+        ));
+    }
     settings.oidc.client_id = settings.oidc.client_id.trim().to_string();
+    if settings.oidc.client_id.len() > 512 || settings.oidc.client_id.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "oidc.client_id must be at most 512 characters without control characters",
+            Some("oidc.client_id"),
+        ));
+    }
+    settings.oidc.scopes = settings.oidc.scopes.trim().to_string();
+    if settings.oidc.scopes.is_empty() {
+        settings.oidc.scopes = "openid profile email".to_string();
+    } else if settings.oidc.scopes.len() > 512 || settings.oidc.scopes.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "oidc.scopes must be at most 512 characters without control characters",
+            Some("oidc.scopes"),
+        ));
+    }
     settings.oidc.group_claim = settings.oidc.group_claim.trim().to_string();
+    if settings.oidc.group_claim.len() > 128 || settings.oidc.group_claim.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "oidc.group_claim must be at most 128 characters without control characters",
+            Some("oidc.group_claim"),
+        ));
+    }
     settings.oidc.default_role = settings.oidc.default_role.trim().to_string();
     settings.oidc.group_role_map =
         normalize_group_role_map(std::mem::take(&mut settings.oidc.group_role_map));
-    if settings.oidc.group_role_map.len() > 128 {
-        return Err(CoreError::validation(
-            "oidc.group_role_map cannot exceed 128 entries",
-            Some("oidc.group_role_map"),
-        ));
-    }
+    validate_group_role_map_keys(&settings.oidc.group_role_map, "oidc.group_role_map")?;
     if !settings.oidc.issuer_url.trim().is_empty() {
         settings.oidc.issuer_url =
             validate_clean_url(settings.oidc.issuer_url.trim(), "oidc.issuer_url")?;
     } else {
         settings.oidc.issuer_url.clear();
     }
+    if settings.oidc.enabled {
+        if settings.oidc.issuer_url.is_empty() {
+            return Err(CoreError::validation(
+                "oidc.issuer_url is required when OIDC is enabled",
+                Some("oidc.issuer_url"),
+            ));
+        }
+        if settings.oidc.client_id.is_empty() {
+            return Err(CoreError::validation(
+                "oidc.client_id is required when OIDC is enabled",
+                Some("oidc.client_id"),
+            ));
+        }
+    }
 
     settings.plex.default_role = settings.plex.default_role.trim().to_string();
-    settings.plex.allowed_machine_ids = std::mem::take(&mut settings.plex.allowed_machine_ids)
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut dedup_machines = Vec::new();
+    for raw_id in std::mem::take(&mut settings.plex.allowed_machine_ids) {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "plex.allowed_machine_ids entries must be at most 256 characters without control characters",
+                Some("plex.allowed_machine_ids"),
+            ));
+        }
+        if !dedup_machines.iter().any(|existing: &String| existing == trimmed) {
+            dedup_machines.push(trimmed.to_string());
+        }
+    }
+    settings.plex.allowed_machine_ids = dedup_machines;
     if settings.plex.allowed_machine_ids.len() > 128 {
         return Err(CoreError::validation(
             "plex.allowed_machine_ids cannot exceed 128 entries",
@@ -122,6 +198,12 @@ pub fn validate_and_normalize_auth_settings(
             validate_clean_url(settings.jellyfin.server_url.trim(), "jellyfin.server_url")?;
     } else {
         settings.jellyfin.server_url.clear();
+    }
+    if settings.jellyfin.enabled && settings.jellyfin.server_url.is_empty() {
+        return Err(CoreError::validation(
+            "jellyfin.server_url is required when Jellyfin/Emby authentication is enabled",
+            Some("jellyfin.server_url"),
+        ));
     }
 
     settings.jellyfin.server_type = settings.jellyfin.server_type.trim().to_ascii_lowercase();
@@ -169,15 +251,21 @@ pub fn validate_and_normalize_auth_settings(
             "forward_auth.groups_header",
         )?;
     }
+    if settings.forward_auth.group_delimiter.len() > 16
+        || settings.forward_auth.group_delimiter.chars().any(char::is_control)
+    {
+        return Err(CoreError::validation(
+            "forward_auth.group_delimiter must be at most 16 characters without control characters",
+            Some("forward_auth.group_delimiter"),
+        ));
+    }
     settings.forward_auth.default_role = settings.forward_auth.default_role.trim().to_string();
     settings.forward_auth.group_role_map =
         normalize_group_role_map(std::mem::take(&mut settings.forward_auth.group_role_map));
-    if settings.forward_auth.group_role_map.len() > 128 {
-        return Err(CoreError::validation(
-            "forward_auth.group_role_map cannot exceed 128 entries",
-            Some("forward_auth.group_role_map"),
-        ));
-    }
+    validate_group_role_map_keys(
+        &settings.forward_auth.group_role_map,
+        "forward_auth.group_role_map",
+    )?;
     if settings.forward_auth.enabled
         && settings.forward_auth.preset == "custom"
         && settings.forward_auth.user_header.is_empty()
@@ -250,6 +338,12 @@ pub(crate) fn check_auth_secret_origin_binding(
         let t = next.oidc.issuer_url.trim();
         (!t.is_empty()).then_some(t)
     };
+    if !prev.oidc.allow_insecure_tls && next.oidc.allow_insecure_tls {
+        return Err(CoreError::validation(
+            "Enabling oidc.allow_insecure_tls requires providing a new oidc_client_secret or clearing it explicitly",
+            Some("oidc_client_secret"),
+        ));
+    }
     match (prev_issuer, next_issuer) {
         (Some(p), Some(n)) if same_url_origin(p, n) => Ok(false),
         (None, None) => Ok(false),
@@ -390,15 +484,6 @@ impl SettingsService {
         self.update_auth_for_actor_context(input, None, None).await
     }
 
-    pub async fn update_auth_for_actor(
-        &self,
-        input: UpdateAuthSettingsInput,
-        actor_permissions: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<AuthSettingsView, CoreError> {
-        self.update_auth_for_actor_context(input, None, actor_permissions)
-            .await
-    }
-
     pub async fn update_auth_for_actor_context(
         &self,
         input: UpdateAuthSettingsInput,
@@ -440,7 +525,7 @@ impl SettingsService {
         let (has_oidc_client_secret, secret_changed, forward_auth_revoked) = self
             .config
             .db()
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let owned_role_checks = owned_role_checks.clone();
                 let unique_role_names = unique_role_names.clone();
                 let next_settings = next_settings.clone();
@@ -448,9 +533,12 @@ impl SettingsService {
                 let actor_perms_cap = actor_perms_cap.clone();
                 let config_store = config_store.clone();
                 Box::pin(async move {
-                    // Canonical PG lock order: Admin role -> settings(auth).
+                    // Canonical PG lock order: Admin role -> settings(auth) -> advisory locks.
                     let admin_role = crate::iam::anti_escalation::lock_admin_role_tx(tx).await?;
                     let _ = crate::iam::anti_escalation::lock_settings_auth_tx(tx).await?;
+                    let lock_a = format!("setting:{CONFIG_KEY_AUTH}");
+                    let lock_b = format!("setting:{CONFIG_KEY_AUTH_SECRETS}");
+                    marquee_db::acquire_tx_advisory_locks(tx, &[&lock_a, &lock_b]).await?;
 
                     let live_actor = crate::iam::resolve_actor_context_tx(
                         tx,
@@ -592,5 +680,84 @@ impl SettingsService {
             },
             forward_auth_revoked,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_auth_header_validator_rejects_transport_headers() {
+        for bad in [
+            "Forwarded",
+            "True-Client-IP",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Server",
+            "Proxy-Authorization",
+        ] {
+            assert!(
+                validate_forward_auth_header_name(bad, "forward_auth.user_header").is_err(),
+                "expected rejection for header {bad}"
+            );
+        }
+        assert!(
+            validate_forward_auth_header_name("Remote-User", "forward_auth.user_header").is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_auth_settings_deduplicates_machine_ids_and_rejects_control_chars() {
+        let mut s = AuthSettings::default();
+        s.plex.allowed_machine_ids = vec![
+            " mach-1 ".to_string(),
+            "".to_string(),
+            "mach-1".to_string(),
+            "mach-2".to_string(),
+        ];
+        s.oidc.scopes = "   ".to_string();
+        validate_and_normalize_auth_settings(&mut s).unwrap();
+        assert_eq!(s.plex.allowed_machine_ids, vec!["mach-1", "mach-2"]);
+        assert_eq!(s.oidc.scopes, "openid profile email");
+
+        let mut bad_scopes = AuthSettings::default();
+        bad_scopes.oidc.scopes = "openid\r\nprofile".to_string();
+        assert!(validate_and_normalize_auth_settings(&mut bad_scopes).is_err());
+
+        let mut bad_delim = AuthSettings::default();
+        bad_delim.forward_auth.group_delimiter = ",\n".to_string();
+        assert!(validate_and_normalize_auth_settings(&mut bad_delim).is_err());
+
+        // Empty header name must be rejected directly by validator.
+        assert!(validate_forward_auth_header_name("", "forward_auth.user_header").is_err());
+
+        // Oversized or control-char group_role_map keys rejected.
+        let mut bad_group = AuthSettings::default();
+        bad_group
+            .oidc
+            .group_role_map
+            .insert("g".repeat(257), "User".to_string());
+        assert!(validate_and_normalize_auth_settings(&mut bad_group).is_err());
+
+        // Enabled OIDC / Jellyfin require non-empty URL/client_id.
+        let mut oidc_incomplete = AuthSettings::default();
+        oidc_incomplete.oidc.enabled = true;
+        assert!(validate_and_normalize_auth_settings(&mut oidc_incomplete).is_err());
+
+        let mut jf_incomplete = AuthSettings::default();
+        jf_incomplete.jellyfin.enabled = true;
+        assert!(validate_and_normalize_auth_settings(&mut jf_incomplete).is_err());
+
+        // Weakening OIDC TLS with stored secret must require re-supplying or clearing secret.
+        let mut prev = AuthSettings::default();
+        prev.oidc.issuer_url = "https://idp.example.com".to_string();
+        let mut next = prev.clone();
+        next.oidc.allow_insecure_tls = true;
+        let secrets = AuthSecrets {
+            oidc_client_secret: Some("stored-secret".to_string()),
+        };
+        assert!(check_auth_secret_origin_binding(&prev, &next, &secrets, false).is_err());
+        assert!(!check_auth_secret_origin_binding(&prev, &next, &secrets, true).unwrap());
     }
 }

@@ -1514,4 +1514,53 @@ async fn schemathesis_regression_guards() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri} body={body}");
         assert_eq!(body["code"], "validation_error");
     }
+
+    // 11. Settings routes reject non-object JSON arrays (`[]`) via JsonObject without resetting defaults,
+    //     and enforce RBAC before body parsing on test endpoints.
+    {
+        let (st, _, _, _) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/settings/email",
+            &hdrs,
+            Some(json!({
+                "enabled": false,
+                "host": "smtp.example.org",
+                "port": 587,
+                "encryption": "start_tls",
+                "from_address": "noreply@example.org",
+                "from_name": "Marquee"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _, body) =
+            send(&app, Method::PUT, "/api/v1/settings/email", &hdrs, Some(json!([]))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        let (st, _, _, email_after) =
+            send(&app, Method::GET, "/api/v1/settings/email", &hdrs, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(email_after["host"], "smtp.example.org");
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/settings/auth/oidc/test",
+            &hdrs,
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/settings/auth/oidc/test",
+            &viewer_hdrs,
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "Viewer must get 403 before JSON parsing: {body}");
+    }
 }

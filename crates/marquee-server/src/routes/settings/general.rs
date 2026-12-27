@@ -17,8 +17,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::GeneralSettings;
 
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::{
     RequestContext, parse_public_url_strict, parse_trusted_proxies_strict,
     validate_frame_ancestors,
@@ -102,12 +102,24 @@ pub struct ProxyDiagnosticsResponse {
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
+    let joined = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if joined.is_empty() {
+        return None;
+    }
+    let sanitized: String = joined
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    let trimmed = sanitized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -156,9 +168,8 @@ fn merge_effective_proxy_defaults(
 )]
 async fn get_general(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
     let proxy_snap = state.proxy.snapshot();
     let saved = state
         .runtime
@@ -182,10 +193,8 @@ async fn update_general(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<UpdateGeneralSettingsBody>,
+    JsonObject(body): JsonObject<UpdateGeneralSettingsBody>,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
-    principal.require_permission("system.settings")?;
-
     // Serialize DB write + ProxyConfigHandle/log-level reload so concurrent PUTs cannot
     // leave runtime state diverged from the database.
     let _reload_guard = state.general_settings_lock.lock().await;
@@ -197,6 +206,25 @@ async fn update_general(
         .get_general_saved()
         .await?
         .unwrap_or_default();
+
+    // Enforce Admin interactive session before strict parsing when any supplied security field
+    // differs from the persisted value so unauthorized callers receive 403 rather than 400.
+    let raw_security_changed = body
+        .public_url
+        .as_deref()
+        .is_some_and(|raw| raw.trim() != existing_saved.public_url.trim())
+        || body
+            .trusted_proxies
+            .as_ref()
+            .is_some_and(|list| list != &existing_saved.trusted_proxies)
+        || body
+            .frame_ancestors
+            .as_deref()
+            .is_some_and(|raw| raw.trim() != existing_saved.frame_ancestors.trim());
+    if raw_security_changed {
+        principal.require_permission("system.users")?;
+        principal.require_admin_session()?;
+    }
 
     let public_url = match body.public_url {
         Some(raw) => raw,
@@ -253,7 +281,11 @@ async fn update_general(
         principal.require_admin_session()?;
     }
 
-    let updated = state.runtime.settings.update_general(next_settings).await?;
+    let updated = state
+        .runtime
+        .settings
+        .update_general_preserving_branch(next_settings)
+        .await?;
     let reloaded_proxy = state.proxy.reload_from_general(&updated);
     if reloaded_proxy.trusted_proxies != proxy_snap.trusted_proxies {
         // Close live Forward-Auth SSE streams when proxy trust boundaries change (`FED-04`).
@@ -307,10 +339,9 @@ async fn update_general(
 async fn get_proxy_diagnostics(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     headers: HeaderMap,
-    AuthUser(principal): AuthUser,
 ) -> Result<Json<ProxyDiagnosticsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let general = state.runtime.settings.get_general().await?;
     let auth_settings = state.runtime.settings.get_auth_public().await?;
 

@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use axum::{Extension, Json, extract::State, http::StatusCode};
+use axum::{Extension, Json, body::Bytes, extract::State, http::StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,8 +24,8 @@ use marquee_integrations::{MdbListTestOutcome, TmdbTestOutcome, TraktTestOutcome
 
 use super::default_true_dto;
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::extractors::{JsonObject, parse_optional_json_object};
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -263,9 +263,8 @@ impl From<TvMazeTestOutcome> for TvMazeTestResponse {
 )]
 async fn get_metadata(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<MetadataSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_metadata().await?;
     Ok(Json(cfg.into()))
 }
@@ -282,9 +281,8 @@ async fn update_metadata(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<UpdateMetadataSettingsBody>,
+    JsonObject(body): JsonObject<UpdateMetadataSettingsBody>,
 ) -> Result<Json<MetadataSettingsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let tmdb_key_updated = body.tmdb_api_key.is_some();
     let tvdb_key_updated = body.tvdb_api_key.is_some();
     let tvdb_pin_updated = body.tvdb_pin.is_some();
@@ -364,23 +362,19 @@ async fn test_tmdb(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    body: Option<Json<Option<TestTmdbBody>>>,
+    raw_body: Bytes,
 ) -> Result<Json<TmdbTestOutcome>, ApiError> {
-    principal.require_permission("system.settings")?;
     state
         .check_ops_rate_limit("settings.metadata_test", principal.user_id)
         .await?;
-    let (override_key, override_url) = match body {
-        Some(Json(Some(b))) => (
-            b.api_key.map(|s| s.expose_secret().to_string()),
-            b.base_url,
-        ),
-        _ => (None, None),
-    };
+    let parsed: TestTmdbBody = parse_optional_json_object(&raw_body)?;
     let res = state
         .runtime
         .settings
-        .test_tmdb_with_url(override_key.as_deref(), override_url.as_deref())
+        .test_tmdb_with_url(
+            parsed.api_key.as_ref().map(ExposeSecret::expose_secret),
+            parsed.base_url.as_deref(),
+        )
         .await?;
     state
         .record_audit(
@@ -409,24 +403,20 @@ async fn test_tvdb(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    body: Option<Json<Option<TestTvdbBody>>>,
+    raw_body: Bytes,
 ) -> Result<Json<TvdbTestOutcome>, ApiError> {
-    principal.require_permission("system.settings")?;
     state
         .check_ops_rate_limit("settings.metadata_test", principal.user_id)
         .await?;
-    let (key, pin, base_url) = match body {
-        Some(Json(Some(b))) => (
-            b.api_key.map(|s| s.expose_secret().to_string()),
-            b.pin.map(|s| s.expose_secret().to_string()),
-            b.base_url,
-        ),
-        _ => (None, None, None),
-    };
+    let parsed: TestTvdbBody = parse_optional_json_object(&raw_body)?;
     let res = state
         .runtime
         .settings
-        .test_tvdb_with_url(key.as_deref(), pin.as_deref(), base_url.as_deref())
+        .test_tvdb_with_url(
+            parsed.api_key.as_ref().map(ExposeSecret::expose_secret),
+            parsed.pin.as_ref().map(ExposeSecret::expose_secret),
+            parsed.base_url.as_deref(),
+        )
         .await?;
     state
         .record_audit(
@@ -452,7 +442,6 @@ async fn test_tvmaze(
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<Json<TvMazeTestResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     state
         .check_ops_rate_limit("settings.metadata_test", principal.user_id)
         .await?;
@@ -481,7 +470,6 @@ async fn trigger_anime_mapping_sync(
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
     let enqueued = state
         .runtime
         .jobs
@@ -519,7 +507,6 @@ async fn trigger_imdb_ratings_sync(
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
     let enqueued = state
         .runtime
         .jobs
@@ -560,23 +547,19 @@ async fn test_mdblist(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    body: Option<Json<Option<TestTmdbBody>>>,
+    raw_body: Bytes,
 ) -> Result<Json<MdbListTestOutcome>, ApiError> {
-    principal.require_permission("system.settings")?;
     state
         .check_ops_rate_limit("settings.metadata_test", principal.user_id)
         .await?;
-    let (override_key, override_url) = match body {
-        Some(Json(Some(b))) => (
-            b.api_key.map(|s| s.expose_secret().to_string()),
-            b.base_url,
-        ),
-        _ => (None, None),
-    };
+    let parsed: TestTmdbBody = parse_optional_json_object(&raw_body)?;
     let res = state
         .runtime
         .settings
-        .test_mdblist_with_url(override_key.as_deref(), override_url.as_deref())
+        .test_mdblist_with_url(
+            parsed.api_key.as_ref().map(ExposeSecret::expose_secret),
+            parsed.base_url.as_deref(),
+        )
         .await?;
     state
         .record_audit(
@@ -605,27 +588,19 @@ async fn test_trakt(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    body: Option<Json<Option<TestTraktBody>>>,
+    raw_body: Bytes,
 ) -> Result<Json<TraktTestOutcome>, ApiError> {
-    principal.require_permission("system.settings")?;
     state
         .check_ops_rate_limit("settings.metadata_test", principal.user_id)
         .await?;
-    let (client_id, client_secret, base_url) = match body {
-        Some(Json(Some(b))) => (
-            b.client_id,
-            b.client_secret.map(|s| s.expose_secret().to_string()),
-            b.base_url,
-        ),
-        _ => (None, None, None),
-    };
+    let parsed: TestTraktBody = parse_optional_json_object(&raw_body)?;
     let res = state
         .runtime
         .settings
         .test_trakt_with_overrides(
-            client_id.as_deref(),
-            client_secret.as_deref(),
-            base_url.as_deref(),
+            parsed.client_id.as_deref(),
+            parsed.client_secret.as_ref().map(ExposeSecret::expose_secret),
+            parsed.base_url.as_deref(),
         )
         .await?;
     state

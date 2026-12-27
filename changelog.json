@@ -1,5 +1,24 @@
 [
   {
+    "version": "2.0.0-rc.24",
+    "date": "2026-12-27",
+    "title": "Settings, DB Pools, Crypto & Server Edge Hardening",
+    "new": [],
+    "improved": [
+      "Split marquee-db/src/pools/mod.rs into pools/{mod,tx,sqlite_fs,tests}.rs, marquee-core/src/settings/types.rs into settings/types/{mod,general,auth,automation,metadata,email}.rs, and marquee-server/src/main.rs into main.rs + cli.rs so every audited non-test source file stays well below 800 lines",
+      "Upgraded AEAD encryption to v3: with a domain-separated HMAC-SHA256 subkey (preserving seamless v1:/v2: decryption), added encrypt_secret_with_aad, enforced 16-hex-char minimum domain HMAC lengths, and deduplicated identical MARQUEE_PREVIOUS_SECRET_KEY values",
+      "Hardened SQLite and PostgreSQL pools with a dedicated non-pooled PG startup migration advisory lock connection, split MARQUEE_DB_MAX_CONNECTIONS budget across PG writer/reader pools, disabled SQLite pool idle/lifetime cache eviction, tightened -wal/-shm 0600 permissions after migrations, and rejected symlinks in VACUUM INTO",
+      "Hardened ConfigStore, http_cache, and settings persistence with VARCHAR(255) dual-DB ETag/key parity, bounded housekeeping pruning of expired HTTP ETags, write_tx_retry across all settings mutations, single-pass metadata secret loading, OIDC allow_insecure_tls secret-binding protection, strict public_url subpath canonicalization, and ops rate limiting on external-user discovery"
+    ],
+    "fixed": [
+      "Fixed transient DB error classification falsely retrying bare '40001' substrings, External/Io errors, or suppressing retries on words ending in 'io('",
+      "Fixed graceful shutdown task-drain race and ensured SQLite WAL TRUNCATE checkpoint runs even when the HTTP server exits with an error",
+      "Fixed MediaCoverProxy library-scoped routes exposing a 404-vs-403 library-existence oracle to callers without library.view and missing failure rate-limiting on disabled API keys",
+      "Fixed HEAD error responses re-sending JSON bodies, malformed /MediaCover* URLs falling back to the SPA HTML shell, protocol-relative <base href> injection, Host header accepting port 0, and unredacted SMTP/metadata constructor errors",
+      "Fixed CLI recover-admin running when a staged SQLite restore is pending and ensured stdin password buffers are zeroized; hardened Forward-Auth disallowed header lists, OIDC/Jellyfin required fields, group_role_map key bounds, and IPv6 ::ffff:0:0/96 CIDR validation"
+    ]
+  },
+  {
     "version": "2.0.0-rc.23",
     "date": "2026-12-27",
     "title": "Libraries, Routing, Tags, Read Models & Dashboard Hardening",
