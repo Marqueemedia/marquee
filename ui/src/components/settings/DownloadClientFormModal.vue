@@ -510,7 +510,7 @@ async function submit(): Promise<void> {
         <span class="micro-label block">{{ isBlackhole ? 'Watch Folder Path' : 'Base URL' }}</span>
         <div class="flex gap-2">
           <input
-            v-model="form.base_url"
+            v-model="form.base_url" aria-label="Download client base URL"
             :type="isBlackhole ? 'text' : 'url'"
             class="field flex-1 font-mono text-base sm:text-sm"
             :placeholder="activePreset.defaultUrl"
@@ -668,6 +668,7 @@ async function submit(): Promise<void> {
                 v-model="form.seed_relocate_path"
                 type="text"
                 placeholder="/downloads/blackhole/completed"
+                aria-label="Blackhole completed downloads folder"
                 class="field flex-1 font-mono text-base sm:text-xs"
               />
               <button
@@ -695,7 +696,7 @@ async function submit(): Promise<void> {
             <input
               v-model="form.seed_relocate_path"
               type="text"
-              placeholder="/data/torrents/seeding/{category}"
+              aria-label="Seed relocate path template" placeholder="/data/torrents/seeding/{category}"
               class="field w-full font-mono text-base sm:text-xs"
             />
             <p class="text-[11px] text-muted leading-relaxed">

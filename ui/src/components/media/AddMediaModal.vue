@@ -479,12 +479,13 @@ onBeforeUnmount(() => {
           <input
             v-model="searchTerm"
             type="text"
+            aria-label="Search titles to add"
             :placeholder="
               activeType === 'movie'
                 ? 'Search by title, tmdb:12345, or imdb:tt...'
                 : 'Search by title, tvdb:81189, tmdb:12345, or imdb:tt...'
             "
-            class="h-10 sm:h-9 w-full border border-border bg-bg pl-9 pr-9 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+            class="h-10 sm:h-9 w-full border border-border bg-bg pl-9 pr-9 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
           />
           <Loader2
             v-if="searching"
@@ -597,7 +598,7 @@ onBeforeUnmount(() => {
                 v-model="folderName"
                 data-testid="add-media-folder-name"
                 type="text"
-                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 font-mono text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 font-mono text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
               />
             </div>
 
@@ -608,7 +609,7 @@ onBeforeUnmount(() => {
               <select
                 id="add-media-min-avail"
                 v-model="minimumAvailability"
-                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
               >
                 <option v-for="opt in MINIMUM_AVAILABILITY_OPTIONS" :key="opt.value" :value="opt.value">
                   {{ opt.label }}

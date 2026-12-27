@@ -117,7 +117,9 @@ async function loadTab(): Promise<void> {
     const [qRes, dRes, dcRes] = await Promise.all([
       getQueue(),
       listDelayedGrabs({ state: 'pending', page: delayedPage.value, page_size: pageSize }),
-      listDownloadClients().catch(() => []),
+      auth.hasPermission('system.settings')
+        ? listDownloadClients().catch(() => [])
+        : Promise.resolve([] as DownloadClientResponse[]),
     ]);
     if (seq !== loadSeq) return;
     queueEntries.value = qRes;
@@ -158,15 +160,25 @@ async function loadTab(): Promise<void> {
 watch(activeTab, () => void loadTab());
 watch([delayedPage, historyPage, blocklistPage], () => void loadTab());
 
+let queuePollInFlight = false;
 const visibility = useDocumentVisibility();
 useIntervalFn(() => {
-  if (autoRefresh.value && visibility.value === 'visible' && activeTab.value === 'active') {
+  if (
+    autoRefresh.value &&
+    visibility.value === 'visible' &&
+    activeTab.value === 'active' &&
+    !queuePollInFlight
+  ) {
+    queuePollInFlight = true;
     const seq = loadSeq;
     void getQueue()
       .then((q) => {
         if (seq === loadSeq) queueEntries.value = q;
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        queuePollInFlight = false;
+      });
   }
 }, 5000);
 

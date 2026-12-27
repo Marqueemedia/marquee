@@ -364,10 +364,13 @@ export const useDashboardStore = defineStore('dashboard', () => {
     void preferences.setSection('dashboard', payload, immediate);
   }
 
+  let unsubPrefsLoaded: (() => void) | null = null;
+
   function hydrateFromPreferences(): void {
     if (hydrated) return;
     hydrated = true;
-    preferences.onLoaded((doc) => {
+    unsubPrefsLoaded?.();
+    unsubPrefsLoaded = preferences.onLoaded((doc) => {
       const serverDoc = normalizePersistedDoc(doc.dashboard);
       if (!serverDoc) {
         // If user already has local customizations not yet on the server, push them up.
@@ -484,6 +487,8 @@ export const useDashboardStore = defineStore('dashboard', () => {
     checklistDismissed.value = false;
     customizeMode.value = false;
     editingViewportOverride.value = null;
+    unsubPrefsLoaded?.();
+    unsubPrefsLoaded = null;
     hydrated = false;
     try {
       localStorage.removeItem(STORAGE_KEY);

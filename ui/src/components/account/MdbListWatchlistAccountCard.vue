@@ -51,12 +51,15 @@ async function handleLink(): Promise<void> {
   }
 }
 
-async function handleToggleAutoRequest(): Promise<void> {
+async function handleToggleAutoRequest(event: Event): Promise<void> {
   if (!status.value?.linked) return;
+  const input = event.target as HTMLInputElement | null;
+  const prevValue = status.value.auto_request_enabled;
+  const nextValue = !prevValue;
   saving.value = true;
   try {
     status.value = await putAccountMdbList({
-      auto_request_enabled: !status.value.auto_request_enabled,
+      auto_request_enabled: nextValue,
     });
     emit(
       'feedback',
@@ -65,6 +68,7 @@ async function handleToggleAutoRequest(): Promise<void> {
         : 'MDBList Watchlist auto-request disabled.',
     );
   } catch (err) {
+    if (input) input.checked = prevValue;
     emit('error', errorMessage(err, 'Failed to update MDBList auto-request setting.'));
   } finally {
     saving.value = false;
@@ -171,14 +175,14 @@ onMounted(() => void loadStatus());
             :checked="status.auto_request_enabled"
             :disabled="saving"
             class="accent-[var(--accent)]"
-            @change="handleToggleAutoRequest"
+            @change="handleToggleAutoRequest($event)"
           />
           <span>Auto-request new MDBList Watchlist items using my default quality profile</span>
         </label>
 
         <form class="flex flex-wrap items-center gap-2" @submit.prevent="handleLink">
           <input
-            v-model="apiKeyInput"
+            v-model="apiKeyInput" aria-label="Personal MDBList API key"
             type="password"
             autocomplete="new-password"
             class="field flex-1 min-w-[200px] text-base sm:text-sm font-mono"

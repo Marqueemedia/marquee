@@ -97,7 +97,7 @@ const storageEstimate = computed(() => {
               <input
                 type="range"
                 min="0"
-                :max="Math.round(selectedMeta.scaleMaxMbMin * 0.6)"
+                :max="Math.round(selectedMeta.scaleMaxMbMin * 0.6)" aria-label="Minimum size in MB per minute"
                 step="1"
                 :value="Math.min(Math.round(selectedMeta.scaleMaxMbMin * 0.6), Math.round(selectedDef.min_mb_per_min))"
                 class="flex-1 min-w-0 accent-[var(--accent)]"
@@ -137,7 +137,7 @@ const storageEstimate = computed(() => {
               <input
                 type="range"
                 min="10"
-                :max="selectedMeta.scaleMaxMbMin"
+                :max="selectedMeta.scaleMaxMbMin" aria-label="Maximum size in MB per minute"
                 step="5"
                 :disabled="selectedDef.max_mb_per_min === null || selectedDef.max_mb_per_min === undefined"
                 :value="

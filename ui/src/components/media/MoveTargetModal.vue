@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal for moving a version target to another library or root folder.
+ */
 import { computed, reactive, ref, watch } from 'vue';
 import { AlertTriangle, ArrowRightLeft, Loader2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Interactive indexer release search, filtering, and grab modal.
+ */
 import { toRef } from 'vue';
 import { AlertTriangle, Loader2, Search } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';

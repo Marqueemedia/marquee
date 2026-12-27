@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Grab/delayed/status action cell for evaluated releases in the picker.
+ */
 import { AlertTriangle, Check, Clock, Download, Loader2 } from 'lucide-vue-next';
 import type { EvaluatedReleaseResponse } from '@/api/acquisition';
 import { releaseKey, type GrabStatusEntry } from './useInteractiveSearch';

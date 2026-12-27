@@ -445,6 +445,9 @@ const {
                 v-for="cell in calendarCells"
                 :key="`m-${cell.iso}`"
                 type="button"
+                :aria-label="`${formatShortDay(cell.iso)}${cell.events.length ? `, ${cell.events.length} release${cell.events.length === 1 ? '' : 's'}` : ''}`"
+                :aria-pressed="cell.iso === selectedDayIso"
+                :aria-current="cell.isToday ? 'date' : undefined"
                 class="h-12 flex flex-col items-center justify-center gap-1 rounded-ui transition-colors cursor-pointer"
                 :class="[
                   cell.iso === selectedDayIso

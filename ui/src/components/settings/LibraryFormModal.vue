@@ -584,7 +584,7 @@ async function submit(): Promise<void> {
 
         <div class="flex flex-wrap gap-2">
           <input
-            v-model="folderInput"
+            v-model="folderInput" aria-label="Root folder path"
             type="text"
             placeholder="/media/movies"
             class="field flex-1 min-w-0 font-mono text-base sm:text-xs"

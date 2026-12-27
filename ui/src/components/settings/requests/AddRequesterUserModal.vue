@@ -150,7 +150,7 @@ async function saveNewUser(): Promise<void> {
         <div class="space-y-1">
           <label class="text-xs font-medium text-fg">Username</label>
           <input
-            v-model="draft.username"
+            v-model="draft.username" aria-label="Username"
             type="text"
             required
             minlength="2"
@@ -162,7 +162,7 @@ async function saveNewUser(): Promise<void> {
         <div class="space-y-1">
           <label class="text-xs font-medium text-fg">Email <span class="text-muted font-normal">(optional)</span></label>
           <input
-            v-model="draft.email"
+            v-model="draft.email" aria-label="Email address"
             type="email"
             class="field w-full text-base sm:text-sm"
             placeholder="sarah@example.com"
@@ -171,7 +171,7 @@ async function saveNewUser(): Promise<void> {
         <div class="space-y-1">
           <label class="text-xs font-medium text-fg">Password</label>
           <input
-            v-model="draft.password"
+            v-model="draft.password" aria-label="Password"
             type="password"
             required
             minlength="8"
@@ -184,7 +184,7 @@ async function saveNewUser(): Promise<void> {
           <label class="text-xs font-medium text-fg">Requester Role</label>
           <select
             v-if="requesterRolePolicies.length > 1"
-            v-model="draft.roleId"
+            v-model="draft.roleId" aria-label="Requester role"
             class="field w-full text-base sm:text-sm"
           >
             <option v-for="r in requesterRolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">

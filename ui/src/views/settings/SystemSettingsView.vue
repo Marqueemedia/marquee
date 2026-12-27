@@ -42,7 +42,7 @@ import { useAuthStore } from '@/stores/auth';
 const auth = useAuthStore();
 const canRestoreBackups = computed(
   () =>
-    Boolean(auth.principal?.roles.includes('Admin')) &&
+    Boolean(auth.principal?.roles?.includes('Admin')) &&
     auth.hasPermission('system.settings') &&
     auth.hasPermission('system.users'),
 );
@@ -61,6 +61,7 @@ const backups = ref<BackupEntryResponse[]>([]);
 const logFiles = ref<LogFileResponse[]>([]);
 const initialLiveLogLevel = ref('info');
 const busyTaskKey = ref<string | null>(null);
+let loadSeq = 0;
 
 const tabs = computed(() => [
   { id: 'status', label: 'Status & Health', count: healthChecks.value.length || undefined },
@@ -70,27 +71,33 @@ const tabs = computed(() => [
 ]);
 
 async function loadTab(): Promise<void> {
+  const seq = ++loadSeq;
+  const tab = activeTab.value;
   loading.value = true;
   error.value = '';
   try {
-    if (activeTab.value === 'status') {
+    if (tab === 'status') {
       const [st, diag, hc, ds] = await Promise.all([
         getSystemStatus(),
         getDiagnostics(),
         getSystemHealth(),
         getDiskSpace(),
       ]);
+      if (seq !== loadSeq) return;
       status.value = st;
       diagnostics.value = diag;
       healthChecks.value = hc;
       diskSpaces.value = ds;
-    } else if (activeTab.value === 'tasks') {
-      schedules.value = await listSchedules();
-    } else if (activeTab.value === 'backups') {
+    } else if (tab === 'tasks') {
+      const list = await listSchedules();
+      if (seq !== loadSeq) return;
+      schedules.value = list;
+    } else if (tab === 'backups') {
       const [list, st] = await Promise.all([
         listBackups(),
         status.value ? Promise.resolve(status.value) : getSystemStatus().catch(() => null),
       ]);
+      if (seq !== loadSeq) return;
       backups.value = list;
       if (st) {
         status.value = st;
@@ -100,15 +107,19 @@ async function loadTab(): Promise<void> {
         listLogFiles(),
         getGeneralSettings().catch(() => null),
       ]);
+      if (seq !== loadSeq) return;
       logFiles.value = files;
       if (gen) {
         initialLiveLogLevel.value = gen.log_level;
       }
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load system info.';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 

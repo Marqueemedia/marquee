@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Configured community sync sources list with enable/sync/remove controls.
+ */
 import { KeyRound, Play, Plus, Trash2 } from 'lucide-vue-next';
 import { onMounted, reactive, ref } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

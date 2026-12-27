@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Per-title grab, import, and upgrade history panel for MediaDetailView.
+ */
 import { computed, ref } from 'vue';
 import { ChevronDown, ChevronLeft, ChevronRight, History, Loader2 } from 'lucide-vue-next';
 import type { ActivityHistoryResponse } from '@/api/acquisition';

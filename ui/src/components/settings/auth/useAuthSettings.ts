@@ -43,7 +43,11 @@ export interface AuthTabReloadHandles {
 
 export function useAuthSettings(handles: AuthTabReloadHandles) {
   const authStore = useAuthStore();
-  const canManageUsers = computed(() => authStore.hasPermission('system.users'));
+  const canManageExternalUsers = computed(() => authStore.hasPermission('system.users'));
+  const canEditAuthSettings = computed(
+    () => Boolean(authStore.principal?.roles?.includes('Admin')) && authStore.hasPermission('system.users'),
+  );
+  const canManageUsers = canEditAuthSettings;
 
   const activeTab = ref<AuthTab>('local');
   const loading = ref(true);
@@ -340,7 +344,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
       const [a, servers, rolesRes, generalRes] = await Promise.all([
         getAuthSettings(),
         listMediaServers().catch(() => [] as MediaServerResponse[]),
-        canManageUsers.value ? listRoles().catch(() => null) : Promise.resolve(null),
+        canManageExternalUsers.value ? listRoles().catch(() => null) : Promise.resolve(null),
         getGeneralSettings().catch(() => null),
       ]);
       if (rolesRes && rolesRes.length > 0) {
@@ -432,7 +436,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   function requestRevokeUser(provider: 'plex' | 'jellyfin', externalId: string, label: string): void {
-    if (!canManageUsers.value) return;
+    if (!canManageExternalUsers.value) return;
     revokeUserError.value = null;
     pendingRevokeUser.value = { provider, externalId, label };
   }
@@ -443,7 +447,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   async function confirmRevokeUser(): Promise<void> {
-    if (!pendingRevokeUser.value || !canManageUsers.value) return;
+    if (!pendingRevokeUser.value || !canManageExternalUsers.value) return;
     const { provider, externalId, label } = pendingRevokeUser.value;
     busyRevokeId.value = externalId;
     revokeUserError.value = null;
@@ -628,7 +632,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   function openPlexUsersModal(machineId: string | null): void {
-    if (!canManageUsers.value) return;
+    if (!canManageExternalUsers.value) return;
     modalSaveError.value = '';
     plexModalMode.value = 'users';
     plexModalMachineId.value = machineId;
@@ -721,6 +725,8 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   }
 
   return {
+    canEditAuthSettings,
+    canManageExternalUsers,
     canManageUsers,
     activeTab,
     loading,

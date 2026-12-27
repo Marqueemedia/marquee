@@ -78,6 +78,13 @@ export function buildQuery(query: Record<string, QueryValue> | undefined): strin
   return qs ? `?${qs}` : '';
 }
 
+/** Parses a string or number as a positive finite integer, or returns `undefined`. */
+export function toPositiveIntOrUndefined(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
 /** Substitutes `{param}` placeholders with URI-encoded values. */
 export function fillPath(template: string, pathParams: Record<string, unknown> | undefined): string {
   return template.replace(/\{([^}]+)\}/g, (_, name: string) => {

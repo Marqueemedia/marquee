@@ -6,7 +6,7 @@
  * local library availability, watchlist toggling, and Add/Request modals.
  * Route requires `library.view` or `requests.create`; adding requires `library.manage`.
  */
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {
   AlertCircle,
@@ -61,6 +61,7 @@ const normalizedMediaType = computed<'movie' | 'series'>(() => {
 });
 
 let loadSeq = 0;
+let sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function loadDetail(): Promise<void> {
   const seq = ++loadSeq;
@@ -72,7 +73,7 @@ async function loadDetail(): Promise<void> {
     return;
   }
 
-  loading.value = true;
+  loading.value = !detail.value;
   error.value = null;
   try {
     const res = await getDiscoverDetail(normalizedMediaType.value, parsedId);
@@ -93,19 +94,35 @@ async function loadDetail(): Promise<void> {
   }
 }
 
+function scheduleSseReload(): void {
+  if (sseReloadTimer !== null) clearTimeout(sseReloadTimer);
+  sseReloadTimer = setTimeout(() => {
+    sseReloadTimer = null;
+    void loadDetail();
+  }, 300);
+}
+
+onBeforeUnmount(() => {
+  if (sseReloadTimer !== null) {
+    clearTimeout(sseReloadTimer);
+    sseReloadTimer = null;
+  }
+});
+
 watch(
   () => [props.mediaType, props.tmdbId] as const,
   () => {
     requestModalOpen.value = false;
     addModalOpen.value = false;
+    detail.value = null;
     void loadDetail();
   },
   { immediate: true },
 );
 
-useSseEvent('request.created', () => void loadDetail());
-useSseEvent('request.updated', () => void loadDetail());
-useSseEvent('watchlist.updated', () => void loadDetail());
+useSseEvent('request.created', scheduleSseReload);
+useSseEvent('request.updated', scheduleSseReload);
+useSseEvent('watchlist.updated', scheduleSseReload);
 
 const mappedCredits = computed<MediaCreditResponse[]>(() =>
   (detail.value?.credits ?? []).map((c) => ({

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
 const getCurrentUserMock = vi.fn();
@@ -133,4 +134,72 @@ describe('shell store SSE error recovery and eligibility', () => {
       shell.teardownShellTelemetry();
     },
   );
+
+  it('hydrates running jobs on initial SSE open for system.settings principals', () => {
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-admin',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+    };
+    const jobs = useJobsStore();
+    const hydrateSpy = vi.spyOn(jobs, 'hydrateRunning').mockResolvedValue(undefined);
+
+    const shell = useShellStore();
+    shell.connectSse();
+    expect(MockEventSource.instances).toHaveLength(1);
+    MockEventSource.instances[0]!.onopen?.(new Event('open'));
+
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    shell.teardownShellTelemetry();
+  });
+
+  it('aborts in-flight /auth/me verification on disconnectSse so stale errors cannot expire a new session', async () => {
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-old',
+      username: 'old-user',
+      email: 'old@example.com',
+      roles: ['Viewer'],
+      permissions: ['library.view'],
+      read_only_mode: false,
+    };
+    let capturedSignal: AbortSignal | undefined;
+    let rejectOld!: (err: unknown) => void;
+    getCurrentUserMock.mockImplementationOnce((signal?: AbortSignal) => {
+      capturedSignal = signal;
+      return new Promise((_resolve, reject) => {
+        rejectOld = reject;
+      });
+    });
+
+    const shell = useShellStore();
+    shell.connectSse();
+    const es = MockEventSource.instances[0]!;
+    es.readyState = MockEventSource.CLOSED;
+    es.onerror?.(new Event('error'));
+    expect(getCurrentUserMock).toHaveBeenCalledTimes(1);
+
+    shell.disconnectSse();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Adopt a fresh session and settle the stale verification with 401
+    auth.adoptPrincipal({
+      user_id: 'u-new',
+      username: 'new-user',
+      email: 'new@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings'],
+      read_only_mode: false,
+    });
+    rejectOld(new ApiClientError(401, 'stale unauthorized'));
+    await vi.runAllTimersAsync();
+
+    expect(auth.isAuthenticated).toBe(true);
+    expect(auth.principal?.user_id).toBe('u-new');
+    shell.teardownShellTelemetry();
+  });
 });

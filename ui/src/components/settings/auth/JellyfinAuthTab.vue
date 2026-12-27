@@ -237,7 +237,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       <div class="flex flex-wrap items-center gap-2 min-w-0">
         <select
           v-if="jellyfinEmbyServers.length"
-          v-model="selectedServerId"
+          v-model="selectedServerId" aria-label="Jellyfin or Emby server"
           class="field w-auto max-w-full min-w-0 text-base sm:text-xs"
           @change="onSelectServer"
         >

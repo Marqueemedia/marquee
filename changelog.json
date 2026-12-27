@@ -1,5 +1,23 @@
 [
   {
+    "version": "2.0.0-rc.26",
+    "date": "2026-12-27",
+    "title": "Frontend Security, RBAC, SSE, Splits & Accessibility Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized frontend views and modals (SecuritySettingsView, IamSettingsView, MetadataSettingsView, QualitySettingsView, AdvancedModeEditor, MassEditModal) into cohesive composables and tab/step components so zero non-test files in ui/src/ exceed 800 lines",
+      "Hardened frontend RBAC and interactive-session gating across General, Auth, System Backups, IAM, Requests, Search, Queue, and Manual Import flows with fail-closed Admin checks and safe optional chaining",
+      "Hardened SSE, OAuth, polling, and async state hygiene with abort/generation-guarded session recovery, initial running-job hydration, monotonic sequence guards, debounced SSE reloads, timer cleanup, and unmount aborts",
+      "Completed responsive, CSS, accessibility, and documentation polish: --err-fg/--warn-fg tokens across all 14 themes, reduced-motion pulse/transform guards, focus-visible rings on all flagged controls, aria-labels across 61 form controls (0 remaining), WAI-ARIA arrow/roving-tabindex navigation, safe-area mobile sheets, single h1 per page, 48 backfilled JSDoc headers, and updated CODEBASE_MAP.md"
+    ],
+    "fixed": [
+      "Fixed HTML 502/503 error responses leaking raw markup into UI alerts, capped plain-text error messages at 240 chars, and guarded external commit/OAuth URLs with isSafeHttpUrl",
+      "Fixed prototype-lookup hazards in theme-init.js and themes.ts legacy preset/radius maps, toast double-pause duration drift, and duplicate dashboard preferences.onLoaded listeners on reset()",
+      "Fixed destructive field clobbering and partial-save bugs: DownloadsSettingsView preserving client options on toggle, SystemLogsTab omitting proxy security fields on log_level changes, QualitySettingsView preserving profile language on mode toggle, CustomFormatsTab requiring non-empty conditions, and RequestMediaModal normalizing anime watchlist items to series",
+      "Fixed MediaHero overflow menu clipping, dead mobile A–Z scrubber toggle, nested checkboxes inside role='button' library cards, non-semantic table row clicks in LibraryLedgerTable, and premature saved emission before MassEditModal post-edit routing preview"
+    ]
+  },
+  {
     "version": "2.0.0-rc.25",
     "date": "2026-12-27",
     "title": "HTTP Transport, Indexers, Local Artwork & Quality Routes Hardening",

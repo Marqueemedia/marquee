@@ -79,6 +79,8 @@ const EVENT_LABELS: Record<string, string> = {
   'queue.bulk_removed': 'Queue Items Removed',
   'downloads.marked_failed': 'Download Marked Failed',
   'downloads.history_marked_failed': 'History Item Marked Failed',
+  'downloads.blocklist_added': 'Release Added to Blocklist',
+  'downloads.blocklist_deleted': 'Blocklist Entry Removed',
   'downloads.blocklist_cleared': 'Blocklist Cleared',
 
   // Integrations
@@ -102,12 +104,23 @@ const EVENT_LABELS: Record<string, string> = {
   'integration.remote_path_mapping_deleted': 'Remote Path Mapping Removed',
 
   // Quality & Routing
+  'quality.profile_created': 'Quality Profile Created',
+  'quality.profile_updated': 'Quality Profile Updated',
   'quality.profile_deleted': 'Quality Profile Deleted',
   'quality.profile_cloned_to_advanced': 'Quality Profile Cloned to Advanced',
+  'quality.custom_format_created': 'Custom Format Created',
+  'quality.custom_format_updated': 'Custom Format Updated',
   'quality.custom_format_deleted': 'Custom Format Deleted',
+  'quality.definition_updated': 'Quality Size Limit Updated',
+  'quality.definition_preset_applied': 'Quality Size Preset Applied',
+  'quality.delay_profile_created': 'Delay Profile Created',
+  'quality.delay_profile_updated': 'Delay Profile Updated',
   'quality.delay_profile_deleted': 'Delay Profile Deleted',
+  'quality.release_profile_created': 'Release Profile Created',
+  'quality.release_profile_updated': 'Release Profile Updated',
   'quality.release_profile_deleted': 'Release Profile Deleted',
   'quality.bad_groups_updated': 'Bad Release Groups Updated',
+  'quality.bad_groups_refreshed': 'Bad Release Groups Refreshed',
   'quality.catalog_imported': 'Quality Catalog Imported',
   'quality.raw_payload_imported': 'Quality Config Imported',
   'quality.sync_settings_updated': 'Quality Sync Settings Updated',
@@ -139,6 +152,8 @@ const EVENT_LABELS: Record<string, string> = {
   'system.database_restore_cancelled': 'Database Restore Cancelled',
   'system.outbox_dismissed': 'Outbox Event Dismissed',
   'system.outbox_replayed': 'Outbox Event Replayed',
+  'artwork.sync_triggered': 'Artwork Sync Triggered',
+  'artwork.cache_cleared': 'Artwork Cache Cleared',
   'tag.deleted': 'Tag Deleted',
 };
 

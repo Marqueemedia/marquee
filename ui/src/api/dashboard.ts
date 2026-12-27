@@ -72,8 +72,12 @@ export function getDiscoverDetail(
   tmdbId: number | string,
   signal?: AbortSignal,
 ): Promise<DiscoverDetailResponse> {
+  const parsed = Number(String(tmdbId).trim());
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return Promise.reject(new Error('Invalid TMDB ID'));
+  }
   return api.get('/api/v1/discover/{media_type}/{tmdb_id}', {
-    path: { media_type: mediaType, tmdb_id: Number(tmdbId) },
+    path: { media_type: mediaType, tmdb_id: parsed },
     signal,
   });
 }

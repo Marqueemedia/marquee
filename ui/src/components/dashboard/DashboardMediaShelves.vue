@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Recently added and discover horizontal poster shelves for the dashboard.
+ */
 import { ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next';
@@ -175,7 +178,7 @@ function scrollRail(direction: -1 | 1): void {
         >
           <ObiPosterPlate
             :title="entry.title"
-            :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
+            :year="entry.year ?? (entry.release_date ? (Number(entry.release_date.slice(0, 4)) || null) : null)"
             :poster-url="entry.poster_url"
             :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
             :status="entry.in_library ? 'ok' : 'accent'"

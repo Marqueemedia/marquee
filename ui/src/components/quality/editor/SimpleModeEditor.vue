@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Guided Simple Lifecycle Mode quality profile editor.
+ */
 import { Check, HardDrive, Loader2, X } from 'lucide-vue-next';
 import { computed, ref } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

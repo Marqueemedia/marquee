@@ -200,6 +200,7 @@ async function handleToggleClientEnabled(c: DownloadClientResponse): Promise<voi
       ignore_tls_errors: c.ignore_tls_errors,
       seed_relocate_path: c.seed_relocate_path ?? null,
       tag_ids: (c.tag_ids ?? []).map((id) => String(id)),
+      options: c.options,
     });
     const idx = clients.value.findIndex((item) => String(item.id) === idStr);
     if (idx >= 0) clients.value[idx] = saved;
@@ -507,10 +508,10 @@ onMounted(() => void loadAll());
       <form class="border border-border bg-card rounded-ui p-4 space-y-3" @submit.prevent="addMapping">
         <div class="micro-label">ADD REMOTE PATH MAPPING</div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <input v-model="mappingForm.host" type="text" class="field font-mono text-base sm:text-sm" placeholder="Host (e.g. qbittorrent)" required />
-          <input v-model="mappingForm.remote_path" type="text" class="field font-mono text-base sm:text-sm" placeholder="Remote path (/downloads)" required />
+          <input v-model="mappingForm.host" aria-label="Download client host" type="text" class="field font-mono text-base sm:text-sm" placeholder="Host (e.g. qbittorrent)" required />
+          <input v-model="mappingForm.remote_path" aria-label="Remote download path" type="text" class="field font-mono text-base sm:text-sm" placeholder="Remote path (/downloads)" required />
           <div class="flex gap-1.5">
-            <input v-model="mappingForm.local_path" type="text" class="field flex-1 font-mono text-base sm:text-sm" placeholder="Local path (/data/torrents)" required />
+            <input v-model="mappingForm.local_path" aria-label="Local Marquee path" type="text" class="field flex-1 font-mono text-base sm:text-sm" placeholder="Local path (/data/torrents)" required />
             <button type="button" class="btn btn-sm shrink-0" aria-label="Browse local path" title="Browse local path" @click="showMappingBrowser = !showMappingBrowser">
               <FolderSearch class="h-3.5 w-3.5" />
             </button>

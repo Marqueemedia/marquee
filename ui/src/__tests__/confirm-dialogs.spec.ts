@@ -118,6 +118,7 @@ function seedAdmin(): void {
     email: 'admin@example.com',
     is_admin: true,
     role: 'Admin',
+    roles: ['Admin'],
     permissions: [
       'library.view',
       'library.manage',

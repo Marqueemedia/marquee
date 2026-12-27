@@ -58,6 +58,8 @@ const unlinkError = ref<string | null>(null);
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInFlight = false;
+let pollSeq = 0;
+let isDisposed = false;
 
 const canUseWatchlist = computed(
   () => auth.hasPermission('library.view') || auth.canCreateRequests || auth.canManageRequests,
@@ -78,6 +80,7 @@ const formattedLastSync = computed(() => {
 });
 
 function stopPolling(): void {
+  pollSeq += 1;
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -87,7 +90,10 @@ function stopPolling(): void {
   plexAuthUrl.value = null;
 }
 
-onBeforeUnmount(stopPolling);
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPolling();
+});
 
 async function loadState(): Promise<void> {
   loading.value = true;
@@ -113,9 +119,11 @@ async function loadState(): Promise<void> {
 
 async function beginPlexLink(): Promise<void> {
   stopPolling();
+  const seq = pollSeq;
   plexPolling.value = true;
   try {
     const pin = await startAccountPlexLink();
+    if (isDisposed || seq !== pollSeq) return;
     if (!isSafeHttpUrl(pin.auth_url)) {
       throw new Error('Server returned an invalid Plex authorization URL.');
     }
@@ -123,8 +131,17 @@ async function beginPlexLink(): Promise<void> {
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
+    let skipTicks = 0;
     pollTimer = setInterval(async () => {
+      if (isDisposed || seq !== pollSeq) {
+        stopPolling();
+        return;
+      }
       if (pollInFlight) return;
+      if (skipTicks > 0) {
+        skipTicks -= 1;
+        return;
+      }
       if (Date.now() - startedAt > 180_000) {
         stopPolling();
         emit('error', 'Plex account linking timed out. Please try again.');
@@ -133,6 +150,7 @@ async function beginPlexLink(): Promise<void> {
       pollInFlight = true;
       try {
         const res = await pollAccountPlexLink(pin.pin_id);
+        if (isDisposed || seq !== pollSeq) return;
         if (res.authorized && res.status) {
           stopPolling();
           plexStatus.value = res.status;
@@ -144,13 +162,19 @@ async function beginPlexLink(): Promise<void> {
           );
         }
       } catch (err) {
+        if (isDisposed || seq !== pollSeq) return;
+        if (err instanceof ApiClientError && err.status === 429) {
+          skipTicks = 2;
+          return;
+        }
         stopPolling();
         emit('error', err instanceof ApiClientError ? err.message : 'Failed to link Plex account.');
       } finally {
-        pollInFlight = false;
+        if (seq === pollSeq) pollInFlight = false;
       }
     }, 2000);
   } catch (err) {
+    if (isDisposed || seq !== pollSeq) return;
     stopPolling();
     emit(
       'error',

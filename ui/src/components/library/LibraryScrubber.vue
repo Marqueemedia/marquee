@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Alphabet A-Z quick-jump scrubber rail for library browse views.
+ */
 import type { ScrubberBucketResponse } from '@/api/libraries';
 
 defineProps<{

@@ -648,6 +648,16 @@ describe('Settings — Integrations, Access & System', () => {
   });
 
   it('renders GeneralSettingsView Proxy & URLs tab, trusts peer IP, saves, and switches to Diagnostics tab', async () => {
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings', 'system.users'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
     const settingsApi = await import('@/api/settings');
     const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();

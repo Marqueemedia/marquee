@@ -253,15 +253,6 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         actionPrefixes: ['/settings/auth'],
       },
       {
-        id: 'requests',
-        to: '/settings/requests',
-        labelKey: 'nav.settingsPages.requests.label',
-        descKey: 'nav.settingsPages.requests.desc',
-        keywords: ['requests', 'watchlist', 'quotas', 'limits', 'profiles', 'auto-approve', 'requester', 'plex'],
-        permissions: ['system.settings', 'requests.manage'],
-        actionPrefixes: ['/settings/requests'],
-      },
-      {
         id: 'iam',
         to: '/settings/iam',
         labelKey: 'nav.settingsPages.iam.label',
@@ -269,6 +260,15 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         keywords: ['users', 'roles', 'rbac', 'permissions', 'admin', 'iam', 'accounts'],
         permissions: ['system.users'],
         actionPrefixes: ['/settings/iam'],
+      },
+      {
+        id: 'requests',
+        to: '/settings/requests',
+        labelKey: 'nav.settingsPages.requests.label',
+        descKey: 'nav.settingsPages.requests.desc',
+        keywords: ['requests', 'watchlist', 'quotas', 'limits', 'profiles', 'auto-approve', 'requester', 'plex'],
+        permissions: ['system.settings', 'requests.manage', 'system.users'],
+        actionPrefixes: ['/settings/requests'],
       },
       {
         id: 'security',

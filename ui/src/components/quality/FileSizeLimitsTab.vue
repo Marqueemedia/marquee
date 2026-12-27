@@ -348,11 +348,12 @@ async function confirmApplyPreset(): Promise<void> {
 }
 
 async function saveLimits(): Promise<void> {
-  if (!dirtyIds.value.size) return;
+  if (saving.value || !dirtyIds.value.size) return;
   saving.value = true;
+  const savedIds = new Set<string>();
+  const updatedMap = new Map<string, QualityDefinitionResponse>();
   try {
     const toUpdate = draft.value.filter((d) => dirtyIds.value.has(String(d.id)));
-    const updatedMap = new Map<string, QualityDefinitionResponse>();
     for (const def of toUpdate) {
       const updated = await updateQualityDefinition(String(def.id), {
         title: def.title,
@@ -360,7 +361,9 @@ async function saveLimits(): Promise<void> {
         max_mb_per_min: def.max_mb_per_min ?? null,
         preferred_mb_per_min: def.preferred_mb_per_min ?? null,
       });
-      updatedMap.set(String(updated.id), updated);
+      const id = String(updated.id);
+      updatedMap.set(id, updated);
+      savedIds.add(id);
     }
     const merged = draft.value.map((d) => updatedMap.get(String(d.id)) ?? d);
     draft.value = cloneDefs(merged);
@@ -368,6 +371,14 @@ async function saveLimits(): Promise<void> {
     emit('updated', merged);
     emit('notify', `Saved custom size limits for ${toUpdate.length} quality tier(s).`);
   } catch (err) {
+    if (savedIds.size > 0) {
+      const merged = draft.value.map((d) => updatedMap.get(String(d.id)) ?? d);
+      draft.value = cloneDefs(merged);
+      const nextDirty = new Set(dirtyIds.value);
+      for (const id of savedIds) nextDirty.delete(id);
+      dirtyIds.value = nextDirty;
+      emit('updated', merged);
+    }
     emit('error', err instanceof ApiClientError ? err.message : 'Failed to save custom size limits.');
   } finally {
     saving.value = false;

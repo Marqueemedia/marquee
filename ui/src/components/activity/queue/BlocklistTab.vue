@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Blocklisted releases management tab inside QueueView.
+ */
 import { Trash2 } from 'lucide-vue-next';
 import type { BlocklistEntryResponse } from '@/api/acquisition';
 import { formatRelative } from '@/lib/format';

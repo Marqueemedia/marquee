@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Desktop table layout for evaluated releases inside InteractiveReleasePickerModal.
+ */
 import { ExternalLink, ShieldAlert } from 'lucide-vue-next';
 import type { EvaluatedReleaseResponse } from '@/api/acquisition';
 import { formatBytes } from '@/lib/format';
@@ -66,6 +69,7 @@ const emit = defineEmits<{
                 rel="noopener noreferrer"
                 class="shrink-0 text-subtle hover:text-fg mt-0.5"
                 title="Open release page"
+                aria-label="Open release page"
               >
                 <ExternalLink class="h-3 w-3" />
               </a>

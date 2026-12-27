@@ -146,7 +146,8 @@ export const useShellStore = defineStore('shell', () => {
   let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let sseRetryAttempt = 0;
   let hasConnectedOnce = false;
-  let verifyingAuthOnError = false;
+  let verifyingAuthController: AbortController | null = null;
+  let verifyingAuthGen: number | null = null;
   const emitter = new SseEmitter();
   let internalUnsubs: Array<() => void> = [];
 
@@ -324,20 +325,23 @@ export const useShellStore = defineStore('shell', () => {
   }
 
   async function verifySessionAfterSseErrors(gen: number): Promise<boolean> {
-    if (verifyingAuthOnError || gen !== telemetryGeneration) return false;
-    verifyingAuthOnError = true;
+    if (verifyingAuthGen === gen || gen !== telemetryGeneration) return false;
+    if (verifyingAuthController) {
+      verifyingAuthController.abort();
+      verifyingAuthController = null;
+    }
+    const controller = new AbortController();
+    verifyingAuthController = controller;
+    verifyingAuthGen = gen;
     try {
-      const fresh = await getCurrentUser();
-      if (gen !== telemetryGeneration) return false;
+      const fresh = await getCurrentUser(controller.signal);
+      if (controller.signal.aborted || gen !== telemetryGeneration) return false;
       const auth = useAuthStore();
       auth.syncPrincipal(fresh);
       return canConnectSse(auth);
     } catch (err) {
-      if (
-        gen === telemetryGeneration &&
-        err instanceof ApiClientError &&
-        (err.status === 401 || err.status === 403)
-      ) {
+      if (controller.signal.aborted || gen !== telemetryGeneration) return false;
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
         if (!notifyUnauthorized('/api/v1/events')) {
           useAuthStore().handleSessionExpired();
         }
@@ -345,7 +349,10 @@ export const useShellStore = defineStore('shell', () => {
       }
       return gen === telemetryGeneration;
     } finally {
-      verifyingAuthOnError = false;
+      if (verifyingAuthGen === gen) {
+        verifyingAuthGen = null;
+        verifyingAuthController = null;
+      }
     }
   }
 
@@ -390,6 +397,8 @@ export const useShellStore = defineStore('shell', () => {
           reconnectTasks.push(useJobsStore().hydrateRunning());
         }
         void Promise.all(reconnectTasks);
+      } else if (auth.hasPermission('system.settings')) {
+        void useJobsStore().hydrateRunning();
       }
     };
 
@@ -460,6 +469,11 @@ export const useShellStore = defineStore('shell', () => {
 
   function disconnectSse(): void {
     clearSseReconnectTimer();
+    if (verifyingAuthController) {
+      verifyingAuthController.abort();
+      verifyingAuthController = null;
+    }
+    verifyingAuthGen = null;
     sseRetryAttempt = 0;
     hasConnectedOnce = false;
     if (eventSource) {

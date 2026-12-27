@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Disk file browser and manual import tab inside the Unmatched view.
+ */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ArrowUp, FileVideo, Folder, FolderInput, Loader2, Search, X } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
@@ -197,6 +200,7 @@ async function selectTarget(target: BrowseTargetCardResponse): Promise<void> {
 }
 
 function clearTarget(): void {
+  detailSeq += 1;
   selectedTarget.value = null;
   mediaDetail.value = null;
   selectedEpisodeIds.value = [];

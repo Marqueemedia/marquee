@@ -20,10 +20,10 @@
       var parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         if (PRESETS.indexOf(parsed.preset) !== -1) preset = parsed.preset;
-        else if (LEGACY_PRESETS[parsed.preset]) preset = LEGACY_PRESETS[parsed.preset];
+        else if (Object.prototype.hasOwnProperty.call(LEGACY_PRESETS, parsed.preset)) preset = LEGACY_PRESETS[parsed.preset];
         if (MODES.indexOf(parsed.colorMode) !== -1) colorMode = parsed.colorMode;
         if (RADII.indexOf(parsed.radius) !== -1) radius = parsed.radius;
-        else if (LEGACY_RADII[parsed.radius]) radius = LEGACY_RADII[parsed.radius];
+        else if (Object.prototype.hasOwnProperty.call(LEGACY_RADII, parsed.radius)) radius = LEGACY_RADII[parsed.radius];
       }
     }
   } catch (_err) {

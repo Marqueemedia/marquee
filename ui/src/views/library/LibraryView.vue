@@ -369,6 +369,8 @@ watch(
       clearSelection();
       activeScanJobId.value = null;
       scanNotice.value = '';
+      activeBulkSearchJobId.value = null;
+      bulkSearchNotice.value = '';
       hydrateFiltersFromRoute();
     }
     if (!isHydratingFromRoute() && !scopeChanged) {
@@ -424,14 +426,20 @@ onKeyStroke(['ArrowDown', 'ArrowUp'], (e) => {
   }
 });
 
+let libraryPeopleSeq = 0;
+
 async function loadLibraryPeople(): Promise<void> {
+  const seq = ++libraryPeopleSeq;
   try {
     const libId = props.libraryId ? Number(props.libraryId) : undefined;
-    people.value = await listLibraryPeople({
+    const list = await listLibraryPeople({
       library_id: Number.isFinite(libId) ? libId : undefined,
       limit: 100,
     });
+    if (seq !== libraryPeopleSeq) return;
+    people.value = list;
   } catch {
+    if (seq !== libraryPeopleSeq) return;
     people.value = [];
   }
 }

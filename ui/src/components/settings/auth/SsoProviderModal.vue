@@ -514,7 +514,7 @@ function handleSubmit(): void {
             </div>
             <div class="relative flex items-center">
               <input
-                v-model="oidcSecretDraft"
+                v-model="oidcSecretDraft" aria-label="OIDC client secret"
                 :type="showOidcSecret ? 'text' : 'password'"
                 :disabled="clearOidcSecret"
                 class="field font-mono text-base sm:text-sm pr-9"

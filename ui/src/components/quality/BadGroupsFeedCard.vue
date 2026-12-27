@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Known bad release groups feed configuration and sync card.
+ */
 import { Loader2, RefreshCw, ShieldAlert } from 'lucide-vue-next';
 import { onMounted, ref } from 'vue';
 import {
@@ -154,6 +157,7 @@ onMounted(() => void load());
       <input
         v-model="customUrl"
         type="url"
+        aria-label="Custom bad groups feed URL"
         placeholder="https://raw.githubusercontent.com/.../groups.txt"
         class="field flex-1 font-mono text-base sm:text-xs"
       />
@@ -204,7 +208,7 @@ onMounted(() => void load());
         Feeds the "Auto-block known low-quality groups" toggle in Simple Lifecycle Mode across both live acquisition and the simulator.
       </p>
       <div class="flex flex-col sm:flex-row gap-2">
-        <select v-model="source" class="field flex-1 text-base sm:text-xs">
+        <select v-model="source" aria-label="Bad groups feed source" class="field flex-1 text-base sm:text-xs">
           <option value="trash">TRaSH Guides (LQ + Bad Dual Groups)</option>
           <option value="dictionarry">Dictionarry / Profilarr Banned Groups</option>
           <option value="both">Both (TRaSH + Dictionarry Combined)</option>
@@ -214,6 +218,7 @@ onMounted(() => void load());
           v-if="source === 'custom'"
           v-model="customUrl"
           type="url"
+          aria-label="Custom bad groups feed URL"
           placeholder="https://raw.githubusercontent.com/.../groups.txt"
           class="field flex-1 font-mono text-base sm:text-xs"
         />

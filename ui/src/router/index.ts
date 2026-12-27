@@ -1,3 +1,9 @@
+/**
+ * Vue Router configuration, RBAC route metadata, and navigation/session guards.
+ *
+ * Respects `PUBLIC_URL` subpath bases via `createWebHistory(resolveBasePath() || '/')` and
+ * enforces `auth.hydrateSession()`, setup redirects, and any-of route permissions.
+ */
 import { createRouter, createWebHistory, type RouteComponent, type RouteRecordRaw } from 'vue-router';
 import { i18n } from '@/i18n';
 import { resolveBasePath, setUnauthorizedHandler } from '@/lib/api';
@@ -90,7 +96,7 @@ export const routes: RouteRecordRaw[] = [
     path: '/search',
     name: 'search',
     component: () => import('@/views/search/SearchView.vue'),
-    meta: { permissions: ['library.view'] },
+    meta: { permissions: ['library.view', 'requests.create'] },
   },
 
   {
@@ -199,6 +205,7 @@ export const routes: RouteRecordRaw[] = [
   settings('requests', 'requests', () => import('@/views/settings/RequestsSettingsView.vue'), [
     'system.settings',
     'requests.manage',
+    'system.users',
   ]),
   settings('iam', 'iam', () => import('@/views/settings/IamSettingsView.vue'), ['system.users']),
   settings('security', 'security', () => import('@/views/settings/SecuritySettingsView.vue'), [

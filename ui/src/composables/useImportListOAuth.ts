@@ -14,6 +14,8 @@ import {
   type ImportListProviderType,
 } from '@/api/importLists';
 import { errorMessage } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
+import { isSafeHttpUrl } from '@/lib/navigation';
 
 export interface OAuthAuthorizedPayload {
   grantId: string | null;
@@ -21,6 +23,8 @@ export interface OAuthAuthorizedPayload {
   username: string | null;
   persisted: boolean;
 }
+
+const MAX_POLL_WINDOW_MS = 600_000;
 
 export function useImportListOAuth(options: {
   provider: Ref<ImportListProviderType>;
@@ -37,6 +41,8 @@ export function useImportListOAuth(options: {
   const session = ref<ImportListOAuthStartResponse | null>(null);
 
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollDeadline = 0;
   let activeRun = 0;
 
   function clearTimer(): void {
@@ -46,9 +52,19 @@ export function useImportListOAuth(options: {
     }
   }
 
+  function clearCopyTimer(): void {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  }
+
   function cancel(): void {
     activeRun += 1;
     clearTimer();
+    clearCopyTimer();
+    pollDeadline = 0;
+    copied.value = false;
     starting.value = false;
     polling.value = false;
     session.value = null;
@@ -58,26 +74,34 @@ export function useImportListOAuth(options: {
 
   async function copyCode(): Promise<void> {
     const code = session.value?.user_code;
-    if (!code || typeof navigator === 'undefined' || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(code);
-      copied.value = true;
-      setTimeout(() => {
-        copied.value = false;
-      }, 2000);
-    } catch {
-      // Clipboard may be unavailable on non-HTTPS dev origins.
-    }
+    if (!code) return;
+    const ok = await copyToClipboard(code);
+    if (!ok) return;
+    copied.value = true;
+    clearCopyTimer();
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      copied.value = false;
+    }, 2000);
   }
 
   function openAuthUrl(): void {
     const target = session.value?.authorize_url || session.value?.verification_url;
-    if (!target || typeof window === 'undefined') return;
+    if (!target || !isSafeHttpUrl(target) || typeof window === 'undefined') return;
     window.open(target, '_blank', 'noopener,noreferrer');
   }
 
   async function pollOnce(runId: number, pollId: string, intervalSec: number): Promise<void> {
     if (runId !== activeRun) return;
+    if (pollDeadline > 0 && Date.now() >= pollDeadline) {
+      clearTimer();
+      polling.value = false;
+      session.value = null;
+      const msg = 'Authorization session expired. Click Sign in to start a new one.';
+      localError.value = msg;
+      options.onError?.(msg);
+      return;
+    }
     try {
       const res =
         options.scope?.value === 'account'
@@ -147,8 +171,25 @@ export function useImportListOAuth(options: {
           ? await startAccountListOAuth(options.provider.value)
           : await startProviderImportListOAuth(options.provider.value);
       if (runId !== activeRun) return;
+      if (started.authorize_url && !isSafeHttpUrl(started.authorize_url)) {
+        const msg = 'Provider returned an unsafe authorization URL.';
+        localError.value = msg;
+        options.onError?.(msg);
+        return;
+      }
+      if (started.verification_url && !isSafeHttpUrl(started.verification_url)) {
+        const msg = 'Provider returned an unsafe verification URL.';
+        localError.value = msg;
+        options.onError?.(msg);
+        return;
+      }
       session.value = started;
       polling.value = true;
+      const ttlMs = Math.min(
+        MAX_POLL_WINDOW_MS,
+        Math.max(30, Number(started.expires_in) || 300) * 1000,
+      );
+      pollDeadline = Date.now() + ttlMs;
       statusText.value =
         started.flow_type === 'device_code'
           ? 'Enter the code on the activation page to authorize Marquee…'

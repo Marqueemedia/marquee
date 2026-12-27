@@ -466,7 +466,7 @@ async function submit(): Promise<void> {
         <div v-if="catsOpen" class="space-y-2.5 border-t border-border p-3 bg-bg">
           <div class="flex gap-2">
             <input
-              v-model="form.categoriesText"
+              v-model="form.categoriesText" aria-label="Indexer categories"
               type="text"
               placeholder="2000,5000,5070"
               class="field flex-1 font-mono text-base sm:text-xs"

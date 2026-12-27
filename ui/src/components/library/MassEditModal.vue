@@ -2,12 +2,13 @@
 /**
  * Mass Edit modal for bulk-updating version targets, queuing auto-search/organize, or removing targets.
  *
- * Owns bulk-edit form state, chunked target mutations, and bulk action confirmations.
- * Delegates post-edit routing-rule reconciliation to `useMassEditRouting.ts` and
- * `MassEditRoutingPreview.vue`. Respects `canDelete`, `canGrab`, and `readOnlyMode` props.
+ * Owns bulk-edit form state and chunked target mutations. Delegates bulk action buttons and
+ * confirmations to `MassEditBulkActions.vue`, and post-edit routing-rule reconciliation to
+ * `useMassEditRouting.ts` and `MassEditRoutingPreview.vue`.
+ * Respects `canDelete`, `canGrab`, and `readOnlyMode` props.
  */
 import { computed, ref, watch } from 'vue';
-import { FolderSync, Loader2, Trash2, Zap } from 'lucide-vue-next';
+import { FolderSync, Loader2, Zap } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { bulkAutoSearch } from '@/api/acquisition';
 import type { RootFolderResponse } from '@/api/libraries';
@@ -19,6 +20,7 @@ import { useMassEditRouting } from '@/composables/useMassEditRouting';
 import { ApiClientError, errorMessage } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 import { useJobsStore } from '@/stores/jobs';
+import MassEditBulkActions from './MassEditBulkActions.vue';
 import MassEditRoutingPreview from './MassEditRoutingPreview.vue';
 
 const BULK_EDIT_CHUNK_SIZE = 100;
@@ -105,6 +107,7 @@ const labelSuggestions = computed(() => {
 const jobsStore = useJobsStore();
 const workingTargetIds = ref<string[]>([]);
 const savedTargetIds = ref<Set<string>>(new Set());
+const pendingSavedCount = ref<number | null>(null);
 const saving = ref(false);
 const savingAction = ref<'apply' | 'applyAndSearch' | null>(null);
 const saveProgress = ref({ current: 0, total: 0 });
@@ -134,6 +137,7 @@ const {
     errorMsg.value = msg;
   },
   onCompleted: (count) => {
+    pendingSavedCount.value = null;
     emit('saved', { count, searched: false });
     emit('close');
   },
@@ -163,6 +167,15 @@ const hasChanges = computed(
     addTagId.value !== '' ||
     removeTagId.value !== '',
 );
+
+function handleClose(): void {
+  if (pendingSavedCount.value !== null) {
+    const count = pendingSavedCount.value;
+    pendingSavedCount.value = null;
+    emit('saved', { count, searched: false });
+  }
+  emit('close');
+}
 
 async function loadOptions(): Promise<void> {
   const needProfiles = !props.profiles || props.profiles.length === 0;
@@ -230,15 +243,17 @@ async function applyBulk(andSearch = false): Promise<void> {
       jobsStore.track(String(job.job_id), job.kind || 'target_search');
       emit('searchQueued', { jobId: String(job.job_id), count: ids.length });
     }
-    emit('saved', { count: ids.length, searched: andSearch });
 
     if (!andSearch && routingFieldsChanged) {
       const hasMatches = await checkPostEditRouting(ids);
       if (hasMatches) {
+        pendingSavedCount.value = ids.length;
         statusMsg.value = '';
         return;
       }
     }
+    pendingSavedCount.value = null;
+    emit('saved', { count: ids.length, searched: andSearch });
     emit('close');
   } catch (err) {
     const msg = errorMessage(err, 'Bulk update failed.');
@@ -353,10 +368,12 @@ watch(
     if (!isOpen) {
       workingTargetIds.value = [];
       savedTargetIds.value = new Set();
+      pendingSavedCount.value = null;
       return;
     }
     workingTargetIds.value = [...props.targetIds];
     savedTargetIds.value = new Set();
+    pendingSavedCount.value = null;
     errorMsg.value = '';
     statusMsg.value = '';
     confirmBulkSearch.value = false;
@@ -384,7 +401,7 @@ watch(
     :busy="isBusy"
     :title="`Mass Edit (${activeTargetIds.length} selected)`"
     size="md"
-    @close="emit('close')"
+    @close="handleClose"
   >
     <div class="space-y-4">
       <div
@@ -404,333 +421,158 @@ watch(
       />
 
       <template v-else>
-      <p class="text-xs text-muted">
-        Only fields you change below will be updated across the selected targets.
-      </p>
+        <p class="text-xs text-muted">
+          Only fields you change below will be updated across the selected targets.
+        </p>
 
-      <div
-        v-if="tagConflict"
-        role="alert"
-        class="border border-warn/50 bg-warn-soft px-3 py-2 text-xs text-warn rounded-ui"
-      >
-        Add Tag and Remove Tag cannot be the same tag.
-      </div>
-
-      <div
-        v-if="statusMsg"
-        role="status"
-        class="border border-ok/40 bg-ok-soft px-3 py-2 text-xs font-mono text-ok rounded-ui"
-      >
-        {{ statusMsg }}
-      </div>
-
-      <div class="grid gap-3 sm:grid-cols-2">
-        <div class="space-y-1">
-          <label for="mass-edit-version-label" class="block micro-label">Version Label</label>
-          <input
-            id="mass-edit-version-label"
-            v-model="versionLabel"
-            type="text"
-            list="mass-edit-version-label-list"
-            placeholder="No Change (e.g. 1080p, 4K)"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          />
-          <datalist id="mass-edit-version-label-list">
-            <option v-for="lbl in labelSuggestions" :key="lbl" :value="lbl" />
-          </datalist>
-        </div>
-
-        <div class="space-y-1">
-          <label for="mass-edit-monitoring" class="block micro-label">Monitoring</label>
-          <select
-            id="mass-edit-monitoring"
-            v-model="monitoredChoice"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          >
-            <option value="unchanged">No Change</option>
-            <option value="true">Monitor</option>
-            <option value="false">Unmonitor</option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label for="mass-edit-profile" class="block micro-label">Quality Profile</label>
-          <select
-            id="mass-edit-profile"
-            v-model="profileId"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          >
-            <option value="">No Change</option>
-            <option value="__clear__">Clear (No Profile)</option>
-            <option v-for="p in effectiveProfiles" :key="String(p.id)" :value="String(p.id)">
-              {{ formatProfileOption(p) }}
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label for="mass-edit-min-avail" class="block micro-label">Minimum Availability</label>
-          <select
-            id="mass-edit-min-avail"
-            v-model="minAvailability"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          >
-            <option value="">No Change</option>
-            <option value="announced">Announced</option>
-            <option value="in_cinemas">In Cinemas</option>
-            <option value="released">Released</option>
-          </select>
-        </div>
-
-        <div v-if="rootFolders.length > 1" class="space-y-1">
-          <label for="mass-edit-root-folder" class="block micro-label">Root Folder</label>
-          <select
-            id="mass-edit-root-folder"
-            v-model="rootFolderId"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          >
-            <option value="">No Change</option>
-            <option v-for="rf in rootFolders" :key="String(rf.id)" :value="String(rf.id)">
-              {{ rf.path }}
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1">
-          <label for="mass-edit-add-tag" class="block micro-label">Add Tag</label>
-          <select
-            id="mass-edit-add-tag"
-            v-model="addTagId"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          >
-            <option value="">None</option>
-            <option v-for="t in effectiveTags" :key="String(t.id)" :value="String(t.id)">
-              {{ t.name }}
-            </option>
-          </select>
-        </div>
-
-        <div class="space-y-1" :class="rootFolders.length > 1 ? 'sm:col-span-2' : ''">
-          <label for="mass-edit-remove-tag" class="block micro-label">Remove Tag</label>
-          <select
-            id="mass-edit-remove-tag"
-            v-model="removeTagId"
-            :disabled="isBusy"
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
-          >
-            <option value="">None</option>
-            <option v-for="t in effectiveTags" :key="String(t.id)" :value="String(t.id)">
-              {{ t.name }}
-            </option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Bulk Actions: Search & Remove -->
-      <div class="border-t border-border pt-3 space-y-2.5">
-        <span class="micro-label">BULK ACTIONS</span>
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="!canGrab || isBusy || activeTargetIds.length === 0"
-            :title="!canGrab ? 'Requires queue.manage permission' : undefined"
-            @click="
-              confirmBulkSearch = !confirmBulkSearch;
-              if (confirmBulkSearch) {
-                confirmBulkOrganize = false;
-                confirmBulkDelete = false;
-              }
-            "
-          >
-            <Loader2 v-if="searchingBulk" class="h-3.5 w-3.5 animate-spin" />
-            <Zap v-else class="h-3.5 w-3.5" />
-            <span>Auto-Search Selected ({{ activeTargetIds.length }})…</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="readOnlyMode || isBusy || activeTargetIds.length === 0"
-            :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
-            @click="
-              confirmBulkOrganize = !confirmBulkOrganize;
-              if (confirmBulkOrganize) {
-                confirmBulkSearch = false;
-                confirmBulkDelete = false;
-              }
-            "
-          >
-            <Loader2 v-if="organizingBulk" class="h-3.5 w-3.5 animate-spin" />
-            <FolderSync v-else class="h-3.5 w-3.5" />
-            <span>Organize &amp; Rename ({{ activeTargetIds.length }})…</span>
-          </button>
-          <button
-            v-if="canDelete"
-            type="button"
-            class="btn btn-sm text-err"
-            :disabled="isBusy || activeTargetIds.length === 0"
-            @click="
-              confirmBulkDelete = !confirmBulkDelete;
-              if (confirmBulkDelete) {
-                confirmBulkSearch = false;
-                confirmBulkOrganize = false;
-              }
-            "
-          >
-            <Trash2 class="h-3.5 w-3.5" />
-            <span>Remove Selected…</span>
-          </button>
+        <div
+          v-if="tagConflict"
+          role="alert"
+          class="border border-warn/50 bg-warn-soft px-3 py-2 text-xs text-warn rounded-ui"
+        >
+          Add Tag and Remove Tag cannot be the same tag.
         </div>
 
         <div
-          v-if="confirmBulkSearch && canGrab"
-          class="border border-accent/40 bg-accent-soft rounded-ui p-3 space-y-2.5 text-xs"
+          v-if="statusMsg"
+          role="status"
+          class="border border-ok/40 bg-ok-soft px-3 py-2 text-xs font-mono text-ok rounded-ui"
         >
-          <p class="text-fg font-medium">
-            {{
-              hasChanges
-                ? `Save your edits above and queue background search for ${activeTargetIds.length} selected target(s)?`
-                : `Queue background search and auto-grab for ${activeTargetIds.length} selected target(s)?`
-            }}
-          </p>
-          <p class="text-[11px] text-muted">
-            Runs in the background paced to your indexer rate limits so you can close this modal and keep browsing.
-          </p>
-          <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              class="btn btn-sm"
+          {{ statusMsg }}
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="space-y-1">
+            <label for="mass-edit-version-label" class="block micro-label">Version Label</label>
+            <input
+              id="mass-edit-version-label"
+              v-model="versionLabel"
+              type="text"
+              list="mass-edit-version-label-list"
+              placeholder="No Change (e.g. 1080p, 4K)"
               :disabled="isBusy"
-              @click="confirmBulkSearch = false"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            />
+            <datalist id="mass-edit-version-label-list">
+              <option v-for="lbl in labelSuggestions" :key="lbl" :value="lbl" />
+            </datalist>
+          </div>
+
+          <div class="space-y-1">
+            <label for="mass-edit-monitoring" class="block micro-label">Monitoring</label>
+            <select
+              id="mass-edit-monitoring"
+              v-model="monitoredChoice"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
             >
-              Cancel
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-primary"
-              :disabled="isBusy || activeTargetIds.length === 0 || (hasChanges && tagConflict)"
-              @click="hasChanges ? applyBulk(true) : runBulkSearch()"
+              <option value="unchanged">No Change</option>
+              <option value="true">Monitor</option>
+              <option value="false">Unmonitor</option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label for="mass-edit-profile" class="block micro-label">Quality Profile</label>
+            <select
+              id="mass-edit-profile"
+              v-model="profileId"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
             >
-              <Loader2 v-if="searchingBulk || savingAction === 'applyAndSearch'" class="h-3.5 w-3.5 animate-spin" />
-              <span>
-                {{
-                  hasChanges
-                    ? `Save & Start Auto-Search (${activeTargetIds.length})`
-                    : `Start Auto-Search (${activeTargetIds.length})`
-                }}
-              </span>
-            </button>
+              <option value="">No Change</option>
+              <option value="__clear__">Clear (No Profile)</option>
+              <option v-for="p in effectiveProfiles" :key="String(p.id)" :value="String(p.id)">
+                {{ formatProfileOption(p) }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label for="mass-edit-min-avail" class="block micro-label">Minimum Availability</label>
+            <select
+              id="mass-edit-min-avail"
+              v-model="minAvailability"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">No Change</option>
+              <option value="announced">Announced</option>
+              <option value="in_cinemas">In Cinemas</option>
+              <option value="released">Released</option>
+            </select>
+          </div>
+
+          <div v-if="rootFolders.length > 1" class="space-y-1">
+            <label for="mass-edit-root-folder" class="block micro-label">Root Folder</label>
+            <select
+              id="mass-edit-root-folder"
+              v-model="rootFolderId"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">No Change</option>
+              <option v-for="rf in rootFolders" :key="String(rf.id)" :value="String(rf.id)">
+                {{ rf.path }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label for="mass-edit-add-tag" class="block micro-label">Add Tag</label>
+            <select
+              id="mass-edit-add-tag"
+              v-model="addTagId"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">None</option>
+              <option v-for="t in effectiveTags" :key="String(t.id)" :value="String(t.id)">
+                {{ t.name }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1" :class="rootFolders.length > 1 ? 'sm:col-span-2' : ''">
+            <label for="mass-edit-remove-tag" class="block micro-label">Remove Tag</label>
+            <select
+              id="mass-edit-remove-tag"
+              v-model="removeTagId"
+              :disabled="isBusy"
+              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
+            >
+              <option value="">None</option>
+              <option v-for="t in effectiveTags" :key="String(t.id)" :value="String(t.id)">
+                {{ t.name }}
+              </option>
+            </select>
           </div>
         </div>
 
-        <div
-          v-if="confirmBulkOrganize && !readOnlyMode"
-          class="border border-warn/40 bg-warn-soft rounded-ui p-3 space-y-2.5 text-xs"
-        >
-          <p class="text-warn font-medium">
-            Rename and organize files on disk for {{ activeTargetIds.length }} selected target(s) using
-            your active Media Management naming templates?
-          </p>
-          <p class="text-[11px] text-muted">
-            Existing files on disk will be moved/renamed in the background. Use Media Management
-            Settings &rarr; Bulk Organize if you want to inspect per-file diffs first.
-          </p>
-          <div class="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="organizingBulk"
-              @click="confirmBulkOrganize = false"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-primary"
-              :disabled="organizingBulk || activeTargetIds.length === 0"
-              @click="runBulkOrganize"
-            >
-              <Loader2 v-if="organizingBulk" class="h-3.5 w-3.5 animate-spin" />
-              <span>Confirm Organize &amp; Rename</span>
-            </button>
-          </div>
-        </div>
-
-        <div
-          v-if="confirmBulkDelete && canDelete"
-          class="border border-err/40 bg-err-soft rounded-ui p-3 space-y-2.5 text-xs"
-        >
-          <p class="text-err font-medium">
-            {{
-              deleteFilesOnRemove && !readOnlyMode
-                ? `Remove ${activeTargetIds.length} target(s) from Marquee and delete their media files from disk?`
-                : `Remove ${activeTargetIds.length} target(s) from Marquee? Files on disk will be preserved.`
-            }}
-          </p>
-          <div class="flex flex-col gap-1.5">
-            <label
-              class="inline-flex items-center gap-2 text-fg"
-              :class="readOnlyMode ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
-              :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
-            >
-              <input
-                v-model="deleteFilesOnRemove"
-                type="checkbox"
-                :disabled="readOnlyMode || isBusy"
-                class="accent-[var(--accent)]"
-              />
-              <span>Also delete media files from disk</span>
-            </label>
-            <p
-              v-if="deleteFilesOnRemove && !readOnlyMode"
-              class="pl-6 text-[11px] font-mono text-muted break-all"
-            >
-              {{
-                recycleBinPath
-                  ? `Recycle Bin enabled: deleted files move to ${recycleBinPath}.`
-                  : 'Recycle Bin is off: files will be permanently deleted from disk.'
-              }}
-            </p>
-            <label class="inline-flex items-center gap-2 text-fg cursor-pointer">
-              <input
-                v-model="addExclusionsOnDelete"
-                type="checkbox"
-                :disabled="isBusy"
-                class="accent-[var(--accent)]"
-              />
-              <span>Add removed items to import exclusion list</span>
-            </label>
-          </div>
-          <div class="flex gap-2">
-            <button
-              type="button"
-              class="btn btn-sm bg-err text-white border-err"
-              :disabled="isBusy"
-              @click="runBulkDelete"
-            >
-              <Loader2 v-if="deletingBulk" class="h-3.5 w-3.5 animate-spin" />
-              <span v-if="deletingBulk && deleteProgress.total > 0">
-                Removing {{ deleteProgress.current }} / {{ deleteProgress.total }}…
-              </span>
-              <span v-else>Confirm Remove ({{ activeTargetIds.length }})</span>
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="isBusy"
-              @click="confirmBulkDelete = false"
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      </div>
+        <MassEditBulkActions
+          v-model:confirm-bulk-search="confirmBulkSearch"
+          v-model:confirm-bulk-organize="confirmBulkOrganize"
+          v-model:confirm-bulk-delete="confirmBulkDelete"
+          v-model:delete-files-on-remove="deleteFilesOnRemove"
+          v-model:add-exclusions-on-delete="addExclusionsOnDelete"
+          :active-count="activeTargetIds.length"
+          :has-changes="hasChanges"
+          :tag-conflict="tagConflict"
+          :is-busy="isBusy"
+          :searching-bulk="searchingBulk"
+          :organizing-bulk="organizingBulk"
+          :deleting-bulk="deletingBulk"
+          :saving-apply-and-search="savingAction === 'applyAndSearch'"
+          :delete-progress="deleteProgress"
+          :can-grab="canGrab"
+          :can-delete="canDelete"
+          :read-only-mode="readOnlyMode"
+          :recycle-bin-path="recycleBinPath"
+          @run-bulk-search="runBulkSearch"
+          @apply-and-search="applyBulk(true)"
+          @run-bulk-organize="runBulkOrganize"
+          @run-bulk-delete="runBulkDelete"
+        />
       </template>
     </div>
 
@@ -740,7 +582,7 @@ watch(
           type="button"
           :disabled="isBusy"
           class="h-9 border border-border bg-bg px-3.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          @click="emit('close')"
+          @click="handleClose"
         >
           Keep Here
         </button>
@@ -760,7 +602,7 @@ watch(
           type="button"
           :disabled="isBusy"
           class="h-9 border border-border bg-bg px-3.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          @click="emit('close')"
+          @click="handleClose"
         >
           Cancel
         </button>

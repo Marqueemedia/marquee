@@ -142,19 +142,24 @@ function mapPeople(results: PersonSearchResultResponse[]): PersonSearchMatch[] {
 export async function globalSearch(
   query: string,
   signal?: AbortSignal,
-  options?: GlobalSearchOptions,
+  options?: GlobalSearchOptions & { canViewLibrary?: boolean },
 ): Promise<GlobalSearchResponse> {
   const term = query.trim();
   if (!term) {
     return { in_library: [], people: [], discover: [], endpointAvailable: true };
   }
 
+  const canViewLibrary = options?.canViewLibrary ?? true;
   const [browse, peopleRes, movies, series] = await Promise.allSettled([
-    api.get('/api/v1/libraries/browse', {
-      query: { search: term, page_size: IN_LIBRARY_LIMIT * 2 },
-      signal,
-    }),
-    api.get('/api/v1/people/search', { query: { q: term, limit: PEOPLE_LIMIT }, signal }),
+    canViewLibrary
+      ? api.get('/api/v1/libraries/browse', {
+          query: { search: term, page_size: IN_LIBRARY_LIMIT * 2 },
+          signal,
+        })
+      : Promise.resolve({ items: [] as BrowseTargetCardResponse[] }),
+    canViewLibrary
+      ? api.get('/api/v1/people/search', { query: { q: term, limit: PEOPLE_LIMIT }, signal })
+      : Promise.resolve([] as PersonSearchResultResponse[]),
     api.get('/api/v1/media/lookup', { query: { term, media_type: 'movie' }, signal }),
     api.get('/api/v1/media/lookup', { query: { term, media_type: 'series' }, signal }),
   ]);
@@ -173,8 +178,7 @@ export async function globalSearch(
   );
 
   const allFailed =
-    browse.status === 'rejected' &&
-    peopleRes.status === 'rejected' &&
+    (!canViewLibrary || (browse.status === 'rejected' && peopleRes.status === 'rejected')) &&
     movies.status === 'rejected' &&
     series.status === 'rejected';
   return { in_library: inLibrary, people, discover, endpointAvailable: !allFailed };

@@ -41,7 +41,7 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
-const isAdmin = computed(() => Boolean(auth.principal?.roles.includes('Admin')));
+const isAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
 
 const formEl = ref<HTMLFormElement | null>(null);
 const saving = ref(false);

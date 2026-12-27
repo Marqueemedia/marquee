@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Tabular desktop ledger and stacked mobile cards layout for library browsing.
+ */
 import { RouterLink } from 'vue-router';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { mediaPosterUrl } from '@/lib/artwork';
@@ -50,10 +53,9 @@ const emit = defineEmits<{
           <tr
             v-for="card in items"
             :key="String(card.version_target_id)"
-            class="hover:bg-obi/50 cursor-pointer"
-            @click="selectMode ? emit('toggleSelect', String(card.version_target_id)) : emit('openCard', card)"
+            class="hover:bg-obi/50"
           >
-            <td v-if="selectMode" class="px-3 py-2" @click.stop>
+            <td v-if="selectMode" class="px-3 py-2">
               <input
                 type="checkbox"
                 :checked="selectedIds.has(String(card.version_target_id))"
@@ -63,7 +65,11 @@ const emit = defineEmits<{
               />
             </td>
             <td class="px-3.5 py-2 max-w-xs">
-              <div class="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                class="flex w-full items-center gap-2.5 min-w-0 text-left cursor-pointer rounded-ui focus-visible:outline-2 focus-visible:outline-accent"
+                @click="selectMode ? emit('toggleSelect', String(card.version_target_id)) : emit('openCard', card)"
+              >
                 <img
                   v-if="mediaPosterUrl(card, 250)"
                   :src="mediaPosterUrl(card, 250)!"
@@ -89,7 +95,7 @@ const emit = defineEmits<{
                     {{ card.year || '—' }} · {{ card.media_type.toUpperCase() }}{{ card.content_rating ? ` · ${card.content_rating}` : '' }}
                   </div>
                 </div>
-              </div>
+              </button>
             </td>
             <td class="px-3 py-2 font-mono text-[11px] text-fg">
               {{ card.best_resolution ? [card.best_resolution, card.best_hdr].filter(Boolean).join(' ') : '—' }}

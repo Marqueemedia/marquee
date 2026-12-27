@@ -5,7 +5,7 @@
  * sequence-number cancellation, and draft mutation handlers. Pure label/folder-path/validation
  * calculations live in `addMediaRoutingHelpers.ts`.
  */
-import { computed, ref, type Ref } from 'vue';
+import { computed, onScopeDispose, ref, type Ref } from 'vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import type { MediaLookupResult, MediaType } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
@@ -64,6 +64,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
   const routingEvalSeqs = new Map<string, number>();
   const editionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let existingTargetsSeq = 0;
+  let optionsSeq = 0;
 
   const matchingLibraries = computed(() =>
     libraries.value.filter((l) => l.media_type === opts.activeType.value && l.enabled),
@@ -510,6 +511,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
   }
 
   async function loadOptions(): Promise<void> {
+    const seq = ++optionsSeq;
     loadingMeta.value = true;
     try {
       const [libs, profs, loadedTags, versionSettings] = await Promise.all([
@@ -518,6 +520,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
         listTags().catch(() => [] as TagResponse[]),
         getVersionsSettings().catch(() => null),
       ]);
+      if (seq !== optionsSeq) return;
       libraries.value = libs;
       profiles.value = profs;
       tags.value = loadedTags;
@@ -533,13 +536,20 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       }
       syncDraftsForCurrentType();
     } catch (err) {
+      if (seq !== optionsSeq) return;
       opts.onError(
         err instanceof ApiClientError ? err.message : 'Unable to load libraries and profiles.',
       );
     } finally {
-      loadingMeta.value = false;
+      if (seq === optionsSeq) {
+        loadingMeta.value = false;
+      }
     }
   }
+
+  onScopeDispose(() => {
+    clearDraftTimers();
+  });
 
   function resetRoutingState(): void {
     clearDraftTimers();

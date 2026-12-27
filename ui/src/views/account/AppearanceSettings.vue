@@ -331,7 +331,7 @@ function handleRadiusKeydown(event: KeyboardEvent, index: number): void {
         <div class="flex flex-wrap items-center gap-3">
           <input
             type="text"
-            :placeholder="t('appearance.preview.searchPlaceholder')"
+            :aria-label="t('appearance.preview.searchPlaceholder')" :placeholder="t('appearance.preview.searchPlaceholder')"
             class="field-input max-w-xs"
             readonly
           />

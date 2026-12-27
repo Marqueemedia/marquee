@@ -224,7 +224,7 @@ const showRecycleBrowser = ref(false);
             <span class="micro-label">Recycle Bin Path (optional)</span>
             <div class="flex gap-2">
               <input
-                v-model="config.recycle_bin_path"
+                v-model="config.recycle_bin_path" aria-label="Recycle bin path"
                 type="text"
                 class="field font-mono text-base sm:text-sm flex-1 min-w-0"
                 placeholder="/media/.recycle"

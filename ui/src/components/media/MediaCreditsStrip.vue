@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Horizontal cast and crew credits rail with keyboard-accessible category tabs.
+ */
 import { computed, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Users } from 'lucide-vue-next';
@@ -52,12 +55,27 @@ function initials(name: string): string {
         <span class="micro-label">CAST &amp; CREW</span>
       </div>
 
-      <div class="flex items-center gap-1" role="tablist" aria-label="Credits category">
+      <div
+        class="flex items-center gap-1"
+        role="tablist"
+        aria-label="Credits category"
+        @keydown.left.prevent="
+          if (castList.length > 0 && crewList.length > 0) {
+            activeTab = activeTab === 'cast' ? 'crew' : 'cast';
+          }
+        "
+        @keydown.right.prevent="
+          if (castList.length > 0 && crewList.length > 0) {
+            activeTab = activeTab === 'cast' ? 'crew' : 'cast';
+          }
+        "
+      >
         <button
           v-if="castList.length > 0"
           type="button"
           role="tab"
           :aria-selected="activeTab === 'cast'"
+          :tabindex="activeTab === 'cast' ? 0 : -1"
           class="px-2 py-0.5 font-mono text-[11px] border rounded-chip cursor-pointer transition-colors"
           :class="
             activeTab === 'cast'
@@ -73,6 +91,7 @@ function initials(name: string): string {
           type="button"
           role="tab"
           :aria-selected="activeTab === 'crew'"
+          :tabindex="activeTab === 'crew' ? 0 : -1"
           class="px-2 py-0.5 font-mono text-[11px] border rounded-chip cursor-pointer transition-colors"
           :class="
             activeTab === 'crew'

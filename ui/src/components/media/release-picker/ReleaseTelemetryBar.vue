@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Summary strip showing indexer query counts, rejections, and errors in the release picker.
+ */
 import { Loader2, RefreshCw } from 'lucide-vue-next';
 import type { TargetSearchResponse } from '@/api/acquisition';
 

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Interactive release-name tester showing real-time quality and custom format scoring.
+ */
 import { Check, FlaskConical, Loader2, X } from 'lucide-vue-next';
 import type { SimulationResponse } from '@/api/quality';
 
@@ -36,7 +39,7 @@ const emit = defineEmits<{
         <!-- Custom Release Tester -->
         <div class="flex flex-col sm:flex-row gap-1.5">
           <input
-            :value="customReleaseTitle"
+            :value="customReleaseTitle" aria-label="Release title to test"
             type="text"
             placeholder="Test any release name…"
             class="field flex-1 min-w-0 font-mono text-base sm:text-xs"

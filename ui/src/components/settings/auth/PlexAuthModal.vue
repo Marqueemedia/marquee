@@ -441,7 +441,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
             </div>
             <input
               v-if="showManualMachineId"
-              v-model="draft.machineId"
+              v-model="draft.machineId" aria-label="Plex server machine ID"
               type="text"
               class="field font-mono text-base sm:text-sm"
               placeholder="e.g. 9f8e7d6c5b4a3210..."

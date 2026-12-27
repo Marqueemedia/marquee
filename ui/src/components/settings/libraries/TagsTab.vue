@@ -41,7 +41,7 @@ async function handleCreateTag(): Promise<void> {
   <section class="space-y-4">
     <form v-if="canManage" class="flex gap-2 max-w-md" @submit.prevent="handleCreateTag">
       <input
-        v-model="newTagName"
+        v-model="newTagName" aria-label="New tag name"
         type="text"
         class="field text-base sm:text-sm flex-1"
         placeholder="New tag name (e.g. 4k, kid tv shows, anime-bd)"

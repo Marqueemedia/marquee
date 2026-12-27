@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+/**
+ * Requester-mode home dashboard with quota summary, watchlist, requests, and discovery.
+ */
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {
   AlertTriangle,
@@ -60,8 +63,11 @@ const discoverShelf = ref<'trending' | 'tv'>('trending');
 
 const canViewLibrary = computed(() => auth.hasPermission('library.view'));
 let discoverSeq = 0;
+let homeLoadSeq = 0;
+let sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function loadHome(): Promise<void> {
+  const seq = ++homeLoadSeq;
   loading.value = true;
   const discSeq = ++discoverSeq;
   const [qRes, sumRes, reqRes, wlRes, discRes, recRes, plexRes] = await Promise.allSettled([
@@ -76,6 +82,7 @@ async function loadHome(): Promise<void> {
     getAccountPlexStatus(),
   ]);
 
+  if (seq !== homeLoadSeq) return;
   if (qRes.status === 'fulfilled') quota.value = qRes.value;
   if (sumRes.status === 'fulfilled') summary.value = sumRes.value;
   if (reqRes.status === 'fulfilled') myRequests.value = reqRes.value.items;
@@ -84,6 +91,14 @@ async function loadHome(): Promise<void> {
   if (recRes.status === 'fulfilled') recentItems.value = recRes.value.items;
   if (plexRes.status === 'fulfilled') plexStatus.value = plexRes.value;
   loading.value = false;
+}
+
+function scheduleHomeReload(): void {
+  if (sseReloadTimer !== null) clearTimeout(sseReloadTimer);
+  sseReloadTimer = setTimeout(() => {
+    sseReloadTimer = null;
+    void loadHome();
+  }, 350);
 }
 
 async function handleSyncPlex(): Promise<void> {
@@ -189,9 +204,16 @@ onMounted(() => {
   void loadHome();
 });
 
-useSseEvent('request.created', () => void loadHome());
-useSseEvent('request.updated', () => void loadHome());
-useSseEvent('watchlist.updated', () => void loadHome());
+onBeforeUnmount(() => {
+  if (sseReloadTimer !== null) {
+    clearTimeout(sseReloadTimer);
+    sseReloadTimer = null;
+  }
+});
+
+useSseEvent('request.created', scheduleHomeReload);
+useSseEvent('request.updated', scheduleHomeReload);
+useSseEvent('watchlist.updated', scheduleHomeReload);
 </script>
 
 <template>
@@ -486,7 +508,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
               </button>
               <ObiPosterPlate
                 :title="entry.title"
-                :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
+                :year="entry.release_date ? (Number(entry.release_date.slice(0, 4)) || null) : (entry.year ?? null)"
                 :poster-url="entry.poster_url"
                 :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
                 :show-monitored-dot="false"

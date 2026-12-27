@@ -264,10 +264,10 @@ function triggerMenuAction(action: () => void): void {
 </script>
 
 <template>
-  <section class="relative overflow-hidden rounded-xl border border-border bg-card shadow-xs">
+  <section class="relative rounded-xl border border-border bg-card shadow-xs">
     <!-- v1 Cinematic Backdrop Hero -->
     <div
-      class="pointer-events-none absolute inset-0 overflow-hidden"
+      class="pointer-events-none absolute inset-0 overflow-hidden rounded-xl"
       aria-hidden="true"
     >
       <img
@@ -333,6 +333,7 @@ function triggerMenuAction(action: () => void): void {
             "
             :disabled="watchlistBusy"
             :aria-pressed="inWatchlist"
+            :aria-label="inWatchlist ? 'Remove from watchlist' : 'Add to watchlist'"
             @click="emit('toggleWatchlist')"
           >
             <Loader2 v-if="watchlistBusy" class="h-3.5 w-3.5 animate-spin" />
@@ -357,6 +358,7 @@ function triggerMenuAction(action: () => void): void {
             class="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 bg-bg/60 px-2.5 text-xs font-medium text-fg backdrop-blur-xs hover:bg-bg/85 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             :disabled="isBusy"
             title="Rescan disk folders"
+            aria-label="Rescan disk folders"
             @click="emit('rescan')"
           >
             <Loader2 v-if="busyAction === 'rescan'" class="h-3.5 w-3.5 animate-spin" />
@@ -396,7 +398,7 @@ function triggerMenuAction(action: () => void): void {
                 v-if="menuOpen"
                 role="menu"
                 aria-label="Title actions"
-                class="absolute right-0 mt-1.5 w-56 rounded-xl border border-border bg-card shadow-lg py-1 z-30 text-xs overflow-hidden"
+                class="absolute right-0 mt-1.5 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card shadow-lg py-1 z-30 text-xs overflow-hidden"
                 @keydown="handleMenuKeydown"
               >
               <button

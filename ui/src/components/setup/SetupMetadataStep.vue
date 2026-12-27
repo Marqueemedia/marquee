@@ -219,7 +219,7 @@ const relayActive = computed(
       <button
         type="button"
         class="btn btn-sm"
-        :disabled="Boolean(metadata.testing.value)"
+        :disabled="Boolean(metadata.testing.value) || metadata.loading.value || metadata.saving.value"
         @click="metadata.runTest('tvdb')"
       >
         <Loader2 v-if="metadata.testing.value === 'tvdb'" class="h-3.5 w-3.5 animate-spin" />
@@ -229,7 +229,7 @@ const relayActive = computed(
       <button
         type="button"
         class="btn btn-sm"
-        :disabled="Boolean(metadata.testing.value)"
+        :disabled="Boolean(metadata.testing.value) || metadata.loading.value || metadata.saving.value"
         @click="metadata.runTest('tmdb')"
       >
         <Loader2 v-if="metadata.testing.value === 'tmdb'" class="h-3.5 w-3.5 animate-spin" />

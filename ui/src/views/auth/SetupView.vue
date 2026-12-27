@@ -349,7 +349,7 @@ onMounted(() => {
 
             <template v-else-if="currentStep === 'finish'">
               <button
-                v-if="libraries.length > 0"
+                v-if="libraries.length > 0 && !auth.readOnlyMode"
                 type="button"
                 class="btn"
                 :disabled="scanningOnFinish"

@@ -56,6 +56,27 @@ const shell = useShellStore();
 const toasts = useToastStore();
 
 const canManage = computed(() => auth.canManageRequests);
+const canViewLibrary = computed(() => auth.hasPermission('library.view'));
+const busyIds = ref<Set<string>>(new Set());
+function setBusy(id: string, busy: boolean): void {
+  const next = new Set(busyIds.value);
+  if (busy) next.add(id);
+  else next.delete(id);
+  busyIds.value = next;
+}
+function isBusy(id: string | number): boolean {
+  return busyIds.value.has(String(id));
+}
+function requestHref(req: MediaRequestResponse): string | null {
+  if (req.media_item_id && canViewLibrary.value) {
+    return `/media/${req.media_item_id}`;
+  }
+  if (req.tmdb_id) {
+    const kind = req.media_type === 'movie' ? 'movie' : 'tv';
+    return `/discover/${kind}/${req.tmdb_id}`;
+  }
+  return null;
+}
 const activeTab = ref<RequestTabId>(auth.hasPermission('requests.manage') ? 'pending' : 'mine');
 const statusFilter = ref<string>('');
 const mediaTypeFilter = ref<string>('');
@@ -69,7 +90,6 @@ const page = ref(1);
 const hasMore = ref(false);
 const summary = ref<RequestSummaryResponse | null>(null);
 const quota = ref<UserQuotaStatusResponse | null>(null);
-const busyId = ref<string | null>(null);
 
 // Decline modal state
 const declineTarget = ref<MediaRequestResponse | null>(null);
@@ -183,29 +203,34 @@ onUnmounted(() => {
 });
 
 async function handleApprove(req: MediaRequestResponse): Promise<void> {
+  const id = String(req.id);
+  if (isBusy(id)) return;
+  const seqAtStart = loadSeq;
   const prevItems = items.value.slice();
   const prevStatus = req.status;
-  busyId.value = String(req.id);
+  setBusy(id, true);
   actionError.value = '';
   // Optimistically reflect approval immediately
   if (activeTab.value === 'pending') {
-    items.value = items.value.filter((i) => String(i.id) !== String(req.id));
+    items.value = items.value.filter((i) => String(i.id) !== id);
   } else {
     req.status = 'approved';
   }
   try {
-    await approveRequest(String(req.id), {});
+    await approveRequest(id, {});
     toasts.success('Request approved', req.title);
     void shell.refreshRequestsSummary();
     await loadData(false);
   } catch (err) {
-    req.status = prevStatus;
-    items.value = prevItems;
+    if (seqAtStart === loadSeq) {
+      req.status = prevStatus;
+      items.value = prevItems;
+    }
     const msg = errorMessage(err, 'Failed to approve request.');
     actionError.value = msg;
     toasts.error('Approval failed', msg);
   } finally {
-    busyId.value = null;
+    setBusy(id, false);
   }
 }
 
@@ -237,10 +262,12 @@ async function confirmDecline(): Promise<void> {
 }
 
 async function handleRetry(req: MediaRequestResponse): Promise<void> {
-  busyId.value = String(req.id);
+  const id = String(req.id);
+  if (isBusy(id)) return;
+  setBusy(id, true);
   actionError.value = '';
   try {
-    await retryRequest(String(req.id));
+    await retryRequest(id);
     toasts.info('Request retry queued', req.title);
     void shell.refreshRequestsSummary();
     await loadData(false);
@@ -249,7 +276,7 @@ async function handleRetry(req: MediaRequestResponse): Promise<void> {
     actionError.value = msg;
     toasts.error('Retry failed', msg);
   } finally {
-    busyId.value = null;
+    setBusy(id, false);
   }
 }
 
@@ -368,6 +395,7 @@ function formatDate(iso: string): string {
 
           <button
             type="button"
+            aria-label="Refresh requests"
             class="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-obi cursor-pointer"
             :disabled="loading"
             @click="loadData(false)"
@@ -415,6 +443,7 @@ function formatDate(iso: string): string {
 
     <div
       v-if="actionError || loadError"
+      role="alert"
       class="flex items-start gap-2 rounded-lg border border-err/40 bg-err-soft px-3.5 py-2.5 text-xs text-err"
     >
       <AlertCircle class="h-4 w-4 shrink-0 mt-0.5" />
@@ -479,8 +508,8 @@ function formatDate(iso: string): string {
         <div class="flex items-start gap-3 min-w-0 flex-1">
           <!-- Poster -->
           <component
-            :is="req.media_item_id ? RouterLink : 'div'"
-            :to="req.media_item_id ? `/media/${req.media_item_id}` : undefined"
+            :is="requestHref(req) ? RouterLink : 'div'"
+            :to="requestHref(req) ?? undefined"
             class="h-20 w-14 shrink-0 overflow-hidden rounded border border-border bg-obi flex items-center justify-center"
           >
             <img
@@ -498,8 +527,8 @@ function formatDate(iso: string): string {
           <div class="min-w-0 flex-1 space-y-1.5">
             <div class="flex flex-wrap items-center gap-1.5">
               <RouterLink
-                v-if="req.media_item_id"
-                :to="`/media/${req.media_item_id}`"
+                v-if="requestHref(req)"
+                :to="requestHref(req)!"
                 class="text-sm font-semibold text-fg hover:text-accent transition-colors"
               >
                 {{ req.title }}
@@ -562,17 +591,17 @@ function formatDate(iso: string): string {
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-md border border-ok/40 bg-ok-soft px-3 py-1.5 text-xs font-medium text-ok hover:bg-ok/20 disabled:opacity-50 cursor-pointer"
-              :disabled="busyId === String(req.id)"
+              :disabled="isBusy(req.id)"
               @click="handleApprove(req)"
             >
-              <Loader2 v-if="busyId === String(req.id)" class="h-3.5 w-3.5 animate-spin" />
+              <Loader2 v-if="isBusy(req.id)" class="h-3.5 w-3.5 animate-spin" />
               <Check v-else class="h-3.5 w-3.5" />
               <span>Approve</span>
             </button>
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-md border border-err/40 bg-err-soft px-3 py-1.5 text-xs font-medium text-err hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              :disabled="busyId === String(req.id)"
+              :disabled="isBusy(req.id)"
               @click="openDecline(req)"
             >
               <X class="h-3.5 w-3.5" />
@@ -584,10 +613,10 @@ function formatDate(iso: string): string {
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              :disabled="busyId === String(req.id)"
+              :disabled="isBusy(req.id)"
               @click="handleRetry(req)"
             >
-              <Loader2 v-if="busyId === String(req.id)" class="h-3.5 w-3.5 animate-spin" />
+              <Loader2 v-if="isBusy(req.id)" class="h-3.5 w-3.5 animate-spin" />
               <RotateCcw v-else class="h-3.5 w-3.5" />
               <span>Retry</span>
             </button>
@@ -626,7 +655,7 @@ function formatDate(iso: string): string {
           <button
             type="button"
             class="rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
-            :disabled="page <= 1"
+            :disabled="page <= 1 || loading"
             @click="page -= 1; loadData(false)"
           >
             Previous
@@ -634,7 +663,7 @@ function formatDate(iso: string): string {
           <button
             type="button"
             class="rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
-            :disabled="!hasMore"
+            :disabled="!hasMore || loading"
             @click="page += 1; loadData(false)"
           >
             Next
@@ -662,7 +691,7 @@ function formatDate(iso: string): string {
           rows="3"
           maxlength="500"
           placeholder="e.g., Not yet released on digital, or already available in another library…"
-          class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+          class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
         />
       </div>
       <template #footer>

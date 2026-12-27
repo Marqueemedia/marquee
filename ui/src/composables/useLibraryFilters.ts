@@ -165,9 +165,15 @@ export function useLibraryFilters(opts: {
       yMin > yMax
     );
 
+    const toPosInt = (raw: string | null | undefined): number | undefined => {
+      if (!raw || !raw.trim()) return undefined;
+      const n = Number(raw.trim());
+      return Number.isInteger(n) && n > 0 ? n : undefined;
+    };
+
     return {
-      library_id: opts.libraryId.value ? Number(opts.libraryId.value) : undefined,
-      virtual_library_id: opts.virtualLibraryId.value ? Number(opts.virtualLibraryId.value) : undefined,
+      library_id: toPosInt(opts.libraryId.value),
+      virtual_library_id: toPosInt(opts.virtualLibraryId.value),
       media_type: filterMediaType.value || undefined,
       search: debouncedSearch.value.trim() || undefined,
       monitored,
@@ -181,14 +187,14 @@ export function useLibraryFilters(opts: {
       wanted_missing,
       wanted_cutoff,
       status: filterStatus.value || undefined,
-      quality_profile_id: filterProfileId.value ? Number(filterProfileId.value) : undefined,
+      quality_profile_id: toPosInt(filterProfileId.value),
       resolution: filterResolution.value || undefined,
       hdr: filterHdr.value || undefined,
       content_rating: filterContentRating.value || undefined,
       label: filterLabel.value || undefined,
-      genre_id: filterGenreId.value ? Number(filterGenreId.value) : undefined,
-      person_id: filterPersonId.value ? Number(filterPersonId.value) : undefined,
-      tag_id: filterTagId.value ? Number(filterTagId.value) : undefined,
+      genre_id: toPosInt(filterGenreId.value),
+      person_id: toPosInt(filterPersonId.value),
+      tag_id: toPosInt(filterTagId.value),
       year_min: validRange && Number.isFinite(yMin) ? yMin : undefined,
       year_max: validRange && Number.isFinite(yMax) ? yMax : undefined,
       starts_with: startsWith.value ?? undefined,

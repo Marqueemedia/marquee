@@ -241,11 +241,12 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
     episodeIds: string[],
   ): Promise<void> {
     if (!opts.targetId.value || !opts.canGrab.value || grabbingKey.value) return;
+    const capturedTargetId = opts.targetId.value;
     const key = releaseKey(rel);
     grabbingKey.value = key;
     try {
       const res = await grabRelease({
-        version_target_id: opts.targetId.value,
+        version_target_id: capturedTargetId,
         release_title: rel.title,
         download_url: rel.download_url_redacted,
         protocol: rel.protocol,
@@ -260,6 +261,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
         published_at: rel.published_at ?? null,
         bypass_delay: bypassDelay,
       });
+      if (!opts.open.value || opts.targetId.value !== capturedTargetId) return;
       grabStatus.value[key] = {
         outcome: res.outcome,
         message: res.outcome === 'delayed' ? 'Queued (Delayed)' : 'Grabbed',
@@ -267,6 +269,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
       overridePrompt.value = null;
       opts.onGrabbed();
     } catch (err) {
+      if (!opts.open.value || opts.targetId.value !== capturedTargetId) return;
       grabStatus.value[key] = {
         outcome: 'error',
         message: err instanceof ApiClientError ? err.message : 'Grab failed',

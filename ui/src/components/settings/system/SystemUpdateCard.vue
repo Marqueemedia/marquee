@@ -17,6 +17,7 @@ import {
   Sparkles,
 } from 'lucide-vue-next';
 import WhatsNewModal from '@/components/common/WhatsNewModal.vue';
+import { isSafeHttpUrl } from '@/lib/navigation';
 import {
   getChangelog,
   getUpdateCheck,
@@ -193,8 +194,8 @@ onMounted(() => void runUpdateCheck(false));
                 <span>Preview Changes</span>
               </button>
               <a
-                v-if="updateInfo.commit_url"
-                :href="updateInfo.commit_url"
+                v-if="isSafeHttpUrl(updateInfo.commit_url)"
+                :href="updateInfo.commit_url!"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="btn btn-sm shrink-0"

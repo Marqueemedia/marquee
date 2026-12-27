@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Split list-and-inspector studio layout for desktop library browsing.
+ */
 import LibraryQuickInspector from '@/components/library/LibraryQuickInspector.vue';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import type { QualityProfileResponse } from '@/api/quality';
@@ -56,16 +59,18 @@ const emit = defineEmits<{
             'bg-muted': cardTone(card) === 'muted',
           }"
         />
-        <input
+        <span
           v-if="selectMode"
-          type="checkbox"
-          tabindex="-1"
-          :checked="selectedIds.has(String(card.version_target_id))"
-          :aria-label="`Select ${card.title}`"
-          class="h-4 w-4 shrink-0 accent-accent cursor-pointer"
-          @click.stop
-          @change="emit('toggleSelect', String(card.version_target_id))"
-        />
+          aria-hidden="true"
+          class="flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] border text-[10px] font-bold leading-none"
+          :class="
+            selectedIds.has(String(card.version_target_id))
+              ? 'border-accent bg-accent text-accent-fg'
+              : 'border-border-strong bg-bg text-transparent'
+          "
+        >
+          ✓
+        </span>
         <img
           v-if="mediaPosterUrl(card, 250)"
           :src="mediaPosterUrl(card, 250)!"

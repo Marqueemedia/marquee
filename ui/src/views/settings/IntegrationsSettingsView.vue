@@ -360,7 +360,7 @@ onMounted(() => void load());
           </div>
           <div class="relative">
             <input
-              v-model="crossSeedForm.api_key"
+              v-model="crossSeedForm.api_key" aria-label="Cross-Seed API key"
               :type="crossSeedForm.show_api_key ? 'text' : 'password'"
               class="field font-mono text-base sm:text-sm pr-10"
               :placeholder="automation?.has_cross_seed_api_key ? '•••••••• (leave blank to keep)' : 'Enter X-Api-Key'"

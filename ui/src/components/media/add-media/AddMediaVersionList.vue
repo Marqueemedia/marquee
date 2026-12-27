@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Version target draft cards editor inside AddMediaModal.
+ */
 import { ref } from 'vue';
 import {
   AlertTriangle,
@@ -228,7 +231,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :id="`add-lib-${draft.key}`"
               :value="draft.libraryId"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateLibrary', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option v-for="lib in matchingLibraries" :key="String(lib.id)" :value="String(lib.id)">
@@ -245,7 +248,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :id="`add-prof-${draft.key}`"
               :value="draft.profileId"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateProfile', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option value="">Library Default</option>
@@ -263,7 +266,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :id="`add-rf-${draft.key}`"
               :value="draft.rootFolderId"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateRootFolder', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option v-if="rootFoldersFor(draft.libraryId).length === 0" value="">
@@ -286,7 +289,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :value="draft.label"
               :disabled="draft.created || submitting"
               placeholder="e.g. 4K Remux, Director's Cut"
-              class="h-10 sm:h-8 w-full border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               :class="validationErrors[draft.key] ? 'border-err/60' : 'border-border'"
               @input="emit('updateLabel', draft.key, ($event.target as HTMLInputElement).value)"
             />
@@ -301,7 +304,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               data-testid="version-language-select"
               :value="draft.preferredLanguage"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updatePreferredLanguage', draft.key, ($event.target as HTMLSelectElement).value)"
             >
               <option value="">Inherit Quality Profile</option>
@@ -323,7 +326,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               :value="draft.edition"
               :disabled="draft.created || submitting"
               placeholder="Director's Cut, Extended, IMAX..."
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @input="emit('updateEdition', draft.key, ($event.target as HTMLInputElement).value)"
             />
             <div class="flex flex-wrap gap-1.5">
@@ -355,7 +358,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
               data-testid="version-monitor-preset-select"
               :value="draft.monitorPreset"
               :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
               @change="emit('updateMonitorPreset', draft.key, ($event.target as HTMLSelectElement).value as MonitorPreset)"
             >
               <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
@@ -394,7 +397,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                 type="text"
                 :disabled="submitting"
                 placeholder="Add new tag (e.g. kids, 4k, anime)..."
-                class="h-9 sm:h-7 flex-1 min-w-0 border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                class="h-9 sm:h-7 flex-1 min-w-0 border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                 @keydown.enter.prevent="submitNewTag(draft.key)"
               />
               <button
@@ -449,7 +452,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                 :value="draft.edition"
                 :disabled="draft.created || submitting"
                 placeholder="Extended, Remastered, Uncut..."
-                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                 @input="emit('updateEdition', draft.key, ($event.target as HTMLInputElement).value)"
               />
             </div>
@@ -470,7 +473,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                   :value="draft.folderPath"
                   :placeholder="baseFolderName"
                   :disabled="draft.created || submitting"
-                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                   @input="emit('updateFolderPath', draft.key, ($event.target as HTMLInputElement).value)"
                 />
               </div>
@@ -490,7 +493,7 @@ function advancedSummary(draft: DraftVersionTarget): string {
                   :id="`add-rmode-${draft.key}`"
                   :value="draft.routingMode"
                   :disabled="draft.created || submitting"
-                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                  class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
                   @change="emit('updateRoutingMode', draft.key, ($event.target as HTMLSelectElement).value as RoutingMode)"
                 >
                   <option value="auto">Auto (follow rules)</option>

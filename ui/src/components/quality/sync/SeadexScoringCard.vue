@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * SeaDex anime release-group scoring sync configuration card.
+ */
 import { Loader2, Save, Sparkles } from 'lucide-vue-next';
 import { onMounted, reactive, ref } from 'vue';
 import {

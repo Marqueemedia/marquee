@@ -360,7 +360,9 @@ export function useGlobalSearch(options: UseGlobalSearchOptions) {
         return;
       }
 
-      const res = await globalSearch(trimmed, controller.signal);
+      const res = await globalSearch(trimmed, controller.signal, {
+        canViewLibrary: auth.hasPermission('library.view'),
+      });
       if (seq !== searchSeq || abortController !== controller) return;
       if (res.endpointAvailable) {
         inLibrary.value = res.in_library;

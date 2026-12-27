@@ -289,7 +289,7 @@ function toggleTag(tagId: string): void {
 }
 
 async function submitTarget(): Promise<void> {
-  if (!props.canManage) return;
+  if (!props.canManage || saving.value) return;
   if (!form.folder_path.trim()) {
     formError.value = 'Folder path is required.';
     return;

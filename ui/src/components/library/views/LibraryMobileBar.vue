@@ -160,7 +160,7 @@ useOverlayStack(anySheetOpen, {
           type="search"
           aria-label="Filter library titles"
           placeholder="Filter titles…"
-          class="h-10 w-full border border-border bg-card pl-8 pr-2.5 text-base text-fg rounded-ui focus:border-border-strong focus:outline-none"
+          class="h-10 w-full border border-border bg-card pl-8 pr-2.5 text-base text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
           @input="emit('update:searchText', ($event.target as HTMLInputElement).value)"
         />
       </div>
@@ -320,10 +320,10 @@ useOverlayStack(anySheetOpen, {
       aria-modal="true"
       aria-label="Sort and filters"
     >
-      <div class="absolute inset-0 bg-black/55 backdrop-blur-[1px]" @click="activeSheet = null" />
+      <div class="absolute inset-0 bg-black/55 backdrop-blur-[1px]" aria-hidden="true" @click="activeSheet = null" />
       <div
         ref="filterSheetPanelRef"
-        class="absolute inset-x-0 bottom-14 max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]"
+        class="absolute inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl"
       >
         <div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-bg/95 px-4 py-3 backdrop-blur-xs">
           <span class="font-mono text-xs font-semibold uppercase tracking-wider text-muted">
@@ -431,10 +431,10 @@ useOverlayStack(anySheetOpen, {
       aria-modal="true"
       aria-label="View and library actions"
     >
-      <div class="absolute inset-0 bg-black/55 backdrop-blur-[1px]" @click="activeSheet = null" />
+      <div class="absolute inset-0 bg-black/55 backdrop-blur-[1px]" aria-hidden="true" @click="activeSheet = null" />
       <div
         ref="actionsSheetPanelRef"
-        class="absolute inset-x-0 bottom-14 max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl pb-[env(safe-area-inset-bottom)]"
+        class="absolute inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] max-h-[75dvh] overflow-y-auto border-t border-border bg-bg rounded-t-2xl shadow-xl"
       >
         <div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-bg/95 px-4 py-3 backdrop-blur-xs">
           <span class="font-mono text-xs font-semibold uppercase tracking-wider text-muted">
@@ -528,20 +528,6 @@ useOverlayStack(anySheetOpen, {
                 <span>Select &amp; Mass Edit</span>
               </span>
               <span class="font-mono text-xs text-muted">{{ selectMode ? 'On' : 'Off' }}</span>
-            </button>
-
-            <button
-              v-if="viewMode !== 'split' && sortBy === 'sort_title'"
-              type="button"
-              class="flex w-full items-center justify-between rounded-ui border px-3 py-2.5 text-left text-sm font-medium cursor-pointer"
-              :class="showScrubber ? 'border-accent bg-accent-soft text-accent' : 'border-border bg-card text-fg'"
-              @click="
-                emit('update:showScrubber', !showScrubber);
-                activeSheet = null;
-              "
-            >
-              <span>A–Z Alphabet Scrubber</span>
-              <span class="font-mono text-xs text-muted">{{ showScrubber ? 'On' : 'Off' }}</span>
             </button>
 
             <button

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Modal for submitting movie/series media requests with profile, season, and watchlist controls.
+ */
 import { computed, ref, watch } from 'vue';
 import {
   AlertCircle,
@@ -261,26 +264,36 @@ function clearSeasons(): void {
 
 async function toggleWatchlist(): Promise<void> {
   if (watchlistBusy.value) return;
+  const capturedTmdbId = props.tmdbId;
+  const normalizedMediaType = props.mediaType === 'movie' ? 'movie' : 'series';
   watchlistBusy.value = true;
   try {
     if (inWatchlist.value) {
-      await removeWatchlistItem(props.mediaType, props.tmdbId);
-      inWatchlist.value = false;
+      await removeWatchlistItem(normalizedMediaType, capturedTmdbId);
+      if (props.open && props.tmdbId === capturedTmdbId) {
+        inWatchlist.value = false;
+      }
     } else {
       await addWatchlistItem({
-        media_type: props.mediaType,
-        tmdb_id: props.tmdbId,
+        media_type: normalizedMediaType,
+        tmdb_id: capturedTmdbId,
         tvdb_id: props.tvdbId ?? null,
         imdb_id: props.imdbId ?? null,
         title: props.title,
         year: props.year ?? null,
         poster_url: props.posterUrl ?? null,
       });
-      inWatchlist.value = true;
+      if (props.open && props.tmdbId === capturedTmdbId) {
+        inWatchlist.value = true;
+      }
     }
-    emit('watchlistChanged', inWatchlist.value);
+    if (props.open && props.tmdbId === capturedTmdbId) {
+      emit('watchlistChanged', inWatchlist.value);
+    }
   } catch (err) {
-    submitError.value = errorMessage(err, 'Failed to update watchlist.');
+    if (props.open && props.tmdbId === capturedTmdbId) {
+      submitError.value = errorMessage(err, 'Failed to update watchlist.');
+    }
   } finally {
     watchlistBusy.value = false;
   }
@@ -386,6 +399,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
           "
           :disabled="watchlistBusy"
           :aria-pressed="inWatchlist"
+          :aria-label="inWatchlist ? 'Remove from watchlist' : 'Add to watchlist'"
           @click="toggleWatchlist"
         >
           <Loader2 v-if="watchlistBusy" class="h-3.5 w-3.5 animate-spin" />
@@ -404,6 +418,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
       <!-- Load error -->
       <div
         v-else-if="loadError"
+        role="alert"
         class="flex items-start gap-2 rounded-lg border border-err/40 bg-err-soft px-3 py-2.5 text-xs text-err"
       >
         <AlertCircle class="h-4 w-4 shrink-0 mt-0.5" />
@@ -597,7 +612,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
             rows="2"
             maxlength="500"
             placeholder="Optional note for the admin (e.g., preferred release or audio)…"
-            class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+            class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
           />
         </div>
 
@@ -628,6 +643,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
         <!-- Submit error -->
         <div
           v-if="submitError"
+          role="alert"
           class="flex items-start gap-2 rounded-lg border border-err/40 bg-err-soft px-3 py-2 text-xs text-err"
         >
           <AlertCircle class="h-4 w-4 shrink-0 mt-0.5" />

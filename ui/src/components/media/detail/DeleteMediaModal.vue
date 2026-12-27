@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Confirmation modal for deleting a version target or entire media item.
+ */
 import { computed, ref, watch } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import { deleteMedia, type MediaItemDetailResponse } from '@/api/media';

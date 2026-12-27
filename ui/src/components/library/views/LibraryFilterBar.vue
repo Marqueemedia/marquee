@@ -224,8 +224,8 @@ const secondaryOpen = ref(false);
           <input
             :value="searchText"
             type="search"
-            placeholder="Filter titles..."
-            class="h-8 w-full border border-border bg-bg pl-8 pr-2.5 text-base lg:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+            aria-label="Filter library titles" placeholder="Filter titles..."
+            class="h-8 w-full border border-border bg-bg pl-8 pr-2.5 text-base lg:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
             @input="emit('update:searchText', ($event.target as HTMLInputElement).value)"
           />
         </div>

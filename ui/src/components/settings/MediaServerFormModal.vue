@@ -578,7 +578,7 @@ async function submit(): Promise<void> {
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
                 <div class="flex gap-1.5">
                   <input
-                    v-model="m.local_prefix"
+                    v-model="m.local_prefix" aria-label="Local Marquee path prefix"
                     type="text"
                     placeholder="Marquee path (/media/movies)"
                     class="field flex-1 font-mono text-base sm:text-xs"
@@ -595,7 +595,7 @@ async function submit(): Promise<void> {
                 </div>
                 <div class="flex gap-1.5">
                   <input
-                    v-model="m.remote_prefix"
+                    v-model="m.remote_prefix" aria-label="Remote media server path prefix"
                     type="text"
                     placeholder="Server path (/data/movies)"
                     class="field flex-1 font-mono text-base sm:text-xs"

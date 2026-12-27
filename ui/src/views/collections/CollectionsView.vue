@@ -6,7 +6,7 @@
  * monitor or add missing collection movies, and track collection sync jobs.
  * Route requires `library.view`; sync, monitoring, and add actions require `library.manage`.
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search } from 'lucide-vue-next';
 import CollectionCard, {
@@ -183,7 +183,7 @@ async function handleSyncOne(col: CollectionSummaryResponse): Promise<void> {
 }
 
 async function toggleMonitor(c: CollectionSummaryResponse): Promise<void> {
-  if (!canManage.value) return;
+  if (!canManage.value || savingId.value) return;
   const id = String(c.id);
   savingId.value = id;
   error.value = '';
@@ -198,7 +198,7 @@ async function toggleMonitor(c: CollectionSummaryResponse): Promise<void> {
 }
 
 async function saveSettings(c: CollectionSummaryResponse, payload: CollectionSettingsPayload): Promise<void> {
-  if (!canManage.value) return;
+  if (!canManage.value || savingId.value) return;
   const id = String(c.id);
   savingId.value = id;
   error.value = '';
@@ -212,6 +212,11 @@ async function saveSettings(c: CollectionSummaryResponse, payload: CollectionSet
     savingId.value = null;
   }
 }
+
+let isUnmounted = false;
+onBeforeUnmount(() => {
+  isUnmounted = true;
+});
 
 async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void> {
   if (!canManage.value || addingMissingId.value) return;
@@ -234,6 +239,7 @@ async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void
   try {
     const missingParts = (col.parts ?? []).filter((p) => !p.media_item_id && !p.excluded);
     for (const part of missingParts) {
+      if (isUnmounted) break;
       const created = await upsertMovie({
         title: part.title,
         year: part.year ?? undefined,
@@ -264,12 +270,16 @@ async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void
       });
       added += 1;
     }
-    const suffix = col.search_on_add ? ' and queued background search.' : '.';
-    notice.value = `Added ${added} missing movie(s) from "${col.title}"${suffix}`;
+    if (!isUnmounted) {
+      const suffix = col.search_on_add ? ' and queued background search.' : '.';
+      notice.value = `Added ${added} missing movie(s) from "${col.title}"${suffix}`;
+    }
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to add missing collection movies.';
+    if (!isUnmounted) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to add missing collection movies.';
+    }
   } finally {
-    if (added > 0) {
+    if (added > 0 && !isUnmounted) {
       try {
         const refreshed = await getCollection(id);
         collections.value = collections.value.map((x) => (String(x.id) === id ? refreshed.summary : x));
@@ -368,7 +378,7 @@ onMounted(() => {
               v-model="searchQuery"
               type="search"
               aria-label="Filter collections or movies"
-              class="h-8 w-full border border-border bg-card pl-8 pr-2.5 text-base lg:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+              class="h-8 w-full border border-border bg-card pl-8 pr-2.5 text-base lg:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
               placeholder="Filter collections or movies…"
             />
           </div>
@@ -424,7 +434,7 @@ onMounted(() => {
               v-model="searchQuery"
               type="search"
               aria-label="Filter collections or movies"
-              class="h-10 w-full border border-border bg-card pl-8 pr-2.5 text-base text-fg rounded-ui focus:border-border-strong focus:outline-none"
+              class="h-10 w-full border border-border bg-card pl-8 pr-2.5 text-base text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
               placeholder="Filter collections…"
             />
           </div>

@@ -362,7 +362,7 @@ watch(
             Target Plex User <span class="text-muted font-normal">(optional)</span>
           </label>
           <select
-            v-model="draft.targetPlexId"
+            v-model="draft.targetPlexId" aria-label="Target Plex user"
             class="field w-full text-base sm:text-sm"
             @change="onTargetPlexChange"
           >
@@ -385,7 +385,7 @@ watch(
           <div class="space-y-1">
             <label class="text-xs font-medium text-fg">Label <span class="text-muted font-normal">(optional)</span></label>
             <input
-              v-model="draft.label"
+              v-model="draft.label" aria-label="Invite label"
               type="text"
               maxlength="120"
               placeholder="e.g. Family 4K, Weekend Friends"
@@ -397,7 +397,7 @@ watch(
             <label class="text-xs font-medium text-fg">Requester Role</label>
             <select
               v-if="rolePolicies.length > 1"
-              v-model="draft.roleId"
+              v-model="draft.roleId" aria-label="Invite role"
               class="field w-full text-base sm:text-sm"
             >
               <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
@@ -414,7 +414,7 @@ watch(
           <div class="space-y-1">
             <label class="text-[11px] text-muted">Max Uses</label>
             <select
-              v-model="draft.max_uses"
+              v-model="draft.max_uses" aria-label="Maximum invite uses"
               class="field w-full text-base sm:text-xs"
               :disabled="Boolean(selectedTargetPlexUser)"
             >
@@ -426,7 +426,7 @@ watch(
           </div>
           <div class="space-y-1">
             <label class="text-[11px] text-muted">Expires In</label>
-            <select v-model="draft.expires_in_hours" class="field w-full text-base sm:text-xs">
+            <select v-model="draft.expires_in_hours" aria-label="Invite expiration" class="field w-full text-base sm:text-xs">
               <option value="24">24 hours</option>
               <option value="168">7 days</option>
               <option value="720">30 days</option>

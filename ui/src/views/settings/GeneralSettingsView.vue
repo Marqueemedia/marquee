@@ -26,8 +26,13 @@ import {
 } from '@/api/settings';
 import { ApiClientError, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
+import { useAuthStore } from '@/stores/auth';
 
 const { t } = useI18n();
+const auth = useAuthStore();
+const canEditProxySecurity = computed(
+  () => Boolean(auth.principal?.roles?.includes('Admin')) && auth.hasPermission('system.users'),
+);
 
 type NetworkTabId = 'proxy' | 'diagnostics';
 const PROXY_PRESET_STORAGE_KEY = 'marquee.proxy_preset';
@@ -307,7 +312,7 @@ async function load(isRefresh = false): Promise<void> {
 }
 
 async function saveProxy(): Promise<void> {
-  if (!savedGeneral.value) return;
+  if (!savedGeneral.value || !canEditProxySecurity.value) return;
   savingProxy.value = true;
   error.value = '';
   feedback.value = '';
@@ -435,6 +440,7 @@ onMounted(() => void load(false));
           :diagnostics="diagnostics"
           :is-dirty="isProxyDirty"
           :saving="savingProxy"
+          :can-edit-security="canEditProxySecurity"
           :copied-key="copiedKey"
           @preset-change="onPresetChange"
           @use-current-url="useCurrentBrowserUrl"
@@ -457,6 +463,7 @@ onMounted(() => void load(false));
         :diagnostics="diagnostics"
         :restart-required-for-subpath="restartRequiredForSubpath"
         :refreshing="refreshing"
+        :can-edit-security="canEditProxySecurity"
         :copied-key="copiedKey"
         @refresh="loadDiagnostics"
         @trust-peer-and-review="addCurrentPeerIp(true)"

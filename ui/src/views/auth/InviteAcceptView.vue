@@ -53,6 +53,8 @@ const plexPolling = ref(false);
 const plexAuthUrl = ref<string | null>(null);
 let plexTimer: ReturnType<typeof setInterval> | null = null;
 let plexPollInFlight = false;
+let plexPollSeq = 0;
+let isDisposed = false;
 
 const invalidReason = computed(() => {
   if (loadError.value) return loadError.value;
@@ -71,6 +73,7 @@ const invalidReason = computed(() => {
 });
 
 function stopPlexPolling(): void {
+  plexPollSeq += 1;
   if (plexTimer) {
     clearInterval(plexTimer);
     plexTimer = null;
@@ -80,7 +83,10 @@ function stopPlexPolling(): void {
   plexAuthUrl.value = null;
 }
 
-onBeforeUnmount(stopPlexPolling);
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPlexPolling();
+});
 
 async function finishOnboarding(principal: PrincipalResponse): Promise<void> {
   auth.adoptPrincipal(principal);
@@ -114,10 +120,12 @@ async function loadInvite(): Promise<void> {
 
 async function beginPlexAccept(): Promise<void> {
   stopPlexPolling();
+  const seq = plexPollSeq;
   actionError.value = '';
   plexPolling.value = true;
   try {
     const pin = await startPlexInvite(props.code);
+    if (isDisposed || seq !== plexPollSeq) return;
     if (!isSafeHttpUrl(pin.auth_url)) {
       throw new Error('Server returned an invalid Plex sign-in URL.');
     }
@@ -127,6 +135,10 @@ async function beginPlexAccept(): Promise<void> {
     const startedAt = Date.now();
     let skipTicks = 0;
     plexTimer = setInterval(async () => {
+      if (isDisposed || seq !== plexPollSeq) {
+        stopPlexPolling();
+        return;
+      }
       if (plexPollInFlight) return;
       if (skipTicks > 0) {
         skipTicks -= 1;
@@ -140,11 +152,13 @@ async function beginPlexAccept(): Promise<void> {
       plexPollInFlight = true;
       try {
         const res = await pollPlexInvite(props.code, pin.pin_id);
+        if (isDisposed || seq !== plexPollSeq) return;
         if (res.authorized && res.principal) {
           stopPlexPolling();
           await finishOnboarding(res.principal);
         }
       } catch (err) {
+        if (isDisposed || seq !== plexPollSeq) return;
         if (err instanceof ApiClientError && err.status === 429) {
           skipTicks = 2;
           return;
@@ -153,10 +167,11 @@ async function beginPlexAccept(): Promise<void> {
         actionError.value =
           err instanceof ApiClientError ? err.message : 'Plex sign-up failed.';
       } finally {
-        plexPollInFlight = false;
+        if (seq === plexPollSeq) plexPollInFlight = false;
       }
     }, 3500);
   } catch (err) {
+    if (isDisposed || seq !== plexPollSeq) return;
     stopPlexPolling();
     actionError.value =
       err instanceof ApiClientError ? err.message : 'Unable to start Plex sign-up.';

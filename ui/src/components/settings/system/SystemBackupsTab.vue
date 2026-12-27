@@ -280,7 +280,7 @@ async function executeBackupAction(): Promise<void> {
         <Upload class="h-3.5 w-3.5" />
         <span>Upload Settings (.json)</span>
       </button>
-      <template v-if="isSqlite">
+      <template v-if="isSqlite && canRestoreBackups">
         <button
           type="button"
           class="btn"

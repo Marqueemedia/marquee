@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Responsive poster shelf grid layout for library browsing.
+ */
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { mediaPosterUrl } from '@/lib/artwork';

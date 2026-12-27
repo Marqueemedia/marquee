@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Secondary metadata sidebar rail displaying IDs, technical stats, and ratings.
+ */
 import { computed, ref, watch } from 'vue';
 import { ExternalLink } from 'lucide-vue-next';
 import {

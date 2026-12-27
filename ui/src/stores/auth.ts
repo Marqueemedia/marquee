@@ -95,6 +95,13 @@ export const useAuthStore = defineStore('auth', () => {
   const canCreateRequests = computed(
     () => (hasPermission('requests.create') || hasPermission('requests.manage')) && canWrite.value,
   );
+  const canWriteWatchlist = computed(
+    () =>
+      canWrite.value &&
+      (hasPermission('requests.create') ||
+        hasPermission('requests.manage') ||
+        hasPermission('library.manage')),
+  );
   const canManageRequests = computed(() => hasPermission('requests.manage') && canWrite.value);
   const isOperator = computed(() =>
     hasAnyPermission([
@@ -298,6 +305,7 @@ export const useAuthStore = defineStore('auth', () => {
     providers,
     canWrite,
     canCreateRequests,
+    canWriteWatchlist,
     canManageRequests,
     isOperator,
     isRequesterMode,

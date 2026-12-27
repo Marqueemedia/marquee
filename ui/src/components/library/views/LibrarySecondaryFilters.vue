@@ -83,7 +83,7 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Quality Profile</label>
         <select
-          :value="filterProfileId"
+          aria-label="Filter by quality profile" :value="filterProfileId"
           :class="selectClass"
           @change="emit('update:filterProfileId', ($event.target as HTMLSelectElement).value)"
         >
@@ -97,7 +97,7 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Resolution</label>
         <select
-          :value="filterResolution"
+          aria-label="Filter by resolution" :value="filterResolution"
           :class="selectClass"
           @change="emit('update:filterResolution', ($event.target as HTMLSelectElement).value)"
         >
@@ -111,7 +111,7 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">HDR</label>
         <select
-          :value="filterHdr"
+          aria-label="Filter by HDR format" :value="filterHdr"
           :class="selectClass"
           @change="emit('update:filterHdr', ($event.target as HTMLSelectElement).value)"
         >
@@ -146,7 +146,7 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Genre</label>
         <select
-          :value="filterGenreId"
+          aria-label="Filter by genre" :value="filterGenreId"
           :class="selectClass"
           @change="emit('update:filterGenreId', ($event.target as HTMLSelectElement).value)"
         >
@@ -175,7 +175,7 @@ const gridClass = computed(() =>
       <div class="space-y-1">
         <label class="block micro-label">Tag</label>
         <select
-          :value="filterTagId"
+          aria-label="Filter by tag" :value="filterTagId"
           :class="selectClass"
           @change="emit('update:filterTagId', ($event.target as HTMLSelectElement).value)"
         >
@@ -189,7 +189,7 @@ const gridClass = computed(() =>
       <div v-if="showStatusFilter" class="space-y-1">
         <label class="block micro-label">Status</label>
         <select
-          :value="filterStatus"
+          aria-label="Filter by status" :value="filterStatus"
           :class="selectClass"
           @change="emit('update:filterStatus', ($event.target as HTMLSelectElement).value)"
         >
@@ -203,7 +203,7 @@ const gridClass = computed(() =>
       <div v-if="showMediaTypeFilter" class="space-y-1">
         <label class="block micro-label">Media Type</label>
         <select
-          :value="filterMediaType"
+          aria-label="Filter by media type" :value="filterMediaType"
           :class="selectClass"
           @change="emit('update:filterMediaType', ($event.target as HTMLSelectElement).value as '' | MediaType)"
         >

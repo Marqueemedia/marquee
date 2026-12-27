@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Manual import modal for assigning downloaded files to media targets and episodes.
+ */
 import { computed, ref, watch } from 'vue';
 import { ArrowUp, FileVideo, Folder, FolderOpen, Loader2 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Profile selector, clone, create, and mode header bar inside QualityProfileEditor.
+ */
 import { ChevronDown, ChevronRight, Plus, Sparkles } from 'lucide-vue-next';
 import { computed, ref } from 'vue';
 import type { QualityProfileResponse } from '@/api/quality';

@@ -8,6 +8,7 @@
  */
 import { ExternalLink, Sparkles, Wrench, CheckCircle2 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import { isSafeHttpUrl } from '@/lib/navigation';
 import type { ChangelogEntryDto } from '@/api/system';
 
 withDefaults(
@@ -103,8 +104,8 @@ const emit = defineEmits<{
     <template #footer>
       <div class="flex flex-wrap items-center justify-between gap-2 w-full">
         <a
-          v-if="commitUrl"
-          :href="commitUrl"
+          v-if="isSafeHttpUrl(commitUrl)"
+          :href="commitUrl!"
           target="_blank"
           rel="noopener noreferrer"
           class="btn btn-sm"

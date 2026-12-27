@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Unmatched TV/anime episode file resolution tab inside the Unmatched view.
+ */
 import { ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Loader2, Trash2 } from 'lucide-vue-next';

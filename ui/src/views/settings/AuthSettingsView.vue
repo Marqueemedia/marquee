@@ -219,7 +219,7 @@ onMounted(() => void load());
           {{
             canManageUsers
               ? 'Changes apply immediately after saving.'
-              : 'Read-only: requires system.users permission to modify authentication settings.'
+              : 'Read-only: modifying authentication settings requires an interactive Admin session with system.users.'
           }}
         </div>
         <button type="submit" class="btn btn-primary" :disabled="saving || !canManageUsers">

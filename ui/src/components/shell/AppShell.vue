@@ -6,7 +6,7 @@
  */
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { onClickOutside, onKeyStroke } from '@vueuse/core';
+import { onClickOutside } from '@vueuse/core';
 import { TooltipProvider } from 'reka-ui';
 import {
   ArrowUpCircle,
@@ -91,6 +91,12 @@ const isSettingsRoute = computed(() => route.path.startsWith('/settings'));
 const isNarrowCanvas = computed(
   () => isSettingsRoute.value || route.path.startsWith('/account'),
 );
+const hasViewOwnHeading = computed(
+  () =>
+    route.path.startsWith('/media/') ||
+    route.path.startsWith('/discover/') ||
+    route.path.startsWith('/person/'),
+);
 
 const desktopRailWidthClass = computed(() => {
   if (isSettingsRoute.value) return 'w-60';
@@ -121,9 +127,34 @@ onClickOutside(userMenuRef, () => {
   userMenuOpen.value = false;
 });
 
-onKeyStroke('Escape', () => {
-  userMenuOpen.value = false;
+useOverlayStack(userMenuOpen, {
+  lockScroll: false,
+  onEscape: () => {
+    userMenuOpen.value = false;
+  },
 });
+
+function handleUserMenuKeydown(ev: KeyboardEvent): void {
+  if (!userMenuOpen.value || !userMenuRef.value) return;
+  const items = Array.from(
+    userMenuRef.value.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'),
+  );
+  if (items.length === 0) return;
+  const idx = items.indexOf(document.activeElement as HTMLElement);
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    items[(idx + 1) % items.length]?.focus();
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    items[(idx - 1 + items.length) % items.length]?.focus();
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    items[0]?.focus();
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    items[items.length - 1]?.focus();
+  }
+}
 
 function navigateAccount(path: string): void {
   userMenuOpen.value = false;
@@ -166,9 +197,12 @@ async function handleSignOut(): Promise<void> {
               {{ topbarContext.section }}
             </span>
             <span class="hidden sm:inline text-xs text-muted" aria-hidden="true">/</span>
-            <h1 class="text-sm font-semibold tracking-tight text-fg truncate leading-tight">
+            <component
+              :is="hasViewOwnHeading ? 'span' : 'h1'"
+              class="text-sm font-semibold tracking-tight text-fg truncate leading-tight"
+            >
               {{ topbarContext.title }}
-            </h1>
+            </component>
           </div>
         </div>
 
@@ -234,6 +268,7 @@ async function handleSignOut(): Promise<void> {
                 v-if="userMenuOpen"
                 class="absolute right-0 z-40 mt-2 w-60 border border-border bg-card rounded-xl shadow-lg overflow-hidden"
                 role="menu"
+                @keydown="handleUserMenuKeydown"
               >
               <div class="border-b border-border p-3">
                 <div class="flex items-center justify-between gap-2">

@@ -6,7 +6,7 @@
  * and interactive release searches across missing and upgrade-eligible targets.
  * Route requires `library.view`; search and grab actions require `library.manage` / `queue.manage`.
  */
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search, Zap } from 'lucide-vue-next';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
@@ -143,11 +143,21 @@ watch([activeTab, libraryFilter, mediaTypeFilter, includeUnreleased], () => {
 
 watch(page, () => void loadPage());
 
+let isUnmounted = false;
+onBeforeUnmount(() => {
+  isUnmounted = true;
+});
+
 onMounted(() => {
   void loadPage();
-  // Seed the inactive tab's count in background
+  // Seed the inactive tab's count in background without overwriting a newer filtered total.
+  const seededAt = loadSeq;
   void getWantedCutoff({ page: 1, page_size: 1 })
-    .then((r) => (cutoffTotal.value = r.total))
+    .then((r) => {
+      if (!isUnmounted && seededAt === loadSeq && cutoffTotal.value === null) {
+        cutoffTotal.value = r.total;
+      }
+    })
     .catch(() => {});
 });
 
@@ -211,6 +221,7 @@ async function searchSelected(): Promise<void> {
   let totalDelayed = 0;
   let totalGrabErrors = 0;
   for (const item of chosen) {
+    if (isUnmounted) break;
     batchProgress.value = { current: batchProgress.value.current + 1, total: chosen.length };
     try {
       const res = await automaticSearch({
@@ -227,6 +238,7 @@ async function searchSelected(): Promise<void> {
     }
   }
   batchProgress.value = null;
+  if (isUnmounted) return;
   if (failed > 0) {
     error.value = `${failed} of ${chosen.length} search request(s) failed.`;
   }
@@ -420,7 +432,7 @@ async function searchSelected(): Promise<void> {
         <button
           type="button"
           class="btn btn-sm"
-          :disabled="page <= 1"
+          :disabled="page <= 1 || loading || Boolean(batchProgress)"
           @click="page -= 1"
         >
           <ChevronLeft class="h-3.5 w-3.5" />
@@ -432,7 +444,7 @@ async function searchSelected(): Promise<void> {
         <button
           type="button"
           class="btn btn-sm"
-          :disabled="page >= totalPages"
+          :disabled="page >= totalPages || loading || Boolean(batchProgress)"
           @click="page += 1"
         >
           <span>Next</span>

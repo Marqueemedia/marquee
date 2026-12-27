@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Preview-and-apply drawer for renaming/organizing a target's files on disk.
+ */
 import { computed, ref, watch } from 'vue';
 import { ArrowRight, CheckCircle2, FolderSync, Loader2, ShieldAlert } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

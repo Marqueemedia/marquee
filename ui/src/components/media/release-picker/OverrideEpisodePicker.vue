@@ -1,4 +1,7 @@
 <script setup lang="ts">
+/**
+ * Episode selection prompt when grabbing a release that needs manual mapping.
+ */
 import { Download } from 'lucide-vue-next';
 import type { EpisodeResponse } from '@/api/media';
 import { pad2, type OverridePromptState } from './useInteractiveSearch';

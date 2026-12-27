@@ -24,7 +24,7 @@ import { NOTIFICATION_CHANNEL_PROVIDERS } from '@/lib/integrationDescriptors';
 import { useAuthStore } from '@/stores/auth';
 
 const auth = useAuthStore();
-const isAdmin = computed(() => Boolean(auth.principal?.roles.includes('Admin')));
+const isAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
 
 function canManageChannel(c: NotificationChannelResponse): boolean {
   return c.channel_type !== 'custom_script' || isAdmin.value;

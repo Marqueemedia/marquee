@@ -1,7 +1,7 @@
 /**
  * People, cast/crew credits, and TMDB filmographies cross-referenced with local libraries.
  */
-import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
+import { api, toPositiveIntOrUndefined, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
 export type MediaCreditResponse = Schema<'MediaCreditResponse'>;
 export type PersonSearchResultResponse = Schema<'PersonSearchResultResponse'>;
@@ -33,6 +33,9 @@ export function getPersonDetail(
   tmdbId: number | string,
   signal?: AbortSignal,
 ): Promise<PersonDetailResponse> {
-  const id = typeof tmdbId === 'string' ? Number(tmdbId) : tmdbId;
+  const id = toPositiveIntOrUndefined(tmdbId);
+  if (!id) {
+    return Promise.reject(new Error('Invalid person ID'));
+  }
   return api.get('/api/v1/people/{tmdb_id}', { path: { tmdb_id: id }, signal });
 }

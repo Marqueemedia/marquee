@@ -596,7 +596,7 @@ describe('QualityProfileEditor component', () => {
     expect(wrapper.text()).toContain('1 warning');
 
     // Default showRawScores = true exposes exact numeric input with precision score 1500
-    const scoreInput = wrapper.find('input[aria-label="Custom format score"]');
+    const scoreInput = wrapper.find('input[aria-label^="Score for "]');
     expect(scoreInput.exists()).toBe(true);
     expect((scoreInput.element as HTMLInputElement).value).toBe('1500');
 
