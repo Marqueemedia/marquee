@@ -1,5 +1,22 @@
 [
   {
+    "version": "2.0.0-rc.27",
+    "date": "2026-12-27",
+    "title": "Rust Module Splits & MediaFS, Scanner & Acquisition Hardening",
+    "new": [],
+    "improved": [
+      "Split all 18 remaining oversized non-test Rust modules (>800 lines) into cohesive submodules across marquee-integrations (mediainfo/, quality_sync/sync/, metadata/tmdb/dto/) and marquee-core (quality/validation/, media_fs/{permissions.rs,transfer/}, importer/{nfo.rs,transfer/,import_flow/}, scanner/{discovery/,tmdb_match/,metadata_upsert/}, acquisition/cdh/{tests.rs,manual_import/,path_scan/,queue/}, acquisition/search/{push/,target_search/,rss_sync/,matching/upgrade/}) so zero non-test Rust source files exceed 800 lines",
+      "Hardened ffprobe execution, quality sync bundle fetching, and release profile validation with bounded stderr/stdout capture, configurable timeouts, strict manifest path hygiene, and capped regex literal/flag parsing",
+      "Hardened media_fs, importer, and scanner pipelines with unified Unix permission/ownership application, safe recycle-bin and fallback transfer handling, symlink/path traversal guards, and accurate series metadata sync timestamping",
+      "Hardened CDH and release search acquisition pipelines with bounded path scanning, safer manual import and queue recovery, cleaner push/RSS/target search scoping, updated CODEBASE_MAP.md, and full regression test coverage"
+    ],
+    "fixed": [
+      "Fixed newly scanned series missing last_metadata_sync_at stamps after successful season and episode synchronization",
+      "Fixed release profile regex literal parsing accepting oversized or duplicate regex flag suffixes",
+      "Fixed residual media_fs transfer/permission edge cases and scanner/CDH error-handling hygiene across split modules"
+    ]
+  },
+  {
     "version": "2.0.0-rc.26",
     "date": "2026-12-27",
     "title": "Frontend Security, RBAC, SSE, Splits & Accessibility Hardening",

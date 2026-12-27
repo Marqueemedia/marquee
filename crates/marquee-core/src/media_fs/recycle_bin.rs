@@ -18,9 +18,9 @@ use super::paths::{
     ensure_within_root, normalize_rel_path, validate_recycle_bin_path,
     validate_recycle_bin_path_with_data_dir,
 };
+use super::permissions::create_dir_all_with_perms;
 use super::transfer::{
-    TransferMode, atomic_transfer_file_with_fallback, create_dir_all_with_perms,
-    ensure_regular_non_symlink_file,
+    TransferMode, atomic_transfer_file_with_fallback, ensure_regular_non_symlink_file,
 };
 use crate::error::CoreError;
 
@@ -213,4 +213,38 @@ pub fn cleanup_expired_recycle_bin_with_data_dir(
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn move_to_recycle_bin_refreshes_mtime_even_on_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lib");
+        let bin = tmp.path().join("recycle");
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("old.mkv");
+        std::fs::write(&file_path, b"old-content").unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let recycled = move_to_recycle_bin(&file_path, &root, &bin).unwrap();
+        let mtime = std::fs::metadata(&recycled).unwrap().modified().unwrap();
+        let age = SystemTime::now().duration_since(mtime).unwrap_or_default();
+        assert!(
+            age < Duration::from_secs(60),
+            "recycled read-only file mtime must be refreshed to deletion time (age={age:?})"
+        );
+    }
 }

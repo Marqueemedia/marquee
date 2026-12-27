@@ -88,12 +88,25 @@ pub fn parse_regex_literal(term: &str) -> Option<(&str, RegexFlags)> {
     if pattern.is_empty() {
         return None;
     }
-    // Only treat as regex literal if trailing flags are valid regex flag characters.
-    if !flags
-        .chars()
-        .all(|c| matches!(c, 'i' | 'c' | 'm' | 's' | 'u' | 'g'))
-    {
+    // Only treat as regex literal if trailing flags are valid, bounded, unique regex flag characters.
+    if flags.len() > 6 {
         return None;
+    }
+    let mut seen_flags = [false; 6];
+    for c in flags.chars() {
+        let idx = match c {
+            'i' => 0,
+            'c' => 1,
+            'm' => 2,
+            's' => 3,
+            'u' => 4,
+            'g' => 5,
+            _ => return None,
+        };
+        if seen_flags[idx] {
+            return None;
+        }
+        seen_flags[idx] = true;
     }
     let case_insensitive = !(flags.contains('c') && !flags.contains('i'));
     Some((

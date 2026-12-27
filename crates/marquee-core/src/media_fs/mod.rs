@@ -17,6 +17,7 @@ use crate::error::CoreError;
 mod metadata;
 mod os_primitives;
 mod paths;
+mod permissions;
 mod recycle_bin;
 mod transfer;
 
@@ -49,11 +50,12 @@ pub use recycle_bin::{
     cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
     prune_empty_dirs_up_to,
 };
-pub(crate) use transfer::{
-    apply_file_permissions, apply_group_ownership, create_dir_all_with_perms, parse_safe_unix_mode,
+pub(crate) use permissions::{
+    apply_file_permissions, apply_group_ownership, create_dir_all_with_perms,
+    parse_safe_unix_mode, resolve_chown_group,
 };
 #[cfg(unix)]
-pub(crate) use transfer::resolve_unix_gid;
+pub(crate) use permissions::resolve_unix_gid;
 pub use transfer::{
     TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback, atomic_transfer_file,
     atomic_transfer_file_with_fallback, atomic_transfer_file_with_group_fallback,

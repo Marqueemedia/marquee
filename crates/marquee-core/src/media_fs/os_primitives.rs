@@ -226,3 +226,64 @@ pub(super) fn try_ficlone(src_file: &std::fs::File, dest_file: &std::fs::File) -
 pub(super) fn try_ficlone(_src_file: &std::fs::File, _dest_file: &std::fs::File) -> bool {
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_rename_lock_classifier_detects_ebusy_and_eacces() {
+        let ebusy = std::io::Error::from_raw_os_error(rustix::io::Errno::BUSY.raw_os_error());
+        let eacces = std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error());
+        let enoent = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+        assert!(is_transient_rename_lock_error(&ebusy));
+        assert!(is_transient_rename_lock_error(&eacces));
+        assert!(!is_transient_rename_lock_error(&enoent));
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_to_overwrite_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        let dst = tmp.path().join("dst.mkv");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&dst, b"existing").unwrap();
+
+        let err = rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        assert!(src.exists());
+
+        let fresh = tmp.path().join("fresh.mkv");
+        rename_noreplace(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlinks_and_dirs_and_sync_parent_dir_succeeds() {
+        use std::io::Read;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("real.txt");
+        let link_path = tmp.path().join("link.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+
+        let mut f = open_regular_file_nofollow(&file_path).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello");
+
+        let link_err = open_regular_file_nofollow(&link_path).unwrap_err();
+        assert_eq!(
+            link_err.raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error())
+        );
+
+        assert!(open_regular_file_nofollow(tmp.path()).is_err());
+        sync_parent_dir(&file_path).unwrap();
+    }
+}

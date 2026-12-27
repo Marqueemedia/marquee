@@ -193,7 +193,8 @@ impl ScannerService {
         };
 
         let discovery =
-            discover_video_files_in_dir(root_path, fs_res.target_dir, recycle_bin).await?;
+            discover_video_files_in_dir(root_path, fs_res.target_dir, recycle_bin, &cancel)
+                .await?;
         if !discovery.walk_errors.is_empty() {
             can_prune = false;
             let sample = discovery.walk_errors[0].as_str();

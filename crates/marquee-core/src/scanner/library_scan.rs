@@ -186,10 +186,17 @@ impl ScannerService {
                 .await?;
             (rfs, targets)
         };
-        let owned_dirs = resolve_owned_target_dirs(&all_root_folders, &all_target_folders).await?;
-        let discovered_candidates =
-            discover_library_candidates(&ctx, owned_dirs, recycle_bin, &cancel, &mut report)
-                .await?;
+        let (owned_dirs, owned_standalone_parents) =
+            resolve_owned_target_dirs(&all_root_folders, &all_target_folders).await?;
+        let discovered_candidates = discover_library_candidates(
+            &ctx,
+            owned_dirs,
+            &owned_standalone_parents,
+            recycle_bin,
+            &cancel,
+            &mut report,
+        )
+        .await?;
 
         let total_work = ctx.targets.len() + discovered_candidates.len();
         let total_i32 = i32::try_from(total_work.max(1)).unwrap_or(i32::MAX);
@@ -229,7 +236,7 @@ impl ScannerService {
         let matched_items =
             if (tmdb_client.is_some() || tvdb_client.is_some()) && !ctx.targets.is_empty() {
                 self.load_matched_item_ids(&ctx.targets, ctx.media_type)
-                    .await
+                    .await?
             } else {
                 HashSet::new()
             };
@@ -265,6 +272,7 @@ impl ScannerService {
                     &ctx.excluded_tmdb_ids,
                     &matched_items,
                     &mut attempted_rematch_items,
+                    &cancel,
                     &mut report,
                 )
                 .await;
@@ -494,7 +502,7 @@ impl ScannerService {
 async fn resolve_owned_target_dirs(
     rfs: &[(i64, String)],
     targets: &[(i64, String)],
-) -> Result<HashSet<PathBuf>, CoreError> {
+) -> Result<(HashSet<PathBuf>, HashSet<PathBuf>), CoreError> {
     let rf_map: HashMap<i64, &str> = rfs.iter().map(|(id, p)| (*id, p.as_str())).collect();
     let target_dir_pairs: Vec<(String, String)> = targets
         .iter()
@@ -505,17 +513,25 @@ async fn resolve_owned_target_dirs(
         })
         .collect();
     tokio::task::spawn_blocking(move || {
-        let mut set = HashSet::new();
+        let mut owned = HashSet::new();
+        let mut standalone_parents = HashSet::new();
         for (root_str, folder_str) in target_dir_pairs {
-            if let Ok(td) = resolve_target_dir(Path::new(&root_str), &folder_str) {
-                if let Ok(canon) = std::fs::canonicalize(&td) {
-                    set.insert(canon);
-                } else {
-                    set.insert(td);
+            let root = Path::new(&root_str);
+            if let Ok(td) = resolve_target_dir(root, &folder_str) {
+                let resolved = std::fs::canonicalize(&td).unwrap_or(td);
+                if resolved.is_file()
+                    && let Some(parent) = resolved.parent()
+                {
+                    let root_canon =
+                        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                    if parent != root_canon {
+                        standalone_parents.insert(parent.to_path_buf());
+                    }
                 }
+                owned.insert(resolved);
             }
         }
-        set
+        (owned, standalone_parents)
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Resolve target dirs panicked: {e}")))
@@ -524,6 +540,7 @@ async fn resolve_owned_target_dirs(
 async fn discover_library_candidates(
     ctx: &LibraryScanContext,
     owned_dirs: HashSet<PathBuf>,
+    owned_standalone_parents: &HashSet<PathBuf>,
     recycle_bin: Option<PathBuf>,
     cancel: &CancellationToken,
     report: &mut LibraryScanReport,
@@ -567,10 +584,11 @@ async fn discover_library_candidates(
         let outcome = discover_unmatched_files(
             RootFolderId::new(rf.id),
             ctx.media_type,
-            rf_path,
+            rf_path.clone(),
             owned_dirs.clone(),
             recycle_bin.clone(),
             discovered_file_budget,
+            cancel,
         )
         .await?;
         if !outcome.walk_errors.is_empty() {
@@ -596,8 +614,10 @@ async fn discover_library_candidates(
 
         discovered_candidates.extend(group_discovered_candidates(
             RootFolderId::new(rf.id),
+            &rf_path,
             ctx.media_type,
             outcome.files,
+            owned_standalone_parents,
             &mut report.unmatched_files,
         ));
     }

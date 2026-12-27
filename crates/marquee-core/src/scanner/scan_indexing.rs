@@ -51,6 +51,7 @@ impl ScannerService {
                 tmdb_client,
                 tvdb_client,
                 &ctx.excluded_tmdb_ids,
+                cancel,
             )
             .await;
 
