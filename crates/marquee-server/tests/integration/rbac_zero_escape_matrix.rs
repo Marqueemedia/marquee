@@ -86,6 +86,7 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/account/plex/start"),
     ("POST", "/api/v1/account/plex/poll"),
     ("DELETE", "/api/v1/account/plex"),
+    ("PUT", "/api/v1/account/request-preferences"),
     ("GET", "/api/v1/account/mdblist"),
     ("PUT", "/api/v1/account/mdblist"),
     ("DELETE", "/api/v1/account/mdblist"),
@@ -2065,5 +2066,55 @@ async fn email_notifications_reject_api_keys_and_media_server_refresh_checks_pat
     assert!(
         matches!(gate_err, Err(marquee_core::CoreError::Forbidden(_))),
         "live DB Admin check must reject demoted actor even with stale cached AuthPrincipal: {gate_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn requests_and_invites_audit_hardening_json_objects_and_session_guard() {
+    let (_tmp, runtime, app, _admin, admin_key) =
+        boot_admin_env("req_inv_http_hardening.sqlite", ProxyConfig::default()).await;
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+
+    // H-4: Array fallback `[]` must be rejected with 400 on all-default policy, invite, approve, and decline routes.
+    for (method, path) in [
+        (Method::PUT, "/api/v1/iam/roles/1/request-policy"),
+        (Method::POST, "/api/v1/invites"),
+        (Method::POST, "/api/v1/requests/999999/approve"),
+        (Method::POST, "/api/v1/requests/999999/decline"),
+    ] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &admin_cookie)
+            .header("x-requested-with", "Marquee")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{method} {path} must reject JSON array `[]` with 400 Bad Request"
+        );
+    }
+
+    // H-3: PUT /api/v1/account/request-preferences must reject even an unscoped Admin API key.
+    let api_key_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/account/request-preferences")
+        .header("x-api-key", &admin_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"plex_auto_request_movies":true}"#))
+        .unwrap();
+    let resp = app.oneshot(api_key_req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "PUT /api/v1/account/request-preferences must reject API keys with 403"
     );
 }

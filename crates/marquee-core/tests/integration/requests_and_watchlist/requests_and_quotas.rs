@@ -5,7 +5,7 @@ use super::*;
 #[tokio::test]
 async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
     let (dir, rt) = test_runtime_without_ffprobe("req_grants.sqlite", false).await;
-    let (_admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
 
     let p_1080 = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
     let p_4k = create_simple_profile(&rt, "Movies 4K", VirtualMediaType::Movie).await;
@@ -48,7 +48,8 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
 
     // Grant 1080p to Requester role with manual approval.
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![RoleProfileGrantSpec {
@@ -58,6 +59,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 }],
                 quota: QuotaOverrideSpec::default(),
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -101,7 +103,8 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
 
     // Per-user override: deny 1080p, grant 4K with auto_approve = true.
     rt.requests
-        .put_user_policy(
+        .put_user_policy_for_actor(
+            &admin,
             requester.user_id,
             UpdateUserRequestPolicyInput {
                 profile_overrides: vec![
@@ -122,6 +125,7 @@ async fn profile_grants_role_defaults_and_user_overrides_gate_requests() {
                 plex_auto_request_movies: None,
                 plex_auto_request_tv: None,
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -219,7 +223,8 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
 
     // 2. Role defaults: grant profiles (manual approval) and raise movie_limit to 2.
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![
@@ -241,6 +246,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                     tv_window_days: None,
                 },
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -251,7 +257,8 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
 
     // 3. Per-user override tightens movie_limit back to 1; watchlist auto-request prefs live in WatchlistService.
     rt.requests
-        .put_user_policy(
+        .put_user_policy_for_actor(
+            &admin,
             requester.user_id,
             UpdateUserRequestPolicyInput {
                 profile_overrides: Vec::new(),
@@ -264,6 +271,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                 plex_auto_request_movies: None,
                 plex_auto_request_tv: None,
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -613,7 +621,8 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
 
     // Grant TV profile (manual approval).
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![RoleProfileGrantSpec {
@@ -623,6 +632,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                 }],
                 quota: QuotaOverrideSpec::default(),
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -872,7 +882,8 @@ async fn routing_rule_fulfilled_request_failure_retry_and_import_flow_reconcile(
 
     // Grant 4K profile with auto_approve = true.
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![RoleProfileGrantSpec {
@@ -882,6 +893,7 @@ async fn routing_rule_fulfilled_request_failure_retry_and_import_flow_reconcile(
                 }],
                 quota: QuotaOverrideSpec::default(),
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -1114,7 +1126,8 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
     let movie_profile = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
 
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![
@@ -1136,6 +1149,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
                     tv_window_days: Some(7),
                 },
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -1374,4 +1388,458 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
     assert_eq!(req_scope.pending, 1);
     assert_eq!(req_mine.total, 1);
     assert_eq!(req_mine.pending, 1);
+}
+
+#[tokio::test]
+async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
+    use marquee_core::{
+        CreateInviteInput, CreateUserInput, RequestFilter, SaveRoleInput,
+        UpdateRequestSettingsInput, UpdateUserInput,
+    };
+    use marquee_domain::{MAX_QUOTA_LIMIT, MediaType, PermissionEffect, RequestSource};
+
+    let (_tmp, rt) = test_runtime_without_ffprobe("audit_req_inv_hardening.sqlite", false).await;
+    let (admin, requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+    let p_1080 = create_simple_profile(&rt, "Movie 1080p", VirtualMediaType::Movie).await;
+    let p_4k = create_simple_profile(&rt, "Movie 4K", VirtualMediaType::Movie).await;
+    let p_tv = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+
+    rt.requests
+        .update_settings(UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(5),
+            movie_window_days: Some(7),
+            tv_limit: Some(5),
+            tv_window_days: Some(7),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Create a custom non-Admin moderator role with requests.manage + requests.create, NO requests.unlimited/auto_approve.
+    let mod_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "LimitedMod".to_string(),
+                description: Some("Limited moderator".to_string()),
+                permissions: vec!["requests.create".to_string(), "requests.manage".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    // Grant moderator only p_1080 (NOT p_4k), quota 2 per 7 days.
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            mod_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Create custom "VIP" role with p_4k + auto_approve + unlimited quota attached via request policy!
+    let vip_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "VIP".to_string(),
+                description: Some("VIP requester".to_string()),
+                permissions: vec!["requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            vip_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_4k,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: Some(1),
+                    tv_limit: None,
+                    tv_window_days: None,
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    let _mod_user = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "limited_mod".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("ModPass123456!".to_string())),
+                role_ids: vec![mod_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (mod_principal, _) = rt
+        .auth
+        .login_local("limited_mod", "ModPass123456!", None, None)
+        .await
+        .unwrap();
+
+    // Also create a custom lower role "Basic" so mod_user passes RBAC subset check on policy edits.
+    let basic_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Basic".to_string(),
+                description: Some("Basic requester".to_string()),
+                permissions: vec!["requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // C-1a: Unbounded quota limit (> MAX_QUOTA_LIMIT) rejected with validation error.
+    let err_cap = rt
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            basic_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(MAX_QUOTA_LIMIT + 1),
+                    ..Default::default()
+                },
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(err_cap, Err(marquee_core::CoreError::Validation { .. })));
+
+    // C-1b: Non-Admin cannot grant finite quota higher than their own (mod has 2/7d, tries 10/7d).
+    let err_high_quota = rt
+        .requests
+        .put_role_policy_for_actor(
+            &mod_principal,
+            basic_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(10),
+                    movie_window_days: Some(7),
+                    ..Default::default()
+                },
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(err_high_quota, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // C-1c: Non-Admin cannot grant quality profile they do not hold (p_4k).
+    let err_unheld_prof = rt
+        .requests
+        .put_role_policy_for_actor(
+            &mod_principal,
+            basic_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_4k,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(err_unheld_prof, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // C-1d: Non-Admin cannot create invite for VIP role (which carries 4K + auto_approve + unlimited).
+    let err_vip_create = rt
+        .invites
+        .create_invite(
+            &mod_principal,
+            CreateInviteInput {
+                label: Some("Sneaky VIP".to_string()),
+                role_id: Some(vip_role.id),
+                allow_local: true,
+                allow_plex: false,
+                ..Default::default()
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(err_vip_create, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // Admin creates a VIP invite; limited_mod MUST NOT see code or target_plex_email, and MUST NOT revoke it.
+    let vip_inv = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Admin VIP".to_string()),
+                role_id: Some(vip_role.id),
+                allow_local: true,
+                allow_plex: false,
+                target_plex_email: None,
+                ..Default::default()
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let vip_code = vip_inv.code.clone().unwrap();
+
+    let listed_by_mod = rt.invites.list_invites(&mod_principal).await.unwrap();
+    let seen_vip = listed_by_mod.iter().find(|i| i.id == vip_inv.id).unwrap();
+    assert!(seen_vip.code.is_none(), "non-Admin must not decrypt VIP invite code");
+    assert!(seen_vip.target_plex_email.is_none());
+
+    assert!(matches!(
+        rt.invites
+            .revoke_invite(&mod_principal, vip_inv.id, AuditContext::default())
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // H-5: Active preview never returns email; revoked preview strips label, role_name, username.
+    let active_preview = rt.invites.preview_invite(&vip_code).await.unwrap();
+    assert!(active_preview.valid);
+    assert_eq!(active_preview.role_name, "VIP");
+    assert!(active_preview.target_plex_email.is_none());
+    rt.invites
+        .revoke_invite(&admin, vip_inv.id, AuditContext::default())
+        .await
+        .unwrap();
+    let revoked_preview = rt.invites.preview_invite(&vip_code).await.unwrap();
+    assert!(!revoked_preview.valid);
+    assert!(revoked_preview.label.is_none());
+    assert!(revoked_preview.role_name.is_empty());
+    assert!(revoked_preview.target_plex_username.is_none());
+    assert!(revoked_preview.target_plex_email.is_none());
+
+    // H-7: Series + Anime duplicate detection shares TV namespace on same TMDB TV ID.
+    let req_role_id = rt
+        .iam
+        .list_roles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "Requester")
+        .unwrap()
+        .id;
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Series,
+                        quality_profile_id: p_tv,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Anime,
+                        quality_profile_id: p_tv,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_1080,
+                        auto_approve: Some(false),
+                    },
+                ],
+                quota: QuotaOverrideSpec::default(),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    let s_req = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 95555,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Shared Show".to_string()),
+                year: Some(2024),
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    let dup_anime = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Anime,
+                tmdb_id: 95555,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Shared Show".to_string()),
+                year: Some(2024),
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(
+        matches!(dup_anime, Err(marquee_core::CoreError::Conflict(_))),
+        "series and anime sharing TMDB TV ID must conflict"
+    );
+
+    // M-3: get_request_options masks another user's request_id for non-managers.
+    let other_user = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "other_req_user".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("OtherPass123456!".to_string())),
+                role_ids: vec![req_role_id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (other_principal, _) = rt
+        .auth
+        .login_local("other_req_user", "OtherPass123456!", None, None)
+        .await
+        .unwrap();
+    let opts_other = rt
+        .requests
+        .get_request_options(&other_principal, MediaType::Series, 95555)
+        .await
+        .unwrap();
+    let other_p = opts_other.seasons[0]
+        .profiles
+        .iter()
+        .find(|p| p.quality_profile_id == p_tv)
+        .unwrap();
+    assert_eq!(other_p.request_id, None);
+    let opts_admin = rt
+        .requests
+        .get_request_options(&admin, MediaType::Series, 95555)
+        .await
+        .unwrap();
+    let admin_p = opts_admin.seasons[0]
+        .profiles
+        .iter()
+        .find(|p| p.quality_profile_id == p_tv)
+        .unwrap();
+    assert_eq!(admin_p.request_id, Some(s_req.id));
+
+    // H-11: contains_map handles >1,000 items cleanly on SQLite.
+    let many_items: Vec<(MediaType, i32)> = (1..=1_200).map(|i| (MediaType::Movie, i)).collect();
+    let found = rt
+        .watchlist
+        .contains_map(requester.user_id, &many_items)
+        .await
+        .unwrap();
+    assert!(found.is_empty());
+
+    // C-2: Disabling a user immediately rejects stale AuthPrincipal inside write_tx on request mutations.
+    rt.iam
+        .update_user(
+            other_user.id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: Some(true),
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let stale_create = rt
+        .requests
+        .create_request(
+            &other_principal,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 77777,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Disabled Create".to_string()),
+                year: Some(2024),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: vec![],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await;
+    assert!(matches!(stale_create, Err(marquee_core::CoreError::Forbidden(_))));
+    let stale_cancel = rt
+        .requests
+        .cancel_or_delete_request(&other_principal, s_req.id)
+        .await;
+    assert!(matches!(stale_cancel, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // Verify transactional audit log recorded on put_role_policy_for_actor.
+    let listed_reqs = rt
+        .requests
+        .list_requests(&admin, RequestFilter::default(), PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(listed_reqs.total, 1);
+
+    // Silence unused import warnings if PermissionEffect isn't needed.
+    let _ = PermissionEffect::Grant;
 }

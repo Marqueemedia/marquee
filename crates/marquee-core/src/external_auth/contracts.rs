@@ -20,6 +20,7 @@ use sea_orm::{
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{user_identities, users};
 use marquee_domain::{UserId, permissions::is_login_identity_provider};
 
@@ -93,6 +94,7 @@ pub(crate) struct ProviderTokenHandle {
     pub identity_id: i64,
     pub user_id: UserId,
     pub access_token: SecretString,
+    pub raw_token_enc: String,
     pub instance_client_id: String,
     pub token_stale: bool,
 }
@@ -190,6 +192,7 @@ impl ExternalAuthService {
             identity_id: ident.id,
             user_id,
             access_token,
+            raw_token_enc: enc.to_string(),
             instance_client_id,
             token_stale,
         }))
@@ -267,15 +270,70 @@ impl ExternalAuthService {
         Ok(())
     }
 
-    /// Updates `metadata_json.token_stale` on a `user_identities` row in its own write transaction.
-    pub(crate) async fn mark_token_stale(
+    /// Updates `metadata_json.token_stale` only when `access_token_enc` still matches
+    /// `expected_token_enc`, preventing a stale sync 401 from marking a freshly rotated token stale.
+    pub(crate) async fn mark_token_stale_if_unchanged(
         &self,
         identity_id: i64,
+        expected_token_enc: &str,
         stale: bool,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
+        let expected = expected_token_enc.to_string();
         self.db
-            .write_tx(|tx| Box::pin(async move { Self::mark_token_stale_tx(tx, identity_id, stale).await }))
+            .write_tx(|tx| {
+                let expected = expected.clone();
+                Box::pin(async move {
+                    let Some(row) = user_identities::Entity::find_by_id(identity_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    if row.access_token_enc.as_deref() != Some(expected.as_str()) {
+                        return Ok(false);
+                    }
+                    let mut meta = IdentityMetadata::from_json(row.metadata_json.as_deref());
+                    if meta.token_stale == stale {
+                        return Ok(true);
+                    }
+                    meta.token_stale = stale;
+                    let mut am: user_identities::ActiveModel = row.into();
+                    am.metadata_json = Set(Some(meta.to_json_string()));
+                    am.updated_at = Set(Utc::now().fixed_offset());
+                    am.update(tx).await?;
+                    Ok(true)
+                })
+            })
             .await
+    }
+
+    /// Returns `true` when `user_id` exists, is not disabled, and still owns `identity_id`
+    /// with a non-empty encrypted access token (checked inside `write_tx` before sync commits).
+    pub(crate) async fn has_active_provider_token_tx(
+        tx: &DatabaseTransaction,
+        identity_id: i64,
+        user_id: UserId,
+    ) -> Result<bool, CoreError> {
+        let uid_str = user_id.to_string();
+        let Some(user) = users::Entity::find_by_id(&uid_str).one(tx).await? else {
+            return Ok(false);
+        };
+        if user.disabled {
+            return Ok(false);
+        }
+        let Some(ident) = user_identities::Entity::find_by_id(identity_id)
+            .lock_exclusive_pg(tx)
+            .one(tx)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(ident.user_id == uid_str
+            && ident
+                .access_token_enc
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
     }
 
     /// Batch-summarizes login identity providers per user (`user_id -> LoginProviderSummary`).

@@ -4,6 +4,7 @@
 //! (registered on Core `IamService` via `RoleDeleteGuard` so Core `iam/` never imports `user_invites`).
 
 mod email;
+mod preview;
 mod redeem;
 mod service;
 mod types;
@@ -13,11 +14,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use marquee_db::DbPools;
+use marquee_db::{DbPools, PgLockExt};
 use marquee_db::entities::user_invites;
 use marquee_integrations::http::HttpClientFactory;
 use moka::future::Cache;
-use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder};
+use secrecy::SecretString;
 
 use crate::auth::AuthService;
 use crate::crypto::SecretKey;
@@ -42,7 +44,7 @@ pub fn user_invite_code_aad(invite_id: i64) -> String {
 pub(super) struct PendingPlexInvitePin {
     pub invite_code_hash: String,
     pub code: String,
-    pub poll_nonce: String,
+    pub poll_nonce: SecretString,
     pub client_identifier: String,
     pub api_base_url: String,
 }
@@ -104,6 +106,8 @@ impl RoleDeleteGuard for InviteRoleDeleteGuard {
         let now = Utc::now();
         let role_invites = user_invites::Entity::find()
             .filter(user_invites::Column::RoleId.eq(role_id))
+            .order_by_asc(user_invites::Column::Id)
+            .lock_exclusive_pg(tx)
             .all(tx)
             .await?;
         let has_active_invite = role_invites.iter().any(|inv| {

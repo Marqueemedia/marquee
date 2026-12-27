@@ -13,14 +13,15 @@ use chrono::{DateTime, Utc};
 use marquee_db::entities::{
     media_external_ids, media_requests, user_watchlist_items, version_targets,
 };
-use marquee_db::{PageRequest, Paginated};
+use marquee_db::{PageRequest, Paginated, acquire_tx_advisory_locks};
 use marquee_domain::{
     ExternalIdProvider, MediaItemId, MediaRequestId, MediaType, QualityProfileId, RequestStatus,
     UserId, WatchlistSource,
 };
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
 
 use super::WatchlistService;
@@ -68,21 +69,67 @@ impl WatchlistService {
     ) -> Result<Paginated<WatchlistItemView>, CoreError> {
         let conn = self.db.read().conn();
         let page = page.normalized();
-        let rows = user_watchlist_items::Entity::find()
-            .filter(user_watchlist_items::Column::UserId.eq(user_id.to_string()))
-            .order_by_desc(user_watchlist_items::Column::AddedAt)
-            .order_by_desc(user_watchlist_items::Column::Id)
+        let uid_str = user_id.to_string();
+
+        let total_groups: Vec<(String, i32)> = user_watchlist_items::Entity::find()
+            .select_only()
+            .column(user_watchlist_items::Column::MediaType)
+            .column(user_watchlist_items::Column::TmdbId)
+            .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+            .group_by(user_watchlist_items::Column::MediaType)
+            .group_by(user_watchlist_items::Column::TmdbId)
+            .into_tuple()
+            .all(conn)
+            .await?;
+        let total = total_groups.len() as u64;
+        if total == 0 {
+            return Ok(Paginated::new(Vec::new(), page, 0));
+        }
+
+        let page_keys: Vec<(String, i32)> = user_watchlist_items::Entity::find()
+            .select_only()
+            .column(user_watchlist_items::Column::MediaType)
+            .column(user_watchlist_items::Column::TmdbId)
+            .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+            .group_by(user_watchlist_items::Column::MediaType)
+            .group_by(user_watchlist_items::Column::TmdbId)
+            .order_by_desc(Expr::col(user_watchlist_items::Column::AddedAt).max())
+            .order_by_desc(Expr::col(user_watchlist_items::Column::Id).max())
+            .limit(page.page_size)
+            .offset(page.offset)
+            .into_tuple()
             .all(conn)
             .await?;
 
-        let merged = merge_watchlist_rows(rows);
-        let total = merged.len() as u64;
-        let offset = page.offset as usize;
-        let limit = page.page_size as usize;
-        let slice: Vec<MergedWatchlistRow> =
-            merged.into_iter().skip(offset).take(limit).collect();
+        if page_keys.is_empty() {
+            return Ok(Paginated::new(Vec::new(), page, total));
+        }
 
-        let hydrated = hydrate_watchlist_items(conn, user_id, slice).await?;
+        let tmdb_ids: Vec<i32> = page_keys
+            .iter()
+            .map(|(_, tid)| *tid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let key_set: HashSet<(String, i32)> = page_keys.iter().cloned().collect();
+        let mut rows = Vec::new();
+        for chunk in tmdb_ids.chunks(500) {
+            let chunk_rows = user_watchlist_items::Entity::find()
+                .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+                .filter(user_watchlist_items::Column::TmdbId.is_in(chunk.to_vec()))
+                .order_by_desc(user_watchlist_items::Column::AddedAt)
+                .order_by_desc(user_watchlist_items::Column::Id)
+                .all(conn)
+                .await?;
+            rows.extend(
+                chunk_rows
+                    .into_iter()
+                    .filter(|r| key_set.contains(&(r.media_type.clone(), r.tmdb_id))),
+            );
+        }
+
+        let merged = merge_watchlist_rows(rows);
+        let hydrated = hydrate_watchlist_items(conn, user_id, merged).await?;
         Ok(Paginated::new(hydrated, page, total))
     }
 
@@ -208,6 +255,9 @@ impl WatchlistService {
                 let poster_url = poster_url.clone();
                 let imdb_id = imdb_id.clone();
                 Box::pin(async move {
+                    let lock_key = format!("marquee:watchlist:local:{uid_str}");
+                    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let already_exists = user_watchlist_items::Entity::find()
                         .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
                         .filter(user_watchlist_items::Column::MediaType.eq(&mt_str))
@@ -356,18 +406,20 @@ impl WatchlistService {
             .collect();
         let requested: HashSet<(MediaType, i32)> = items.iter().copied().collect();
 
-        let rows = user_watchlist_items::Entity::find()
-            .filter(user_watchlist_items::Column::UserId.eq(user_id.to_string()))
-            .filter(user_watchlist_items::Column::TmdbId.is_in(tmdb_ids))
-            .all(self.db.read().conn())
-            .await?;
-
         let mut present = HashSet::new();
-        for row in rows {
-            if let Ok(mt) = MediaType::from_str(&row.media_type)
-                && requested.contains(&(mt, row.tmdb_id))
-            {
-                present.insert((mt, row.tmdb_id));
+        let uid_str = user_id.to_string();
+        for chunk in tmdb_ids.chunks(500) {
+            let rows = user_watchlist_items::Entity::find()
+                .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+                .filter(user_watchlist_items::Column::TmdbId.is_in(chunk.to_vec()))
+                .all(self.db.read().conn())
+                .await?;
+            for row in rows {
+                if let Ok(mt) = MediaType::from_str(&row.media_type)
+                    && requested.contains(&(mt, row.tmdb_id))
+                {
+                    present.insert((mt, row.tmdb_id));
+                }
             }
         }
         Ok(present)

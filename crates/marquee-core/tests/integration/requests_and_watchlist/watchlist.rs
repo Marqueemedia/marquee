@@ -5,7 +5,7 @@ use super::*;
 #[tokio::test]
 async fn watchlist_local_crud_dedup_with_plex_and_library_request_hydration() {
     let (dir, rt) = test_runtime_without_ffprobe("watchlist_hydration.sqlite", false).await;
-    let (_admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
 
     let p_1080 = create_simple_profile(&rt, "HD Movie", VirtualMediaType::Movie).await;
     let movie_root = dir.path().join("movies");
@@ -20,7 +20,8 @@ async fn watchlist_local_crud_dedup_with_plex_and_library_request_hydration() {
     .await;
 
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![RoleProfileGrantSpec {
@@ -30,6 +31,7 @@ async fn watchlist_local_crud_dedup_with_plex_and_library_request_hydration() {
                 }],
                 quota: QuotaOverrideSpec::default(),
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -225,7 +227,8 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
 
     // Grant Requester manual-approval access to p_1080 so auto-requested movies start pending.
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![RoleProfileGrantSpec {
@@ -235,6 +238,7 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
                 }],
                 quota: QuotaOverrideSpec::default(),
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -674,7 +678,11 @@ async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lo
     // 1. Linking MDBList stores credentials strictly in sidecar `user_watchlist_links`, NEVER Core `user_identities`.
     let link_status = rt
         .watchlist
-        .link_mdblist_account(requester.user_id, "mdb-key-shared", Some(false))
+        .link_mdblist_account(
+            requester.user_id,
+            &secrecy::SecretString::from("mdb-key-shared".to_string()),
+            Some(false),
+        )
         .await
         .unwrap();
     assert!(link_status.linked);
@@ -700,7 +708,11 @@ async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lo
     // 2. Duplicate MDBList account link across users returns 409 Conflict.
     let dup = rt
         .watchlist
-        .link_mdblist_account(admin.user_id, "mdb-key-shared", Some(false))
+        .link_mdblist_account(
+            admin.user_id,
+            &secrecy::SecretString::from("mdb-key-shared".to_string()),
+            Some(false),
+        )
         .await;
     assert!(
         matches!(dup, Err(marquee_core::CoreError::Conflict(_))),
@@ -748,7 +760,11 @@ async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lo
         .await
         .unwrap();
     rt.watchlist
-        .link_mdblist_account(disabled_user.id, "mdb-key-disabled", Some(false))
+        .link_mdblist_account(
+            disabled_user.id,
+            &secrecy::SecretString::from("mdb-key-disabled".to_string()),
+            Some(false),
+        )
         .await
         .unwrap();
     rt.iam
@@ -826,7 +842,11 @@ async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lo
         .unwrap();
 
     rt.watchlist
-        .link_mdblist_account(admin.user_id, "mdb-key-admin", Some(false))
+        .link_mdblist_account(
+            admin.user_id,
+            &secrecy::SecretString::from("mdb-key-admin".to_string()),
+            Some(false),
+        )
         .await
         .unwrap();
 
@@ -1076,7 +1096,8 @@ async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
 
     // Grant requester profile so they can submit a movie request.
     rt.requests
-        .put_user_policy(
+        .put_user_policy_for_actor(
+            &admin,
             requester.user_id,
             UpdateUserRequestPolicyInput {
                 profile_overrides: vec![UserProfileGrantOverrideSpec {
@@ -1089,6 +1110,7 @@ async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
                 plex_auto_request_movies: None,
                 plex_auto_request_tv: None,
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();
@@ -1254,7 +1276,8 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
     )
     .await;
     rt.requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &admin,
             req_role_id,
             UpdateRoleRequestPolicyInput {
                 profile_grants: vec![RoleProfileGrantSpec {
@@ -1264,6 +1287,7 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
                 }],
                 quota: QuotaOverrideSpec::default(),
             },
+            AuditContext::default(),
         )
         .await
         .unwrap();

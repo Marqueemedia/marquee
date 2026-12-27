@@ -24,7 +24,7 @@ use crate::crypto::SecretKey;
 use crate::outbox::{OUTBOX_TOPIC_INVITE_EMAIL, OutboxDispatchError, OutboxHandler};
 use crate::settings::SettingsService;
 
-use super::service::compute_invite_status;
+use super::preview::compute_invite_status;
 use super::types::InviteStatus;
 use super::user_invite_code_aad;
 
@@ -150,11 +150,12 @@ impl OutboxHandler for InviteEmailOutboxHandler {
         match send_res {
             Ok(()) => Ok(()),
             Err(err) => {
-                // Scrub the plaintext invite code/URL from any SMTP error message before persisting.
-                let safe_msg = err
+                // Scrub the plaintext invite code/URL and any embedded credentials from SMTP errors.
+                let scrubbed = err
                     .to_string()
                     .replace(&invite_url, "[REDACTED_INVITE_URL]")
                     .replace(raw_code.expose_secret(), "[REDACTED_INVITE_CODE]");
+                let safe_msg = marquee_integrations::http::redact_secrets_in_text(&scrubbed);
                 if err.is_permanent() {
                     Err(OutboxDispatchError::permanent(safe_msg).into())
                 } else {

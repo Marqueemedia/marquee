@@ -15,10 +15,13 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use marquee_db::entities::{user_watchlist_items, user_watchlist_links};
+use marquee_db::{
+    acquire_tx_advisory_locks,
+    entities::{user_watchlist_items, user_watchlist_links},
+};
 use marquee_domain::{RequestSource, UserId, WatchlistSource};
 use marquee_integrations::MdbListApiError;
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use secrecy::{ExposeSecret, SecretString};
@@ -128,13 +131,19 @@ impl WatchlistService {
     pub async fn link_mdblist_account(
         &self,
         user_id: UserId,
-        api_key: &str,
+        api_key: &SecretString,
         auto_request_enabled: Option<bool>,
     ) -> Result<MdbListAccountLinkStatus, CoreError> {
-        let clean_key = api_key.trim();
+        let clean_key = api_key.expose_secret().trim();
         if clean_key.is_empty() {
             return Err(CoreError::validation(
                 "MDBList API key cannot be empty",
+                Some("api_key"),
+            ));
+        }
+        if clean_key.len() > 256 || clean_key.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "MDBList API key is invalid",
                 Some("api_key"),
             ));
         }
@@ -150,7 +159,7 @@ impl WatchlistService {
             {
                 return CoreError::validation(api_err.message.clone(), Some("api_key"));
             }
-            CoreError::External(redact_urls_in_text(&e.to_string()))
+            CoreError::External(redact_secrets_in_text(&e.to_string()))
         })?;
 
         let subject = info
@@ -198,6 +207,7 @@ impl WatchlistService {
                         .await?;
                     let res = match existing {
                         Some(row) => {
+                            let switched_account = row.external_subject != subject;
                             let mut am: user_watchlist_links::ActiveModel = row.into();
                             am.external_subject = Set(subject);
                             if username.is_some() {
@@ -210,6 +220,17 @@ impl WatchlistService {
                             }
                             am.token_updated_at = Set(Some(now));
                             am.updated_at = Set(now);
+                            if switched_account {
+                                am.last_synced_at = Set(None);
+                                user_watchlist_items::Entity::delete_many()
+                                    .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+                                    .filter(
+                                        user_watchlist_items::Column::Source
+                                            .eq(WatchlistSource::MdbList.as_str()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                            }
                             am.update(tx).await.map(|_| ())
                         }
                         None => {
@@ -386,6 +407,8 @@ impl WatchlistService {
             ));
         }
         let api_key = self.decrypt_mdblist_api_key(user_id, enc)?;
+        let expected_enc = enc.to_string();
+        let link_id = link.id;
         let auto_request_enabled = link.auto_request_enabled;
 
         let client = self
@@ -396,6 +419,7 @@ impl WatchlistService {
         let mut all_items = Vec::new();
         let mut offset = 0u32;
         let mut exhausted = false;
+        let mut hit_item_cap = false;
 
         for _ in 0..MDBLIST_WATCHLIST_MAX_PAGES {
             if cancel.is_cancelled() {
@@ -410,13 +434,16 @@ impl WatchlistService {
                         exhausted = true;
                         break;
                     }
+                    let remaining_cap = MDBLIST_WATCHLIST_MAX_ITEMS.saturating_sub(all_items.len());
+                    if page.items.len() > remaining_cap {
+                        all_items.extend(page.items.into_iter().take(remaining_cap));
+                        hit_item_cap = true;
+                        break;
+                    }
                     all_items.extend(page.items);
                     offset = offset.saturating_add(page.raw_count as u32);
                     if (page.raw_count as u32) < MDBLIST_WATCHLIST_PAGE_SIZE {
                         exhausted = true;
-                        break;
-                    }
-                    if all_items.len() >= MDBLIST_WATCHLIST_MAX_ITEMS {
                         break;
                     }
                 }
@@ -425,19 +452,22 @@ impl WatchlistService {
                         .downcast_ref::<MdbListApiError>()
                         .is_some_and(MdbListApiError::is_unauthorized)
                     {
-                        self.mark_mdblist_token_stale(link.id, true).await;
+                        self.mark_mdblist_token_stale_if_unchanged(link_id, &expected_enc, true)
+                            .await;
                         return Ok(MdbListWatchlistSyncUserResult {
                             user_id: user_id.to_string(),
                             token_stale: true,
                             ..Default::default()
                         });
                     }
-                    return Err(CoreError::External(redact_urls_in_text(&err.to_string())));
+                    return Err(CoreError::External(redact_secrets_in_text(
+                        &err.to_string(),
+                    )));
                 }
             }
         }
 
-        let truncated = !exhausted || cancel.is_cancelled();
+        let truncated = hit_item_cap || !exhausted || cancel.is_cancelled();
         if truncated {
             tracing::warn!(
                 user_id = %user_id,
@@ -482,10 +512,30 @@ impl WatchlistService {
             })
             .collect();
 
-        let removed = self
+        let expected_enc_tx = expected_enc.clone();
+        let commit_res = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let lock_key = format!("marquee:watchlist:sync:{user_id}:mdblist");
+                    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+                    if IamService::load_active_principal_conn(tx, user_id)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok::<Option<usize>, CoreError>(None);
+                    }
+                    let Some(link_row) = user_watchlist_links::Entity::find_by_id(link_id)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Ok::<Option<usize>, CoreError>(None);
+                    };
+                    if link_row.api_key_enc.trim() != expected_enc_tx {
+                        return Ok::<Option<usize>, CoreError>(None);
+                    }
+
                     let mut rm_count = 0usize;
                     if !truncated {
                         let existing = user_watchlist_items::Entity::find()
@@ -496,14 +546,21 @@ impl WatchlistService {
                             )
                             .all(tx)
                             .await?;
-                        for row in existing {
-                            if !current_keys_clone.contains(&(row.media_type.clone(), row.tmdb_id))
-                            {
-                                user_watchlist_items::Entity::delete_by_id(row.id)
+                        let stale_ids: Vec<i64> = existing
+                            .into_iter()
+                            .filter(|row| {
+                                !current_keys_clone.contains(&(row.media_type.clone(), row.tmdb_id))
+                            })
+                            .map(|row| row.id)
+                            .collect();
+                        for chunk in stale_ids.chunks(500) {
+                            rm_count = rm_count.saturating_add(
+                                user_watchlist_items::Entity::delete_many()
+                                    .filter(user_watchlist_items::Column::Id.is_in(chunk.to_vec()))
                                     .exec(tx)
-                                    .await?;
-                                rm_count += 1;
-                            }
+                                    .await?
+                                    .rows_affected as usize,
+                            );
                         }
                     }
                     for am in models {
@@ -528,12 +585,25 @@ impl WatchlistService {
                             .exec(tx)
                             .await?;
                     }
-                    Ok::<usize, CoreError>(rm_count)
+
+                    let mut link_am: user_watchlist_links::ActiveModel = link_row.into();
+                    link_am.token_stale = Set(false);
+                    link_am.last_synced_at = Set(Some(now));
+                    link_am.updated_at = Set(now);
+                    link_am.update(tx).await?;
+
+                    Ok::<Option<usize>, CoreError>(Some(rm_count))
                 })
             })
             .await?;
 
-        self.mark_mdblist_synced(link.id).await;
+        let Some(removed) = commit_res else {
+            return Ok(MdbListWatchlistSyncUserResult {
+                user_id: user_id.to_string(),
+                fetched: all_items.len(),
+                ..Default::default()
+            });
+        };
 
         let candidates: Vec<AutoRequestCandidate> = resolved
             .into_iter()
@@ -571,8 +641,14 @@ impl WatchlistService {
         })
     }
 
-    async fn mark_mdblist_token_stale(&self, link_id: i64, stale: bool) {
+    async fn mark_mdblist_token_stale_if_unchanged(
+        &self,
+        link_id: i64,
+        expected_enc: &str,
+        stale: bool,
+    ) {
         let now = Utc::now().fixed_offset();
+        let expected_enc = expected_enc.to_string();
         let _ = self
             .db
             .write_tx(|tx| {
@@ -580,32 +656,11 @@ impl WatchlistService {
                     if let Some(row) = user_watchlist_links::Entity::find_by_id(link_id)
                         .one(tx)
                         .await?
+                        && row.api_key_enc.trim() == expected_enc
                     {
                         let mut am: user_watchlist_links::ActiveModel = row.into();
                         am.token_stale = Set(stale);
                         am.updated_at = Set(now);
-                        am.update(tx).await?;
-                    }
-                    Ok::<(), CoreError>(())
-                })
-            })
-            .await;
-    }
-
-    async fn mark_mdblist_synced(&self, link_id: i64) {
-        let now_fixed = Utc::now().fixed_offset();
-        let _ = self
-            .db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    if let Some(row) = user_watchlist_links::Entity::find_by_id(link_id)
-                        .one(tx)
-                        .await?
-                    {
-                        let mut am: user_watchlist_links::ActiveModel = row.into();
-                        am.token_stale = Set(false);
-                        am.last_synced_at = Set(Some(now_fixed));
-                        am.updated_at = Set(now_fixed);
                         am.update(tx).await?;
                     }
                     Ok::<(), CoreError>(())

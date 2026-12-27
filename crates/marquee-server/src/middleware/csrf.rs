@@ -212,6 +212,7 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/account/trakt/start"
             | "/account/trakt/poll"
             | "/account/trakt/sync"
+            | "/account/request-preferences"
             | "/import-lists/multi-user-sharing"
             | "/calendar/feed-token/rotate"
             | "/media-servers/plex/pin"

@@ -19,9 +19,9 @@ use marquee_core::{
 use marquee_domain::{MediaType, QueueClass};
 
 use super::dto::{AddWatchlistItemBody, WatchlistItemResponse};
-use super::{RequireWatchlistWriteAccess};
-use super::{require_watchlist_access, require_watchlist_write_access};
+use super::{RequireWatchlistWriteAccess, require_watchlist_access};
 use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
 use crate::middleware::{AuthUser, ServerState};
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -72,9 +72,11 @@ pub(super) async fn list_watchlist(
 pub(super) async fn add_watchlist_item(
     State(state): State<Arc<ServerState>>,
     RequireWatchlistWriteAccess(principal): RequireWatchlistWriteAccess,
-    Json(body): Json<AddWatchlistItemBody>,
+    JsonObject(body): JsonObject<AddWatchlistItemBody>,
 ) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
-    require_watchlist_write_access(&principal)?;
+    state
+        .check_interactive_rate_limit("watchlist.add", principal.user_id)
+        .await?;
     let item = state
         .runtime
         .watchlist
@@ -110,10 +112,9 @@ pub(super) async fn add_watchlist_item(
 )]
 pub(super) async fn remove_watchlist_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireWatchlistWriteAccess(principal): RequireWatchlistWriteAccess,
     Path((media_type, tmdb_id)): Path<(MediaType, i32)>,
 ) -> Result<StatusCode, ApiError> {
-    require_watchlist_write_access(&principal)?;
     state
         .runtime
         .watchlist
@@ -135,9 +136,11 @@ pub(super) async fn remove_watchlist_item(
 )]
 pub(super) async fn trigger_watchlist_sync(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireWatchlistWriteAccess(principal): RequireWatchlistWriteAccess,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    require_watchlist_write_access(&principal)?;
+    state
+        .check_ops_rate_limit("watchlist.sync", principal.user_id)
+        .await?;
     let link = state
         .runtime
         .external_auth

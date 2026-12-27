@@ -519,27 +519,6 @@ impl WatchlistService {
             .await;
     }
 
-    pub(super) async fn mark_trakt_token_stale(&self, link_id: i64, stale: bool) {
-        let now = Utc::now().fixed_offset();
-        let _ = self
-            .db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    if let Some(row) = user_watchlist_links::Entity::find_by_id(link_id)
-                        .one(tx)
-                        .await?
-                    {
-                        let mut am: user_watchlist_links::ActiveModel = row.into();
-                        am.token_stale = Set(stale);
-                        am.updated_at = Set(now);
-                        am.update(tx).await?;
-                    }
-                    Ok::<(), CoreError>(())
-                })
-            })
-            .await;
-    }
-
     pub(super) async fn mark_trakt_synced(&self, link_id: i64, watermark: Option<String>) {
         let now_fixed = Utc::now().fixed_offset();
         let meta_json = watermark.and_then(|wm| {

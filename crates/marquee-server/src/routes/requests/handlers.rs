@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -24,11 +25,10 @@ use super::dto::{
     MediaRequestResponse, RequestOptionsQuery, RequestOptionsResponse, RequestSummaryResponse,
     UserQuotaStatusResponse,
 };
-use super::{RequireRequestAccess};
-use super::{MAX_SEASONS_INPUT, require_request_access};
+use super::{MAX_SEASONS_INPUT, RequireRequestAccess, require_request_access};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireRequestsManage};
+use crate::extractors::{JsonObject, parse_optional_json_object};
+use crate::middleware::{AuthUser, RequireRequestsManage, ServerState};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -128,10 +128,12 @@ pub(super) async fn get_my_quota(
 )]
 pub(super) async fn get_request_options(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireRequestAccess(principal): RequireRequestAccess,
     Query(q): Query<RequestOptionsQuery>,
 ) -> Result<Json<RequestOptionsResponse>, ApiError> {
-    require_request_access(&principal)?;
+    state
+        .check_interactive_rate_limit("requests.options", principal.user_id)
+        .await?;
     let opts = state
         .runtime
         .requests
@@ -184,9 +186,11 @@ pub(super) async fn create_request(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireRequestAccess(principal): RequireRequestAccess,
-    Json(body): Json<CreateRequestBody>,
+    JsonObject(body): JsonObject<CreateRequestBody>,
 ) -> Result<(StatusCode, Json<MediaRequestResponse>), ApiError> {
-    require_request_access(&principal)?;
+    state
+        .check_interactive_rate_limit("requests.create", principal.user_id)
+        .await?;
     if body.seasons.len() > MAX_SEASONS_INPUT {
         return Err(ApiError::validation(
             "seasons",
@@ -220,9 +224,10 @@ pub(super) async fn create_request(
         .record_audit(
             Some(principal.user_id),
             "requests.created",
-            Some(&created.id.as_i64().to_string()),
+            Some("requests"),
             &ctx,
             json!({
+                "request_id": created.id.as_i64(),
                 "media_type": created.media_type.as_str(),
                 "tmdb_id": created.tmdb_id,
                 "quality_profile_id": created.quality_profile_id.as_i64(),
@@ -238,10 +243,11 @@ pub(super) async fn create_request(
     path = "/requests/{id}/approve",
     tag = "Requests",
     params(("id" = MediaRequestId, Path, description = "Request ID")),
-    request_body = ApproveRequestBody,
+    request_body(content = Option<ApproveRequestBody>, description = "Optional approval overrides"),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Request approved and queued for fulfillment", body = MediaRequestResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 403, description = "Missing requests.manage permission", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope),
         (status = 409, description = "Invalid request state", body = ErrorEnvelope)
@@ -252,10 +258,12 @@ pub(super) async fn approve_request(
     Extension(ctx): Extension<RequestContext>,
     RequireRequestsManage(principal): RequireRequestsManage,
     Path(id): Path<i64>,
-    body: Option<Json<ApproveRequestBody>>,
+    raw_body: Bytes,
 ) -> Result<Json<MediaRequestResponse>, ApiError> {
-    principal.require_permission("requests.manage")?;
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    state
+        .check_interactive_rate_limit("requests.approve", principal.user_id)
+        .await?;
+    let body: ApproveRequestBody = parse_optional_json_object(&raw_body)?;
     if body
         .seasons
         .as_ref()
@@ -266,6 +274,10 @@ pub(super) async fn approve_request(
             format!("seasons cannot exceed {MAX_SEASONS_INPUT} items"),
         ));
     }
+    let override_profile = body.quality_profile_id.map(|p| p.as_i64());
+    let override_library = body.target_library_id.map(|l| l.as_i64());
+    let override_seasons = body.seasons.clone();
+    let override_monitor_future = body.monitor_future_seasons;
     let updated = state
         .runtime
         .requests
@@ -284,9 +296,16 @@ pub(super) async fn approve_request(
         .record_audit(
             Some(principal.user_id),
             "requests.approved",
-            Some(&id.to_string()),
+            Some("requests"),
             &ctx,
-            json!({ "status": updated.status.as_str() }),
+            json!({
+                "request_id": id,
+                "status": updated.status.as_str(),
+                "quality_profile_id": override_profile,
+                "target_library_id": override_library,
+                "seasons": override_seasons,
+                "monitor_future_seasons": override_monitor_future,
+            }),
         )
         .await;
     Ok(Json(updated.into()))
@@ -297,10 +316,11 @@ pub(super) async fn approve_request(
     path = "/requests/{id}/decline",
     tag = "Requests",
     params(("id" = MediaRequestId, Path, description = "Request ID")),
-    request_body = DeclineRequestBody,
+    request_body(content = Option<DeclineRequestBody>, description = "Optional decline reason"),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Request declined", body = MediaRequestResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 403, description = "Missing requests.manage permission", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope),
         (status = 409, description = "Invalid request state", body = ErrorEnvelope)
@@ -311,10 +331,9 @@ pub(super) async fn decline_request(
     Extension(ctx): Extension<RequestContext>,
     RequireRequestsManage(principal): RequireRequestsManage,
     Path(id): Path<i64>,
-    body: Option<Json<DeclineRequestBody>>,
+    raw_body: Bytes,
 ) -> Result<Json<MediaRequestResponse>, ApiError> {
-    principal.require_permission("requests.manage")?;
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let body: DeclineRequestBody = parse_optional_json_object(&raw_body)?;
     let updated = state
         .runtime
         .requests
@@ -330,9 +349,12 @@ pub(super) async fn decline_request(
         .record_audit(
             Some(principal.user_id),
             "requests.declined",
-            Some(&id.to_string()),
+            Some("requests"),
             &ctx,
-            json!({ "reason": updated.decline_reason }),
+            json!({
+                "request_id": id,
+                "reason": updated.decline_reason,
+            }),
         )
         .await;
     Ok(Json(updated.into()))
@@ -354,10 +376,12 @@ pub(super) async fn decline_request(
 pub(super) async fn retry_request(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireRequestsManage(principal): RequireRequestsManage,
     Path(id): Path<i64>,
 ) -> Result<Json<MediaRequestResponse>, ApiError> {
-    principal.require_permission("requests.manage")?;
+    state
+        .check_interactive_rate_limit("requests.retry", principal.user_id)
+        .await?;
     let updated = state
         .runtime
         .requests
@@ -367,9 +391,12 @@ pub(super) async fn retry_request(
         .record_audit(
             Some(principal.user_id),
             "requests.retried",
-            Some(&id.to_string()),
+            Some("requests"),
             &ctx,
-            json!({ "status": updated.status.as_str() }),
+            json!({
+                "request_id": id,
+                "status": updated.status.as_str(),
+            }),
         )
         .await;
     Ok(Json(updated.into()))
@@ -391,10 +418,9 @@ pub(super) async fn retry_request(
 pub(super) async fn delete_or_cancel_request(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireRequestAccess(principal): RequireRequestAccess,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    require_request_access(&principal)?;
     state
         .runtime
         .requests
@@ -408,9 +434,9 @@ pub(super) async fn delete_or_cancel_request(
             } else {
                 "requests.cancelled"
             },
-            Some(&id.to_string()),
+            Some("requests"),
             &ctx,
-            json!({}),
+            json!({ "request_id": id }),
         )
         .await;
     Ok(StatusCode::NO_CONTENT)

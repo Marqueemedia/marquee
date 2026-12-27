@@ -333,6 +333,46 @@ impl TargetService {
             None => self.get_target(target_id).await,
         }
     }
+
+    /// Enables or disables monitoring across multiple seasons in a single batched operation
+    /// (avoids N+1 write transactions during multi-season request fulfillment).
+    pub async fn set_seasons_monitoring(
+        &self,
+        target_id: VersionTargetId,
+        season_numbers: &[i32],
+        monitored: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        if season_numbers.is_empty() {
+            return self.get_target(target_id).await;
+        }
+        let conn = self.db.read().conn();
+        let Some(target_ro) = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Version target {} not found",
+                target_id.as_i64()
+            )));
+        };
+        let mut ep_ids = Vec::new();
+        for chunk in season_numbers.chunks(500) {
+            let rows: Vec<i64> = episodes::Entity::find()
+                .select_only()
+                .column(episodes::Column::Id)
+                .filter(episodes::Column::MediaItemId.eq(target_ro.media_item_id))
+                .filter(episodes::Column::SeasonNumber.is_in(chunk.to_vec()))
+                .into_tuple()
+                .all(conn)
+                .await?;
+            ep_ids.extend(rows.into_iter().map(EpisodeId::new));
+        }
+        if ep_ids.is_empty() {
+            return self.get_target(target_id).await;
+        }
+        self.set_episode_monitoring_with_parent_flag(target_id, &ep_ids, monitored, true)
+            .await
+    }
 }
 
 pub(super) async fn apply_monitor_preset_to_episodes_in_tx(

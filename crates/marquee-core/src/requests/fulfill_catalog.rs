@@ -319,12 +319,23 @@ impl RequestService {
                         && let Some(ref client) = tmdb_opt
                     {
                         if let Ok(details) = client.tv_details(req.tmdb_id).await {
+                            // Only fetch valid seasons returned by TMDB so bogus requested season
+                            // numbers cannot trigger unbounded external API calls.
                             let seasons_to_fetch: BTreeSet<i32> = details
                                 .seasons
                                 .iter()
                                 .map(|s| s.season_number)
-                                .chain(requested_seasons.iter().copied())
                                 .collect();
+                            for &rsn in requested_seasons {
+                                if !seasons_to_fetch.contains(&rsn) {
+                                    tracing::warn!(
+                                        request_id = req.id,
+                                        tmdb_id = req.tmdb_id,
+                                        season_number = rsn,
+                                        "Requested season not found in TMDB show details; skipping fetch"
+                                    );
+                                }
+                            }
                             let sem = tokio::sync::Semaphore::new(6);
                             let fetched_eps: Vec<(i32, Vec<TmdbEpisodeSummary>)> =
                                 futures::future::join_all(seasons_to_fetch.into_iter().map(|sn| {

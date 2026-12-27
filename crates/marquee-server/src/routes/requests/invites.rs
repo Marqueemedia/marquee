@@ -16,10 +16,10 @@ use marquee_core::CreateInviteInput;
 use marquee_domain::UserInviteId;
 
 use super::dto::{CreateInviteBody, InviteEmailStatusResponse, UserInviteResponse};
-use super::{SessionRequestPolicyAccess};
-use super::{MAX_POLICY_GRANTS_INPUT, require_request_policy_access};
+use super::{MAX_POLICY_GRANTS_INPUT, SessionRequestPolicyAccess};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{ServerState, SessionUser};
+use crate::extractors::JsonObject;
+use crate::middleware::ServerState;
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -34,9 +34,8 @@ use crate::proxy::RequestContext;
 )]
 pub(super) async fn get_invite_email_status(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionRequestPolicyAccess(_principal): SessionRequestPolicyAccess,
 ) -> Result<Json<InviteEmailStatusResponse>, ApiError> {
-    require_request_policy_access(&principal)?;
     let email_view = state.runtime.settings.get_email().await?;
     Ok(Json(InviteEmailStatusResponse {
         smtp_configured: email_view.is_configured,
@@ -56,9 +55,8 @@ pub(super) async fn get_invite_email_status(
 )]
 pub(super) async fn list_invites(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
 ) -> Result<Json<Vec<UserInviteResponse>>, ApiError> {
-    require_request_policy_access(&principal)?;
     let invites = state.runtime.invites.list_invites(&principal).await?;
     Ok(Json(invites.into_iter().map(Into::into).collect()))
 }
@@ -72,16 +70,24 @@ pub(super) async fn list_invites(
     responses(
         (status = 201, description = "Shareable user invite created", body = UserInviteResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
-        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn create_invite(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
-    Json(body): Json<CreateInviteBody>,
+    JsonObject(body): JsonObject<CreateInviteBody>,
 ) -> Result<(StatusCode, Json<UserInviteResponse>), ApiError> {
-    require_request_policy_access(&principal)?;
+    state
+        .check_interactive_rate_limit("invites.create", principal.user_id)
+        .await?;
+    if body.send_email {
+        state
+            .check_ops_rate_limit("invites.send_email", principal.user_id)
+            .await?;
+    }
     if body.profile_overrides.len() > MAX_POLICY_GRANTS_INPUT {
         return Err(ApiError::validation(
             "profile_overrides",
@@ -131,10 +137,9 @@ pub(super) async fn create_invite(
 pub(super) async fn revoke_invite(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    require_request_policy_access(&principal)?;
     state
         .runtime
         .invites

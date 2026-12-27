@@ -18,6 +18,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
 };
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     role_permissions, roles, user_permission_overrides, user_roles, users,
 };
@@ -29,7 +30,7 @@ use marquee_domain::{
     },
 };
 
-use crate::auth::{AuthPrincipal, find_user_by_username_ci, load_principal_conn};
+use crate::auth::{AuthMethod, AuthPrincipal, find_user_by_username_ci, load_principal_conn};
 use crate::error::{CoreError, is_unique_violation};
 
 use super::anti_escalation::{
@@ -507,6 +508,48 @@ impl IamService {
         Ok(Some(load_principal_conn(conn, &user).await?))
     }
 
+    /// Reloads a caller's live DB principal inside `tx`, rejecting missing or disabled accounts,
+    /// intersecting live permissions with the API-key scope when `principal.auth_method` is a
+    /// scoped API key, and preserving credential/session metadata.
+    pub(crate) async fn resolve_live_principal_tx(
+        tx: &DatabaseTransaction,
+        principal: &AuthPrincipal,
+    ) -> Result<AuthPrincipal, CoreError> {
+        let user = users::Entity::find_by_id(principal.user_id.to_string())
+            .one(tx)
+            .await?
+            .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
+        if user.disabled {
+            return Err(CoreError::Forbidden("Acting user is disabled".into()));
+        }
+        let mut live = load_principal_conn(tx, &user).await?;
+        if matches!(principal.auth_method, AuthMethod::ApiKey { scoped: true }) {
+            live.permissions
+                .retain(|p| principal.permissions.contains(p));
+        }
+        live.auth_method = principal.auth_method;
+        live.api_key_id = principal.api_key_id;
+        live.session_token_hash = principal.session_token_hash.clone();
+        live.session_provider = principal.session_provider.clone();
+        live.session_subject = principal.session_subject.clone();
+        live.credential_expires_at = principal.credential_expires_at;
+        live.auth_epoch = principal.auth_epoch;
+        Ok(live)
+    }
+
+    /// Acquires an exclusive PG row lock on `roles(role_id)` so sidecars (`invites/`) preserve
+    /// canonical `roles -> user_invites` lock ordering without importing `entities::roles`.
+    pub(crate) async fn lock_role_row_tx(
+        tx: &DatabaseTransaction,
+        role_id: i64,
+    ) -> Result<(), CoreError> {
+        let _ = roles::Entity::find_by_id(role_id)
+            .lock_exclusive_pg(tx)
+            .one(tx)
+            .await?;
+        Ok(())
+    }
+
     /// Live-DB anti-escalation check for sidecar operations that manage or grant a target role.
     ///
     /// Reloads live actor permissions inside `tx`, checks `required_any_perms`, blocks granting or
@@ -516,10 +559,13 @@ impl IamService {
         tx: &DatabaseTransaction,
         actor_id: Option<UserId>,
         actor_permissions_cap: Option<&BTreeSet<String>>,
+        actor_is_scoped_key: bool,
         role_id: i64,
         opts: ManageRoleOptions,
     ) -> Result<(Option<ResolvedActor>, RoleRbacSummary), CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, false).await?;
+        let actor =
+            resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, actor_is_scoped_key)
+                .await?;
         let role = Self::get_role_summary_conn(tx, role_id)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Role {role_id} not found")))?;
@@ -587,10 +633,13 @@ impl IamService {
         tx: &DatabaseTransaction,
         actor_id: Option<UserId>,
         actor_permissions_cap: Option<&BTreeSet<String>>,
+        actor_is_scoped_key: bool,
         target_user_id: UserId,
         opts: ManageUserOptions,
     ) -> Result<(Option<ResolvedActor>, AuthPrincipal), CoreError> {
-        let actor = resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, false).await?;
+        let actor =
+            resolve_actor_context_tx(tx, actor_id, actor_permissions_cap, actor_is_scoped_key)
+                .await?;
         let target_user = users::Entity::find_by_id(target_user_id.to_string())
             .one(tx)
             .await?

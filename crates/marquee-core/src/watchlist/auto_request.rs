@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use marquee_db::entities::{media_external_ids, media_requests};
-use marquee_domain::{ExternalIdProvider, MediaType, RequestSource, UserId};
+use marquee_domain::{ExternalIdProvider, MediaType, RequestSource, TvQuotaMode, UserId};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
@@ -81,7 +81,13 @@ impl WatchlistService {
         } else {
             None
         };
-        if movie_profile_id.is_none() && tv_profile_id.is_none() {
+        let anime_profile_id = if auto_request_tv {
+            self.default_granted_profile_id(&principal, MediaType::Anime)
+                .await
+        } else {
+            None
+        };
+        if movie_profile_id.is_none() && tv_profile_id.is_none() && anime_profile_id.is_none() {
             return 0;
         }
 
@@ -91,7 +97,7 @@ impl WatchlistService {
 
         let mut catalog_keys: HashSet<(String, String)> = HashSet::new();
         for chunk in tmdb_strings.chunks(LOOKUP_CHUNK_SIZE) {
-            let rows: Vec<(String, String)> = media_external_ids::Entity::find()
+            let rows: Vec<(String, String)> = match media_external_ids::Entity::find()
                 .select_only()
                 .column(media_external_ids::Column::Provider)
                 .column(media_external_ids::Column::ExternalId)
@@ -103,13 +109,24 @@ impl WatchlistService {
                 .into_tuple()
                 .all(conn)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        user_id = %uid_str,
+                        source = source.as_str(),
+                        error = %err,
+                        "Aborting watchlist auto-requests because catalog lookup failed"
+                    );
+                    return 0;
+                }
+            };
             catalog_keys.extend(rows);
         }
 
         let mut prior_user_reqs: HashSet<(MediaType, i32)> = HashSet::new();
         for chunk in tmdb_ints.chunks(LOOKUP_CHUNK_SIZE) {
-            let rows: Vec<(String, i32)> = media_requests::Entity::find()
+            let rows: Vec<(String, i32)> = match media_requests::Entity::find()
                 .select_only()
                 .column(media_requests::Column::MediaType)
                 .column(media_requests::Column::TmdbId)
@@ -118,7 +135,18 @@ impl WatchlistService {
                 .into_tuple()
                 .all(conn)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        user_id = %uid_str,
+                        source = source.as_str(),
+                        error = %err,
+                        "Aborting watchlist auto-requests because prior request lookup failed"
+                    );
+                    return 0;
+                }
+            };
             for (mt_raw, tid) in rows {
                 if let Ok(mt) = MediaType::from_str(&mt_raw) {
                     prior_user_reqs.insert((mt, tid));
@@ -136,7 +164,8 @@ impl WatchlistService {
             }
             let (profile_id, quota_exhausted) = match item.media_type {
                 MediaType::Movie => (movie_profile_id, &mut movie_quota_exhausted),
-                MediaType::Series | MediaType::Anime => (tv_profile_id, &mut tv_quota_exhausted),
+                MediaType::Series => (tv_profile_id, &mut tv_quota_exhausted),
+                MediaType::Anime => (anime_profile_id, &mut tv_quota_exhausted),
             };
             let Some(quality_profile_id) = profile_id else {
                 continue;
@@ -176,7 +205,9 @@ impl WatchlistService {
                     prior_user_reqs.insert((item.media_type, item.tmdb_id));
                 }
                 Err(CoreError::TooManyRequests(_)) => {
-                    *quota_exhausted = true;
+                    if !is_tv || req_settings.tv_quota_mode == TvQuotaMode::Series {
+                        *quota_exhausted = true;
+                    }
                 }
                 Err(CoreError::Conflict(_)) => {}
                 Err(err) => {

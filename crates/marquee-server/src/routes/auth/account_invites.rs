@@ -258,7 +258,7 @@ pub(super) async fn accept_local_invite(
             AcceptLocalInviteInput {
                 username: body.username,
                 email: body.email,
-                password: body.password.expose_secret().to_string(),
+                password: body.password,
             },
             ctx.audit_context(),
             prev_session.as_deref(),

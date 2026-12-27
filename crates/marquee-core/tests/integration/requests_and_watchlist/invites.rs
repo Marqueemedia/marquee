@@ -259,7 +259,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             AcceptLocalInviteInput {
                 username: "cousin_sam".to_string(),
                 email: Some("sam@example.test".to_string()),
-                password: "SamPassword123!".to_string(),
+                password: secrecy::SecretString::from("SamPassword123!".to_string()),
             },
             AuditContext::default(),
         )
@@ -296,7 +296,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             AcceptLocalInviteInput {
                 username: "other_person".to_string(),
                 email: None,
-                password: "OtherPassword123!".to_string(),
+                password: secrecy::SecretString::from("OtherPassword123!".to_string()),
             },
             AuditContext::default(),
         )
@@ -383,7 +383,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
             AcceptLocalInviteInput {
                 username: "blocked".to_string(),
                 email: None,
-                password: "BlockedPassword123!".to_string(),
+                password: secrecy::SecretString::from("BlockedPassword123!".to_string()),
             },
             AuditContext::default(),
         )
@@ -602,6 +602,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                     profile_grants: vec![],
                     quota: QuotaOverrideSpec::default(),
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -617,6 +618,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                     plex_auto_request_movies: None,
                     plex_auto_request_tv: None,
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -634,6 +636,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                     }],
                     quota: QuotaOverrideSpec::default(),
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))
@@ -650,6 +653,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                         ..Default::default()
                     },
                 },
+                AuditContext::default(),
             )
             .await,
         Err(marquee_core::CoreError::Forbidden(_))

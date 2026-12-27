@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.20"
+    "version": "2.0.0-rc.21"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -707,6 +707,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -771,6 +781,16 @@
           },
           "403": {
             "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
             "content": {
               "application/json": {
                 "schema": {
@@ -971,7 +991,7 @@
     "/api/v1/account/request-preferences": {
       "get": {
         "tags": [
-          "Requests"
+          "Account"
         ],
         "operationId": "get_account_request_preferences",
         "responses": {
@@ -1010,7 +1030,7 @@
       },
       "put": {
         "tags": [
-          "Requests"
+          "Account"
         ],
         "operationId": "put_account_request_preferences",
         "requestBody": {
@@ -1034,6 +1054,16 @@
               }
             }
           },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Forbidden",
             "content": {
@@ -1048,12 +1078,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -1199,6 +1223,16 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid poll_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Requires interactive session or poll_id belongs to another user",
             "content": {
@@ -1211,6 +1245,16 @@
           },
           "409": {
             "description": "Trakt account already linked to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
             "content": {
               "application/json": {
                 "schema": {
@@ -1263,6 +1307,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1301,6 +1355,16 @@
           },
           "403": {
             "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
             "content": {
               "application/json": {
                 "schema": {
@@ -7624,6 +7688,16 @@
           },
           "403": {
             "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
             "content": {
               "application/json": {
                 "schema": {
@@ -14250,14 +14324,21 @@
           }
         ],
         "requestBody": {
+          "description": "Optional approval overrides",
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ApproveRequestBody"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ApproveRequestBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -14266,6 +14347,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MediaRequestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -14332,14 +14423,21 @@
           }
         ],
         "requestBody": {
+          "description": "Optional decline reason",
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/DeclineRequestBody"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/DeclineRequestBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -14348,6 +14446,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MediaRequestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -39661,6 +39769,14 @@
     {
       "name": "Requests",
       "description": "Media request workflows, quotas, and approvals"
+    },
+    {
+      "name": "Account",
+      "description": "Self-service account links and request preferences"
+    },
+    {
+      "name": "Invites",
+      "description": "Shareable user invite management"
     },
     {
       "name": "Watchlist",

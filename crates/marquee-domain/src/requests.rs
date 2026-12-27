@@ -15,6 +15,7 @@ use crate::{MediaType, PermissionEffect, QualityProfileId};
 pub const MIN_QUOTA_WINDOW_DAYS: i32 = 1;
 pub const MAX_QUOTA_WINDOW_DAYS: i32 = 365;
 pub const DEFAULT_QUOTA_WINDOW_DAYS: i32 = 7;
+pub const MAX_QUOTA_LIMIT: i32 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RoleProfileGrantSpec {
@@ -193,8 +194,11 @@ fn resolve_bucket(
         let mut any_unlimited = false;
         let mut max_cap = 0i32;
         for rl in role_limits.flatten() {
+            if rl < 0 {
+                continue;
+            }
             any_role = true;
-            if rl <= 0 {
+            if rl == 0 {
                 any_unlimited = true;
             } else if rl > max_cap {
                 max_cap = rl;
@@ -429,5 +433,26 @@ mod tests {
         let q3 = resolve_effective_quotas(true, global, &roles, Some(user_ov));
         assert!(q3.movie.unlimited);
         assert!(q3.tv.unlimited);
+    }
+
+    #[test]
+    fn negative_role_quota_limits_do_not_grant_unlimited() {
+        let global = QuotaGlobalDefaults {
+            movie_limit: 5,
+            movie_window_days: 7,
+            tv_limit: 2,
+            tv_window_days: 14,
+        };
+        let roles = vec![QuotaOverrideSpec {
+            movie_limit: Some(-1),
+            movie_window_days: None,
+            tv_limit: Some(-5),
+            tv_window_days: None,
+        }];
+        let q = resolve_effective_quotas(false, global, &roles, None);
+        assert_eq!(q.movie.limit, 5);
+        assert!(!q.movie.unlimited);
+        assert_eq!(q.tv.limit, 2);
+        assert!(!q.tv.unlimited);
     }
 }

@@ -108,6 +108,8 @@ impl Modify for SecurityAddon {
         (name = "Calendar", description = "Upcoming episodes, releases, and iCalendar feed"),
         (name = "Discover", description = "TMDB discovery shelves and personalized watchlist shelf"),
         (name = "Requests", description = "Media request workflows, quotas, and approvals"),
+        (name = "Account", description = "Self-service account links and request preferences"),
+        (name = "Invites", description = "Shareable user invite management"),
         (name = "Watchlist", description = "Per-user media watchlist bookmarks"),
         (name = "Quality", description = "Quality definitions, profiles, custom/release/delay profiles, and sync sources"),
         (name = "Indexers", description = "Torznab/Newznab indexers and search"),
@@ -246,6 +248,7 @@ fn build_router_with_concurrency_semaphore(
         cookie_failure_limiter,
         security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
         ops_rate_limiter: Arc::new(SecurityAuditLimiter::new(10, 5)),
+        interactive_rate_limiter: Arc::new(SecurityAuditLimiter::new(60, 20)),
         security_audit_semaphore: Arc::new(Semaphore::new(MAX_PENDING_SECURITY_AUDITS)),
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });

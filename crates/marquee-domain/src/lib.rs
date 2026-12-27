@@ -41,7 +41,7 @@ pub use permissions::{
 };
 pub use requests::{
     DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,
-    MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,
+    MAX_QUOTA_LIMIT, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,
     RoleProfileGrantSpec, UserProfileGrantOverrideSpec, resolve_effective_profile_grants,
     resolve_effective_quotas,
 };

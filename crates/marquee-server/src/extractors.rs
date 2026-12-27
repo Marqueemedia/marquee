@@ -50,3 +50,25 @@ where
             })
     }
 }
+
+/// Parses an optional JSON object request body from raw bytes.
+///
+/// Empty/whitespace-only bodies return `T::default()`. Non-empty bodies must parse as a JSON
+/// object (`{ ... }`), rejecting `[]` and scalars with `400 Bad Request`.
+pub fn parse_optional_json_object<T>(bytes: &[u8]) -> Result<T, ApiError>
+where
+    T: DeserializeOwned + Default,
+{
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|err| ApiError::BadRequest(format!("Invalid JSON body: {err}")))?;
+    if !value.is_object() {
+        return Err(ApiError::BadRequest(
+            "Request body must be a JSON object".to_string(),
+        ));
+    }
+    serde_json::from_value::<T>(value)
+        .map_err(|err| ApiError::BadRequest(format!("Failed to deserialize the JSON body: {err}")))
+}

@@ -6,7 +6,7 @@
 //! (`requests::reconcile`).
 //! Invariant: external TMDB fetches happen outside DB write transactions; target locks guard mutations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use chrono::Utc;
@@ -52,14 +52,30 @@ fn sanitize_folder_segment(title: &str, year: Option<i32>) -> String {
         .trim_matches('.')
         .trim()
         .to_string();
-    let base = if collapsed.is_empty() {
+    let mut base = if collapsed.is_empty() {
         "Requested Media".to_string()
     } else {
         collapsed
     };
-    match year {
-        Some(y) if y > 1800 && y < 2200 => format!("{base} ({y})"),
-        _ => base,
+    let year_suffix = match year {
+        Some(y) if y > 1800 && y < 2200 => Some(format!(" ({y})")),
+        _ => None,
+    };
+    let max_base_bytes = 200usize.saturating_sub(year_suffix.as_deref().map_or(0, str::len));
+    if base.len() > max_base_bytes {
+        let mut end = max_base_bytes;
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        base.truncate(end);
+        base = base.trim_end().to_string();
+        if base.is_empty() {
+            base = "Requested Media".to_string();
+        }
+    }
+    match year_suffix {
+        Some(suffix) => format!("{base}{suffix}"),
+        None => base,
     }
 }
 
@@ -140,15 +156,14 @@ impl RequestService {
             .run_fulfillment_pipeline(&req_row, media_type, quality_profile_id, &requested_seasons)
             .await
         {
-            Ok((media_item_id, target_id, final_status)) => {
+            Ok((media_item_id, target_id, final_status, sibling_events)) => {
                 let settings = self.get_settings().await?;
                 if settings.auto_search_on_approve
                     && matches!(
                         final_status,
                         RequestStatus::Processing | RequestStatus::PartiallyAvailable
                     )
-                {
-                    let _ = self
+                    && let Err(err) = self
                         .jobs
                         .enqueue(EnqueueJobRequest {
                             kind: JOB_TARGET_SEARCH.to_string(),
@@ -163,9 +178,23 @@ impl RequestService {
                             max_attempts: 1,
                             created_by_user_id: req_row.user_id.parse::<UserId>().ok(),
                         })
-                        .await;
+                        .await
+                {
+                    tracing::warn!(
+                        request_id = request_id.as_i64(),
+                        target_id = target_id.as_i64(),
+                        error = %redact_secrets_in_text(&err.to_string()),
+                        "Failed to enqueue auto-search job after request fulfillment"
+                    );
                 }
 
+                for (ev_req_id, ev_uid, ev_status) in sibling_events {
+                    self.events.publish(DomainEvent::RequestUpdated {
+                        request_id: ev_req_id,
+                        user_id: ev_uid,
+                        status: ev_status,
+                    });
+                }
                 if let Ok(uid) = req_row.user_id.parse::<UserId>() {
                     self.events.publish(DomainEvent::RequestUpdated {
                         request_id,
@@ -191,11 +220,10 @@ impl RequestService {
                                     .await?
                             {
                                 let current = RequestStatus::from_str(&row.status)?;
+                                // Never clobber a concurrent worker that already progressed to Processing/Available.
                                 if !matches!(
                                     current,
-                                    RequestStatus::Approved
-                                        | RequestStatus::Processing
-                                        | RequestStatus::Failed
+                                    RequestStatus::Approved | RequestStatus::Failed
                                 ) {
                                     return Ok::<_, CoreError>(false);
                                 }
@@ -238,7 +266,34 @@ impl RequestService {
         media_type: MediaType,
         quality_profile_id: QualityProfileId,
         requested_seasons: &[i32],
-    ) -> Result<(MediaItemId, VersionTargetId, RequestStatus), CoreError> {
+    ) -> Result<
+        (
+            MediaItemId,
+            VersionTargetId,
+            RequestStatus,
+            Vec<(MediaRequestId, UserId, RequestStatus)>,
+        ),
+        CoreError,
+    > {
+        // 0. Re-verify the request is still fulfillable before catalog/target side effects.
+        let req_id = req.id;
+        {
+            let conn = self.db.read().conn();
+            let Some(cur_row) = media_requests::Entity::find_by_id(req_id).one(conn).await? else {
+                return Err(CoreError::NotFound(format!("Request {req_id} not found")));
+            };
+            let current = RequestStatus::from_str(&cur_row.status)?;
+            if !matches!(
+                current,
+                RequestStatus::Approved | RequestStatus::Processing | RequestStatus::Failed
+            ) {
+                return Err(CoreError::Conflict(format!(
+                    "Request {req_id} is in status '{}' and cannot be fulfilled",
+                    current.as_str()
+                )));
+            }
+        }
+
         // 1. Resolve or create the catalog media item (TMDB fetches strictly outside write_tx).
         //    If the item already exists (e.g. an `anime` show requested via Discover/Plex as `series`),
         //    use the catalog row's actual `media_type` so routing matches the item's library type.
@@ -248,64 +303,20 @@ impl RequestService {
 
         // 2. Look for an existing version target on this media item with the same quality profile
         //    (and matching target_library_id when explicitly pinned).
-        let existing_target = {
-            let conn = self.db.read().conn();
-            let targets = version_targets::Entity::find()
-                .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
-                .filter(
-                    version_targets::Column::QualityProfileId.eq(quality_profile_id.as_i64()),
-                )
-                .order_by_asc(version_targets::Column::Id)
-                .all(conn)
-                .await?;
-            if let Some(pin_lib) = req.target_library_id {
-                targets.into_iter().find(|t| t.library_id == pin_lib)
-            } else {
-                targets.into_iter().next()
-            }
-        };
+        let existing_target = self
+            .find_matching_target(media_item_id, quality_profile_id, req.target_library_id)
+            .await?;
 
         let target_id = if let Some(vt) = existing_target {
             let tid = VersionTargetId::new(vt.id);
-            match effective_media_type {
-                MediaType::Movie => {
-                    if !vt.monitored && vt.file_count == 0 {
-                        let _ = self
-                            .targets
-                            .update_target(
-                                tid,
-                                crate::targets::UpdateVersionTargetInput {
-                                    monitored: Some(true),
-                                    ..Default::default()
-                                },
-                            )
-                            .await?;
-                    }
-                }
-                MediaType::Series | MediaType::Anime => {
-                    // Upgrade `none` -> `future` when the request asks to monitor future seasons,
-                    // without downgrading broader presets such as `all` or `missing`.
-                    if req.monitor_future_seasons
-                        && vt.monitor_preset == MonitorPreset::None.as_str()
-                    {
-                        let _ = self
-                            .targets
-                            .update_target(
-                                tid,
-                                crate::targets::UpdateVersionTargetInput {
-                                    monitor_preset: Some(MonitorPreset::Future),
-                                    ..Default::default()
-                                },
-                            )
-                            .await?;
-                    }
-                    // Additive season merge: enable monitoring on every newly requested season
-                    // without disturbing any existing seasons' monitoring state.
-                    for &sn in requested_seasons {
-                        self.targets.set_season_monitoring(tid, sn, true).await?;
-                    }
-                }
-            }
+            self.enable_requested_monitoring(
+                tid,
+                &vt,
+                effective_media_type,
+                req.monitor_future_seasons,
+                requested_seasons,
+            )
+            .await?;
             tid
         } else {
             // 3. Resolve destination library + root folder via RoutingService or fallback.
@@ -344,10 +355,6 @@ impl RequestService {
             let label = pick_non_colliding_label(preferred_label, &existing_labels);
             let folder_path = sanitize_folder_segment(&req.title, req.year);
 
-            // For TV/Anime with explicit season selection, start with `MonitorPreset::Future`
-            // when `monitor_future_seasons` is enabled (so upcoming seasons auto-monitor on
-            // metadata refresh) or `MonitorPreset::None` otherwise, then explicitly monitor the
-            // requested seasons immediately.
             let monitor_preset = match effective_media_type {
                 MediaType::Movie => MonitorPreset::All,
                 MediaType::Series | MediaType::Anime => {
@@ -361,7 +368,7 @@ impl RequestService {
                 }
             };
 
-            let created = self
+            match self
                 .targets
                 .create_target_with_routing(
                     CreateVersionTargetInput {
@@ -385,22 +392,53 @@ impl RequestService {
                     dest.routing_mode,
                     dest.routed_by_rule_id,
                 )
-                .await?;
-
-            let tid = created.summary.id;
-            if matches!(effective_media_type, MediaType::Series | MediaType::Anime) {
-                for &sn in requested_seasons {
-                    self.targets.set_season_monitoring(tid, sn, true).await?;
+                .await
+            {
+                Ok(created) => {
+                    let tid = created.summary.id;
+                    if matches!(effective_media_type, MediaType::Series | MediaType::Anime)
+                        && !requested_seasons.is_empty()
+                    {
+                        self.targets
+                            .set_seasons_monitoring(tid, requested_seasons, true)
+                            .await?;
+                    }
+                    tid
                 }
+                Err(CoreError::Conflict(_)) => {
+                    // Concurrent fulfillment created the target first — adopt the winning target!
+                    let winner = self
+                        .find_matching_target(
+                            media_item_id,
+                            quality_profile_id,
+                            req.target_library_id,
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::Conflict(
+                                "Concurrent version target creation conflicted; please retry"
+                                    .to_string(),
+                            )
+                        })?;
+                    let tid = VersionTargetId::new(winner.id);
+                    self.enable_requested_monitoring(
+                        tid,
+                        &winner,
+                        effective_media_type,
+                        req.monitor_future_seasons,
+                        requested_seasons,
+                    )
+                    .await?;
+                    tid
+                }
+                Err(err) => return Err(err),
             }
-            tid
         };
 
         // 4. Link request to media_item_id + version_target_id, transition to `processing`,
         //    and immediately reconcile in case files already satisfy the request.
-        let req_id = req.id;
         let now = Utc::now().fixed_offset();
-        let final_status = self
+        let (final_status, sibling_events) = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
@@ -434,17 +472,87 @@ impl RequestService {
                         .await?;
 
                     let changed = reconcile_requests_for_target_tx(tx, target_id).await?;
-                    let final_st = changed
-                        .into_iter()
-                        .find(|(id, _, _)| id.as_i64() == req_id)
-                        .map(|(_, _, st)| st)
-                        .unwrap_or(RequestStatus::Processing);
-                    Ok::<_, CoreError>(final_st)
+                    let mut final_st = RequestStatus::Processing;
+                    let mut siblings = Vec::new();
+                    for (cid, cuid, cst) in changed {
+                        if cid.as_i64() == req_id {
+                            final_st = cst;
+                        } else {
+                            siblings.push((cid, cuid, cst));
+                        }
+                    }
+                    Ok::<_, CoreError>((final_st, siblings))
                 })
             })
             .await?;
 
-        Ok((media_item_id, target_id, final_status))
+        Ok((media_item_id, target_id, final_status, sibling_events))
+    }
+
+    async fn find_matching_target(
+        &self,
+        media_item_id: MediaItemId,
+        quality_profile_id: QualityProfileId,
+        target_library_id: Option<i64>,
+    ) -> Result<Option<version_targets::Model>, CoreError> {
+        let conn = self.db.read().conn();
+        let targets = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .filter(version_targets::Column::QualityProfileId.eq(quality_profile_id.as_i64()))
+            .order_by_asc(version_targets::Column::Id)
+            .all(conn)
+            .await?;
+        Ok(if let Some(pin_lib) = target_library_id {
+            targets.into_iter().find(|t| t.library_id == pin_lib)
+        } else {
+            targets.into_iter().next()
+        })
+    }
+
+    async fn enable_requested_monitoring(
+        &self,
+        tid: VersionTargetId,
+        vt: &version_targets::Model,
+        effective_media_type: MediaType,
+        monitor_future_seasons: bool,
+        requested_seasons: &[i32],
+    ) -> Result<(), CoreError> {
+        match effective_media_type {
+            MediaType::Movie => {
+                if !vt.monitored && vt.file_count == 0 {
+                    let _ = self
+                        .targets
+                        .update_target(
+                            tid,
+                            crate::targets::UpdateVersionTargetInput {
+                                monitored: Some(true),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                }
+            }
+            MediaType::Series | MediaType::Anime => {
+                if monitor_future_seasons && vt.monitor_preset == MonitorPreset::None.as_str() {
+                    let _ = self
+                        .targets
+                        .update_target(
+                            tid,
+                            crate::targets::UpdateVersionTargetInput {
+                                monitor_preset: Some(MonitorPreset::Future),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                }
+                if !requested_seasons.is_empty() {
+                    self.targets
+                        .set_seasons_monitoring(tid, requested_seasons, true)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_destination_for_request(
@@ -552,10 +660,13 @@ impl RequestService {
             .all(conn)
             .await?;
 
+        let lib_ids: Vec<i64> = matching_libs.iter().map(|l| l.id).collect();
+        let default_rfs = pick_default_root_folders(conn, &lib_ids).await?;
+
         let mut preferred_match = None;
         let mut first_valid = None;
         for lib in matching_libs {
-            let Some(rf) = pick_default_root_folder(conn, lib.id).await? else {
+            let Some(rf) = default_rfs.get(&lib.id) else {
                 continue;
             };
             let res = DestinationResolution {
@@ -589,18 +700,38 @@ impl RequestService {
     }
 }
 
+async fn pick_default_root_folders(
+    conn: &sea_orm::DatabaseConnection,
+    library_ids: &[i64],
+) -> Result<HashMap<i64, root_folders::Model>, CoreError> {
+    if library_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out: HashMap<i64, root_folders::Model> = HashMap::new();
+    for chunk in library_ids.chunks(500) {
+        let folders = root_folders::Entity::find()
+            .filter(root_folders::Column::LibraryId.is_in(chunk.to_vec()))
+            .order_by_asc(root_folders::Column::Id)
+            .all(conn)
+            .await?;
+        for f in folders {
+            let replace = match out.get(&f.library_id) {
+                None => true,
+                Some(existing) => !existing.is_default && f.is_default,
+            };
+            if replace {
+                out.insert(f.library_id, f);
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn pick_default_root_folder(
     conn: &sea_orm::DatabaseConnection,
     library_id: i64,
 ) -> Result<Option<root_folders::Model>, CoreError> {
-    let folders = root_folders::Entity::find()
-        .filter(root_folders::Column::LibraryId.eq(library_id))
-        .order_by_asc(root_folders::Column::Id)
-        .all(conn)
-        .await?;
-    Ok(folders
-        .iter()
-        .find(|f| f.is_default)
-        .cloned()
-        .or_else(|| folders.into_iter().next()))
+    Ok(pick_default_root_folders(conn, &[library_id])
+        .await?
+        .remove(&library_id))
 }

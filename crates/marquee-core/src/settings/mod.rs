@@ -189,6 +189,10 @@ impl SettingsService {
         }
     }
 
+    pub(crate) fn config_store(&self) -> ConfigStore {
+        self.config.clone()
+    }
+
     pub fn with_http_resilience(mut self, resilience: HttpResilience) -> Self {
         self.shared_anime_client = AnimeClient::new(self.http.clone(), "", "", "")
             .expect("default AnimeClient endpoints are valid")

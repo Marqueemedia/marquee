@@ -1,5 +1,22 @@
 [
   {
+    "version": "2.0.0-rc.21",
+    "date": "2026-12-26",
+    "title": "Requests, Invites & Watchlists Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Requests, Invites, and Watchlists with cohesive module splits (requests/policy/{mod,evaluation,role_policies,user_policies}, requests/service/{mod,create,moderation,queries}, invites/preview, routes/requests/dto/), live-DB principal re-verification inside write transactions, normalized TV duplicate/lock namespaces covering series and anime, and SQL GROUP BY summaries and watchlist pagination",
+      "Closed quota, profile-grant, and target-role anti-escalation bypasses across role policies, user policies, and invites (capping finite limits at 10,000, checking held quality profiles and auto-approve/quota bounds against live actor privileges, enforcing interactive sessions on PUT /api/v1/account/request-preferences, and failing closed on unreadable invite override JSON)",
+      "Added advisory locks, canonical roles -> user_invites PG lock ordering, active-token/user re-checks and token-unchanged stale guards across Plex/MDBList/Trakt watchlist syncs, 500-item SQL IN chunking, SecretString handling, and redacted Debug/error output",
+      "Added JsonObject/parse_optional_json_object validation rejecting non-object JSON arrays on policy/invite/approve/decline routes, interactive and ops rate limits across request/watchlist/account-link/invite endpoints, transactional audit logs, and OpenAPI Account/Invites tag registration"
+    ],
+    "fixed": [
+      "Stripped metadata and email addresses from unauthenticated invite previews (and hid target_plex_email from non-system.users invite listings) and masked cross-user request_id in GET /api/v1/requests/options",
+      "Fixed concurrent fulfillment target-creation conflicts and Processing -> Failed clobbering, missing PG row locking during request reconciliation, TBA episode availability drift, orphaned processing requests on target/media deletion, and dropped CancellationToken in single-user Plex watchlist sync jobs",
+      "Fixed MDBList account-switch stale watchlist cleanup, exact-1,000-item truncation false positives, premature Plex invite PIN deletion before upstream checks, and silent DB-error swallowing in auto-request loops"
+    ]
+  },
+  {
     "version": "2.0.0-rc.20",
     "date": "2026-12-26",
     "title": "Notifications, Email & Media Server Hardening",

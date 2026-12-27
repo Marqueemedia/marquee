@@ -56,6 +56,7 @@ pub struct ServerState {
     pub cookie_failure_limiter: Arc<AuthRateLimiter>,
     pub security_audit_limiter: Arc<SecurityAuditLimiter>,
     pub ops_rate_limiter: Arc<SecurityAuditLimiter>,
+    pub interactive_rate_limiter: Arc<SecurityAuditLimiter>,
     pub security_audit_semaphore: Arc<Semaphore>,
     pub general_settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -71,6 +72,25 @@ impl ServerState {
         if !self.ops_rate_limiter.allow(op, &user_id.to_string()).await {
             return Err(crate::error::ApiError::TooManyRequests(
                 "Too many requests for this operation; please wait and try again".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks the higher-frequency per-(operation, user) rate limit for interactive/polling
+    /// endpoints (request submission/options/moderation, invite creation, OAuth polling).
+    pub async fn check_interactive_rate_limit(
+        &self,
+        op: &str,
+        user_id: UserId,
+    ) -> Result<(), crate::error::ApiError> {
+        if !self
+            .interactive_rate_limiter
+            .allow(op, &user_id.to_string())
+            .await
+        {
+            return Err(crate::error::ApiError::TooManyRequests(
+                "Too many requests; please wait and try again".to_string(),
             ));
         }
         Ok(())
@@ -174,6 +194,7 @@ mod tests {
             cookie_failure_limiter: Arc::new(AuthRateLimiter::new(60, 20)),
             security_audit_limiter: Arc::new(SecurityAuditLimiter::new(20, 10)),
             ops_rate_limiter: Arc::new(SecurityAuditLimiter::new(10, 5)),
+            interactive_rate_limiter: Arc::new(SecurityAuditLimiter::new(60, 20)),
             security_audit_semaphore: Arc::new(Semaphore::new(2)),
             general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
         };

@@ -9,18 +9,15 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
-use marquee_db::entities::{
-    quality_profiles, user_invites, user_request_profile_grants, user_request_quotas,
-};
-use marquee_domain::{
-    PermissionEffect, QuotaOverrideSpec, UserId, UserProfileGrantOverrideSpec,
-};
+use marquee_db::entities::{quality_profiles, user_invites};
+use marquee_domain::{QuotaOverrideSpec, UserId, UserProfileGrantOverrideSpec};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
-use secrecy::ExposeSecret;
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 
-use super::service::{MAX_USERNAME_CHARS, compute_invite_status};
+use super::preview::compute_invite_status;
+use super::service::MAX_USERNAME_CHARS;
 use super::types::{AcceptLocalInviteInput, InviteStatus};
 use super::{InviteService, PendingPlexInvitePin};
 use crate::auth::{AuditContext, AuthPrincipal, normalize_and_validate_email, record_audit_tx};
@@ -33,6 +30,7 @@ use crate::external_auth::plex::{
 use crate::external_auth::{ExternalAuthService, PlexLoginPinResponse, PlexLoginPollResponse};
 use crate::iam::{IamService, ProvisionUserSpec};
 use crate::non_empty_trimmed;
+use crate::requests::RequestService;
 use crate::watchlist::WatchlistService;
 
 const MIN_USERNAME_CHARS: usize = 2;
@@ -96,7 +94,10 @@ impl InviteService {
         }
 
         // Route password policy and Argon2id hashing through AuthService's bounded semaphore (IAM-09).
-        let pw_hash = self.auth.hash_password_for_user(&input.password).await?;
+        let pw_hash = self
+            .auth
+            .hash_password_for_user(input.password.expose_secret())
+            .await?;
 
         let new_uid = self
             .db
@@ -201,7 +202,7 @@ impl InviteService {
                 PendingPlexInvitePin {
                     invite_code_hash: hash,
                     code: pin.code.clone(),
-                    poll_nonce: poll_nonce.clone(),
+                    poll_nonce: SecretString::from(poll_nonce.clone()),
                     client_identifier,
                     api_base_url: base,
                 },
@@ -254,7 +255,7 @@ impl InviteService {
                 "Plex invite PIN is unknown or expired".into(),
             ));
         };
-        if !verify_poll_nonce(&pending.poll_nonce, poll_nonce) {
+        if !verify_poll_nonce(pending.poll_nonce.expose_secret(), poll_nonce) {
             return Err(CoreError::Unauthorized(
                 "Missing or mismatched Plex PIN cookie".into(),
             ));
@@ -283,13 +284,8 @@ impl InviteService {
             ));
         };
 
-        if self.plex_invite_pins.remove(&pin_id).await.is_none() {
-            return Err(CoreError::Unauthorized(
-                "Plex invite PIN has already been consumed or expired".into(),
-            ));
-        }
-
-        // Enforce Plex server access allowlist on Plex invite redemption as well as login (F-14).
+        // Enforce Plex server access allowlist and fetch Plex user BEFORE consuming the PIN so
+        // transient Plex errors do not destroy an authorized user's pending PIN.
         if let Err((_, err)) = verify_plex_server_access(
             &self.http,
             &pending.api_base_url,
@@ -310,6 +306,12 @@ impl InviteService {
             auth_token.expose_secret(),
         )
         .await?;
+
+        if self.plex_invite_pins.remove(&pin_id).await.is_none() {
+            return Err(CoreError::Unauthorized(
+                "Plex invite PIN has already been consumed or expired".into(),
+            ));
+        }
 
         let subject = plex_user.id.to_string();
         let username_hint = non_empty_trimmed(plex_user.username.as_deref())
@@ -466,17 +468,25 @@ async fn consume_invite_slot_tx(
     require_local: bool,
     require_plex: bool,
 ) -> Result<user_invites::Model, CoreError> {
-    let invite = user_invites::Entity::find()
+    let Some((invite_id, invite_role_id)) = user_invites::Entity::find()
+        .select_only()
+        .column(user_invites::Column::Id)
+        .column(user_invites::Column::RoleId)
         .filter(user_invites::Column::CodeHash.eq(code_hash))
+        .into_tuple::<(i64, i64)>()
         .one(tx)
         .await?
-        .ok_or_else(|| CoreError::NotFound("Invite not found".into()))?;
+    else {
+        return Err(CoreError::NotFound("Invite not found".into()));
+    };
 
-    let lock_key = format!("marquee:invite:{}", invite.id);
+    // Canonical lock order matching delete_role: roles -> user_invites.
+    IamService::lock_role_row_tx(tx, invite_role_id).await?;
+    let lock_key = format!("marquee:invite:{invite_id}");
     marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
 
-    // Re-read after acquiring the advisory lock so concurrent redemptions/revocations serialize cleanly on PostgreSQL.
-    let invite = user_invites::Entity::find_by_id(invite.id)
+    // Re-read after acquiring the role + advisory locks so concurrent redemptions/revocations serialize cleanly.
+    let invite = user_invites::Entity::find_by_id(invite_id)
         .one(tx)
         .await?
         .ok_or_else(|| CoreError::NotFound("Invite not found".into()))?;
@@ -510,53 +520,30 @@ async fn apply_invite_policies_tx(
     invite: &user_invites::Model,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
-    let uid_str = user_id.to_string();
-
-    let overrides: Vec<UserProfileGrantOverrideSpec> =
+    let raw_overrides: Vec<UserProfileGrantOverrideSpec> =
         serde_json::from_str(&invite.profile_overrides_json).unwrap_or_default();
-    if !overrides.is_empty() {
+    let valid_overrides = if raw_overrides.is_empty() {
+        Vec::new()
+    } else {
         let valid_profile_ids: HashSet<i64> = quality_profiles::Entity::find()
+            .select_only()
+            .column(quality_profiles::Column::Id)
+            .into_tuple::<i64>()
             .all(tx)
             .await?
             .into_iter()
-            .map(|p| p.id)
             .collect();
-        for ov in overrides {
-            if !valid_profile_ids.contains(&ov.quality_profile_id.as_i64()) {
-                continue;
-            }
-            let effect = match ov.effect {
-                PermissionEffect::Grant => "grant",
-                PermissionEffect::Deny => "deny",
-            };
-            user_request_profile_grants::ActiveModel {
-                user_id: Set(uid_str.clone()),
-                media_type: Set(ov.media_type.as_str().to_string()),
-                quality_profile_id: Set(ov.quality_profile_id.as_i64()),
-                effect: Set(effect.to_string()),
-                auto_approve: Set(ov.auto_approve),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            }
-            .insert(tx)
-            .await?;
-        }
-    }
+        raw_overrides
+            .into_iter()
+            .filter(|ov| valid_profile_ids.contains(&ov.quality_profile_id.as_i64()))
+            .collect()
+    };
 
     let quota: QuotaOverrideSpec =
         serde_json::from_str(&invite.quota_override_json).unwrap_or_default();
-    if quota != QuotaOverrideSpec::default() {
-        user_request_quotas::ActiveModel {
-            user_id: Set(uid_str),
-            movie_limit: Set(quota.movie_limit),
-            movie_window_days: Set(quota.movie_window_days),
-            tv_limit: Set(quota.tv_limit),
-            tv_window_days: Set(quota.tv_window_days),
-            updated_at: Set(now),
-        }
-        .insert(tx)
-        .await?;
+
+    if !valid_overrides.is_empty() || quota != QuotaOverrideSpec::default() {
+        RequestService::apply_user_policy_tx(tx, user_id, &valid_overrides, quota, now).await?;
     }
 
     if invite.plex_auto_request_movies || invite.plex_auto_request_tv {

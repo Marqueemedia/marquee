@@ -10214,6 +10214,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     unlink_account_mdblist: {
@@ -10272,6 +10281,15 @@ export interface operations {
             };
             /** @description Requires interactive session and watchlist/request permission */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10486,6 +10504,15 @@ export interface operations {
                     "application/json": components["schemas"]["UserRequestPreferencesResponse"];
                 };
             };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Forbidden */
             403: {
                 headers: {
@@ -10617,6 +10644,15 @@ export interface operations {
                     "application/json": components["schemas"]["TraktDeviceLinkPollResponse"];
                 };
             };
+            /** @description Invalid poll_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Requires interactive session or poll_id belongs to another user */
             403: {
                 headers: {
@@ -10628,6 +10664,15 @@ export interface operations {
             };
             /** @description Trakt account already linked to another user */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10673,6 +10718,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     trigger_account_trakt_sync: {
@@ -10704,6 +10758,15 @@ export interface operations {
             };
             /** @description Requires interactive session and watchlist/request permission */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14672,6 +14735,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_invite_email_status: {
@@ -18278,9 +18350,10 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
+        /** @description Optional approval overrides */
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["ApproveRequestBody"];
+                "application/json": components["schemas"]["ApproveRequestBody"] | null;
             };
         };
         responses: {
@@ -18291,6 +18364,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Missing requests.manage permission */
@@ -18332,9 +18414,10 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
+        /** @description Optional decline reason */
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["DeclineRequestBody"];
+                "application/json": components["schemas"]["DeclineRequestBody"] | null;
             };
         };
         responses: {
@@ -18345,6 +18428,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Missing requests.manage permission */
