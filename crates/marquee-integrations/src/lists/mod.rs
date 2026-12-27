@@ -1,13 +1,10 @@
 //! Pluggable Import List Provider framework (MDBList, Trakt, TMDB, Plex, Letterboxd, Simkl,
 //! AniList, MyAnimeList, Custom JSON/RSS) and Relay OAuth Broker client.
 //!
-//! Owns the [`ImportListProvider`] trait, declarative [`ImportListCapabilities`] +
-//! [`import_list_capabilities`], [`validate_provider_config`], [`build_import_list_provider`]
-//! factory, [`RelayOAuthClient`], and provider-agnostic list item/summary DTOs.
-//! Concrete providers live in dedicated files (`mdblist.rs`, `trakt.rs`, `tmdb.rs`, `plex.rs`,
-//! `letterboxd.rs`, `simkl.rs`, `anilist.rs`, `myanimelist.rs`, `custom_json.rs`, `custom_rss.rs`)
-//! sharing `http_fetch.rs`, `rss_parser/`, and `relay_oauth.rs`.
-//! Does *not* own DB persistence, list scheduling, or catalog/request mutations (`marquee-core::import_lists`).
+//! Owns [`ImportListProvider`], [`ImportListCapabilities`], [`validate_provider_config`],
+//! [`build_import_list_provider`], and [`RelayOAuthClient`]. Concrete providers live in dedicated
+//! modules sharing `http_fetch.rs`, `rss_parser/`, and `relay_oauth/`.
+//! Does *not* own DB persistence, list scheduling, or catalog mutations (`marquee-core::import_lists`).
 
 pub mod anilist;
 pub mod custom_json;
@@ -59,7 +56,7 @@ pub use relay_oauth::{
     RelayOAuthProviders, RelayOAuthToken, RelaySimklPinStart, RelaySimklPollResult,
     RelayTmdbPollResult, RelayTmdbStart, RelayTraktPkcePollResult,
 };
-pub use rss_parser::{RssParseOptions, parse_feed_xml};
+pub use rss_parser::{RssParseOptions, RssParseResult, parse_feed_xml};
 pub use simkl::{
     DEFAULT_SIMKL_BASE_URL, SimklImportConfig, SimklImportListProvider, SimklListKind,
     SimklMediaScope,
@@ -161,10 +158,33 @@ pub struct ExternalListSummary {
     pub url: Option<String>,
 }
 
+/// Result of fetching items from an [`ImportListProvider`].
+///
+/// When `truncated` is `true`, additional upstream entries existed beyond the returned slice
+/// (or a provider page/entry/byte cap was reached), so callers must skip destructive pruning.
+#[derive(Debug, Clone)]
+pub struct ImportListFetchResult {
+    pub items: Vec<ExternalListItem>,
+    pub truncated: bool,
+}
+
+impl ImportListFetchResult {
+    pub fn complete(items: Vec<ExternalListItem>) -> Self {
+        Self {
+            items,
+            truncated: false,
+        }
+    }
+
+    pub fn new(items: Vec<ExternalListItem>, truncated: bool) -> Self {
+        Self { items, truncated }
+    }
+}
+
 #[async_trait]
 pub trait ImportListProvider: Send + Sync {
     fn provider_type(&self) -> ImportListProviderType;
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>>;
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult>;
     async fn test_connection(&self) -> Result<()>;
 }
 
@@ -460,7 +480,7 @@ pub fn build_import_list_provider(
             Ok(Box::new(
                 SimklImportListProvider::new(http, resilience, parsed, access_token)
                     .with_client_id(client_id)
-                    .with_base_url(base_url),
+                    .with_base_url(base_url)?,
             ))
         }
         (
@@ -477,7 +497,7 @@ pub fn build_import_list_provider(
             parsed.validate()?;
             Ok(Box::new(
                 AniListImportListProvider::new(http, resilience, parsed, access_token)
-                    .with_base_url(base_url),
+                    .with_base_url(base_url)?,
             ))
         }
         (
@@ -494,7 +514,7 @@ pub fn build_import_list_provider(
             parsed.validate()?;
             Ok(Box::new(
                 MyAnimeListImportListProvider::new(http, resilience, parsed, access_token)
-                    .with_base_url(base_url),
+                    .with_base_url(base_url)?,
             ))
         }
         _ => bail!("Mismatched import list provider type and client bundle"),

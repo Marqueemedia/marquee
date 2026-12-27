@@ -42,6 +42,7 @@ const SIDECAR_ENTITIES: &[&str] = &[
     "user_watchlist_preferences",
     "import_lists",
     "import_list_items",
+    "import_list_managed_targets",
     "import_list_tags",
     "user_import_list_preferences",
 ];

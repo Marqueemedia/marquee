@@ -1,11 +1,9 @@
 //! System-wide Plex Watchlist import list provider adapter (`token` Discover API + `rss` feed).
 //!
 //! Owns [`PlexImportConfig`], [`PlexImportMode`], [`validate_plex_rss_url`], and
-//! [`PlexImportListProvider`] implementing [`ImportListProvider`].
-//! Reuses [`PlexWatchlistClient`] (`discover.provider.plex.tv`) in `token` mode (zero duplicated
-//! Plex Discover HTTP logic) and [`super::rss_parser::parse_feed_xml`] in `rss` mode.
+//! [`PlexImportListProvider`] over [`PlexWatchlistClient`] and [`super::rss_parser::parse_feed_xml`].
 //! Invariants: both `X-Plex-Token` and secret `https://rss.plex.tv/<token>` URLs live strictly
-//! in encrypted `import_lists.secret_enc` (never plaintext `config_json`) and are scrubbed on errors.
+//! in encrypted `import_lists.secret_enc`, are scrubbed on errors, and report `truncated`.
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -20,14 +18,14 @@ use crate::http::{HttpClientFactory, is_ssrf_blocked_error};
 #[cfg(test)]
 use crate::http::same_url_origin;
 use crate::media_servers::{PlexWatchlistClient, PlexWatchlistError};
-use crate::resilience::HttpResilience;
+use crate::resilience::{CircuitBreakerOpenError, ClassifiedHttpError, HttpResilience};
 
 use super::http_fetch::{
     FeedFetchOptions, MAX_IMPORT_LIST_RESPONSE_BYTES, fetch_feed_bytes, sanitize_https_poster_url,
     scrub_secret_text, validate_feed_url,
 };
 use super::rss_parser::{RssParseOptions, parse_feed_xml};
-use super::{ExternalListItem, ImportListProvider};
+use super::{ExternalListItem, ImportListFetchResult, ImportListProvider};
 
 const PLEX_RSS_ALLOWED_HOSTS: &[&str] = &["rss.plex.tv"];
 const PLEX_RSS_RATE_LIMIT_RPS: u32 = 2;
@@ -98,11 +96,8 @@ fn decode_percent_segment(seg: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn scrub_plex_rss_error(err: anyhow::Error, secret_url: &SecretString) -> anyhow::Error {
-    if is_ssrf_blocked_error(err.as_ref()) {
-        return err;
-    }
-    let mut scrubbed = scrub_secret_text(&err.to_string(), Some(secret_url));
+fn scrub_plex_rss_text(raw: &str, secret_url: &SecretString) -> String {
+    let mut scrubbed = scrub_secret_text(raw, Some(secret_url));
     if let Ok(parsed) = Url::parse(secret_url.expose_secret().trim())
         && let Some(segs) = parsed.path_segments()
     {
@@ -111,9 +106,29 @@ fn scrub_plex_rss_error(err: anyhow::Error, secret_url: &SecretString) -> anyhow
             if trimmed.len() >= 4 && scrubbed.contains(trimmed) {
                 scrubbed = scrubbed.replace(trimmed, "REDACTED");
             }
+            let decoded = decode_percent_segment(trimmed);
+            let decoded_trim = decoded.trim();
+            if decoded_trim.len() >= 4 && scrubbed.contains(decoded_trim) {
+                scrubbed = scrubbed.replace(decoded_trim, "REDACTED");
+            }
         }
     }
-    anyhow::anyhow!("{scrubbed}")
+    scrubbed
+}
+
+fn scrub_plex_rss_error(err: anyhow::Error, secret_url: &SecretString) -> anyhow::Error {
+    if is_ssrf_blocked_error(err.as_ref()) {
+        return err;
+    }
+    if let Some(classified) = err.downcast_ref::<ClassifiedHttpError>() {
+        let mut scrubbed = classified.clone();
+        scrubbed.message = scrub_plex_rss_text(&classified.message, secret_url);
+        return anyhow::Error::new(scrubbed);
+    }
+    if err.downcast_ref::<CircuitBreakerOpenError>().is_some() {
+        return err;
+    }
+    anyhow::anyhow!("{}", scrub_plex_rss_text(&err.to_string(), secret_url))
 }
 
 /// Validates an official Plex Watchlist RSS URL (`https://rss.plex.tv/<token>`), strictly
@@ -214,7 +229,11 @@ impl PlexImportListProvider {
         Ok(sec)
     }
 
-    async fn fetch_via_token(&self, effective_limit: usize, max_pages: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_via_token(
+        &self,
+        effective_limit: usize,
+        max_pages: usize,
+    ) -> Result<ImportListFetchResult> {
         let raw_token = self.require_secret()?;
         let token = SecretString::from(raw_token.expose_secret().trim().to_string());
         let mut client = PlexWatchlistClient::new(self.http.clone(), self.resilience.clone())
@@ -228,6 +247,7 @@ impl PlexImportListProvider {
             .await
             .map_err(|e| anyhow::anyhow!("{}", scrub_secret_text(&e.to_string(), Some(&token))))?;
 
+        let truncated = fetched.truncated || fetched.entries.len() > effective_limit;
         let mut items = Vec::with_capacity(fetched.entries.len().min(effective_limit));
         let mut metadata_lookups = 0usize;
         let mut auth_failed = false;
@@ -272,10 +292,10 @@ impl PlexImportListProvider {
                 score: None,
             });
         }
-        Ok(items)
+        Ok(ImportListFetchResult::new(items, truncated))
     }
 
-    async fn fetch_via_rss(&self, effective_limit: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_via_rss(&self, effective_limit: usize) -> Result<ImportListFetchResult> {
         let secret_url = self.require_secret()?;
         let raw_url = secret_url.expose_secret().trim();
 
@@ -318,7 +338,7 @@ impl PlexImportListProvider {
 
         let xml = String::from_utf8(bytes)
             .map_err(|_| anyhow::anyhow!("Plex Watchlist RSS feed was not valid UTF-8"))?;
-        parse_feed_xml(
+        let parsed = parse_feed_xml(
             &xml,
             RssParseOptions {
                 default_media_type: MediaType::Movie,
@@ -327,7 +347,8 @@ impl PlexImportListProvider {
                 scan_description_for_ids: true,
             },
             effective_limit,
-        )
+        )?;
+        Ok(ImportListFetchResult::new(parsed.items, parsed.truncated))
     }
 }
 
@@ -337,7 +358,7 @@ impl ImportListProvider for PlexImportListProvider {
         ImportListProviderType::Plex
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         self.config.validate()?;
         let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
         match self.config.mode {
@@ -462,7 +483,7 @@ mod tests {
         )
         .with_discover_base_url(Some(srv.uri()));
 
-        let items = provider.fetch_items(50).await.unwrap();
+        let items = provider.fetch_items(50).await.unwrap().items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].tmdb_id, Some(438631));
         assert_eq!(items[0].imdb_id.as_deref(), Some("tt1160419"));
@@ -533,7 +554,7 @@ mod tests {
         )
         .with_rss_test_origin(srv.uri());
 
-        let items = provider.fetch_items(50).await.unwrap();
+        let items = provider.fetch_items(50).await.unwrap().items;
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Inception");
@@ -611,7 +632,7 @@ mod tests {
         )
         .with_discover_base_url(Some(srv.uri()));
 
-        let items = provider.fetch_items(10).await.unwrap();
+        let items = provider.fetch_items(10).await.unwrap().items;
         assert_eq!(items.len(), 2);
         assert_eq!(meta_calls.load(Ordering::SeqCst), 1, "401 must halt further GUID lookups");
         assert_eq!(items[0].poster_url, None, "http:// poster must be sanitized away");

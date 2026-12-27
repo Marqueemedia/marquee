@@ -1,12 +1,10 @@
 //! AniList GraphQL OAuth import list provider adapter (`graphql.anilist.co`).
 //!
 //! Owns [`AniListImportConfig`], [`AniListWatchStatus`], and [`AniListImportListProvider`]
-//! implementing [`ImportListProvider`].
-//! Does *not* own OAuth callback/poll (`lists::relay_oauth`) or local `anime_id_mappings`
-//! lookup (`marquee-core::import_lists::sync`).
-//! Invariants: queries `Viewer` + `MediaListCollection(type: ANIME)` via `Authorization: Bearer`,
-//! maps `MOVIE` format to `MediaType::Movie` and all other anime formats to `MediaType::Anime`,
-//! populates `anilist_id` and `mal_id` for zero-API local resolution via `anime_id_mappings`.
+//! implementing [`ImportListProvider`]. Does *not* own OAuth flows (`lists::relay_oauth`) or
+//! local `anime_id_mappings` lookup (`marquee-core::import_lists::sync`).
+//! Invariants: fails closed on GraphQL `errors`/null `data`, emits 0..100 scores, sanitizes poster
+//! URLs, and reports `truncated` when `hasNextChunk` or the item cap is hit.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -20,13 +18,14 @@ use utoipa::ToSchema;
 use marquee_domain::{ImportListProviderType, MediaType};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_bytes, redact_secrets_in_text,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_ssrf_blocked_error, read_limited_bytes,
     validate_base_url,
 };
 use crate::metadata::send_with_resilience;
-use crate::resilience::HttpResilience;
+use crate::resilience::{CircuitBreakerOpenError, ClassifiedHttpError, HttpResilience};
 
-use super::{ExternalListItem, ImportListProvider};
+use super::http_fetch::{sanitize_https_poster_url, scrub_secret_text};
+use super::{ExternalListItem, ImportListFetchResult, ImportListProvider};
 
 pub const DEFAULT_ANILIST_GRAPHQL_URL: &str = "https://graphql.anilist.co";
 const ANILIST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -35,6 +34,7 @@ const VIEWER_QUERY: &str = "query { Viewer { id name } }";
 const COLLECTION_QUERY: &str = r#"
 query ($userId: Int!, $statusIn: [MediaListStatus]) {
   MediaListCollection(userId: $userId, type: ANIME, status_in: $statusIn) {
+    hasNextChunk
     lists {
       entries {
         media {
@@ -112,8 +112,16 @@ impl AniListImportConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawGraphQlError {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawViewerEnvelope {
     data: Option<RawViewerData>,
+    #[serde(default)]
+    errors: Option<Vec<RawGraphQlError>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +138,8 @@ struct RawViewer {
 #[derive(Debug, Deserialize)]
 struct RawCollectionEnvelope {
     data: Option<RawCollectionData>,
+    #[serde(default)]
+    errors: Option<Vec<RawGraphQlError>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +150,8 @@ struct RawCollectionData {
 
 #[derive(Debug, Deserialize)]
 struct RawMediaListCollection {
+    #[serde(rename = "hasNextChunk", default)]
+    has_next_chunk: bool,
     #[serde(default)]
     lists: Vec<RawMediaListGroup>,
 }
@@ -206,13 +218,13 @@ impl AniListImportListProvider {
         }
     }
 
-    pub fn with_base_url(mut self, base_url: Option<String>) -> Self {
-        if let Some(raw) = base_url.filter(|s| !s.trim().is_empty())
-            && let Ok(valid) = validate_base_url(&raw, DEFAULT_ANILIST_GRAPHQL_URL)
-        {
+    pub fn with_base_url(mut self, base_url: Option<String>) -> Result<Self> {
+        if let Some(raw) = base_url.filter(|s| !s.trim().is_empty()) {
+            let valid = validate_base_url(&raw, DEFAULT_ANILIST_GRAPHQL_URL)
+                .context("Invalid AniList base URL")?;
             self.graphql_url = valid;
         }
-        self
+        Ok(self)
     }
 
     fn require_token(&self) -> Result<&str> {
@@ -242,21 +254,36 @@ impl AniListImportListProvider {
         })
         .await
         .map_err(|e| {
-            anyhow::anyhow!(
-                "AniList GraphQL request failed: {}",
-                redact_secrets_in_text(&e.to_string())
-            )
+            if is_ssrf_blocked_error(e.as_ref())
+                || e.downcast_ref::<CircuitBreakerOpenError>().is_some()
+                || e.downcast_ref::<ClassifiedHttpError>().is_some()
+            {
+                e
+            } else {
+                anyhow::anyhow!(
+                    "AniList GraphQL request failed: {}",
+                    scrub_secret_text(&e.to_string(), self.access_token.as_ref())
+                )
+            }
         })?;
 
         let status = res.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            bail!(
-                "AniList rejected the OAuth token (HTTP {}) — please reconnect AniList",
-                status.as_u16()
-            );
+            return Err(anyhow::Error::new(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!(
+                    "AniList rejected the OAuth token (HTTP {}) — please reconnect AniList",
+                    status.as_u16()
+                ),
+            )));
         }
         if !status.is_success() {
-            bail!("AniList returned HTTP {}", status.as_u16());
+            return Err(anyhow::Error::new(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("AniList returned HTTP {}", status.as_u16()),
+            )));
         }
         let bytes = read_limited_bytes(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
         serde_json::from_slice(&bytes).context("Failed parsing AniList GraphQL response")
@@ -265,6 +292,17 @@ impl AniListImportListProvider {
     async fn fetch_viewer_id(&self) -> Result<i32> {
         let payload = serde_json::json!({ "query": VIEWER_QUERY });
         let env: RawViewerEnvelope = self.post_graphql(&payload).await?;
+        if let Some(errs) = env.errors.filter(|e| !e.is_empty()) {
+            let msg = errs
+                .iter()
+                .filter_map(|e| e.message.as_deref())
+                .next()
+                .unwrap_or("GraphQL error");
+            bail!(
+                "AniList Viewer query failed: {}",
+                scrub_secret_text(msg, self.access_token.as_ref())
+            );
+        }
         env.data
             .and_then(|d| d.viewer)
             .map(|v| v.id)
@@ -279,11 +317,11 @@ impl ImportListProvider for AniListImportListProvider {
         ImportListProviderType::AniList
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         self.config.validate()?;
         let cap = max_items.min(self.config.limit.clamp(1, 500) as usize);
         if cap == 0 {
-            return Ok(Vec::new());
+            return Ok(ImportListFetchResult::complete(Vec::new()));
         }
         let user_id = self.fetch_viewer_id().await?;
         let variables = match self.config.status.graphql_statuses() {
@@ -295,22 +333,34 @@ impl ImportListProvider for AniListImportListProvider {
             "variables": variables,
         });
         let env: RawCollectionEnvelope = self.post_graphql(&payload).await?;
-        let lists = env
+        if let Some(errs) = env.errors.filter(|e| !e.is_empty()) {
+            let msg = errs
+                .iter()
+                .filter_map(|e| e.message.as_deref())
+                .next()
+                .unwrap_or("GraphQL error");
+            bail!(
+                "AniList MediaListCollection query failed: {}",
+                scrub_secret_text(msg, self.access_token.as_ref())
+            );
+        }
+        let collection = env
             .data
             .and_then(|d| d.collection)
-            .map(|c| c.lists)
-            .unwrap_or_default();
+            .context("AniList MediaListCollection query returned null data")?;
+        let mut truncated = collection.has_next_chunk;
 
         let mut out = Vec::new();
         let mut seen = HashSet::<i32>::new();
-        for group in lists {
+        'outer: for group in collection.lists {
             for entry in group.entries {
-                if out.len() >= cap {
-                    break;
-                }
                 let Some(m) = entry.media else { continue };
                 if m.id <= 0 || !seen.insert(m.id) {
                     continue;
+                }
+                if out.len() >= cap {
+                    truncated = true;
+                    break 'outer;
                 }
                 let title = m
                     .title
@@ -332,11 +382,12 @@ impl ImportListProvider for AniListImportListProvider {
                 let poster_url = m
                     .cover_image
                     .and_then(|c| c.large)
-                    .filter(|u| u.starts_with("https://"));
+                    .and_then(|u| sanitize_https_poster_url(&u));
+                // AniList averageScore is already on a 0..=100 scale matching ExternalListItem.score.
                 let score = m
                     .average_score
                     .filter(|&s| s > 0)
-                    .map(|s| (s as f64) / 10.0);
+                    .map(|s| (s as f64).clamp(0.0, 100.0));
                 out.push(ExternalListItem {
                     rank: (out.len() + 1) as i32,
                     media_type,
@@ -353,7 +404,7 @@ impl ImportListProvider for AniListImportListProvider {
                 });
             }
         }
-        Ok(out)
+        Ok(ImportListFetchResult::new(out, truncated))
     }
 
     async fn test_connection(&self) -> Result<()> {
@@ -425,15 +476,63 @@ mod tests {
             AniListImportConfig::default(),
             Some(SecretString::from("anilist-secret".to_string())),
         )
-        .with_base_url(Some(server.uri()));
+        .with_base_url(Some(server.uri()))
+        .expect("valid base url");
 
-        let items = provider.fetch_items(50).await.expect("fetch anilist");
+        let res = provider.fetch_items(50).await.expect("fetch anilist");
+        let items = res.items;
+        assert!(!res.truncated);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].media_type, MediaType::Anime);
         assert_eq!(items[0].anilist_id, Some(154587));
         assert_eq!(items[0].mal_id, Some(52991));
-        assert_eq!(items[0].score, Some(9.1));
+        assert_eq!(items[0].score, Some(91.0));
         assert_eq!(items[1].media_type, MediaType::Movie);
         assert_eq!(items[1].poster_url, None, "http:// poster URLs must be dropped");
+    }
+
+    #[tokio::test]
+    async fn anilist_fails_closed_on_graphql_errors_null_data_and_bad_base_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("Viewer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "Viewer": { "id": 99 } }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("MediaListCollection"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": [{ "message": "Rate limited" }],
+                "data": { "MediaListCollection": null }
+            })))
+            .mount(&server)
+            .await;
+
+        assert!(
+            AniListImportListProvider::new(
+                HttpClientFactory::new_default(),
+                HttpResilience::new(),
+                AniListImportConfig::default(),
+                Some(SecretString::from("tok".to_string())),
+            )
+            .with_base_url(Some("http://169.254.169.254/latest".to_string()))
+            .is_err(),
+            "with_base_url must fail closed on SSRF-blocked URLs"
+        );
+
+        let provider = AniListImportListProvider::new(
+            HttpClientFactory::new_default(),
+            HttpResilience::new(),
+            AniListImportConfig::default(),
+            Some(SecretString::from("tok".to_string())),
+        )
+        .with_base_url(Some(server.uri()))
+        .unwrap();
+        assert!(
+            provider.fetch_items(10).await.is_err(),
+            "GraphQL HTTP 200 errors must fail closed instead of returning empty list"
+        );
     }
 }

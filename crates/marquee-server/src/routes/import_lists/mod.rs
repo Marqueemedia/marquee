@@ -31,7 +31,8 @@ use marquee_core::{
 use marquee_domain::{ImportListId, QueueClass};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, RequireSystemSettings, ServerState, SessionSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState, SessionSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -40,13 +41,15 @@ use crate::routes::jobs::AsyncJobAcceptedResponse;
     path = "/import-lists",
     tag = "Import Lists",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Configured import lists", body = [ImportListResponse]))
+    responses(
+        (status = 200, description = "Configured import lists", body = [ImportListResponse]),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope)
+    )
 )]
 async fn list_import_lists(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<Vec<ImportListResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
     let items = state.runtime.import_lists.list().await?;
     Ok(Json(items.into_iter().map(Into::into).collect()))
 }
@@ -59,16 +62,20 @@ async fn list_import_lists(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Import list created", body = ImportListResponse),
-        (status = 400, description = "Validation error", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn create_import_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<CreateImportListBody>,
+    JsonObject(body): JsonObject<CreateImportListBody>,
 ) -> Result<(StatusCode, Json<ImportListResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("import_list.create", principal.user_id)
+        .await?;
     let created = state
         .runtime
         .import_lists
@@ -126,15 +133,15 @@ async fn create_import_list(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Import list details", body = ImportListResponse),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 async fn get_import_list(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     Path(id): Path<ImportListId>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let item = state.runtime.import_lists.get(id).await?;
     Ok(Json(item.into()))
 }
@@ -149,7 +156,9 @@ async fn get_import_list(
     responses(
         (status = 200, description = "Import list updated", body = ImportListResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn update_import_list(
@@ -157,9 +166,11 @@ async fn update_import_list(
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<ImportListId>,
-    Json(body): Json<UpdateImportListBody>,
+    JsonObject(body): JsonObject<UpdateImportListBody>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("import_list.update", principal.user_id)
+        .await?;
     let updated = state
         .runtime
         .import_lists
@@ -203,6 +214,9 @@ async fn update_import_list(
             json!({
                 "import_list_id": id.as_i64(),
                 "name": updated.name,
+                "action": updated.action.as_str(),
+                "shared_with_users": updated.shared_with_users,
+                "request_user_id": updated.request_user_id.map(|u| u.to_string()),
             }),
         )
         .await;
@@ -215,16 +229,27 @@ async fn update_import_list(
     tag = "Import Lists",
     params(("id" = ImportListId, Path, description = "Import list ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Import list deleted"))
+    responses(
+        (status = 204, description = "Import list deleted"),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 async fn delete_import_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<ImportListId>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
-    state.runtime.import_lists.delete(id).await?;
+    state
+        .check_interactive_rate_limit("import_list.delete", principal.user_id)
+        .await?;
+    state
+        .runtime
+        .import_lists
+        .delete_for_actor(id, Some(&principal))
+        .await?;
     state
         .record_audit(
             Some(principal.user_id),
@@ -246,15 +271,20 @@ async fn delete_import_list(
     responses(
         (status = 200, description = "Import list test succeeded", body = ImportListTestResponse),
         (status = 400, description = "Invalid configuration", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
         (status = 503, description = "Provider unreachable", body = ErrorEnvelope)
     )
 )]
 async fn test_import_list(
     State(state): State<Arc<ServerState>>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<TestImportListBody>,
+    JsonObject(body): JsonObject<TestImportListBody>,
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("import_list.test", principal.user_id)
+        .await?;
     let override_key = body.secret_override.as_ref().map(|s| s.expose_secret());
     let grant_id = body
         .oauth_grant_id
@@ -282,14 +312,21 @@ async fn test_import_list(
     tag = "Import Lists",
     params(("id" = ImportListId, Path, description = "Import list ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "Import list sync job queued", body = AsyncJobAcceptedResponse))
+    responses(
+        (status = 202, description = "Import list sync job queued", body = AsyncJobAcceptedResponse),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 async fn sync_import_list(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<ImportListId>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("import_list.sync", principal.user_id)
+        .await?;
     let _ = state.runtime.import_lists.get(id).await?;
     let enqueued = state
         .runtime
@@ -312,13 +349,19 @@ async fn sync_import_list(
     path = "/import-lists/sync-all",
     tag = "Import Lists",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "Import lists sweep job queued", body = AsyncJobAcceptedResponse))
+    responses(
+        (status = 202, description = "Import lists sweep job queued", body = AsyncJobAcceptedResponse),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 async fn sync_all_import_lists(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("import_list.sync_all", principal.user_id)
+        .await?;
     let enqueued = state
         .runtime
         .jobs
@@ -341,14 +384,14 @@ async fn sync_all_import_lists(
     tag = "Import Lists",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Multi-user Import List banner status", body = MultiUserImportListStatusResponse)
+        (status = 200, description = "Multi-user Import List banner status", body = MultiUserImportListStatusResponse),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope)
     )
 )]
 async fn get_multi_user_status(
     State(state): State<Arc<ServerState>>,
-    RequireSystemSettings(principal): RequireSystemSettings,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<MultiUserImportListStatusResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let status = state.runtime.import_lists.get_multi_user_status().await?;
     Ok(Json(status.into()))
 }
@@ -361,21 +404,25 @@ async fn get_multi_user_status(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Updated multi-user Import List sharing status", body = MultiUserImportListStatusResponse),
-        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+        (status = 400, description = "Invalid payload", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn apply_multi_user_sharing(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionSystemSettings(principal): SessionSystemSettings,
-    Json(body): Json<MultiUserSharingBody>,
+    JsonObject(body): JsonObject<MultiUserSharingBody>,
 ) -> Result<Json<MultiUserImportListStatusResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("import_list.sharing_mode", principal.user_id)
+        .await?;
     let mode_dto = body.mode;
     let status = state
         .runtime
         .import_lists
-        .apply_multi_user_sharing_mode(mode_dto.into())
+        .apply_multi_user_sharing_mode_for_actor(mode_dto.into(), Some(&principal))
         .await?;
     state
         .record_audit(

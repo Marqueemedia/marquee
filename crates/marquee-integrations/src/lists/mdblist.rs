@@ -1,24 +1,21 @@
 //! MDBList import list provider adapter.
 //!
-//! Owns [`MdbListImportConfig`] and [`MdbListImportListProvider`] implementing
-//! [`ImportListProvider`] over [`MdbListClient`].
-//! Does *not* own DB persistence, list scheduling, or catalog/request mutations
-//! (`marquee-core::import_lists`).
-//!
-//! # Pagination Invariant
-//! Advances `offset` by upstream `page.raw_count` (never post-filter `page.items.len()`) so
-//! unsupported or ID-less items in an upstream page never cause premature pagination termination
-//! or backwards offset drift.
+//! Owns [`MdbListImportConfig`] and [`MdbListImportListProvider`] over [`MdbListClient`].
+//! Does *not* own DB persistence or catalog mutations (`marquee-core::import_lists`).
+//! Invariants: validates `username`+`slug` against path traversal, advances `offset` by upstream
+//! `raw_count`, deduplicates across pages, and reports `truncated` when capped.
+
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use marquee_domain::ImportListProviderType;
+use marquee_domain::{ImportListProviderType, MediaType};
 
 use crate::metadata::{MdbListClient, MdbListTarget, parse_mdblist_target};
 
-use super::{ExternalListItem, ImportListProvider};
+use super::{ExternalListItem, ImportListFetchResult, ImportListProvider};
 
 /// Provider-specific configuration stored in `import_lists.config_json` for MDBList.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,10 +71,18 @@ impl MdbListImportConfig {
             let u = u.trim();
             let s = s.trim();
             if !u.is_empty() && !s.is_empty() {
-                return Ok(MdbListTarget::UserSlug {
-                    username: u.to_string(),
-                    slug: s.to_string(),
-                });
+                if u.contains('/')
+                    || u.contains('\\')
+                    || u.contains("..")
+                    || u.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || s.contains('/')
+                    || s.contains('\\')
+                    || s.contains("..")
+                    || s.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    bail!("MDBList username and slug must be single safe path segments");
+                }
+                return parse_mdblist_target(&format!("{u}/{s}"));
             }
         }
         if let Some(raw) = self
@@ -109,7 +114,7 @@ impl ImportListProvider for MdbListImportListProvider {
         ImportListProviderType::MdbList
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         const MAX_PAGES: usize = 10;
 
         let target = self
@@ -118,9 +123,12 @@ impl ImportListProvider for MdbListImportListProvider {
             .context("Invalid MDBList import list target")?;
         let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
         let mut collected = Vec::new();
+        let mut seen: HashSet<(MediaType, Option<i32>, Option<i32>, String, String, Option<i32>)> =
+            HashSet::new();
         let mut offset: u32 = 0;
+        let mut truncated = false;
 
-        for _ in 0..MAX_PAGES {
+        for page_idx in 0..MAX_PAGES {
             if collected.len() >= effective_limit {
                 break;
             }
@@ -132,7 +140,23 @@ impl ImportListProvider for MdbListImportListProvider {
             if page.raw_count == 0 {
                 break;
             }
+            let mut hit_limit_with_more = false;
             for item in page.items {
+                let dedup = (
+                    item.media_type,
+                    item.tmdb_id,
+                    item.tvdb_id,
+                    item.imdb_id.clone().unwrap_or_default().to_ascii_lowercase(),
+                    item.title.trim().to_ascii_lowercase(),
+                    item.year,
+                );
+                if !seen.insert(dedup) {
+                    continue;
+                }
+                if collected.len() >= effective_limit {
+                    hit_limit_with_more = true;
+                    break;
+                }
                 collected.push(ExternalListItem {
                     rank: item.rank,
                     media_type: item.media_type,
@@ -147,17 +171,23 @@ impl ImportListProvider for MdbListImportListProvider {
                     overview: item.overview,
                     score: item.score,
                 });
-                if collected.len() >= effective_limit {
-                    break;
-                }
             }
             offset = offset.saturating_add(page.raw_count as u32);
-            if (page.raw_count as u32) < page_size {
+            let page_maybe_full = (page.raw_count as u32) >= page_size;
+            if hit_limit_with_more {
+                truncated = true;
+                break;
+            }
+            if !page_maybe_full {
+                break;
+            }
+            if collected.len() >= effective_limit || page_idx + 1 >= MAX_PAGES {
+                truncated = true;
                 break;
             }
         }
 
-        Ok(collected)
+        Ok(ImportListFetchResult::new(collected, truncated))
     }
 
     async fn test_connection(&self) -> Result<()> {
@@ -239,9 +269,25 @@ mod tests {
                 ..Default::default()
             },
         );
-        let items = provider.fetch_items(10).await.unwrap();
+        let items = provider.fetch_items(10).await.unwrap().items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].tmdb_id, Some(603));
         assert_eq!(items[1].tmdb_id, Some(550));
+    }
+
+    #[test]
+    fn mdblist_config_rejects_path_traversal_in_username_or_slug() {
+        let bad = MdbListImportConfig {
+            username: Some("..".to_string()),
+            slug: Some("admin".to_string()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad_slug = MdbListImportConfig {
+            username: Some("alice".to_string()),
+            slug: Some("../secret".to_string()),
+            ..Default::default()
+        };
+        assert!(bad_slug.validate().is_err());
     }
 }

@@ -1,5 +1,22 @@
 [
   {
+    "version": "2.0.0-rc.22",
+    "date": "2026-12-26",
+    "title": "Import Lists, Personal Lists & List Providers Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Import Lists, Personal Lists, and List Providers with cohesive module splits (lists/http_fetch/, lists/tmdb/, import_lists/personal/, import_lists/oauth/{start,poll,grants}, import_lists/sync/{mod,library_add,request_dispatch}), pooled DNS-rebinding-safe SSRF pinning via PublicOnlyDnsResolver, and explicit ImportListFetchResult truncation tracking across all providers",
+      "Blocked Custom JSON and Custom RSS providers on personal lists (backend create/update/test and UI), added per-user advisory locking and in-transaction cap reads, enforced live-DB RBAC inside write transactions on personal/shared/global mutations, and required library.delete when AddToLibrary uses RemoveAndKeepFiles",
+      "Hardened OAuth and token handling with atomic poll consumption, ciphertext CAS persistence, PG row locks, per-grant refresh locks, Zeroizing secrets, relay URL/handle validation, removal of duplicate legacy Trakt OAuth caches/endpoints, and manual secret_override isolation from OAuth parsing",
+      "Added per-list sync locks, CancellationToken select handling during fetches and 401 retries, 500-item SQL IN chunking eliminating full-table scans, DestinationCache and profile-grant caching, interactive/ops rate limits, JsonObject strict validation, redacting Debug impls, enriched audit entries, and complete OpenAPI Import Lists annotations"
+    ],
+    "fixed": [
+      "Fixed destructive import-list reconciliation running on truncated, unresolved, or empty fetches and stopped swallowing DB errors during reconciliation",
+      "Fixed AniList GraphQL HTTP 200 error/null-data blind spots, AniList/MyAnimeList/Simkl rating scale mismatches, MyAnimeList remaining-count pagination stops, Simkl null-array deserialization and AniList ID deduplication, MDBList username/slug path traversal and cross-page deduplication, and Plex RSS percent-decoded secret redaction",
+      "Fixed personal list out-of-range max_items_per_sync and sync_interval_minutes silently clamping instead of failing closed with validation errors, and fixed viewer delete_personal returning NotFound before checking lists.personal"
+    ]
+  },
+  {
     "version": "2.0.0-rc.21",
     "date": "2026-12-26",
     "title": "Requests, Invites & Watchlists Hardening",

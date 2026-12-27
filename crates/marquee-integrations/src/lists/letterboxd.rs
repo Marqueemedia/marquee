@@ -21,7 +21,7 @@ use super::http_fetch::{
     FeedFetchOptions, MAX_IMPORT_LIST_RESPONSE_BYTES, fetch_feed_bytes,
 };
 use super::rss_parser::{RssParseOptions, parse_feed_xml};
-use super::{ExternalListItem, ImportListProvider};
+use super::{ImportListFetchResult, ImportListProvider};
 
 const DEFAULT_LETTERBOXD_BASE_URL: &str = "https://letterboxd.com";
 const LETTERBOXD_ALLOWED_HOSTS: &[&str] = &["letterboxd.com", "www.letterboxd.com"];
@@ -173,7 +173,7 @@ impl LetterboxdImportListProvider {
         self
     }
 
-    async fn fetch_rss_items(&self, effective_limit: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_rss_items(&self, effective_limit: usize) -> Result<ImportListFetchResult> {
         let username = self.config.resolve_username()?;
 
         #[cfg(test)]
@@ -213,7 +213,7 @@ impl LetterboxdImportListProvider {
 
         let xml = String::from_utf8(bytes)
             .context("Letterboxd RSS feed response was not valid UTF-8")?;
-        parse_feed_xml(
+        let parsed = parse_feed_xml(
             &xml,
             RssParseOptions {
                 default_media_type: MediaType::Movie,
@@ -222,7 +222,8 @@ impl LetterboxdImportListProvider {
                 scan_description_for_ids: false,
             },
             effective_limit,
-        )
+        )?;
+        Ok(ImportListFetchResult::new(parsed.items, parsed.truncated))
     }
 }
 
@@ -232,7 +233,7 @@ impl ImportListProvider for LetterboxdImportListProvider {
         ImportListProviderType::Letterboxd
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         self.config.validate()?;
         let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
         self.fetch_rss_items(effective_limit).await
@@ -356,7 +357,7 @@ mod tests {
         )
         .with_base_url_override(srv.uri());
 
-        let items = provider.fetch_items(50).await.unwrap();
+        let items = provider.fetch_items(50).await.unwrap().items;
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Arrival");

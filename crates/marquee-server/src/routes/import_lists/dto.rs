@@ -91,16 +91,16 @@ impl From<ImportListView> for ImportListResponse {
     }
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
-fn default_sort_order() -> i32 {
+pub(crate) fn default_sort_order() -> i32 {
     100
 }
-fn default_max_items() -> i32 {
+pub(crate) fn default_max_items() -> i32 {
     50
 }
-fn default_sync_interval() -> i32 {
+pub(crate) fn default_sync_interval() -> i32 {
     720
 }
 
@@ -277,7 +277,7 @@ impl fmt::Debug for BrowseMdbListBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrowseMdbListBody")
             .field("scope", &self.scope)
-            .field("grant_id", &self.grant_id)
+            .field("grant_id", &self.grant_id.as_ref().map(|_| "[REDACTED]"))
             .field("saved_list_id", &self.saved_list_id)
             .field(
                 "secret_override",
@@ -287,12 +287,22 @@ impl fmt::Debug for BrowseMdbListBody {
     }
 }
 
-#[derive(Debug, Default, Deserialize, ToSchema)]
+#[derive(Default, Deserialize, ToSchema)]
 pub struct BrowseTraktListsBody {
     /// `"user"` (OAuth personal lists), `"trending"`, or `"popular"`.
     pub scope: Option<String>,
     pub grant_id: Option<String>,
     pub saved_list_id: Option<ImportListId>,
+}
+
+impl fmt::Debug for BrowseTraktListsBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowseTraktListsBody")
+            .field("scope", &self.scope)
+            .field("grant_id", &self.grant_id.as_ref().map(|_| "[REDACTED]"))
+            .field("saved_list_id", &self.saved_list_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -320,7 +330,7 @@ impl From<ImportListOAuthProviders> for ImportListOAuthProvidersResponse {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct ImportListOAuthStartResponse {
     pub poll_id: String,
     pub flow_type: String,
@@ -329,6 +339,23 @@ pub struct ImportListOAuthStartResponse {
     pub user_code: Option<String>,
     pub expires_in: u64,
     pub interval: u64,
+}
+
+impl fmt::Debug for ImportListOAuthStartResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportListOAuthStartResponse")
+            .field("poll_id", &"[REDACTED]")
+            .field("flow_type", &self.flow_type)
+            .field(
+                "authorize_url",
+                &self.authorize_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("verification_url", &self.verification_url)
+            .field("user_code", &self.user_code.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
 }
 
 impl From<ImportListOAuthStart> for ImportListOAuthStartResponse {
@@ -345,18 +372,38 @@ impl From<ImportListOAuthStart> for ImportListOAuthStartResponse {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct ImportListOAuthPollBody {
     pub poll_id: String,
     pub saved_list_id: Option<ImportListId>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+impl fmt::Debug for ImportListOAuthPollBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportListOAuthPollBody")
+            .field("poll_id", &"[REDACTED]")
+            .field("saved_list_id", &self.saved_list_id)
+            .finish()
+    }
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct ImportListOAuthPollResponse {
     pub status: String,
     pub grant_id: Option<String>,
     pub account_id: Option<String>,
     pub username: Option<String>,
+}
+
+impl fmt::Debug for ImportListOAuthPollResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportListOAuthPollResponse")
+            .field("status", &self.status)
+            .field("grant_id", &self.grant_id.as_ref().map(|_| "[REDACTED]"))
+            .field("account_id", &self.account_id)
+            .field("username", &self.username)
+            .finish()
+    }
 }
 
 impl From<ImportListOAuthPoll> for ImportListOAuthPollResponse {

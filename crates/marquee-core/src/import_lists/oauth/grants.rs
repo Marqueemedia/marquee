@@ -1,17 +1,15 @@
-//! Encrypted secret formats, actor-bound OAuth grant lifecycle, and relay token refresh
-//! for Import Lists.
+//! Encrypted secret formats, actor-bound OAuth grant lifecycle, and relay token refresh.
 //!
 //! Owns stored secret DTOs (`TmdbV4StoredSecret`, `SimklStoredSecret`, `StoredOAuthTokenBundle`),
-//! server-side `oauth_grant_id` claim/restore helpers, single-flight refresh-token rotation for
-//! MyAnimeList and MDBList via `RelayOAuthClient`, and `is_oauth_unauthorized_error`.
-//! Does *not* own OAuth start/poll endpoints (`oauth::mod`) or list CRUD (`import_lists::service`).
-//! Invariants: plaintext OAuth tokens are never returned to browsers; `grant_id` is actor-bound,
-//! provider-bound, and atomically removed on save; single-flight per-list mutexes serialize
-//! rotating refresh tokens.
+//! server-side `oauth_grant_id` claim/restore helpers, and single-flight refresh rotation for
+//! MyAnimeList and MDBList via `RelayOAuthClient`. Does *not* own start/poll (`oauth/{start,poll}`).
+//! Invariants: plaintext tokens never leave the server; per-list and per-grant mutexes serialize
+//! rotation; CAS ciphertext checks + `lock_exclusive_pg` prevent resurrecting cleared secrets.
 
 use std::sync::Arc;
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::import_lists;
 use marquee_domain::{ImportListId, ImportListProviderType, UserId};
 use marquee_integrations::http::redact_secrets_in_text;
@@ -25,7 +23,7 @@ use super::AuthorizedProviderOAuthGrant;
 use crate::error::CoreError;
 use crate::import_lists::ImportListService;
 use crate::import_lists::types::ListOwnerScope;
-use crate::import_lists::validation::import_list_secret_aad;
+use crate::import_lists::validation::{import_list_secret_aad, validate_oauth_handle};
 
 const OAUTH_REFRESH_LEEWAY_SECS: i64 = 3_600;
 
@@ -86,16 +84,6 @@ pub(in crate::import_lists) fn is_oauth_unauthorized_error(
 }
 
 impl ImportListService {
-    pub(in crate::import_lists) async fn persist_provider_secret_for_list(
-        &self,
-        list_id: ImportListId,
-        expected_provider: ImportListProviderType,
-        secret_plain: &str,
-    ) -> Result<(), CoreError> {
-        self.persist_provider_secret_for_list_inner(list_id, expected_provider, secret_plain, None)
-            .await
-    }
-
     pub(in crate::import_lists) async fn persist_provider_secret_for_list_scoped(
         &self,
         list_id: ImportListId,
@@ -108,6 +96,7 @@ impl ImportListService {
             expected_provider,
             secret_plain,
             Some(scope),
+            None,
         )
         .await
     }
@@ -118,6 +107,7 @@ impl ImportListService {
         expected_provider: ImportListProviderType,
         secret_plain: &str,
         scope: Option<ListOwnerScope>,
+        expected_secret_enc: Option<Option<&str>>,
     ) -> Result<(), CoreError> {
         let aad = import_list_secret_aad(list_id.as_i64());
         let enc = self
@@ -126,12 +116,15 @@ impl ImportListService {
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Encrypt OAuth secret failed: {e}")))?;
         let now = Utc::now().fixed_offset();
         let expected = expected_provider.as_str().to_string();
+        let expected_ct = expected_secret_enc.map(|opt| opt.map(str::to_string));
         self.db
             .write_tx_retry(|tx| {
                 let enc = enc.clone();
                 let expected = expected.clone();
+                let expected_ct = expected_ct.clone();
                 Box::pin(async move {
                     let row = import_lists::Entity::find_by_id(list_id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -154,6 +147,14 @@ impl ImportListService {
                             Some("saved_list_id"),
                         ));
                     }
+                    if let Some(ref exp_ct) = expected_ct
+                        && row.secret_enc.as_deref() != exp_ct.as_deref()
+                    {
+                        return Err(CoreError::Conflict(
+                            "Import list OAuth credentials changed during refresh; retry sync"
+                                .to_string(),
+                        ));
+                    }
                     let mut am: import_lists::ActiveModel = row.into();
                     am.secret_enc = Set(Some(enc));
                     am.updated_at = Set(now);
@@ -171,8 +172,8 @@ impl ImportListService {
         expected_provider: ImportListProviderType,
         actor_user_id: Option<UserId>,
     ) -> Result<Zeroizing<String>, CoreError> {
-        let clean = grant_id.trim();
-        let Some(grant) = self.provider_oauth_grants.get(clean).await else {
+        let clean = validate_oauth_handle(grant_id, "oauth_grant_id")?;
+        let Some(grant) = self.provider_oauth_grants.get(&clean).await else {
             return Err(CoreError::validation(
                 "OAuth authorization expired; please reconnect and try again",
                 Some("oauth_grant_id"),
@@ -205,8 +206,8 @@ impl ImportListService {
         expected_provider: ImportListProviderType,
         actor_user_id: Option<UserId>,
     ) -> Result<(AuthorizedProviderOAuthGrant, Zeroizing<String>), CoreError> {
-        let clean = grant_id.trim();
-        let Some(grant) = self.provider_oauth_grants.remove(clean).await else {
+        let clean = validate_oauth_handle(grant_id, "oauth_grant_id")?;
+        let Some(grant) = self.provider_oauth_grants.remove(&clean).await else {
             return Err(CoreError::validation(
                 "OAuth authorization expired; please reconnect and try again",
                 Some("oauth_grant_id"),
@@ -215,18 +216,14 @@ impl ImportListService {
         if let Some(uid) = actor_user_id
             && grant.actor_user_id != uid
         {
-            self.provider_oauth_grants
-                .insert(clean.to_string(), grant)
-                .await;
+            self.provider_oauth_grants.insert(clean, grant).await;
             return Err(CoreError::Forbidden(
                 "OAuth grant belongs to another user".to_string(),
             ));
         }
         if grant.provider != expected_provider {
             let actual = grant.provider.as_str();
-            self.provider_oauth_grants
-                .insert(clean.to_string(), grant)
-                .await;
+            self.provider_oauth_grants.insert(clean, grant).await;
             return Err(CoreError::validation(
                 format!(
                     "OAuth grant belongs to provider '{actual}', not '{}'",
@@ -285,19 +282,90 @@ impl ImportListService {
         let relay = self.require_relay_oauth_client().await?;
         if let Some(lid) = saved_list_id {
             let lock = self
-                .trakt_refresh_locks
+                .oauth_refresh_locks
                 .get_with(lid.as_i64(), async { Arc::new(tokio::sync::Mutex::new(())) })
                 .await;
             let _guard = lock.lock().await;
 
-            let latest = match self
-                .resolve_list_secret(None, Some(lid), Some(provider))
-                .await?
-            {
-                Some(db_raw) => serde_json::from_str::<StoredOAuthTokenBundle>(db_raw.trim()).ok(),
-                None => None,
+            // Read both ciphertext (for CAS) and decrypted bundle under the single-flight lock.
+            let (expected_ct, latest_plain) = self
+                .read_list_secret_and_ciphertext(lid, provider)
+                .await?;
+            let Some(db_raw) = latest_plain else {
+                return Err(CoreError::External(
+                    "OAuth credentials were cleared or removed; please reconnect".to_string(),
+                ));
             };
-            let effective = latest.unwrap_or_else(|| bundle.clone());
+            let effective = serde_json::from_str::<StoredOAuthTokenBundle>(db_raw.trim())
+                .map_err(|_| {
+                    CoreError::External(
+                        "Stored OAuth credentials changed format; please reconnect".to_string(),
+                    )
+                })?;
+            // If another task already rotated the token pair, reuse it even on force_refresh
+            // to avoid double-rotating a single-use refresh token.
+            if (effective.access_token != bundle.access_token
+                || effective.refresh_token != bundle.refresh_token)
+                && !effective.needs_refresh(OAUTH_REFRESH_LEEWAY_SECS)
+            {
+                return Ok(Some(SecretString::from(effective.access_token)));
+            }
+            if !force_refresh && !effective.needs_refresh(OAUTH_REFRESH_LEEWAY_SECS) {
+                return Ok(Some(SecretString::from(effective.access_token)));
+            }
+            let rt = effective
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::External(
+                        "OAuth refresh token is missing; please reconnect".to_string(),
+                    )
+                })?;
+            let refreshed = refresh_via_relay(&relay, provider, rt).await?;
+            let next_bundle = StoredOAuthTokenBundle {
+                access_token: refreshed.access_token.expose_secret().to_string(),
+                refresh_token: refreshed
+                    .refresh_token
+                    .map(|r| r.expose_secret().to_string())
+                    .or_else(|| effective.refresh_token.clone()),
+                expires_at: refreshed.expires_in.map(|e| Utc::now().timestamp() + e),
+            };
+            let json = Zeroizing::new(serde_json::to_string(&next_bundle).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Serialize refreshed OAuth token failed: {e}"))
+            })?);
+            self.persist_provider_secret_for_list_inner(
+                lid,
+                provider,
+                &json,
+                None,
+                Some(expected_ct.as_deref()),
+            )
+            .await?;
+            return Ok(Some(SecretString::from(next_bundle.access_token)));
+        }
+
+        if let Some(gid) = grant_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let lock = self
+                .grant_refresh_locks
+                .get_with(gid.to_string(), async { Arc::new(tokio::sync::Mutex::new(())) })
+                .await;
+            let _guard = lock.lock().await;
+            let Some(mut grant) = self.provider_oauth_grants.get(gid).await else {
+                return Err(CoreError::validation(
+                    "OAuth authorization expired; please reconnect and try again",
+                    Some("oauth_grant_id"),
+                ));
+            };
+            let effective = serde_json::from_str::<StoredOAuthTokenBundle>(grant.secret_plain.trim())
+                .unwrap_or_else(|_| bundle.clone());
+            if (effective.access_token != bundle.access_token
+                || effective.refresh_token != bundle.refresh_token)
+                && !effective.needs_refresh(OAUTH_REFRESH_LEEWAY_SECS)
+            {
+                return Ok(Some(SecretString::from(effective.access_token)));
+            }
             if !force_refresh && !effective.needs_refresh(OAUTH_REFRESH_LEEWAY_SECS) {
                 return Ok(Some(SecretString::from(effective.access_token)));
             }
@@ -316,33 +384,18 @@ impl ImportListService {
                     .or_else(|| effective.refresh_token.clone()),
                 expires_at: refreshed.expires_in.map(|e| Utc::now().timestamp() + e),
             };
-            let json = serde_json::to_string(&next_bundle).map_err(|e| {
+            let json = Zeroizing::new(serde_json::to_string(&next_bundle).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Serialize refreshed OAuth token failed: {e}"))
-            })?;
-            self.persist_provider_secret_for_list(lid, provider, &json)
-                .await?;
+            })?);
+            grant.secret_plain = json;
+            self.provider_oauth_grants
+                .insert(gid.to_string(), grant)
+                .await;
             return Ok(Some(SecretString::from(next_bundle.access_token)));
         }
 
         let refreshed = refresh_via_relay(&relay, provider, refresh_tok).await?;
-        let next_bundle = StoredOAuthTokenBundle {
-            access_token: refreshed.access_token.expose_secret().to_string(),
-            refresh_token: refreshed
-                .refresh_token
-                .map(|r| r.expose_secret().to_string())
-                .or_else(|| bundle.refresh_token.clone()),
-            expires_at: refreshed.expires_in.map(|e| Utc::now().timestamp() + e),
-        };
-        if let Some(gid) = grant_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(mut grant) = self.provider_oauth_grants.get(gid).await
-            && let Ok(json) = serde_json::to_string(&next_bundle)
-        {
-            grant.secret_plain = Zeroizing::new(json);
-            self.provider_oauth_grants
-                .insert(gid.to_string(), grant)
-                .await;
-        }
-        Ok(Some(SecretString::from(next_bundle.access_token)))
+        Ok(Some(refreshed.access_token))
     }
 }
 

@@ -167,12 +167,20 @@ pub struct RelayCallbackStart {
     pub interval: u64,
 }
 
+fn redact_url_query(raw: &str) -> String {
+    let base = raw.split('#').next().unwrap_or(raw);
+    match base.split_once('?') {
+        Some((prefix, _)) => format!("{}?[REDACTED]", redact_url_secrets(prefix)),
+        None => redact_url_secrets(base),
+    }
+}
+
 impl fmt::Debug for RelayCallbackStart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelayCallbackStart")
             .field("state", &"[REDACTED]")
             .field("poll_secret", &"[REDACTED]")
-            .field("authorize_url", &redact_url_secrets(&self.authorize_url))
+            .field("authorize_url", &redact_url_query(&self.authorize_url))
             .field("expires_in", &self.expires_in)
             .field("interval", &self.interval)
             .finish()

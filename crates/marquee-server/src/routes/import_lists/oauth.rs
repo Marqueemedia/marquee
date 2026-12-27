@@ -25,7 +25,7 @@ use super::dto::{
 };
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
-use crate::middleware::{RequireSystemSettings, ServerState, SessionSystemSettings, SessionUser};
+use crate::middleware::{RequireSystemSettings, ServerState, SessionSystemSettings};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -36,7 +36,11 @@ use crate::proxy::RequestContext;
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Available MDBList lists for selection", body = [MdbListSummary]),
-        (status = 400, description = "MDBList API key or OAuth not configured", body = ErrorEnvelope)
+        (status = 400, description = "MDBList API key or OAuth not configured", body = ErrorEnvelope),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream unreachable", body = ErrorEnvelope)
     )
 )]
 async fn browse_mdblist_lists(
@@ -44,7 +48,9 @@ async fn browse_mdblist_lists(
     RequireSystemSettings(principal): RequireSystemSettings,
     JsonObject(body): JsonObject<BrowseMdbListBody>,
 ) -> Result<Json<Vec<MdbListSummary>>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("import_list.browse_mdblist", principal.user_id)
+        .await?;
     let scope = body.scope.as_deref().unwrap_or("user");
     let items = state
         .runtime
@@ -68,7 +74,11 @@ async fn browse_mdblist_lists(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Available Trakt lists for selection", body = [TraktListSummary]),
-        (status = 400, description = "Trakt Client ID or OAuth not configured", body = ErrorEnvelope)
+        (status = 400, description = "Trakt Client ID or OAuth not configured", body = ErrorEnvelope),
+        (status = 403, description = "Requires system.settings permission", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream unreachable", body = ErrorEnvelope)
     )
 )]
 async fn browse_trakt_lists(
@@ -76,7 +86,9 @@ async fn browse_trakt_lists(
     RequireSystemSettings(principal): RequireSystemSettings,
     JsonObject(body): JsonObject<BrowseTraktListsBody>,
 ) -> Result<Json<Vec<TraktListSummary>>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("import_list.browse_trakt", principal.user_id)
+        .await?;
     let scope = body.scope.as_deref().unwrap_or("trending");
     let items = state
         .runtime
@@ -103,9 +115,8 @@ async fn browse_trakt_lists(
 )]
 async fn get_import_list_oauth_providers(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettings(_principal): SessionSystemSettings,
 ) -> Result<Json<ImportListOAuthProvidersResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let caps = state.runtime.import_lists.get_oauth_providers().await;
     Ok(Json(caps.into()))
 }
@@ -119,7 +130,9 @@ async fn get_import_list_oauth_providers(
     responses(
         (status = 200, description = "Unified OAuth flow started for Import List provider", body = ImportListOAuthStartResponse),
         (status = 400, description = "Provider does not support OAuth or relay is disabled", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream OAuth service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn start_provider_import_list_oauth(
@@ -127,7 +140,9 @@ async fn start_provider_import_list_oauth(
     SessionSystemSettings(principal): SessionSystemSettings,
     Path(provider): Path<ImportListProviderType>,
 ) -> Result<Json<ImportListOAuthStartResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("import_list.oauth_start", principal.user_id)
+        .await?;
     let started = state
         .runtime
         .import_lists
@@ -146,7 +161,10 @@ async fn start_provider_import_list_oauth(
     responses(
         (status = 200, description = "Unified OAuth poll outcome", body = ImportListOAuthPollResponse),
         (status = 400, description = "Invalid poll_id or saved_list_id", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and system.settings permission", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream OAuth service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn poll_provider_import_list_oauth(
@@ -154,31 +172,46 @@ async fn poll_provider_import_list_oauth(
     Extension(ctx): Extension<RequestContext>,
     SessionSystemSettings(principal): SessionSystemSettings,
     Path(provider): Path<ImportListProviderType>,
-    Json(body): Json<ImportListOAuthPollBody>,
+    JsonObject(body): JsonObject<ImportListOAuthPollBody>,
 ) -> Result<Json<ImportListOAuthPollResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("import_list.oauth_poll", principal.user_id)
+        .await?;
     let saved_list_id = body.saved_list_id;
     let polled = state
         .runtime
         .import_lists
         .poll_provider_oauth(principal.user_id, provider, &body.poll_id, saved_list_id)
         .await?;
-    if polled.status == "authorized"
-        && let Some(lid) = saved_list_id
-    {
-        state
-            .record_audit(
-                Some(principal.user_id),
-                "import_list.oauth_updated",
-                Some("import_list"),
-                &ctx,
-                json!({
-                    "import_list_id": lid.as_i64(),
-                    "provider": provider.as_str(),
-                    "username": polled.username,
-                }),
-            )
-            .await;
+    if polled.status == "authorized" {
+        if let Some(lid) = saved_list_id {
+            state
+                .record_audit(
+                    Some(principal.user_id),
+                    "import_list.oauth_updated",
+                    Some("import_list"),
+                    &ctx,
+                    json!({
+                        "import_list_id": lid.as_i64(),
+                        "provider": provider.as_str(),
+                        "username": polled.username,
+                    }),
+                )
+                .await;
+        } else {
+            state
+                .record_audit(
+                    Some(principal.user_id),
+                    "import_list.oauth_authorized",
+                    Some("import_list"),
+                    &ctx,
+                    json!({
+                        "provider": provider.as_str(),
+                        "username": polled.username,
+                    }),
+                )
+                .await;
+        }
     }
     Ok(Json(polled.into()))
 }

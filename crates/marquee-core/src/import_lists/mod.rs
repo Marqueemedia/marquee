@@ -41,12 +41,12 @@ pub use settings::{
     MAX_MAX_PERSONAL_LISTS_PER_USER, MIN_MAX_PERSONAL_LISTS_PER_USER, MultiUserImportListStatus,
     MultiUserSharingMode,
 };
-pub use trakt_oauth::{ImportListTraktOAuthPoll, ImportListTraktOAuthStart};
 pub use types::{
     AccountListsOverview, CreateImportListInput, CreatePersonalImportListInput,
     ImportListSyncOutcome, ImportListTestOutcome, ImportListView, SharedImportListPreferenceView,
     UpdateImportListInput, UpdatePersonalImportListInput,
 };
+pub use validation::import_list_secret_aad;
 
 pub const JOB_IMPORT_LIST_SYNC: &str = "import_list_sync";
 pub const JOB_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
@@ -65,9 +65,9 @@ pub struct ImportListService {
     pub(super) http_resilience: HttpResilience,
     pub(super) events: EventBus,
     pub(super) plex_discover_base_url: Option<String>,
-    trakt_pending_codes: Cache<String, trakt_oauth::PendingImportListTraktCode>,
-    trakt_oauth_grants: Cache<String, trakt_oauth::AuthorizedImportListTraktGrant>,
-    trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
+    oauth_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
+    grant_refresh_locks: Cache<String, Arc<tokio::sync::Mutex<()>>>,
+    list_sync_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
     provider_oauth_pending: Cache<String, oauth::PendingProviderOAuth>,
     provider_oauth_grants: Cache<String, oauth::AuthorizedProviderOAuthGrant>,
     oauth_providers_cache: Cache<String, marquee_integrations::lists::RelayOAuthProviders>,
@@ -88,16 +88,16 @@ impl ImportListService {
         http_resilience: HttpResilience,
         events: EventBus,
     ) -> Self {
-        let trakt_pending_codes = Cache::builder()
-            .max_capacity(256)
-            .time_to_live(Duration::from_secs(900))
+        let oauth_refresh_locks = Cache::builder()
+            .max_capacity(1024)
+            .time_to_idle(Duration::from_secs(600))
             .build();
-        let trakt_oauth_grants = Cache::builder()
-            .max_capacity(256)
-            .time_to_live(Duration::from_secs(900))
+        let grant_refresh_locks = Cache::builder()
+            .max_capacity(512)
+            .time_to_idle(Duration::from_secs(600))
             .build();
-        let trakt_refresh_locks = Cache::builder()
-            .max_capacity(256)
+        let list_sync_locks = Cache::builder()
+            .max_capacity(512)
             .time_to_idle(Duration::from_secs(600))
             .build();
         let provider_oauth_pending = Cache::builder()
@@ -125,9 +125,9 @@ impl ImportListService {
             http_resilience,
             events,
             plex_discover_base_url: None,
-            trakt_pending_codes,
-            trakt_oauth_grants,
-            trakt_refresh_locks,
+            oauth_refresh_locks,
+            grant_refresh_locks,
+            list_sync_locks,
             provider_oauth_pending,
             provider_oauth_grants,
             oauth_providers_cache,

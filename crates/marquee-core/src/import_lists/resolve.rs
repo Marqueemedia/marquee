@@ -1,12 +1,10 @@
-//! External ID & poster resolution for Import List syncs (local DB cache first, bounded TMDB fallback).
+//! External ID & poster resolution for Import List syncs (local cache first, bounded TMDB fallback).
 //!
-//! Owns [`ResolvedListItem`], [`LocalListResolutionCache`], [`load_local_resolution_cache`],
-//! and [`resolve_external_items`]. Does *not* own provider HTTP fetching or DB snapshot writes
-//! (`import_lists::sync`).
-//! Invariants: all local lookups run read-only on `ReadDb` in bounded 500-ID `IN` chunks before
-//! spending the per-sync TMDB `/find` and poster enrichment budgets (`MAX_EXTERNAL_ID_LOOKUPS_PER_SYNC`
-//! / `MAX_POSTER_ENRICHMENTS_PER_SYNC`), so repeat syncs of IMDb/TVDB-only feeds (Plex RSS,
-//! StevenLu, Sonarr JSON) resolve cached items in 0 network calls and make steady progress past 25 items.
+//! Owns [`ResolvedListItem`], [`ResolveOutcome`], [`LocalListResolutionCache`],
+//! [`load_local_resolution_cache`], and [`resolve_external_items`]. Does *not* own provider HTTP
+//! fetching or DB snapshot writes (`import_lists::sync`).
+//! Invariants: local lookups run read-only in 500-ID chunks before spending TMDB budgets;
+//! `unresolved_count` tracks dropped items so reconciliation never prunes incomplete syncs.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -286,17 +284,23 @@ pub(super) async fn load_local_resolution_cache(
     Ok(cache)
 }
 
+pub(super) struct ResolveOutcome {
+    pub items: Vec<ResolvedListItem>,
+    pub unresolved_count: usize,
+}
+
 /// Resolves raw provider items into deduplicated [`ResolvedListItem`]s using `cache` first and
-/// bounded TMDB lookups second. Returns `Ok(None)` if cancelled mid-loop so callers never
-/// overwrite an existing cached snapshot with a truncated prefix.
+/// bounded TMDB lookups second. Returns `None` if cancelled mid-loop so callers never overwrite
+/// an existing cached snapshot with a truncated prefix.
 pub(super) async fn resolve_external_items(
     raw_items: Vec<ExternalListItem>,
     cache: &LocalListResolutionCache,
     tmdb_client: Option<&TmdbClient>,
     cancel: &CancellationToken,
-) -> Option<Vec<ResolvedListItem>> {
+) -> Option<ResolveOutcome> {
     let mut external_lookups = 0usize;
     let mut poster_lookups = 0usize;
+    let mut unresolved_count = 0usize;
     let mut resolved: Vec<ResolvedListItem> = Vec::with_capacity(raw_items.len());
     let mut seen_keys: HashSet<(MediaType, i32)> = HashSet::new();
 
@@ -407,6 +411,7 @@ pub(super) async fn resolve_external_items(
         }
 
         let Some(tid) = tmdb_id else {
+            unresolved_count += 1;
             continue;
         };
         if !seen_keys.insert((item.media_type, tid)) {
@@ -456,7 +461,10 @@ pub(super) async fn resolve_external_items(
         });
     }
 
-    Some(resolved)
+    Some(ResolveOutcome {
+        items: resolved,
+        unresolved_count,
+    })
 }
 
 #[cfg(test)]
@@ -521,7 +529,7 @@ mod tests {
             score: None,
         });
 
-        let resolved = resolve_external_items(
+        let res = resolve_external_items(
             raw,
             &LocalListResolutionCache::default(),
             Some(&tmdb),
@@ -529,8 +537,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].tmdb_id, 603);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.unresolved_count, 30);
+        assert_eq!(res.items[0].tmdb_id, 603);
     }
 
     #[tokio::test]
@@ -570,12 +579,12 @@ mod tests {
             },
         ];
 
-        let resolved =
-            resolve_external_items(raw, &cache, None, &CancellationToken::new())
-                .await
-                .unwrap();
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].tmdb_id, 209867);
-        assert_eq!(resolved[1].tmdb_id, 31911);
+        let res = resolve_external_items(raw, &cache, None, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.unresolved_count, 0);
+        assert_eq!(res.items[0].tmdb_id, 209867);
+        assert_eq!(res.items[1].tmdb_id, 31911);
     }
 }

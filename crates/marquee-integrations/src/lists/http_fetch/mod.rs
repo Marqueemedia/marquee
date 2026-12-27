@@ -1,10 +1,9 @@
 //! Hardened outbound HTTP feed fetcher shared by URL-based import list providers.
 //!
-//! Owns URL validation, custom auth-header validation, bounded per-hop SSRF-checked redirect
-//! handling (stripping secrets on cross-origin redirects), 4 MiB response body caps, and
-//! secret scrubbing. Does *not* own XML/JSON payload parsing (`rss_parser/`, `custom_json.rs`).
-//! Invariants: uses `get_or_build_no_redirects`, `HttpResilience`, `MetadataSafeDnsResolver`,
-//! and per-hop `reject_cloud_metadata_url` (plus `check_proxy_target_ssrf` when proxies are configured).
+//! Owns URL validation, custom auth-header validation, per-hop SSRF-checked redirects,
+//! 4 MiB body caps, and secret scrubbing. Does *not* parse XML/JSON (`rss_parser/`, `custom_json.rs`).
+//! Invariants: no automatic redirects, monotonic HTTPS & cross-origin auth latching, and
+//! `PublicOnlyDnsResolver` + `validate_redirect_target` blocking public-to-private pivots.
 
 use std::time::Duration;
 
@@ -15,11 +14,13 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::http::{
-    HttpClientFactory, SsrfBlockedError, check_proxy_target_ssrf, is_ssrf_blocked_error,
+    HttpClientFactory, SsrfBlockedError, is_public_origin_url, is_ssrf_blocked_error,
     read_limited_bytes, redact_secrets_in_text, redact_url_secrets, reject_cloud_metadata_url,
-    same_url_origin,
+    same_url_origin, validate_redirect_target,
 };
-use crate::resilience::{GatedRetryError, HttpResilience};
+use crate::resilience::{
+    CircuitBreakerOpenError, ClassifiedHttpError, GatedRetryError, HttpResilience,
+};
 
 /// Strict 4 MiB response body ceiling for JSON/RSS import list feeds.
 pub const MAX_IMPORT_LIST_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -248,24 +249,38 @@ fn check_allowed_hosts(
     Ok(())
 }
 
-fn has_env_outbound_proxy() -> bool {
-    ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-        .iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-}
-
-fn resolve_redirect_target(
+#[allow(clippy::too_many_arguments)]
+async fn resolve_redirect_target(
     initial_url: &Url,
     current_url: &Url,
-    location: &str,
+    raw_location: &str,
+    started_public: bool,
+    allowed_hosts: &[&str],
+    provider_label: &str,
     require_https: &mut bool,
     auth_allowed: &mut bool,
     secret_ref: Option<&SecretString>,
 ) -> Result<Url> {
-    let next_url = current_url
-        .join(location)
+    if raw_location.chars().any(char::is_control) {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Redirect Location header contains control characters".to_string(),
+        )));
+    }
+    let trimmed = raw_location.trim();
+    if trimmed.is_empty() {
+        bail!("Redirect response missing Location header");
+    }
+    let preliminary = current_url
+        .join(trimmed)
         .map_err(|_| anyhow::anyhow!("Invalid redirect Location URL"))?;
-    let validated_next = validate_feed_url(next_url.as_str(), *require_https)
+    let preliminary = validate_feed_url(preliminary.as_str(), *require_https)
+        .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
+    // Enforce exact-host allowlist before issuing any DNS lookup on the redirect target.
+    check_allowed_hosts(&preliminary, allowed_hosts, *require_https, provider_label)?;
+    let validated_next = validate_redirect_target(current_url, trimmed, started_public)
+        .await
+        .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
+    let validated_next = validate_feed_url(validated_next.as_str(), *require_https)
         .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
     *require_https |= validated_next.scheme() == "https";
     if !same_url_origin(initial_url.as_str(), validated_next.as_str()) {
@@ -274,12 +289,23 @@ fn resolve_redirect_target(
     Ok(validated_next)
 }
 
-fn preserve_ssrf_or_scrub(err: anyhow::Error, secret_ref: Option<&SecretString>) -> anyhow::Error {
+fn preserve_typed_or_scrub(err: anyhow::Error, secret_ref: Option<&SecretString>) -> anyhow::Error {
     if is_ssrf_blocked_error(err.as_ref()) {
-        err
-    } else {
-        anyhow::anyhow!("{}", scrub_secret_text(&err.to_string(), secret_ref))
+        return err;
     }
+    if let Some(classified) = err.downcast_ref::<ClassifiedHttpError>() {
+        let mut scrubbed = classified.clone();
+        scrubbed.message = scrub_secret_text(&classified.message, secret_ref);
+        return anyhow::Error::new(scrubbed);
+    }
+    if err.downcast_ref::<CircuitBreakerOpenError>().is_some() {
+        return err;
+    }
+    anyhow::anyhow!("{}", scrub_secret_text(&err.to_string(), secret_ref))
+}
+
+fn preserve_ssrf_or_scrub(err: anyhow::Error, secret_ref: Option<&SecretString>) -> anyhow::Error {
+    preserve_typed_or_scrub(err, secret_ref)
 }
 
 /// Fetches a bounded import list feed with per-hop SSRF validation, no automatic redirects,
@@ -306,20 +332,24 @@ pub async fn fetch_feed_bytes(
     let mut current_url = validate_feed_url(raw_url, opts.require_https)
         .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
     let initial_url = current_url.clone();
+    let started_public = is_public_origin_url(&initial_url);
     // Latch HTTPS monotonically: allow http->https upgrades, block https->http downgrades.
     let mut require_https = opts.require_https || current_url.scheme() == "https";
     // Latch auth monotonically: once a redirect leaves initial_url's origin, never re-attach
     // credentials even if a later hop redirects back (blocks A -> B -> A replay).
     let mut auth_allowed = validated_auth.is_some();
 
-    let client = http
-        .get_or_build_no_redirects(false, None)
-        .await
-        .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
+    let client = if started_public {
+        http.build_public_only_no_redirects()
+            .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?
+    } else {
+        http.get_or_build_no_redirects(false, None)
+            .await
+            .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?
+    };
 
     let rate_key = format!("import_list:{}", opts.provider_label);
     let rps = opts.rate_limit_rps.max(1);
-    let env_proxy_active = has_env_outbound_proxy();
 
     for hop in 0..=MAX_IMPORT_LIST_REDIRECT_HOPS {
         check_allowed_hosts(
@@ -330,11 +360,6 @@ pub async fn fetch_feed_bytes(
         )?;
         reject_cloud_metadata_url(current_url.as_str())
             .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
-        if env_proxy_active {
-            check_proxy_target_ssrf(current_url.as_str())
-                .await
-                .map_err(|e| preserve_ssrf_or_scrub(e, secret_ref))?;
-        }
 
         let send_auth = auth_allowed;
         let target_url = current_url.as_str().to_string();
@@ -364,7 +389,10 @@ pub async fn fetch_feed_bytes(
         {
             Ok(res) => res,
             Err(GatedRetryError::Http(err)) => {
-                if is_ssrf_blocked_error(err.as_ref()) {
+                if is_ssrf_blocked_error(err.as_ref())
+                    || err.downcast_ref::<CircuitBreakerOpenError>().is_some()
+                    || err.downcast_ref::<ClassifiedHttpError>().is_some()
+                {
                     return Err(err);
                 }
                 bail!(
@@ -395,17 +423,19 @@ pub async fn fetch_feed_bytes(
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .context("Redirect response missing Location header")?;
             let validated_next = resolve_redirect_target(
                 &initial_url,
                 &current_url,
                 loc,
+                started_public,
+                opts.allowed_hosts,
+                opts.provider_label,
                 &mut require_https,
                 &mut auth_allowed,
                 secret_ref,
-            )?;
+            )
+            .await?;
             drop(res);
             current_url = validated_next;
             continue;
@@ -414,10 +444,12 @@ pub async fn fetch_feed_bytes(
         if !status.is_success() {
             let safe_url =
                 scrub_secret_text(&redact_url_secrets(current_url.as_str()), secret_ref);
-            bail!(
-                "{} feed returned HTTP {status} ({safe_url})",
-                opts.provider_label
+            let classified = ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("{} feed returned HTTP {status} ({safe_url})", opts.provider_label),
             );
+            return Err(anyhow::Error::new(classified));
         }
 
         let bytes = read_limited_bytes(res, opts.max_bytes)
@@ -432,312 +464,6 @@ pub async fn fetch_feed_bytes(
     )
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_custom_auth_headers_and_rejects_injection_or_forbidden_names() {
-        assert_eq!(
-            validate_custom_auth_header_name("Authorization").unwrap(),
-            "Authorization"
-        );
-        assert_eq!(
-            validate_custom_auth_header_name("X-Api-Key").unwrap(),
-            "X-Api-Key"
-        );
-        for bad in [
-            "",
-            "Host",
-            "cookie",
-            "Content-Length",
-            "Transfer-Encoding",
-            "X-Forwarded-For",
-            "X-Forwarded-Custom",
-            "User-Agent",
-            "Accept",
-            "Accept-Language",
-            "Metadata-Flavor",
-            "X-Aws-Ec2-Metadata-Token",
-            "Bad\r\nHeader",
-            "Authorization\r\n",
-            "Has Space",
-            "Colon:Name",
-        ] {
-            assert!(
-                validate_custom_auth_header_name(bad).is_err(),
-                "expected rejection for header name {bad:?}"
-            );
-        }
-        assert!(validate_custom_auth_header_value("Bearer tok_123").is_ok());
-        assert!(validate_custom_auth_header_value("bad\r\ninjected").is_err());
-        assert!(validate_custom_auth_header_value("  tok\n").is_err());
-        assert!(validate_custom_auth_header_value("   ").is_err());
-
-        // Scheme-stripped and mixed-case upper/lowercase percent-encoded secret scrubbing
-        let bearer = SecretString::from("Bearer My/Secret+Tok".to_string());
-        let scrubbed = scrub_secret_text(
-            "failed with My/Secret+Tok, My%2FSecret%2BTok, and My%2fSecret%2bTok in logs",
-            Some(&bearer),
-        );
-        assert!(!scrubbed.contains("My/Secret+Tok"));
-        assert!(!scrubbed.contains("My%2FSecret%2BTok"));
-        assert!(!scrubbed.contains("My%2fSecret%2bTok"));
-    }
-
-    #[test]
-    fn sanitize_https_poster_url_enforces_https_and_rejects_metadata() {
-        assert_eq!(
-            sanitize_https_poster_url("https://a.ltrbxd.com/resized/film-poster/1.jpg").as_deref(),
-            Some("https://a.ltrbxd.com/resized/film-poster/1.jpg")
-        );
-        assert!(sanitize_https_poster_url("http://insecure.example/a.jpg").is_none());
-        assert!(sanitize_https_poster_url("javascript:alert(1)").is_none());
-        assert!(sanitize_https_poster_url("https://169.254.169.254/latest").is_none());
-        assert!(sanitize_https_poster_url("https://user:pass@cdn.example/a.jpg").is_none());
-    }
-
-    #[tokio::test]
-    async fn fetch_feed_bytes_hardens_redirects_ssrf_and_allowed_hosts() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let srv_a = MockServer::start().await;
-        let srv_b = MockServer::start().await;
-        let http = HttpClientFactory::new_default();
-        let res = HttpResilience::new();
-
-        // 1. Direct cloud metadata IPs (AWS EKS fd00:ec2::23 & Oracle 192.0.0.192) preserve SsrfBlockedError
-        for url in [
-            "http://[fd00:ec2::23]/creds",
-            "http://192.0.0.192/opc/v2/instance/",
-            "http://metadata.azure.internal/metadata/instance",
-        ] {
-            let err = fetch_feed_bytes(
-                &http,
-                &res,
-                url,
-                FeedFetchOptions {
-                    provider_label: "test",
-                    rate_limit_rps: 10,
-                    accept: "*/*",
-                    require_https: false,
-                    allowed_hosts: &[],
-                    auth_header: None,
-                    max_bytes: 1024,
-                },
-            )
-            .await
-            .unwrap_err();
-            assert!(
-                is_ssrf_blocked_error(err.as_ref()),
-                "expected SsrfBlockedError for {url}, got: {err}"
-            );
-        }
-
-        // 2. A -> B -> A redirect MUST NOT re-attach auth header on hop 3
-        let secret = SecretString::from("Bearer aba-secret-999".to_string());
-        Mock::given(method("GET"))
-            .and(path("/aba-start"))
-            .and(header("Authorization", "Bearer aba-secret-999"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", format!("{}/aba-bounce", srv_b.uri())),
-            )
-            .mount(&srv_a)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/aba-bounce"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", format!("{}/aba-final", srv_a.uri())),
-            )
-            .mount(&srv_b)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/aba-final"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
-            .mount(&srv_a)
-            .await;
-
-        let body = fetch_feed_bytes(
-            &http,
-            &res,
-            &format!("{}/aba-start", srv_a.uri()),
-            FeedFetchOptions {
-                provider_label: "test",
-                rate_limit_rps: 20,
-                accept: "*/*",
-                require_https: false,
-                allowed_hosts: &[],
-                auth_header: Some(("Authorization", &secret)),
-                max_bytes: 1024,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(body, b"ok");
-        let a_reqs = srv_a.received_requests().await.unwrap();
-        let final_req = a_reqs.iter().find(|r| r.url.path() == "/aba-final").unwrap();
-        assert!(
-            !final_req.headers.contains_key("authorization"),
-            "A -> B -> A redirect must not re-attach auth header"
-        );
-
-        // 3. >3 redirect hops rejected
-        for i in 0..=3 {
-            Mock::given(method("GET"))
-                .and(path(format!("/hop-{i}")))
-                .respond_with(
-                    ResponseTemplate::new(302).insert_header("Location", format!("/hop-{}", i + 1)),
-                )
-                .mount(&srv_a)
-                .await;
-        }
-        let hop_err = fetch_feed_bytes(
-            &http,
-            &res,
-            &format!("{}/hop-0", srv_a.uri()),
-            FeedFetchOptions {
-                provider_label: "test",
-                rate_limit_rps: 20,
-                accept: "*/*",
-                require_https: false,
-                allowed_hosts: &[],
-                auth_header: None,
-                max_bytes: 1024,
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(hop_err.contains("maximum redirect limit"), "got: {hop_err}");
-
-        // 4. 305 Use Proxy must NOT be followed
-        Mock::given(method("GET"))
-            .and(path("/use-proxy"))
-            .respond_with(
-                ResponseTemplate::new(305).insert_header("Location", format!("{}/aba-final", srv_a.uri())),
-            )
-            .mount(&srv_a)
-            .await;
-        let err_305 = fetch_feed_bytes(
-            &http,
-            &res,
-            &format!("{}/use-proxy", srv_a.uri()),
-            FeedFetchOptions {
-                provider_label: "test",
-                rate_limit_rps: 20,
-                accept: "*/*",
-                require_https: false,
-                allowed_hosts: &[],
-                auth_header: None,
-                max_bytes: 1024,
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err_305.contains("305"), "305 must fail instead of redirecting: {err_305}");
-
-        // 5. allowed_hosts enforced on redirect target & HTTPS->HTTP downgrade blocked
-        Mock::given(method("GET"))
-            .and(path("/to-evil"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", "http://evil.example/payload"),
-            )
-            .mount(&srv_a)
-            .await;
-        let host_err = fetch_feed_bytes(
-            &http,
-            &res,
-            &format!("{}/to-evil", srv_a.uri()),
-            FeedFetchOptions {
-                provider_label: "test",
-                rate_limit_rps: 20,
-                accept: "*/*",
-                require_https: false,
-                allowed_hosts: &["127.0.0.1"],
-                auth_header: None,
-                max_bytes: 1024,
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(host_err.contains("allowed host list"), "got: {host_err}");
-
-        // 6. Redirect to metadata preserves SsrfBlockedError
-        Mock::given(method("GET"))
-            .and(path("/to-meta"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", "http://192.0.0.192/opc/v2/instance/"),
-            )
-            .mount(&srv_a)
-            .await;
-        let redir_meta_err = fetch_feed_bytes(
-            &http,
-            &res,
-            &format!("{}/to-meta", srv_a.uri()),
-            FeedFetchOptions {
-                provider_label: "test",
-                rate_limit_rps: 20,
-                accept: "*/*",
-                require_https: false,
-                allowed_hosts: &[],
-                auth_header: None,
-                max_bytes: 1024,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            is_ssrf_blocked_error(redir_meta_err.as_ref()),
-            "redirect to metadata must preserve SsrfBlockedError, got: {redir_meta_err}"
-        );
-
-        // 7. Monotonic HTTPS latching blocks https->http AND http->https->http downgrades
-        let init_https = Url::parse("https://feeds.example/start").unwrap();
-        let mut req_https = true;
-        let mut auth_ok = true;
-        assert!(
-            resolve_redirect_target(
-                &init_https,
-                &init_https,
-                "http://feeds.example/downgrade",
-                &mut req_https,
-                &mut auth_ok,
-                None,
-            )
-            .is_err()
-        );
-        let init_http = Url::parse("http://feeds.example/start").unwrap();
-        let mut upgraded_https = false;
-        let mut auth_up = true;
-        let hop1 = resolve_redirect_target(
-            &init_http,
-            &init_http,
-            "https://feeds.example/secure",
-            &mut upgraded_https,
-            &mut auth_up,
-            None,
-        )
-        .unwrap();
-        assert!(upgraded_https, "http->https upgrade must latch require_https");
-        assert!(!auth_up, "scheme change must strip auth");
-        assert!(
-            resolve_redirect_target(
-                &init_http,
-                &hop1,
-                "http://feeds.example/downgrade",
-                &mut upgraded_https,
-                &mut auth_up,
-                None,
-            )
-            .is_err(),
-            "downgrade after http->https upgrade must be blocked"
-        );
-    }
-}
+mod tests;

@@ -1,23 +1,20 @@
-//! Personal per-user Import Lists CRUD, shared server list Show/Hide preferences,
-//! and one-time legacy `user_watchlist_links` migration.
+//! Personal per-user Import Lists CRUD and shared server list Show/Hide preferences.
 //!
-//! Owns `ImportListService` methods for self-service user lists (`list_account_lists`,
-//! `get_personal`, `create_personal`, `update_personal`, `delete_personal`,
-//! `set_shared_list_visibility`, and `migrate_legacy_watchlist_links_if_needed`).
-//! Does *not* own global admin list CRUD (`import_lists::service`) or Core IAM tables (`iam/`).
-//! Invariants: personal lists always stamp `owner_user_id = actor.user_id`, force
-//! `shared_with_users = false`, reject `AddToLibrary`, clamp `max_items_per_sync <= 100` and
-//! `sync_interval_minutes >= 60`, enforce `max_personal_lists_per_user` (default 15), and verify
-//! live-DB `lists.personal` (plus `requests.create`/`requests.manage` for `CreateRequest`) inside `write_tx`.
+//! Owns `list_account_lists`, `get_personal`, `create_personal`, `update_personal`,
+//! `delete_personal`, and `set_shared_list_visibility`. One-time legacy migration lives in
+//! `personal::legacy_migration`. Does *not* own global admin CRUD (`service.rs`) or IAM (`iam/`).
+//! Invariants: rejects `CustomJson`/`CustomRss` and `AddToLibrary`, advisory-locks the 15-list
+//! cap on PG, locks rows on update, and verifies live-DB permissions inside `write_tx`.
+
+mod legacy_migration;
 
 use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::Utc;
-use marquee_db::entities::{import_lists, user_import_list_preferences, user_watchlist_links};
-use marquee_domain::{
-    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType,
-};
+use marquee_db::entities::{import_lists, user_import_list_preferences};
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
+use marquee_domain::{ImportListAction, ImportListId, ImportListProviderType};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
     sea_query::OnConflict,
@@ -26,24 +23,42 @@ use secrecy::ExposeSecret;
 use secrecy::zeroize::Zeroizing;
 
 use super::ImportListService;
-use super::settings::{MAX_MAX_PERSONAL_LISTS_PER_USER, MIN_MAX_PERSONAL_LISTS_PER_USER};
+use super::settings::{
+    CONFIG_KEY_IMPORT_LISTS_SETTINGS, ImportListsSettings, MAX_MAX_PERSONAL_LISTS_PER_USER,
+    MIN_MAX_PERSONAL_LISTS_PER_USER,
+};
 use super::types::{
     AccountListsOverview, CreatePersonalImportListInput, ImportListView,
     SharedImportListPreferenceView, UpdatePersonalImportListInput, model_to_view,
 };
 use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, validate_common_fields,
-    validate_provider_config, validate_provider_secret,
+    validate_oauth_handle, validate_provider_config, validate_provider_secret,
 };
 use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::error::CoreError;
 use crate::iam::resolve_actor_context_tx;
 
-const PERSONAL_MAX_ITEMS_PER_SYNC: i32 = 100;
-const PERSONAL_MIN_SYNC_INTERVAL_MINUTES: i32 = 60;
+pub(super) const PERSONAL_MAX_ITEMS_PER_SYNC: i32 = 100;
+pub(super) const PERSONAL_MIN_SYNC_INTERVAL_MINUTES: i32 = 60;
+
+pub(super) fn reject_personal_arbitrary_feed(
+    provider: ImportListProviderType,
+) -> Result<(), CoreError> {
+    if matches!(
+        provider,
+        ImportListProviderType::CustomJson | ImportListProviderType::CustomRss
+    ) {
+        return Err(CoreError::validation(
+            "Custom JSON and Custom RSS feeds are restricted to admin-managed global import lists",
+            Some("provider"),
+        ));
+    }
+    Ok(())
+}
 
 impl ImportListService {
-    /// Returns the caller's personal lists and all visible shared global server lists along with
+    /// Returns the caller's personal lists and visible shared global server lists along with
     /// the caller's current per-list `hidden` preference.
     pub async fn list_account_lists(
         &self,
@@ -54,6 +69,9 @@ impl ImportListService {
             .max_personal_lists_per_user
             .clamp(MIN_MAX_PERSONAL_LISTS_PER_USER, MAX_MAX_PERSONAL_LISTS_PER_USER);
         let personal_lists_enabled = actor.has_permission("lists.personal");
+        let can_view_shared = actor.is_effective_admin()
+            || actor.has_permission("library.view")
+            || actor.has_permission("requests.create");
         let conn = self.db.read().conn();
         let uid = actor.user_id.to_string();
 
@@ -68,42 +86,47 @@ impl ImportListService {
             lists.push(model_to_view(row, Vec::new())?);
         }
 
-        let mut global_query = import_lists::Entity::find()
-            .filter(import_lists::Column::OwnerUserId.is_null())
-            .filter(import_lists::Column::Enabled.eq(true))
-            .filter(import_lists::Column::ShowOnDiscover.eq(true));
-        if !actor.is_effective_admin() {
-            global_query = global_query.filter(import_lists::Column::SharedWithUsers.eq(true));
-        }
-        let global_rows = global_query
-            .order_by_asc(import_lists::Column::DiscoverSortOrder)
-            .order_by_asc(import_lists::Column::Name)
-            .all(conn)
-            .await?;
+        let shared_lists = if can_view_shared {
+            let mut global_query = import_lists::Entity::find()
+                .filter(import_lists::Column::OwnerUserId.is_null())
+                .filter(import_lists::Column::Enabled.eq(true))
+                .filter(import_lists::Column::ShowOnDiscover.eq(true));
+            if !actor.is_effective_admin() {
+                global_query = global_query.filter(import_lists::Column::SharedWithUsers.eq(true));
+            }
+            let global_rows = global_query
+                .order_by_asc(import_lists::Column::DiscoverSortOrder)
+                .order_by_asc(import_lists::Column::Name)
+                .all(conn)
+                .await?;
 
-        let hidden_by_list: HashMap<i64, bool> = user_import_list_preferences::Entity::find()
-            .filter(user_import_list_preferences::Column::UserId.eq(&uid))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|p| (p.import_list_id, p.hidden))
-            .collect();
+            let hidden_by_list: HashMap<i64, bool> = user_import_list_preferences::Entity::find()
+                .filter(user_import_list_preferences::Column::UserId.eq(&uid))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|p| (p.import_list_id, p.hidden))
+                .collect();
 
-        let mut shared_lists = Vec::with_capacity(global_rows.len());
-        for row in global_rows {
-            let Ok(provider) = ImportListProviderType::from_str(&row.provider) else {
-                continue;
-            };
-            shared_lists.push(SharedImportListPreferenceView {
-                id: ImportListId::new(row.id),
-                name: row.name,
-                provider,
-                item_count: row.last_item_count,
-                last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&Utc)),
-                hidden: hidden_by_list.get(&row.id).copied().unwrap_or(false),
-                shared_with_users: row.shared_with_users,
-            });
-        }
+            let mut out = Vec::with_capacity(global_rows.len());
+            for row in global_rows {
+                let Ok(provider) = ImportListProviderType::from_str(&row.provider) else {
+                    continue;
+                };
+                out.push(SharedImportListPreferenceView {
+                    id: ImportListId::new(row.id),
+                    name: row.name,
+                    provider,
+                    item_count: row.last_item_count,
+                    last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&Utc)),
+                    hidden: hidden_by_list.get(&row.id).copied().unwrap_or(false),
+                    shared_with_users: row.shared_with_users,
+                });
+            }
+            out
+        } else {
+            Vec::new()
+        };
 
         Ok(AccountListsOverview {
             personal_lists_enabled,
@@ -134,22 +157,30 @@ impl ImportListService {
         input: CreatePersonalImportListInput,
         actor: &AuthPrincipal,
     ) -> Result<ImportListView, CoreError> {
+        reject_personal_arbitrary_feed(input.provider)?;
         if input.action == ImportListAction::AddToLibrary {
             return Err(CoreError::Forbidden(
                 "Personal import lists cannot automatically add items to server libraries"
                     .to_string(),
             ));
         }
-        let max_items = input.max_items_per_sync.clamp(1, PERSONAL_MAX_ITEMS_PER_SYNC);
-        let sync_interval = input
-            .sync_interval_minutes
-            .max(PERSONAL_MIN_SYNC_INTERVAL_MINUTES);
-        let request_user_id = (input.action == ImportListAction::CreateRequest).then_some(actor.user_id);
+        if !(1..=PERSONAL_MAX_ITEMS_PER_SYNC).contains(&input.max_items_per_sync) {
+            return Err(CoreError::validation(
+                format!("max_items_per_sync must be between 1 and {PERSONAL_MAX_ITEMS_PER_SYNC}"),
+                Some("max_items_per_sync"),
+            ));
+        }
+        let max_items = input.max_items_per_sync;
+        let sync_interval = input.sync_interval_minutes;
+        let request_user_id =
+            (input.action == ImportListAction::CreateRequest).then_some(actor.user_id);
         let name = validate_common_fields(
             &input.name,
             input.action,
             max_items,
             sync_interval,
+            input.min_rating,
+            input.min_year,
             request_user_id,
         )?;
         validate_provider_config(input.provider, &input.config)?;
@@ -157,17 +188,13 @@ impl ImportListService {
             CoreError::validation(format!("Invalid config JSON: {e}"), Some("config"))
         })?;
 
-        let settings = self.get_settings().await?;
-        let max_lists = settings
-            .max_personal_lists_per_user
-            .clamp(MIN_MAX_PERSONAL_LISTS_PER_USER, MAX_MAX_PERSONAL_LISTS_PER_USER) as u64;
-
         let grant_id = input
             .oauth_grant_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| validate_oauth_handle(s, "oauth_grant_id"))
+            .transpose()?;
         let has_explicit_override = input
             .secret_override
             .as_ref()
@@ -201,6 +228,7 @@ impl ImportListService {
 
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
+        let store = self.config_store();
         let actor_id = actor.user_id;
         let actor_perms = actor.permissions.clone();
         let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
@@ -210,6 +238,8 @@ impl ImportListService {
         let created_id = match self
             .db
             .write_tx(|tx| {
+                let store = store.clone();
+                let owner_uid_str = owner_uid_str.clone();
                 Box::pin(async move {
                     let resolved = resolve_actor_context_tx(
                         tx,
@@ -219,6 +249,16 @@ impl ImportListService {
                     )
                     .await?;
                     ensure_personal_actor_perms(resolved.as_ref(), action)?;
+                    // Serialize concurrent creates per user under PostgreSQL READ COMMITTED.
+                    let lock_key = format!("marquee:personal_list:user:{owner_uid_str}");
+                    acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+                    let max_lists = store
+                        .get_json_tx::<ImportListsSettings>(tx, CONFIG_KEY_IMPORT_LISTS_SETTINGS)
+                        .await?
+                        .unwrap_or_default()
+                        .max_personal_lists_per_user
+                        .clamp(MIN_MAX_PERSONAL_LISTS_PER_USER, MAX_MAX_PERSONAL_LISTS_PER_USER)
+                        as u64;
                     let current_count = import_lists::Entity::find()
                         .filter(import_lists::Column::OwnerUserId.eq(&owner_uid_str))
                         .count(tx)
@@ -239,7 +279,7 @@ impl ImportListService {
                         secret_enc: Set(None),
                         show_on_discover: Set(input.show_on_discover),
                         discover_sort_order: Set(input.discover_sort_order),
-                        owner_user_id: Set(Some(owner_uid_str.clone())),
+                        owner_user_id: Set(Some(owner_uid_str)),
                         shared_with_users: Set(false),
                         sync_level: Set("disabled".to_string()),
                         target_library_id: Set(None),
@@ -297,22 +337,30 @@ impl ImportListService {
         actor: &AuthPrincipal,
     ) -> Result<ImportListView, CoreError> {
         let existing = self.get_personal(id, actor).await?;
+        reject_personal_arbitrary_feed(existing.provider)?;
         if input.action == ImportListAction::AddToLibrary {
             return Err(CoreError::Forbidden(
                 "Personal import lists cannot automatically add items to server libraries"
                     .to_string(),
             ));
         }
-        let max_items = input.max_items_per_sync.clamp(1, PERSONAL_MAX_ITEMS_PER_SYNC);
-        let sync_interval = input
-            .sync_interval_minutes
-            .max(PERSONAL_MIN_SYNC_INTERVAL_MINUTES);
-        let request_user_id = (input.action == ImportListAction::CreateRequest).then_some(actor.user_id);
+        if !(1..=PERSONAL_MAX_ITEMS_PER_SYNC).contains(&input.max_items_per_sync) {
+            return Err(CoreError::validation(
+                format!("max_items_per_sync must be between 1 and {PERSONAL_MAX_ITEMS_PER_SYNC}"),
+                Some("max_items_per_sync"),
+            ));
+        }
+        let max_items = input.max_items_per_sync;
+        let sync_interval = input.sync_interval_minutes;
+        let request_user_id =
+            (input.action == ImportListAction::CreateRequest).then_some(actor.user_id);
         let name = validate_common_fields(
             &input.name,
             input.action,
             max_items,
             sync_interval,
+            input.min_rating,
+            input.min_year,
             request_user_id,
         )?;
         validate_provider_config(existing.provider, &input.config)?;
@@ -326,7 +374,8 @@ impl ImportListService {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| validate_oauth_handle(s, "oauth_grant_id"))
+            .transpose()?;
         let has_non_empty_override = input
             .secret_override
             .as_ref()
@@ -388,6 +437,7 @@ impl ImportListService {
                     ensure_personal_actor_perms(resolved.as_ref(), action)?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .filter(import_lists::Column::OwnerUserId.eq(actor_id.to_string()))
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -437,6 +487,7 @@ impl ImportListService {
                     am.show_on_discover = Set(input.show_on_discover);
                     am.discover_sort_order = Set(input.discover_sort_order);
                     am.shared_with_users = Set(false);
+                    am.sync_level = Set("disabled".to_string());
                     am.target_library_id = Set(None);
                     am.quality_profile_id = Set(None);
                     am.root_folder_id = Set(None);
@@ -469,11 +520,22 @@ impl ImportListService {
         id: ImportListId,
         actor: &AuthPrincipal,
     ) -> Result<(), CoreError> {
+        let actor_id = actor.user_id;
+        let actor_perms = actor.permissions.clone();
+        let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
         let deleted = self
             .db
             .write_tx(|tx| {
-                let owner_uid = actor.user_id.to_string();
+                let owner_uid = actor_id.to_string();
                 Box::pin(async move {
+                    let resolved = resolve_actor_context_tx(
+                        tx,
+                        Some(actor_id),
+                        Some(&actor_perms),
+                        actor_is_scoped_key,
+                    )
+                    .await?;
+                    ensure_personal_actor_perms(resolved.as_ref(), ImportListAction::BrowseOnly)?;
                     let res = import_lists::Entity::delete_many()
                         .filter(import_lists::Column::Id.eq(id.as_i64()))
                         .filter(import_lists::Column::OwnerUserId.eq(owner_uid))
@@ -492,22 +554,46 @@ impl ImportListService {
         Ok(())
     }
 
-    /// Sets a user's personal Show/Hide override for a visible global server list.
+    /// Sets a user's personal Show/Hide override for a visible enabled Discover global server list.
     pub async fn set_shared_list_visibility(
         &self,
         id: ImportListId,
         hidden: bool,
         actor: &AuthPrincipal,
     ) -> Result<(), CoreError> {
-        let is_admin = actor.is_effective_admin();
-        let uid = actor.user_id.to_string();
+        let actor_id = actor.user_id;
+        let actor_perms = actor.permissions.clone();
+        let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
+        let uid = actor_id.to_string();
         let now = Utc::now().fixed_offset();
         self.db
             .write_tx(|tx| {
                 let uid = uid.clone();
                 Box::pin(async move {
+                    let resolved = resolve_actor_context_tx(
+                        tx,
+                        Some(actor_id),
+                        Some(&actor_perms),
+                        actor_is_scoped_key,
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::Forbidden("Active user required".to_string())
+                    })?;
+                    let is_admin = resolved.is_effective_admin;
+                    if !is_admin
+                        && !resolved.permissions.contains("library.view")
+                        && !resolved.permissions.contains("requests.create")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Changing shared list visibility requires 'library.view' or 'requests.create' permission"
+                                .to_string(),
+                        ));
+                    }
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .filter(import_lists::Column::OwnerUserId.is_null())
+                        .filter(import_lists::Column::Enabled.eq(true))
+                        .filter(import_lists::Column::ShowOnDiscover.eq(true))
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -544,170 +630,6 @@ impl ImportListService {
                 })
             })
             .await
-    }
-
-    /// One-time migration copying existing `user_watchlist_links` (`mdblist`, `trakt`) into
-    /// personal `import_lists` rows so existing users seamlessly keep their connections inside
-    /// the unified **My Lists** section.
-    pub async fn migrate_legacy_watchlist_links_if_needed(&self) -> Result<usize, CoreError> {
-        let mut settings = self.get_settings().await?;
-        if settings.legacy_watchlist_migrated {
-            return Ok(0);
-        }
-
-        let links = user_watchlist_links::Entity::find()
-            .all(self.db.read().conn())
-            .await?;
-        let mut migrated = 0usize;
-        let now = Utc::now().fixed_offset();
-
-        for link in links {
-            let Ok(provider) = ImportListProviderType::from_str(&link.provider) else {
-                continue;
-            };
-            if !matches!(
-                provider,
-                ImportListProviderType::Trakt | ImportListProviderType::MdbList
-            ) {
-                continue;
-            }
-            if link.api_key_enc.trim().is_empty() {
-                continue;
-            }
-            let primary_aad = if link.provider == "trakt" {
-                format!("user_watchlist_links:{}:trakt:oauth_token", link.user_id)
-            } else {
-                format!(
-                    "user_watchlist_links:{}:{}:api_key",
-                    link.user_id, link.provider
-                )
-            };
-            let legacy_aad = format!("user_identity:{}:{}", link.user_id, link.provider);
-            let decrypted = self
-                .secret_key
-                .decrypt_with_aad(&link.api_key_enc, primary_aad.as_bytes())
-                .or_else(|_| {
-                    self.secret_key
-                        .decrypt_with_aad(&link.api_key_enc, legacy_aad.as_bytes())
-                });
-            let Ok(secret_plain) = decrypted else {
-                tracing::warn!(
-                    user_id = %link.user_id,
-                    provider = %link.provider,
-                    "Skipped migrating legacy watchlist link because secret decryption failed"
-                );
-                continue;
-            };
-
-            let (name, config_json) = match provider {
-                ImportListProviderType::Trakt => (
-                    "My Trakt Watchlist".to_string(),
-                    serde_json::json!({
-                        "list_kind": "user",
-                        "user_feed": "watchlist",
-                        "media_scope": "all",
-                        "limit": 100
-                    })
-                    .to_string(),
-                ),
-                ImportListProviderType::MdbList => (
-                    "My MDBList Watchlist".to_string(),
-                    serde_json::json!({ "limit": 100 }).to_string(),
-                ),
-                _ => continue,
-            };
-
-            let action = if link.auto_request_enabled {
-                ImportListAction::CreateRequest
-            } else {
-                ImportListAction::BrowseOnly
-            };
-            let user_id_str = link.user_id.clone();
-            let secret_key = self.secret_key.clone();
-            let plain_val = Zeroizing::new(secret_plain.expose_secret().to_string());
-
-            let created = self
-                .db
-                .write_tx(|tx| {
-                    let uid = user_id_str.clone();
-                    let name = name.clone();
-                    let config_json = config_json.clone();
-                    let plain_val = plain_val.clone();
-                    let secret_key = secret_key.clone();
-                    Box::pin(async move {
-                        let exists = import_lists::Entity::find()
-                            .filter(import_lists::Column::OwnerUserId.eq(&uid))
-                            .filter(import_lists::Column::Provider.eq(provider.as_str()))
-                            .count(tx)
-                            .await?
-                            > 0;
-                        if exists {
-                            user_watchlist_links::Entity::delete_by_id(link.id)
-                                .exec(tx)
-                                .await?;
-                            return Ok::<bool, CoreError>(false);
-                        }
-                        let inserted = import_lists::ActiveModel {
-                            name: Set(name),
-                            provider: Set(provider.as_str().to_string()),
-                            enabled: Set(true),
-                            action: Set(action.as_str().to_string()),
-                            media_filter: Set(ImportListMediaFilter::All.as_str().to_string()),
-                            config_json: Set(config_json),
-                            secret_enc: Set(None),
-                            show_on_discover: Set(true),
-                            discover_sort_order: Set(100),
-                            owner_user_id: Set(Some(uid.clone())),
-                            shared_with_users: Set(false),
-                            sync_level: Set("disabled".to_string()),
-                            target_library_id: Set(None),
-                            quality_profile_id: Set(None),
-                            root_folder_id: Set(None),
-                            monitored: Set(false),
-                            search_on_add: Set(false),
-                            min_rating: Set(None),
-                            min_year: Set(None),
-                            max_items_per_sync: Set(PERSONAL_MAX_ITEMS_PER_SYNC),
-                            sync_interval_minutes: Set(PERSONAL_MIN_SYNC_INTERVAL_MINUTES),
-                            request_user_id: Set(if action == ImportListAction::CreateRequest {
-                                Some(uid)
-                            } else {
-                                None
-                            }),
-                            last_synced_at: Set(link.last_synced_at),
-                            last_sync_status: Set(None),
-                            last_sync_error: Set(None),
-                            last_item_count: Set(0),
-                            created_at: Set(now),
-                            updated_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
-                        let aad = import_list_secret_aad(inserted.id);
-                        let enc = secret_key
-                            .encrypt_with_aad(&plain_val, aad.as_bytes())
-                            .map_err(|e| {
-                                CoreError::Internal(anyhow::anyhow!("Encrypt secret failed: {e}"))
-                            })?;
-                        let mut up: import_lists::ActiveModel = inserted.into();
-                        up.secret_enc = Set(Some(enc));
-                        up.update(tx).await?;
-                        user_watchlist_links::Entity::delete_by_id(link.id)
-                            .exec(tx)
-                            .await?;
-                        Ok::<bool, CoreError>(true)
-                    })
-                })
-                .await?;
-            if created {
-                migrated += 1;
-            }
-        }
-
-        settings.legacy_watchlist_migrated = true;
-        self.save_settings(&settings).await?;
-        Ok(migrated)
     }
 }
 
@@ -773,3 +695,5 @@ fn ensure_personal_actor_perms(
     }
     Ok(())
 }
+
+

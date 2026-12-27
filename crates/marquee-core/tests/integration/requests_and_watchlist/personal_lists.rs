@@ -309,14 +309,30 @@ async fn personal_lists_crud_cap_isolation_and_permissions() {
         Err(CoreError::Forbidden(_))
     ));
 
-    // Create BrowseOnly and CreateRequest personal lists; verify clamping.
-    let mut clamped_input =
+    // Create BrowseOnly and CreateRequest personal lists; verify out-of-range bounds fail closed.
+    let mut bad_max_items =
         personal_create_input("Alice Movies", 200, ImportListAction::BrowseOnly);
-    clamped_input.max_items_per_sync = 500;
-    clamped_input.sync_interval_minutes = 5;
+    bad_max_items.max_items_per_sync = 500;
+    assert!(matches!(
+        rt.import_lists.create_personal(bad_max_items, &alice).await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    let mut bad_interval =
+        personal_create_input("Alice Movies", 200, ImportListAction::BrowseOnly);
+    bad_interval.sync_interval_minutes = 5;
+    assert!(matches!(
+        rt.import_lists.create_personal(bad_interval, &alice).await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    let mut bounded_input =
+        personal_create_input("Alice Movies", 200, ImportListAction::BrowseOnly);
+    bounded_input.max_items_per_sync = 100;
+    bounded_input.sync_interval_minutes = 60;
     let first = rt
         .import_lists
-        .create_personal(clamped_input, &alice)
+        .create_personal(bounded_input, &alice)
         .await
         .expect("create first personal list");
     assert_eq!(first.owner_user_id, Some(alice.user_id));
@@ -351,6 +367,10 @@ async fn personal_lists_crud_cap_isolation_and_permissions() {
     ));
     assert!(matches!(
         rt.import_lists.delete_personal(first.id, &viewer).await,
+        Err(CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        rt.import_lists.delete_personal(first.id, &admin).await,
         Err(CoreError::NotFound(_))
     ));
     assert!(matches!(
@@ -1121,4 +1141,251 @@ async fn import_list_sync_level_reconciles_safely_with_provenance_and_empty_fetc
         .await
         .unwrap();
     assert_eq!(downgraded.sync_level, ImportListSyncLevel::Disabled);
+}
+
+#[tokio::test]
+async fn import_list_security_audit_regressions() {
+    use marquee_core::{
+        CoreError, CreateImportListInput, CreatePersonalImportListInput, UpdateImportListInput,
+    };
+    use marquee_domain::{
+        ImportListAction, ImportListMediaFilter, ImportListProviderType, ImportListSyncLevel, TagId,
+    };
+
+    let (_dir, rt) = test_runtime_without_ffprobe("import_lists_audit_regressions.sqlite", false).await;
+    let (admin, requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    // 1. [C-1] Personal lists reject CustomJson / CustomRss on both create and test.
+    for provider in [
+        ImportListProviderType::CustomJson,
+        ImportListProviderType::CustomRss,
+    ] {
+        let cfg = serde_json::json!({ "url": "http://127.0.0.1:8080/feed", "limit": 10 });
+        let create_err = rt
+            .import_lists
+            .create_personal(
+                CreatePersonalImportListInput {
+                    name: "Evil Internal Feed".to_string(),
+                    provider,
+                    enabled: true,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::Movie,
+                    config: cfg.clone(),
+                    secret_override: None,
+                    oauth_grant_id: None,
+                    show_on_discover: false,
+                    discover_sort_order: 10,
+                    min_rating: None,
+                    min_year: None,
+                    max_items_per_sync: 10,
+                    sync_interval_minutes: 60,
+                },
+                &requester,
+            )
+            .await;
+        assert!(
+            matches!(create_err, Err(CoreError::Validation { .. })),
+            "personal create must reject {provider:?}: {create_err:?}"
+        );
+        let test_err = rt
+            .import_lists
+            .test_personal_list(provider, &cfg, None, None, None, false, requester.user_id)
+            .await;
+        assert!(
+            matches!(test_err, Err(CoreError::Validation { .. })),
+            "personal test must reject {provider:?}: {test_err:?}"
+        );
+    }
+
+    // 2. [H-9 / M-9] Validation rejects >100 tag_ids, control chars in name, out-of-range rating/year/interval.
+    let too_many_tags: Vec<TagId> = (1..=101).map(TagId::new).collect();
+    let tag_err = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Tag Overflow".to_string(),
+                provider: ImportListProviderType::Letterboxd,
+                enabled: false,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({ "username": "alice", "limit": 10 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 10,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: false,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 10,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::Disabled,
+                request_user_id: None,
+                tag_ids: too_many_tags,
+            },
+            Some(&admin),
+        )
+        .await;
+    assert!(matches!(tag_err, Err(CoreError::Validation { .. })));
+
+    for (name, min_rating, min_year, interval) in [
+        ("Bad\nName", None, None, 60),
+        ("Bad Rating High", Some(101.0), None, 60),
+        ("Bad Rating NaN", Some(f64::NAN), None, 60),
+        ("Bad Year", None, Some(1500), 60),
+        ("Bad Interval", None, None, 50_000),
+    ] {
+        let err = rt
+            .import_lists
+            .create_for_actor(
+                CreateImportListInput {
+                    name: name.to_string(),
+                    provider: ImportListProviderType::Letterboxd,
+                    enabled: false,
+                    action: ImportListAction::BrowseOnly,
+                    media_filter: ImportListMediaFilter::Movie,
+                    config: serde_json::json!({ "username": "alice", "limit": 10 }),
+                    secret_override: None,
+                    trakt_oauth_grant_id: None,
+                    oauth_grant_id: None,
+                    show_on_discover: false,
+                    shared_with_users: false,
+                    discover_sort_order: 10,
+                    target_library_id: None,
+                    quality_profile_id: None,
+                    root_folder_id: None,
+                    monitored: false,
+                    search_on_add: false,
+                    min_rating,
+                    min_year,
+                    max_items_per_sync: 10,
+                    sync_interval_minutes: interval,
+                    sync_level: ImportListSyncLevel::Disabled,
+                    request_user_id: None,
+                    tag_ids: vec![],
+                },
+                Some(&admin),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(CoreError::Validation { .. })),
+            "expected validation error for ({name}, {min_rating:?}, {min_year:?}, {interval}): {err:?}"
+        );
+    }
+
+    // 3. [H-1] RemoveAndKeepFiles requires library.delete permission.
+    let mut no_del = admin.clone();
+    no_del.permissions.remove("library.delete");
+    let del_err = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Delete Escalation".to_string(),
+                provider: ImportListProviderType::Letterboxd,
+                enabled: false,
+                action: ImportListAction::AddToLibrary,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({ "username": "alice", "limit": 10 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 10,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 10,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::RemoveAndKeepFiles,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&no_del),
+        )
+        .await;
+    assert!(
+        matches!(del_err, Err(CoreError::Forbidden(_))),
+        "missing library.delete must reject RemoveAndKeepFiles: {del_err:?}"
+    );
+    // Scoped check: update_for_actor also rejects RemoveAndKeepFiles without library.delete.
+    let safe_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Safe Global".to_string(),
+                provider: ImportListProviderType::Letterboxd,
+                enabled: false,
+                action: ImportListAction::AddToLibrary,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({ "username": "alice", "limit": 10 }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                shared_with_users: false,
+                discover_sort_order: 10,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 10,
+                sync_interval_minutes: 60,
+                sync_level: ImportListSyncLevel::Disabled,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .unwrap();
+    let up_err = rt
+        .import_lists
+        .update_for_actor(
+            safe_list.id,
+            UpdateImportListInput {
+                name: "Safe Global".to_string(),
+                enabled: false,
+                action: ImportListAction::AddToLibrary,
+                media_filter: ImportListMediaFilter::Movie,
+                config: serde_json::json!({ "username": "alice", "limit": 10 }),
+                secret_override: None,
+                clear_secret: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 10,
+                shared_with_users: false,
+                sync_level: ImportListSyncLevel::RemoveAndKeepFiles,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 10,
+                sync_interval_minutes: 60,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&no_del),
+        )
+        .await;
+    assert!(
+        matches!(up_err, Err(CoreError::Forbidden(_))),
+        "update without library.delete must reject RemoveAndKeepFiles: {up_err:?}"
+    );
 }

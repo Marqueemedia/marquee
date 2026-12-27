@@ -112,6 +112,7 @@ export interface ImportListProviderDescriptor {
   supportsSecretOverride: boolean;
   supportsOAuth: boolean;
   usesTraktOAuth: boolean;
+  supportsPersonalLists: boolean;
 }
 
 export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
@@ -125,6 +126,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'trakt',
@@ -136,6 +138,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: true,
+    supportsPersonalLists: true,
   },
   {
     id: 'tmdb',
@@ -147,6 +150,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'plex',
@@ -158,6 +162,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'simkl',
@@ -169,6 +174,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'anilist',
@@ -180,6 +186,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'myanimelist',
@@ -191,6 +198,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: true,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'letterboxd',
@@ -202,6 +210,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: false,
     supportsOAuth: false,
     usesTraktOAuth: false,
+    supportsPersonalLists: true,
   },
   {
     id: 'custom_json',
@@ -213,6 +222,7 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: false,
     usesTraktOAuth: false,
+    supportsPersonalLists: false,
   },
   {
     id: 'custom_rss',
@@ -224,8 +234,12 @@ export const IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] = [
     supportsSecretOverride: true,
     supportsOAuth: false,
     usesTraktOAuth: false,
+    supportsPersonalLists: false,
   },
 ] as const;
+
+export const PERSONAL_IMPORT_LIST_PROVIDERS: readonly ImportListProviderDescriptor[] =
+  IMPORT_LIST_PROVIDERS.filter((p) => p.supportsPersonalLists);
 
 const PROVIDER_MAP: Record<ImportListProviderType, ImportListProviderDescriptor> = Object.fromEntries(
   IMPORT_LIST_PROVIDERS.map((p) => [p.id, p]),

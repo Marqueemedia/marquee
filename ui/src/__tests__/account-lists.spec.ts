@@ -97,6 +97,8 @@ describe('MyListsSection', () => {
 
     await wrapper.find('button[data-provider="letterboxd"]').trigger('click');
     await flushPromises();
+    expect(wrapper.find('button[data-provider="custom_json"]').exists()).toBe(false);
+    expect(wrapper.find('button[data-provider="custom_rss"]').exists()).toBe(false);
     await wrapper.find('input[placeholder*="Letterboxd"]').setValue('My Letterboxd');
     await wrapper.find('input[placeholder*="username"]').setValue('alice');
     await wrapper.find('form').trigger('submit.prevent');

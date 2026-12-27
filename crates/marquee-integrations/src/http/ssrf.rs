@@ -235,6 +235,58 @@ impl Resolve for MetadataSafeDnsResolver {
     }
 }
 
+/// Custom DNS resolver for public-origin fetches that blocks both cloud metadata endpoints
+/// and any non-public IP (loopback, RFC1918, CGNAT, link-local, ULA, documentation, etc.),
+/// preventing DNS-rebinding TOCTOU pivots into internal services.
+#[derive(Debug, Default)]
+pub(super) struct PublicOnlyDnsResolver;
+
+impl Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let clean = host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if is_blocked_metadata_hostname(&clean)
+                || clean == "localhost"
+                || clean.ends_with(".localhost")
+                || clean.ends_with(".local")
+                || clean.ends_with(".internal")
+            {
+                return Err(Box::new(SsrfBlockedError(
+                    "Blocked public-origin DNS resolution targeting local or metadata host"
+                        .to_string(),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(SsrfBlockedError(
+                    "Hostname resolved to no addresses".to_string(),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_non_public_ip(addr.ip()) {
+                    return Err(Box::new(SsrfBlockedError(
+                        "Resolved address is in a blocked private, loopback, or metadata range"
+                            .to_string(),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Returns `true` if `host` (hostname or bracketed/unbracketed IP string, ignoring trailing `.`)
 /// matches a known cloud instance metadata endpoint hostname or literal IP.
 pub fn is_blocked_metadata_hostname(raw_host: &str) -> bool {

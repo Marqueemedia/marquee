@@ -110,7 +110,7 @@ pub use import_lists::{
     AccountListsOverview, CONFIG_KEY_IMPORT_LISTS_SETTINGS, CreateImportListInput,
     CreatePersonalImportListInput, DEFAULT_MAX_PERSONAL_LISTS_PER_USER, ImportListOAuthPoll,
     ImportListOAuthProviders, ImportListOAuthStart, ImportListService, ImportListSyncOutcome,
-    ImportListTestOutcome, ImportListTraktOAuthPoll, ImportListTraktOAuthStart, ImportListView,
+    ImportListTestOutcome, ImportListView,
     ImportListsSettings, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
     MAX_MAX_PERSONAL_LISTS_PER_USER, MIN_MAX_PERSONAL_LISTS_PER_USER, MultiUserImportListStatus,
     MultiUserSharingMode, SharedImportListPreferenceView, UpdateImportListInput,

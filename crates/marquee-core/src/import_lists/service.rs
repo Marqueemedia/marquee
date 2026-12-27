@@ -1,16 +1,15 @@
 //! Import list CRUD and secret encryption.
 //!
 //! Owns `import_lists` and `import_list_tags` persistence (`list`, `get`, `create_for_actor`,
-//! `update_for_actor`, `delete`). Does *not* own provider construction, testing, or browsing
-//! (`import_lists::provider_factory`), `import_exclusions` (`targets::exclusions`), sync
-//! execution (`import_lists::sync`), validation (`import_lists::validation`), or Core auth tables (`iam/`).
-//! Invariants: actor-scoped `create_for_actor` / `update_for_actor` enforce live-DB RBAC,
-//! required OAuth/Plex secrets when enabled, and anti-exfiltration saved-secret origin/mode
-//! guards inside `write_tx`.
+//! `update_for_actor`, `delete`, `delete_for_actor`). Does *not* own provider construction
+//! (`provider_factory.rs`), exclusions (`targets/`), or sync execution (`sync/`).
+//! Invariants: enforces live-DB RBAC, required OAuth/Plex secrets, `tag_ids <= 100` chunked
+//! lookups, PG row locking on updates, and anti-exfiltration saved-secret guards inside `write_tx`.
 
 use std::collections::HashMap;
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{import_list_tags, import_lists, tags};
 use marquee_domain::{ImportListAction, ImportListId, ImportListProviderType, ImportListSyncLevel, TagId};
 use sea_orm::{
@@ -24,10 +23,12 @@ use super::ImportListService;
 use super::types::{CreateImportListInput, ImportListView, UpdateImportListInput, model_to_view};
 use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, validate_common_fields,
-    validate_import_list_actor_and_target_tx, validate_provider_config, validate_provider_secret,
+    validate_import_list_actor_and_target_tx, validate_oauth_handle, validate_provider_config,
+    validate_provider_secret, validate_tag_ids,
 };
 use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::error::CoreError;
+use crate::iam::resolve_actor_context_tx;
 
 impl ImportListService {
     /// Lists global (admin-managed) import lists where `owner_user_id IS NULL`.
@@ -124,9 +125,12 @@ impl ImportListService {
             input.action,
             input.max_items_per_sync,
             input.sync_interval_minutes,
+            input.min_rating,
+            input.min_year,
             input.request_user_id,
         )?;
         validate_provider_config(input.provider, &input.config)?;
+        let validated_tag_ids = validate_tag_ids(&input.tag_ids)?;
         let config_json = serde_json::to_string(&input.config).map_err(|e| {
             CoreError::validation(format!("Invalid config JSON: {e}"), Some("config"))
         })?;
@@ -142,13 +146,15 @@ impl ImportListService {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| validate_oauth_handle(s, "trakt_oauth_grant_id"))
+            .transpose()?;
         let unified_grant_id = input
             .oauth_grant_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| validate_oauth_handle(s, "oauth_grant_id"))
+            .transpose()?;
         if trakt_grant_id.is_some() && unified_grant_id.is_some() {
             return Err(CoreError::validation(
                 "Cannot provide both trakt_oauth_grant_id and oauth_grant_id",
@@ -165,7 +171,6 @@ impl ImportListService {
                 Some("secret_override"),
             ));
         }
-        let mut claimed_trakt_grant = None;
         let mut claimed_provider_grant = None;
         let secret_plain: Option<Zeroizing<String>> = if let Some(ref grant_id) = unified_grant_id {
             let (grant, secret) = self
@@ -180,8 +185,10 @@ impl ImportListService {
                     Some("trakt_oauth_grant_id"),
                 ));
             }
-            let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
-            claimed_trakt_grant = Some((grant_id.clone(), grant));
+            let (grant, secret) = self
+                .claim_provider_grant_secret(grant_id, ImportListProviderType::Trakt, actor_id)
+                .await?;
+            claimed_provider_grant = Some((grant_id.clone(), grant));
             Some(secret)
         } else {
             let candidate = input
@@ -216,7 +223,11 @@ impl ImportListService {
                 Some("oauth_grant_id"),
             ));
         }
-        let tag_ids = input.tag_ids.clone();
+        let effective_sync_level = if input.action == ImportListAction::AddToLibrary {
+            input.sync_level
+        } else {
+            ImportListSyncLevel::Disabled
+        };
 
         let created_id = match self
             .db
@@ -228,15 +239,11 @@ impl ImportListService {
                         actor_perms.as_ref(),
                         actor_is_scoped_key,
                         input.action,
+                        effective_sync_level,
                         input.search_on_add,
                         input.request_user_id,
                     )
                     .await?;
-                    let effective_sync_level = if input.action == ImportListAction::AddToLibrary {
-                        input.sync_level
-                    } else {
-                        ImportListSyncLevel::Disabled
-                    };
                     let am = import_lists::ActiveModel {
                         name: Set(name),
                         provider: Set(input.provider.as_str().to_string()),
@@ -280,7 +287,7 @@ impl ImportListService {
                         up.secret_enc = Set(Some(enc));
                         up.update(tx).await?;
                     }
-                    replace_list_tags_tx(tx, inserted.id, &tag_ids).await?;
+                    replace_list_tags_tx(tx, inserted.id, &validated_tag_ids).await?;
                     Ok::<i64, CoreError>(inserted.id)
                 })
             })
@@ -288,9 +295,6 @@ impl ImportListService {
         {
             Ok(id) => id,
             Err(err) => {
-                if let Some((grant_id, grant)) = claimed_trakt_grant {
-                    self.restore_trakt_grant(&grant_id, grant).await;
-                }
                 if let Some((grant_id, grant)) = claimed_provider_grant {
                     self.restore_provider_grant(&grant_id, grant).await;
                 }
@@ -322,9 +326,12 @@ impl ImportListService {
             input.action,
             input.max_items_per_sync,
             input.sync_interval_minutes,
+            input.min_rating,
+            input.min_year,
             input.request_user_id,
         )?;
         validate_provider_config(existing.provider, &input.config)?;
+        let validated_tag_ids = validate_tag_ids(&input.tag_ids)?;
         let config_json = serde_json::to_string(&input.config).map_err(|e| {
             CoreError::validation(format!("Invalid config JSON: {e}"), Some("config"))
         })?;
@@ -341,13 +348,15 @@ impl ImportListService {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| validate_oauth_handle(s, "trakt_oauth_grant_id"))
+            .transpose()?;
         let unified_grant_id = input
             .oauth_grant_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| validate_oauth_handle(s, "oauth_grant_id"))
+            .transpose()?;
         if trakt_grant_id.is_some() && unified_grant_id.is_some() {
             return Err(CoreError::validation(
                 "Cannot provide both trakt_oauth_grant_id and oauth_grant_id",
@@ -371,7 +380,6 @@ impl ImportListService {
                 Some("secret_override"),
             ));
         }
-        let mut claimed_trakt_grant = None;
         let mut claimed_provider_grant = None;
         let secret_override: Option<Zeroizing<String>> = if clear_secret_flag {
             Some(Zeroizing::new(String::new()))
@@ -388,8 +396,10 @@ impl ImportListService {
                     Some("trakt_oauth_grant_id"),
                 ));
             }
-            let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
-            claimed_trakt_grant = Some((grant_id.clone(), grant));
+            let (grant, secret) = self
+                .claim_provider_grant_secret(grant_id, ImportListProviderType::Trakt, actor_id)
+                .await?;
+            claimed_provider_grant = Some((grant_id.clone(), grant));
             Some(secret)
         } else {
             let candidate = input
@@ -404,7 +414,11 @@ impl ImportListService {
         };
         let requested_config_for_guard = input.config.clone();
         let expected_provider = existing.provider;
-        let tag_ids = input.tag_ids.clone();
+        let effective_sync_level = if input.action == ImportListAction::AddToLibrary {
+            input.sync_level
+        } else {
+            ImportListSyncLevel::Disabled
+        };
 
         if let Err(err) = self
             .db
@@ -416,12 +430,14 @@ impl ImportListService {
                         actor_perms.as_ref(),
                         actor_is_scoped_key,
                         input.action,
+                        effective_sync_level,
                         input.search_on_add,
                         input.request_user_id,
                     )
                     .await?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .filter(import_lists::Column::OwnerUserId.is_null())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
@@ -512,15 +528,12 @@ impl ImportListService {
                     am.request_user_id = Set(input.request_user_id.map(|u| u.to_string()));
                     am.updated_at = Set(now);
                     am.update(tx).await?;
-                    replace_list_tags_tx(tx, id.as_i64(), &tag_ids).await?;
+                    replace_list_tags_tx(tx, id.as_i64(), &validated_tag_ids).await?;
                     Ok::<(), CoreError>(())
                 })
             })
             .await
         {
-            if let Some((grant_id, grant)) = claimed_trakt_grant {
-                self.restore_trakt_grant(&grant_id, grant).await;
-            }
             if let Some((grant_id, grant)) = claimed_provider_grant {
                 self.restore_provider_grant(&grant_id, grant).await;
             }
@@ -531,10 +544,38 @@ impl ImportListService {
     }
 
     pub async fn delete(&self, id: ImportListId) -> Result<(), CoreError> {
+        self.delete_for_actor(id, None).await
+    }
+
+    /// Deletes a global import list after re-verifying live `system.settings` inside `write_tx`.
+    pub async fn delete_for_actor(
+        &self,
+        id: ImportListId,
+        actor: Option<&AuthPrincipal>,
+    ) -> Result<(), CoreError> {
+        let actor_id = actor.map(|a| a.user_id);
+        let actor_perms = actor.map(|a| a.permissions.clone());
+        let actor_is_scoped_key = actor.is_some_and(|a| {
+            matches!(a.auth_method, AuthMethod::ApiKey { scoped: true })
+        });
         let deleted = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    if let Some(resolved) = resolve_actor_context_tx(
+                        tx,
+                        actor_id,
+                        actor_perms.as_ref(),
+                        actor_is_scoped_key,
+                    )
+                    .await?
+                        && !resolved.permissions.contains("system.settings")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Managing import lists requires 'system.settings' permission"
+                                .to_string(),
+                        ));
+                    }
                     let res = import_lists::Entity::delete_many()
                         .filter(import_lists::Column::Id.eq(id.as_i64()))
                         .filter(import_lists::Column::OwnerUserId.is_null())
@@ -557,23 +598,23 @@ impl ImportListService {
 async fn replace_list_tags_tx(
     tx: &sea_orm::DatabaseTransaction,
     list_id: i64,
-    tag_ids: &[TagId],
+    validated_tag_ids: &[i64],
 ) -> Result<(), CoreError> {
     import_list_tags::Entity::delete_many()
         .filter(import_list_tags::Column::ImportListId.eq(list_id))
         .exec(tx)
         .await?;
-    if tag_ids.is_empty() {
+    if validated_tag_ids.is_empty() {
         return Ok(());
     }
-    let raw_ids: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
-    let existing: Vec<i64> = tags::Entity::find()
-        .filter(tags::Column::Id.is_in(raw_ids))
-        .all(tx)
-        .await?
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
+    let mut existing: Vec<i64> = Vec::with_capacity(validated_tag_ids.len());
+    for chunk in validated_tag_ids.chunks(500) {
+        let found = tags::Entity::find()
+            .filter(tags::Column::Id.is_in(chunk.iter().copied()))
+            .all(tx)
+            .await?;
+        existing.extend(found.into_iter().map(|t| t.id));
+    }
     for tid in existing {
         let am = import_list_tags::ActiveModel {
             import_list_id: Set(list_id),

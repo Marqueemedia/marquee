@@ -116,6 +116,7 @@ pub struct HttpClientFactory {
     loaded_cert_files: Vec<String>,
     cached_default_redirects: Option<Client>,
     cached_default_no_redirects: Option<Client>,
+    cached_public_only_no_redirects: Option<Client>,
     cached_insecure_redirects: Option<Client>,
     cached_insecure_no_redirects: Option<Client>,
     proxy_clients: Cache<(bool, bool, String), Client>,
@@ -161,6 +162,7 @@ impl HttpClientFactory {
             loaded_cert_files,
             cached_default_redirects: None,
             cached_default_no_redirects: None,
+            cached_public_only_no_redirects: None,
             cached_insecure_redirects: None,
             cached_insecure_no_redirects: None,
             proxy_clients: Cache::builder()
@@ -186,6 +188,7 @@ impl HttpClientFactory {
         };
         factory.cached_default_redirects = factory.build_fresh(false, None, true).ok();
         factory.cached_default_no_redirects = factory.build_fresh(false, None, false).ok();
+        factory.cached_public_only_no_redirects = factory.build_public_only_fresh().ok();
         factory.cached_insecure_redirects = factory.build_fresh(true, None, true).ok();
         factory.cached_insecure_no_redirects = factory.build_fresh(true, None, false).ok();
         factory
@@ -331,6 +334,31 @@ impl HttpClientFactory {
             .try_get_with(key, async { self.build_fresh(allow_insecure_tls, Some(proxy_str), false) })
             .await
             .map_err(|arc_err| anyhow::anyhow!("{arc_err}"))
+    }
+
+    /// Returns a pooled no-redirect HTTP client pinned to `PublicOnlyDnsResolver` so
+    /// public-origin feed fetches cannot pivot to private/loopback IPs via DNS rebinding.
+    pub fn build_public_only_no_redirects(&self) -> Result<Client> {
+        if let Some(client) = self.cached_public_only_no_redirects.as_ref() {
+            return Ok(client.clone());
+        }
+        self.build_public_only_fresh()
+    }
+
+    fn build_public_only_fresh(&self) -> Result<Client> {
+        let mut builder = Client::builder()
+            .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        for cert in &self.custom_certs {
+            builder = builder.add_root_certificate(cert.clone());
+        }
+        builder
+            .build()
+            .context("Failed to build public-only outbound HTTP client")
     }
 
     fn build_fresh(

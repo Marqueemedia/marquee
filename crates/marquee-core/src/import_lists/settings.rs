@@ -1,23 +1,22 @@
-//! Import Lists persistent settings (`import_lists.settings`) and multi-user sharing banner state.
+//! Import Lists persistent settings (`import_lists.settings`) and multi-user sharing state.
 //!
 //! Owns [`CONFIG_KEY_IMPORT_LISTS_SETTINGS`], [`ImportListsSettings`], [`MultiUserSharingMode`],
-//! [`MultiUserImportListStatus`], and `ImportListService` methods for reading settings,
-//! computing whether the 1-user → multi-user sharing banner should display, and applying an
-//! admin's sharing choice transactionally.
-//! Does *not* own per-user personal list CRUD (`import_lists::personal`) or raw `settings` SQL
-//! (routes all persistence through Core `ConfigStore` and user counts through `IamService`).
-//! Invariants: `max_personal_lists_per_user` defaults to 15 (`1..=50`); existing global lists
-//! remain private (`shared_with_users = false`) until the admin explicitly shares them.
+//! [`MultiUserImportListStatus`], and sharing-mode mutations. Does *not* own personal list CRUD
+//! (`personal/`) or raw `settings` SQL (uses `ConfigStore` and `IamService`).
+//! Invariants: `max_personal_lists_per_user` defaults to 15 (`1..=50`); updates serialize under
+//! PG advisory lock `"setting:import_lists.settings"` and verify live `system.settings` in `write_tx`.
 
 use chrono::Utc;
+use marquee_db::acquire_tx_advisory_locks;
 use marquee_db::entities::import_lists;
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, sea_query::Expr};
 use serde::{Deserialize, Serialize};
 
 use super::ImportListService;
+use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
-use crate::iam::IamService;
+use crate::iam::{IamService, resolve_actor_context_tx};
 
 pub const CONFIG_KEY_IMPORT_LISTS_SETTINGS: &str = "import_lists.settings";
 pub const DEFAULT_MAX_PERSONAL_LISTS_PER_USER: i32 = 15;
@@ -87,21 +86,6 @@ impl ImportListService {
             .unwrap_or_default())
     }
 
-    /// Persists updated `import_lists.settings` through `ConfigStore`.
-    pub(super) async fn save_settings(
-        &self,
-        settings: &ImportListsSettings,
-    ) -> Result<(), CoreError> {
-        let mut normalized = settings.clone();
-        normalized.max_personal_lists_per_user = normalized
-            .max_personal_lists_per_user
-            .clamp(MIN_MAX_PERSONAL_LISTS_PER_USER, MAX_MAX_PERSONAL_LISTS_PER_USER);
-        self.config_store()
-            .set_json(CONFIG_KEY_IMPORT_LISTS_SETTINGS, &normalized, 1)
-            .await?;
-        Ok(())
-    }
-
     /// Computes read-only multi-user banner eligibility for Settings → Import Lists.
     pub async fn get_multi_user_status(&self) -> Result<MultiUserImportListStatus, CoreError> {
         let settings = self.get_settings().await?;
@@ -125,13 +109,21 @@ impl ImportListService {
     }
 
     /// Applies the admin's one-time multi-user global list visibility choice and marks the
-    /// banner resolved inside a single atomic write sequence.
+    /// banner resolved inside a single advisory-locked atomic write transaction.
     pub async fn apply_multi_user_sharing_mode(
         &self,
         mode: MultiUserSharingMode,
     ) -> Result<MultiUserImportListStatus, CoreError> {
-        let mut current = self.get_settings().await?;
-        current.multi_user_share_prompt = MULTI_USER_SHARE_PROMPT_RESOLVED.to_string();
+        self.apply_multi_user_sharing_mode_for_actor(mode, None)
+            .await
+    }
+
+    /// Actor-checked variant verifying live `system.settings` inside `write_tx`.
+    pub async fn apply_multi_user_sharing_mode_for_actor(
+        &self,
+        mode: MultiUserSharingMode,
+        actor: Option<&AuthPrincipal>,
+    ) -> Result<MultiUserImportListStatus, CoreError> {
         let set_shared = match mode {
             MultiUserSharingMode::ShareAll => Some(true),
             MultiUserSharingMode::AdminOnly => Some(false),
@@ -139,11 +131,37 @@ impl ImportListService {
         };
         let now = Utc::now().fixed_offset();
         let store = self.config_store();
+        let actor_id = actor.map(|a| a.user_id);
+        let actor_perms = actor.map(|a| a.permissions.clone());
+        let actor_is_scoped_key = actor.is_some_and(|a| {
+            matches!(a.auth_method, AuthMethod::ApiKey { scoped: true })
+        });
         self.db
             .write_tx(|tx| {
-                let current = current.clone();
                 let store = store.clone();
+                let actor_perms = actor_perms.clone();
                 Box::pin(async move {
+                    if let Some(resolved) = resolve_actor_context_tx(
+                        tx,
+                        actor_id,
+                        actor_perms.as_ref(),
+                        actor_is_scoped_key,
+                    )
+                    .await?
+                        && !resolved.permissions.contains("system.settings")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Updating import list sharing requires 'system.settings' permission"
+                                .to_string(),
+                        ));
+                    }
+                    acquire_tx_advisory_locks(tx, &["setting:import_lists.settings"]).await?;
+                    let mut current: ImportListsSettings = store
+                        .get_json_tx::<ImportListsSettings>(tx, CONFIG_KEY_IMPORT_LISTS_SETTINGS)
+                        .await?
+                        .unwrap_or_default();
+                    current.multi_user_share_prompt =
+                        MULTI_USER_SHARE_PROMPT_RESOLVED.to_string();
                     if let Some(shared) = set_shared {
                         import_lists::Entity::update_many()
                             .col_expr(import_lists::Column::SharedWithUsers, Expr::value(shared))

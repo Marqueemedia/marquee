@@ -1,12 +1,10 @@
 //! Shared streaming RSS 2.0 & Atom XML parser for import list providers.
 //!
-//! Owns [`RssParseOptions`] and [`parse_feed_xml`] built on `quick-xml`, supporting standard
-//! RSS 2.0 (`<item>`), Atom (`<entry>` / `<atom:entry>`), `<content:encoded>`, Letterboxd
-//! namespaces (`<tmdb:movieId>`, `<tmdb:tvId>`, `<letterboxd:filmTitle>`, `<letterboxd:filmYear>`,
-//! `<letterboxd:memberRating>`), and Plex RSS GUIDs. Delegates ID/HTML extraction to
-//! `extract`. Does *not* perform HTTP I/O (`http_fetch.rs`).
-//! Invariants: caps parsed entries at `MAX_PARSED_FEED_ITEMS` (exiting early), bounds per-tag
-//! text buffers & field counts, rejects non-feed HTML/XML roots, and sanitizes poster `<img>` URLs.
+//! Owns [`RssParseOptions`], [`RssParseResult`], and [`parse_feed_xml`] built on `quick-xml`,
+//! supporting RSS 2.0, Atom, `<content:encoded>`, Letterboxd namespaces, and Plex GUIDs.
+//! Delegates ID/HTML extraction to `extract`. Does *not* perform HTTP I/O (`http_fetch.rs`).
+//! Invariants: caps entries at `MAX_PARSED_FEED_ITEMS`, flags `truncated` when capped, and
+//! sanitizes poster URLs.
 
 mod extract;
 
@@ -252,12 +250,19 @@ fn is_feed_root(local: &str) -> bool {
         || local.eq_ignore_ascii_case("rdf")
 }
 
+/// Result returned by [`parse_feed_xml`].
+#[derive(Debug, Clone)]
+pub struct RssParseResult {
+    pub items: Vec<ExternalListItem>,
+    pub truncated: bool,
+}
+
 /// Parses an RSS 2.0 or Atom XML document into deduplicated, ranked [`ExternalListItem`]s.
 pub fn parse_feed_xml(
     xml: &str,
     opts: RssParseOptions,
     max_items: usize,
-) -> Result<Vec<ExternalListItem>> {
+) -> Result<RssParseResult> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -269,6 +274,7 @@ pub fn parse_feed_xml(
     let mut active_tag: Option<FeedTextTag> = None;
     let mut current_text = String::new();
     let mut raw_entries: Vec<PendingFeedEntry> = Vec::new();
+    let mut hit_entry_cap = false;
 
     loop {
         match reader.read_event() {
@@ -343,10 +349,11 @@ pub fn parse_feed_xml(
                     active_tag = None;
                     current_text.clear();
                     if let Some(entry) = current.take() {
-                        raw_entries.push(entry);
                         if raw_entries.len() >= MAX_PARSED_FEED_ITEMS {
+                            hit_entry_cap = true;
                             break;
                         }
+                        raw_entries.push(entry);
                     }
                 } else if let (Some(entry), Some(id_depth), Some(tag)) =
                     (current.as_mut(), item_depth, active_tag)
@@ -370,20 +377,22 @@ pub fn parse_feed_xml(
     let limit = max_items.clamp(1, MAX_PARSED_FEED_ITEMS);
     let mut items = Vec::with_capacity(raw_entries.len().min(limit));
     let mut seen: HashSet<FeedDedupKey> = HashSet::new();
+    let mut truncated = hit_entry_cap;
 
     for entry in raw_entries {
-        if items.len() >= limit {
-            break;
-        }
         if let Some(item) = finalize_feed_entry(entry, opts, items.len() as i32 + 1) {
             let key = feed_dedup_key(&item);
             if seen.insert(key) {
+                if items.len() >= limit {
+                    truncated = true;
+                    break;
+                }
                 items.push(item);
             }
         }
     }
 
-    Ok(items)
+    Ok(RssParseResult { items, truncated })
 }
 
 fn apply_entry_text_tag(entry: &mut PendingFeedEntry, tag: FeedTextTag, trimmed: &str) {
@@ -583,7 +592,7 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let items = parse_feed_xml(
+        let parsed = parse_feed_xml(
             xml,
             RssParseOptions {
                 default_media_type: MediaType::Movie,
@@ -594,6 +603,8 @@ mod tests {
             50,
         )
         .unwrap();
+        let items = parsed.items;
+        assert!(!parsed.truncated);
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Dune: Part Two");
@@ -626,7 +637,7 @@ mod tests {
   </atom:entry>
 </atom:feed>"#;
 
-        let items = parse_feed_xml(atom, RssParseOptions::default(), 50).unwrap();
+        let items = parse_feed_xml(atom, RssParseOptions::default(), 50).unwrap().items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Severance");
         assert_eq!(items[0].year, Some(2022));
@@ -677,7 +688,7 @@ mod tests {
         );
 
         let started = Instant::now();
-        let items = parse_feed_xml(&xml, RssParseOptions::default(), 10).unwrap();
+        let items = parse_feed_xml(&xml, RssParseOptions::default(), 10).unwrap().items;
         assert!(
             started.elapsed().as_millis() < 500,
             "adversarial RSS description must parse in linear bounded time, took {:?}",

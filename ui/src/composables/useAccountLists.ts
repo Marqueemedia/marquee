@@ -28,7 +28,7 @@ import type {
 import type { OAuthAuthorizedPayload } from '@/composables/useImportListOAuth';
 import { errorMessage } from '@/lib/api';
 import {
-  IMPORT_LIST_PROVIDERS,
+  PERSONAL_IMPORT_LIST_PROVIDERS,
   createDefaultProviderConfigs,
   getImportListProvider,
   hydrateProviderConfig,
@@ -487,7 +487,7 @@ export function useAccountLists(emit: {
   }
 
   return {
-    providers: IMPORT_LIST_PROVIDERS,
+    providers: PERSONAL_IMPORT_LIST_PROVIDERS,
     activeProvider,
     loading,
     saving,

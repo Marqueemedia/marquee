@@ -1,12 +1,9 @@
 //! Self-service personal Import Lists & shared server list Show/Hide HTTP routes (`/account/lists/*`).
 //!
-//! Owns personal list CRUD, test/sync triggers, unified OAuth start/poll, MDBList/Trakt pickers,
-//! and per-user Show/Hide visibility overrides for shared global server lists. Delegates all
-//! persistence, ownership checks, and sync jobs to `marquee-core::import_lists`.
-//! Invariants: every route requires an interactive `SessionUser` (rejecting API keys); personal
-//! list mutations, test, sync, OAuth, and browse routes additionally require `lists.personal`;
-//! `GET /account/lists` and `PUT /account/lists/shared/{id}/visibility` are available to all
-//! signed-in users so read-only roles can still hide/unhide shared server lists.
+//! Owns personal list CRUD, test/sync triggers, OAuth start/poll, MDBList/Trakt pickers, and
+//! shared server list visibility overrides via `marquee-core::import_lists`.
+//! Invariants: all routes require interactive `SessionUser` (rejecting API keys); personal list
+//! routes require `lists.personal`; mutations and outbound ops are rate-limited.
 
 use std::fmt;
 use std::sync::Arc;
@@ -36,26 +33,14 @@ use marquee_integrations::{MdbListSummary, TraktListSummary};
 use super::import_lists::{
     BrowseMdbListBody, BrowseTraktListsBody, ImportListOAuthPollBody,
     ImportListOAuthPollResponse, ImportListOAuthProvidersResponse, ImportListOAuthStartResponse,
-    ImportListResponse, ImportListTestResponse, TestImportListBody,
+    ImportListResponse, ImportListTestResponse, TestImportListBody, default_max_items,
+    default_sort_order, default_sync_interval, default_true,
 };
 use super::jobs::AsyncJobAcceptedResponse;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
 use crate::middleware::{ServerState, SessionPersonalLists, SessionUser};
 use crate::proxy::RequestContext;
-
-fn default_true() -> bool {
-    true
-}
-fn default_sort_order() -> i32 {
-    100
-}
-fn default_max_items() -> i32 {
-    50
-}
-fn default_sync_interval() -> i32 {
-    720
-}
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SharedImportListPreferenceResponse {
@@ -218,15 +203,19 @@ async fn list_account_lists(
     responses(
         (status = 201, description = "Personal import list created", body = ImportListResponse),
         (status = 400, description = "Validation error or limit reached", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn create_account_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     SessionPersonalLists(principal): SessionPersonalLists,
-    Json(body): Json<CreateAccountListBody>,
+    JsonObject(body): JsonObject<CreateAccountListBody>,
 ) -> Result<(StatusCode, Json<ImportListResponse>), ApiError> {
+    state
+        .check_interactive_rate_limit("account_lists.create", principal.user_id)
+        .await?;
     let created = state
         .runtime
         .import_lists
@@ -273,6 +262,7 @@ async fn create_account_list(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Personal import list details", body = ImportListResponse),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
@@ -300,7 +290,8 @@ async fn get_account_list(
         (status = 200, description = "Personal import list updated", body = ImportListResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn update_account_list(
@@ -308,8 +299,11 @@ async fn update_account_list(
     Extension(ctx): Extension<RequestContext>,
     SessionPersonalLists(principal): SessionPersonalLists,
     Path(id): Path<ImportListId>,
-    Json(body): Json<UpdateAccountListBody>,
+    JsonObject(body): JsonObject<UpdateAccountListBody>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("account_lists.update", principal.user_id)
+        .await?;
     let updated = state
         .runtime
         .import_lists
@@ -357,7 +351,9 @@ async fn update_account_list(
     security(("CookieAuth" = [])),
     responses(
         (status = 204, description = "Personal import list deleted"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn delete_account_list(
@@ -366,6 +362,9 @@ async fn delete_account_list(
     SessionPersonalLists(principal): SessionPersonalLists,
     Path(id): Path<ImportListId>,
 ) -> Result<StatusCode, ApiError> {
+    state
+        .check_interactive_rate_limit("account_lists.delete", principal.user_id)
+        .await?;
     state
         .runtime
         .import_lists
@@ -391,14 +390,21 @@ async fn delete_account_list(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Personal import list connectivity test outcome", body = ImportListTestResponse),
-        (status = 400, description = "Invalid configuration or upstream failure", body = ErrorEnvelope)
+        (status = 400, description = "Invalid configuration", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Provider unreachable", body = ErrorEnvelope)
     )
 )]
 async fn test_account_list(
     State(state): State<Arc<ServerState>>,
     SessionPersonalLists(principal): SessionPersonalLists,
-    Json(body): Json<TestImportListBody>,
+    JsonObject(body): JsonObject<TestImportListBody>,
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
+    state
+        .check_ops_rate_limit("account_lists.test", principal.user_id)
+        .await?;
     let override_key = body.secret_override.as_ref().map(|s| s.expose_secret());
     let grant_id = body
         .oauth_grant_id
@@ -426,13 +432,21 @@ async fn test_account_list(
     tag = "Account",
     params(("id" = ImportListId, Path, description = "Personal import list ID")),
     security(("CookieAuth" = [])),
-    responses((status = 202, description = "Personal import list sync job queued", body = AsyncJobAcceptedResponse))
+    responses(
+        (status = 202, description = "Personal import list sync job queued", body = AsyncJobAcceptedResponse),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 async fn sync_account_list(
     State(state): State<Arc<ServerState>>,
     SessionPersonalLists(principal): SessionPersonalLists,
     Path(id): Path<ImportListId>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    state
+        .check_ops_rate_limit("account_lists.sync", principal.user_id)
+        .await?;
     let _ = state
         .runtime
         .import_lists
@@ -480,7 +494,10 @@ async fn get_account_list_oauth_providers(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Personal list OAuth flow started", body = ImportListOAuthStartResponse),
-        (status = 400, description = "Provider does not support OAuth or relay is disabled", body = ErrorEnvelope)
+        (status = 400, description = "Provider does not support OAuth or relay is disabled", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream OAuth service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn start_account_list_oauth(
@@ -488,6 +505,9 @@ async fn start_account_list_oauth(
     SessionPersonalLists(principal): SessionPersonalLists,
     Path(provider): Path<ImportListProviderType>,
 ) -> Result<Json<ImportListOAuthStartResponse>, ApiError> {
+    state
+        .check_ops_rate_limit("account_lists.oauth_start", principal.user_id)
+        .await?;
     let started = state
         .runtime
         .import_lists
@@ -505,7 +525,11 @@ async fn start_account_list_oauth(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Personal list OAuth poll outcome", body = ImportListOAuthPollResponse),
-        (status = 400, description = "Invalid poll_id or saved_list_id", body = ErrorEnvelope)
+        (status = 400, description = "Invalid poll_id or saved_list_id", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream OAuth service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn poll_account_list_oauth(
@@ -513,30 +537,46 @@ async fn poll_account_list_oauth(
     Extension(ctx): Extension<RequestContext>,
     SessionPersonalLists(principal): SessionPersonalLists,
     Path(provider): Path<ImportListProviderType>,
-    Json(body): Json<ImportListOAuthPollBody>,
+    JsonObject(body): JsonObject<ImportListOAuthPollBody>,
 ) -> Result<Json<ImportListOAuthPollResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("account_lists.oauth_poll", principal.user_id)
+        .await?;
     let saved_list_id = body.saved_list_id;
     let polled = state
         .runtime
         .import_lists
         .poll_personal_provider_oauth(principal.user_id, provider, &body.poll_id, saved_list_id)
         .await?;
-    if polled.status == "authorized"
-        && let Some(lid) = saved_list_id
-    {
-        state
-            .record_audit(
-                Some(principal.user_id),
-                "account_list.oauth_updated",
-                Some("import_list"),
-                &ctx,
-                json!({
-                    "import_list_id": lid.as_i64(),
-                    "provider": provider.as_str(),
-                    "username": polled.username,
-                }),
-            )
-            .await;
+    if polled.status == "authorized" {
+        if let Some(lid) = saved_list_id {
+            state
+                .record_audit(
+                    Some(principal.user_id),
+                    "account_list.oauth_updated",
+                    Some("import_list"),
+                    &ctx,
+                    json!({
+                        "import_list_id": lid.as_i64(),
+                        "provider": provider.as_str(),
+                        "username": polled.username,
+                    }),
+                )
+                .await;
+        } else {
+            state
+                .record_audit(
+                    Some(principal.user_id),
+                    "account_list.oauth_authorized",
+                    Some("import_list"),
+                    &ctx,
+                    json!({
+                        "provider": provider.as_str(),
+                        "username": polled.username,
+                    }),
+                )
+                .await;
+        }
     }
     Ok(Json(polled.into()))
 }
@@ -549,7 +589,11 @@ async fn poll_account_list_oauth(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Available MDBList lists for selection", body = [MdbListSummary]),
-        (status = 400, description = "MDBList API key or OAuth not configured", body = ErrorEnvelope)
+        (status = 400, description = "MDBList API key or OAuth not configured", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream unreachable", body = ErrorEnvelope)
     )
 )]
 async fn browse_account_mdblist_lists(
@@ -557,6 +601,9 @@ async fn browse_account_mdblist_lists(
     SessionPersonalLists(principal): SessionPersonalLists,
     JsonObject(body): JsonObject<BrowseMdbListBody>,
 ) -> Result<Json<Vec<MdbListSummary>>, ApiError> {
+    state
+        .check_ops_rate_limit("account_lists.browse_mdblist", principal.user_id)
+        .await?;
     let scope = body.scope.as_deref().unwrap_or("user");
     let items = state
         .runtime
@@ -580,7 +627,11 @@ async fn browse_account_mdblist_lists(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Available Trakt lists for selection", body = [TraktListSummary]),
-        (status = 400, description = "Trakt Client ID or OAuth not configured", body = ErrorEnvelope)
+        (status = 400, description = "Trakt Client ID or OAuth not configured", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and lists.personal", body = ErrorEnvelope),
+        (status = 404, description = "Saved list not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream unreachable", body = ErrorEnvelope)
     )
 )]
 async fn browse_account_trakt_lists(
@@ -588,6 +639,9 @@ async fn browse_account_trakt_lists(
     SessionPersonalLists(principal): SessionPersonalLists,
     JsonObject(body): JsonObject<BrowseTraktListsBody>,
 ) -> Result<Json<Vec<TraktListSummary>>, ApiError> {
+    state
+        .check_ops_rate_limit("account_lists.browse_trakt", principal.user_id)
+        .await?;
     let scope = body.scope.as_deref().unwrap_or("trending");
     let items = state
         .runtime
@@ -611,15 +665,21 @@ async fn browse_account_trakt_lists(
     security(("CookieAuth" = [])),
     responses(
         (status = 204, description = "Visibility preference saved"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Invalid payload", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn set_shared_list_visibility(
     State(state): State<Arc<ServerState>>,
     SessionUser(principal): SessionUser,
     Path(id): Path<ImportListId>,
-    Json(body): Json<SharedListVisibilityBody>,
+    JsonObject(body): JsonObject<SharedListVisibilityBody>,
 ) -> Result<StatusCode, ApiError> {
+    state
+        .check_interactive_rate_limit("account_lists.visibility", principal.user_id)
+        .await?;
     state
         .runtime
         .import_lists

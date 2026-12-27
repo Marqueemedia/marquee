@@ -198,4 +198,33 @@ async fn relay_oauth_client_covers_discovery_device_pin_tmdb_callback_and_redact
         .await
         .expect_err("unconfigured mdblist must return error");
     assert!(mdb_err.to_string().contains("not configured"));
+
+    assert!(
+        !format!("{mal_start:?}").contains("st-mal-1"),
+        "RelayCallbackStart Debug must redact query string ?state="
+    );
+    Mock::given(method("POST"))
+        .and(path("/oauth/anilist/start"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": "s1",
+            "poll_secret": "p1",
+            "authorize_url": "http://insecure.example/auth"
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        client.callback_start("anilist").await.is_err(),
+        "non-https authorize_url must be rejected"
+    );
+    Mock::given(method("POST"))
+        .and(path("/oauth/mal/refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "   "
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        client.mal_refresh("rt").await.is_err(),
+        "blank refreshed access_token must be rejected"
+    );
 }

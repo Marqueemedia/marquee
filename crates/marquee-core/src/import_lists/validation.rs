@@ -1,16 +1,17 @@
-//! Import list input validation, secret validation, anti-exfiltration credential guards,
-//! and live-DB RBAC anti-escalation enforcement.
+//! Import list validation, anti-exfiltration credential guards, and live-DB RBAC enforcement.
 //!
-//! Owns `import_list_secret_aad`, `validate_common_fields`, `validate_provider_config`,
-//! `validate_provider_secret`, `ensure_saved_secret_reuse_safe`, and
-//! `validate_import_list_actor_and_target_tx`. Does *not* own DB CRUD (`import_lists::service`)
-//! or sync orchestration (`import_lists::sync`).
-//! Invariants: blocks replaying a saved encrypted secret across provider changes, URL origin
-//! changes, HTTPS→HTTP downgrades, or Plex `token`↔`rss` mode switches; enforces live-DB
-//! `system.settings` / `library.manage` / `queue.manage` / `requests.*` delegation checks inside `write_tx`.
+//! Owns [`import_list_secret_aad`], field/secret/OAuth-handle/tag validators,
+//! `ensure_saved_secret_reuse_safe`, and `validate_import_list_actor_and_target_tx`.
+//! Does *not* own DB CRUD (`service.rs`) or sync orchestration (`sync/`).
+//! Invariants: blocks saved-secret replay across origin/downgrade/mode changes and enforces
+//! live-DB `system.settings`, `library.manage`/`library.delete`/`queue.manage`, and delegation checks.
+
+use std::collections::BTreeSet;
 
 use marquee_db::entities::import_lists;
-use marquee_domain::{ImportListAction, ImportListProviderType, UserId};
+use marquee_domain::{
+    ImportListAction, ImportListProviderType, ImportListSyncLevel, TagId, UserId,
+};
 use marquee_integrations::http::{redact_secrets_in_text, same_url_origin};
 use marquee_integrations::lists::http_fetch::scrub_secret_text;
 use marquee_integrations::lists::{
@@ -26,9 +27,42 @@ use crate::error::CoreError;
 use crate::iam::{IamService, resolve_actor_context_tx};
 
 const MAX_OAUTH_OR_API_KEY_SECRET_BYTES: usize = 8192;
+pub(super) const MAX_SYNC_INTERVAL_MINUTES: i32 = 43_200; // 30 days
+pub(super) const MIN_YEAR_BOUND: i32 = 1870;
+pub(super) const MAX_YEAR_BOUND: i32 = 2100;
+pub(super) const MAX_IMPORT_LIST_TAGS: usize = 100;
+const MAX_OAUTH_HANDLE_LEN: usize = 128;
 
-pub(super) fn import_list_secret_aad(list_id: i64) -> String {
+/// Canonical AEAD associated data string for `import_lists.secret_enc`.
+pub fn import_list_secret_aad(list_id: i64) -> String {
     format!("import_list:{list_id}:secret")
+}
+
+/// Validates an opaque OAuth capability handle (`poll_id` or `grant_id`).
+pub(super) fn validate_oauth_handle(raw: &str, field: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_OAUTH_HANDLE_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::validation(
+            format!("{field} must be 1–{MAX_OAUTH_HANDLE_LEN} printable characters"),
+            Some(field),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and deduplicates `tag_ids`, rejecting payloads above `MAX_IMPORT_LIST_TAGS`.
+pub(super) fn validate_tag_ids(tag_ids: &[TagId]) -> Result<Vec<i64>, CoreError> {
+    if tag_ids.len() > MAX_IMPORT_LIST_TAGS {
+        return Err(CoreError::validation(
+            format!("tag_ids cannot contain more than {MAX_IMPORT_LIST_TAGS} entries"),
+            Some("tag_ids"),
+        ));
+    }
+    let uniq: BTreeSet<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
+    Ok(uniq.into_iter().collect())
 }
 
 pub(super) fn scrub_secret_message(raw: &str, secret: Option<&str>) -> String {
@@ -223,12 +257,14 @@ pub(super) fn validate_common_fields(
     action: ImportListAction,
     max_items_per_sync: i32,
     sync_interval_minutes: i32,
+    min_rating: Option<f64>,
+    min_year: Option<i32>,
     request_user_id: Option<UserId>,
 ) -> Result<String, CoreError> {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
         return Err(CoreError::validation(
-            "Import list name must be between 1 and 128 characters",
+            "Import list name must be between 1 and 128 printable characters",
             Some("name"),
         ));
     }
@@ -238,10 +274,26 @@ pub(super) fn validate_common_fields(
             Some("max_items_per_sync"),
         ));
     }
-    if sync_interval_minutes < 60 {
+    if !(60..=MAX_SYNC_INTERVAL_MINUTES).contains(&sync_interval_minutes) {
         return Err(CoreError::validation(
-            "sync_interval_minutes must be at least 60",
+            format!("sync_interval_minutes must be between 60 and {MAX_SYNC_INTERVAL_MINUTES}"),
             Some("sync_interval_minutes"),
+        ));
+    }
+    if let Some(rating) = min_rating
+        && (!rating.is_finite() || !(0.0..=100.0).contains(&rating))
+    {
+        return Err(CoreError::validation(
+            "min_rating must be a finite number between 0 and 100",
+            Some("min_rating"),
+        ));
+    }
+    if let Some(year) = min_year
+        && !(MIN_YEAR_BOUND..=MAX_YEAR_BOUND).contains(&year)
+    {
+        return Err(CoreError::validation(
+            format!("min_year must be between {MIN_YEAR_BOUND} and {MAX_YEAR_BOUND}"),
+            Some("min_year"),
         ));
     }
     if action == ImportListAction::CreateRequest && request_user_id.is_none() {
@@ -253,19 +305,20 @@ pub(super) fn validate_common_fields(
     Ok(trimmed.to_string())
 }
 
-/// Validate import-list RBAC invariants inside `write_tx` (F-02):
-/// - Acting principal (when present) must hold live `system.settings` (plus `library.manage` and
-///   optional `queue.manage` for `AddToLibrary`, or `requests.create`/`requests.manage` for
-///   `CreateRequest`).
+/// Validate import-list RBAC invariants inside `write_tx`:
+/// - Acting principal (when present) must hold live `system.settings` (plus `library.manage`,
+///   `library.delete` for `RemoveAndKeepFiles`, and `queue.manage` for `search_on_add` when
+///   `action == AddToLibrary`, or `requests.create`/`requests.manage` for `CreateRequest`).
 /// - Whenever `request_user_id` is set, delegates to Core
-///   `IamService::validate_actor_delegates_to_user_tx` so disabled targets, missing target
-///   permissions, cross-user impersonation, and scoped API key self-escalation are all blocked.
+///   `IamService::validate_actor_delegates_to_user_tx`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn validate_import_list_actor_and_target_tx(
     tx: &DatabaseTransaction,
     actor_id: Option<UserId>,
     actor_perms_cap: Option<&std::collections::BTreeSet<String>>,
     actor_is_scoped_key: bool,
     action: ImportListAction,
+    effective_sync_level: ImportListSyncLevel,
     search_on_add: bool,
     request_user_id: Option<UserId>,
 ) -> Result<(), CoreError> {
@@ -281,6 +334,14 @@ pub(super) async fn validate_import_list_actor_and_target_tx(
             if !actor.permissions.contains("library.manage") {
                 return Err(CoreError::Forbidden(
                     "Import lists that add items directly to a library require 'library.manage' permission"
+                        .to_string(),
+                ));
+            }
+            if effective_sync_level == ImportListSyncLevel::RemoveAndKeepFiles
+                && !actor.permissions.contains("library.delete")
+            {
+                return Err(CoreError::Forbidden(
+                    "Import lists with sync_level 'remove_and_keep_files' require 'library.delete' permission"
                         .to_string(),
                 ));
             }

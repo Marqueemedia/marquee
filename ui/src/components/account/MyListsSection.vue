@@ -23,8 +23,6 @@ import {
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import AniListImportListFields from '@/components/settings/import-lists/AniListImportListFields.vue';
-import CustomJsonImportListFields from '@/components/settings/import-lists/CustomJsonImportListFields.vue';
-import CustomRssImportListFields from '@/components/settings/import-lists/CustomRssImportListFields.vue';
 import LetterboxdImportListFields from '@/components/settings/import-lists/LetterboxdImportListFields.vue';
 import MdbListImportListFields from '@/components/settings/import-lists/MdbListImportListFields.vue';
 import MyAnimeListImportListFields from '@/components/settings/import-lists/MyAnimeListImportListFields.vue';
@@ -59,8 +57,6 @@ const {
   editingId,
   editingHasSavedSecret,
   editingSavedPlexMode,
-  editingSavedFeedUrl,
-  editingSavedAuthHeader,
   showSecrets,
   clearSecret,
   oauthGrantId,
@@ -434,28 +430,6 @@ onMounted(() => void loadAll());
         <LetterboxdImportListFields
           v-else-if="form.provider === 'letterboxd'"
           v-model:letterboxd="form.configs.letterboxd"
-        />
-
-        <CustomJsonImportListFields
-          v-else-if="form.provider === 'custom_json'"
-          v-model:feed="form.configs.custom_json"
-          v-model:secret-override="form.secret_override"
-          v-model:show-secrets="showSecrets"
-          v-model:clear-secret="clearSecret"
-          :has-saved-secret="editingHasSavedSecret"
-          :saved-url="editingSavedFeedUrl"
-          :saved-auth-header="editingSavedAuthHeader"
-        />
-
-        <CustomRssImportListFields
-          v-else
-          v-model:feed="form.configs.custom_rss"
-          v-model:secret-override="form.secret_override"
-          v-model:show-secrets="showSecrets"
-          v-model:clear-secret="clearSecret"
-          :has-saved-secret="editingHasSavedSecret"
-          :saved-url="editingSavedFeedUrl"
-          :saved-auth-header="editingSavedAuthHeader"
         />
 
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">

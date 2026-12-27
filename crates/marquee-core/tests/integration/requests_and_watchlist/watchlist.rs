@@ -1576,12 +1576,17 @@ async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
 
     let il_start = rt
         .import_lists
-        .start_trakt_oauth(admin.user_id)
+        .start_provider_oauth(admin.user_id, ImportListProviderType::Trakt)
         .await
         .expect("start import list trakt oauth");
     let il_poll = rt
         .import_lists
-        .poll_trakt_oauth(admin.user_id, &il_start.poll_id, None)
+        .poll_provider_oauth(
+            admin.user_id,
+            ImportListProviderType::Trakt,
+            &il_start.poll_id,
+            None,
+        )
         .await
         .expect("poll import list trakt oauth");
     assert_eq!(il_poll.status, "authorized");
@@ -3077,11 +3082,20 @@ async fn import_lists_w5_audit_remediation_guards() {
         .expect("clearing secret while disabling Plex list succeeds");
     assert!(!plex_clear_while_disabled.has_secret_override);
 
-    // 6. [L-1] poll_trakt_oauth pre-validates saved_list_id before polling Trakt (expect(0) on /oauth/device/token).
-    let started = rt.import_lists.start_trakt_oauth(admin.user_id).await.unwrap();
+    // 6. [L-1] poll_provider_oauth pre-validates saved_list_id before polling Trakt (expect(0) on /oauth/device/token).
+    let started = rt
+        .import_lists
+        .start_provider_oauth(admin.user_id, ImportListProviderType::Trakt)
+        .await
+        .unwrap();
     let poll_missing = rt
         .import_lists
-        .poll_trakt_oauth(admin.user_id, &started.poll_id, Some(ImportListId::new(888_888)))
+        .poll_provider_oauth(
+            admin.user_id,
+            ImportListProviderType::Trakt,
+            &started.poll_id,
+            Some(ImportListId::new(888_888)),
+        )
         .await;
     assert!(
         matches!(poll_missing, Err(CoreError::NotFound(_))),
@@ -3089,7 +3103,12 @@ async fn import_lists_w5_audit_remediation_guards() {
     );
     let poll_wrong_provider = rt
         .import_lists
-        .poll_trakt_oauth(admin.user_id, &started.poll_id, Some(secretless_tmdb.id))
+        .poll_provider_oauth(
+            admin.user_id,
+            ImportListProviderType::Trakt,
+            &started.poll_id,
+            Some(secretless_tmdb.id),
+        )
         .await;
     assert!(
         matches!(poll_wrong_provider, Err(CoreError::Validation { .. })),

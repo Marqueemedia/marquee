@@ -1,12 +1,10 @@
 //! MyAnimeList API v2 OAuth import list provider adapter (`api.myanimelist.net/v2`).
 //!
 //! Owns [`MyAnimeListImportConfig`], [`MalWatchStatus`], and [`MyAnimeListImportListProvider`]
-//! implementing [`ImportListProvider`].
-//! Does *not* own OAuth PKCE callback/poll/refresh (`lists::relay_oauth`) or local
-//! `anime_id_mappings` resolution (`marquee-core::import_lists::sync`).
-//! Invariants: calls `/v2/users/@me/animelist` via `Authorization: Bearer`, paginates via
-//! `offset` up to `limit`, maps `movie` to `MediaType::Movie` and other anime types to
-//! `MediaType::Anime`, and emits `mal_id` for zero-API local mapping.
+//! implementing [`ImportListProvider`]. Does *not* own OAuth refresh (`lists::relay_oauth`) or
+//! local `anime_id_mappings` resolution (`marquee-core::import_lists::sync`).
+//! Invariants: emits 0..100 scores, sanitizes poster URLs, stops pagination accurately on
+//! `count < page_limit`, and reports `truncated` when `paging.next` remains.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -21,13 +19,14 @@ use utoipa::ToSchema;
 use marquee_domain::{ImportListProviderType, MediaType};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_bytes, redact_secrets_in_text,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_ssrf_blocked_error, read_limited_bytes,
     validate_base_url,
 };
 use crate::metadata::send_with_resilience;
-use crate::resilience::HttpResilience;
+use crate::resilience::{CircuitBreakerOpenError, ClassifiedHttpError, HttpResilience};
 
-use super::{ExternalListItem, ImportListProvider};
+use super::http_fetch::{sanitize_https_poster_url, scrub_secret_text};
+use super::{ExternalListItem, ImportListFetchResult, ImportListProvider};
 
 pub const DEFAULT_MAL_BASE_URL: &str = "https://api.myanimelist.net/v2";
 const MAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -181,13 +180,13 @@ impl MyAnimeListImportListProvider {
         }
     }
 
-    pub fn with_base_url(mut self, base_url: Option<String>) -> Self {
-        if let Some(raw) = base_url.filter(|s| !s.trim().is_empty())
-            && let Ok(valid) = validate_base_url(&raw, DEFAULT_MAL_BASE_URL)
-        {
+    pub fn with_base_url(mut self, base_url: Option<String>) -> Result<Self> {
+        if let Some(raw) = base_url.filter(|s| !s.trim().is_empty()) {
+            let valid = validate_base_url(&raw, DEFAULT_MAL_BASE_URL)
+                .context("Invalid MyAnimeList base URL")?;
             self.base_url = valid.trim_end_matches('/').to_string();
         }
-        self
+        Ok(self)
     }
 
     fn require_token(&self) -> Result<&str> {
@@ -231,10 +230,17 @@ impl MyAnimeListImportListProvider {
         })
         .await
         .map_err(|e| {
-            anyhow::anyhow!(
-                "MyAnimeList fetch failed: {}",
-                redact_secrets_in_text(&e.to_string())
-            )
+            if is_ssrf_blocked_error(e.as_ref())
+                || e.downcast_ref::<CircuitBreakerOpenError>().is_some()
+                || e.downcast_ref::<ClassifiedHttpError>().is_some()
+            {
+                e
+            } else {
+                anyhow::anyhow!(
+                    "MyAnimeList fetch failed: {}",
+                    scrub_secret_text(&e.to_string(), self.access_token.as_ref())
+                )
+            }
         })?;
 
         let status = res.status();
@@ -242,7 +248,11 @@ impl MyAnimeListImportListProvider {
             return Err(MalApiUnauthorizedError(status.as_u16()).into());
         }
         if !status.is_success() {
-            bail!("MyAnimeList returned HTTP {}", status.as_u16());
+            return Err(anyhow::Error::new(ClassifiedHttpError::from_status_and_headers(
+                status,
+                res.headers(),
+                format!("MyAnimeList returned HTTP {}", status.as_u16()),
+            )));
         }
         let bytes = read_limited_bytes(res, DEFAULT_MAX_RESPONSE_BYTES).await?;
         serde_json::from_slice(&bytes).context("Failed parsing MyAnimeList animelist JSON")
@@ -255,34 +265,37 @@ impl ImportListProvider for MyAnimeListImportListProvider {
         ImportListProviderType::MyAnimeList
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         self.config.validate()?;
         let cap = max_items.min(self.config.limit.clamp(1, 500) as usize);
         if cap == 0 {
-            return Ok(Vec::new());
+            return Ok(ImportListFetchResult::complete(Vec::new()));
         }
 
         let mut out = Vec::new();
         let mut seen = HashSet::<i32>::new();
         let mut offset = 0usize;
+        let mut truncated = false;
 
-        for _ in 0..MAL_MAX_PAGES {
+        for page_idx in 0..MAL_MAX_PAGES {
             if out.len() >= cap {
                 break;
             }
             let remaining = cap - out.len();
-            let page = self.fetch_page(offset, remaining.min(MAL_PAGE_SIZE)).await?;
+            let page_limit = remaining.min(MAL_PAGE_SIZE);
+            let page = self.fetch_page(offset, page_limit).await?;
             let count = page.data.len();
             if count == 0 {
                 break;
             }
             for entry in page.data {
-                if out.len() >= cap {
-                    break;
-                }
                 let node = entry.node;
                 if node.id <= 0 || !seen.insert(node.id) {
                     continue;
+                }
+                if out.len() >= cap {
+                    truncated = true;
+                    break;
                 }
                 let title = node
                     .alternative_titles
@@ -308,7 +321,12 @@ impl ImportListProvider for MyAnimeListImportListProvider {
                 let poster_url = node
                     .main_picture
                     .and_then(|p| p.large.or(p.medium))
-                    .filter(|u| u.starts_with("https://"));
+                    .and_then(|u| sanitize_https_poster_url(&u));
+                // MAL mean is 0.0..=10.0; scale to 0..=100 for ImportList.min_rating parity.
+                let score = node
+                    .mean
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| (v * 10.0).clamp(0.0, 100.0));
                 out.push(ExternalListItem {
                     rank: (out.len() + 1) as i32,
                     media_type,
@@ -321,15 +339,22 @@ impl ImportListProvider for MyAnimeListImportListProvider {
                     year,
                     poster_url,
                     overview: None,
-                    score: node.mean.filter(|v| v.is_finite() && *v > 0.0),
+                    score,
                 });
             }
             offset += count;
-            if page.paging.and_then(|p| p.next).is_none() || count < MAL_PAGE_SIZE {
+            let has_next = page.paging.and_then(|p| p.next).is_some();
+            if out.len() >= cap || page_idx + 1 >= MAL_MAX_PAGES {
+                if has_next {
+                    truncated = true;
+                }
+                break;
+            }
+            if !has_next || count < page_limit {
                 break;
             }
         }
-        Ok(out)
+        Ok(ImportListFetchResult::new(out, truncated))
     }
 
     async fn test_connection(&self) -> Result<()> {
@@ -387,15 +412,55 @@ mod tests {
             MyAnimeListImportConfig::default(),
             Some(SecretString::from("mal-secret-tok".to_string())),
         )
-        .with_base_url(Some(server.uri()));
+        .with_base_url(Some(server.uri()))
+        .expect("valid base url");
 
-        let items = provider.fetch_items(50).await.expect("fetch mal");
+        let res = provider.fetch_items(50).await.expect("fetch mal");
+        let items = res.items;
+        assert!(!res.truncated);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].media_type, MediaType::Anime);
         assert_eq!(items[0].mal_id, Some(52991));
         assert_eq!(items[0].title, "Frieren: Beyond Journey's End");
         assert_eq!(items[0].year, Some(2023));
+        assert!((items[0].score.unwrap() - 93.1).abs() < 0.01);
         assert_eq!(items[1].media_type, MediaType::Movie);
         assert_eq!(items[1].mal_id, Some(32281));
+    }
+
+    #[tokio::test]
+    async fn mal_flags_truncated_when_paging_next_exists_and_fails_closed_on_bad_base_url() {
+        assert!(
+            MyAnimeListImportListProvider::new(
+                HttpClientFactory::new_default(),
+                HttpResilience::new(),
+                MyAnimeListImportConfig::default(),
+                Some(SecretString::from("tok".to_string())),
+            )
+            .with_base_url(Some("http://169.254.169.254/v2".to_string()))
+            .is_err()
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/@me/animelist"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "node": { "id": 1, "title": "One", "mean": 8.0 } }],
+                "paging": { "next": "https://api.myanimelist.net/v2/users/@me/animelist?offset=1" }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = MyAnimeListImportListProvider::new(
+            HttpClientFactory::new_default(),
+            HttpResilience::new(),
+            MyAnimeListImportConfig { limit: 1, ..Default::default() },
+            Some(SecretString::from("tok".to_string())),
+        )
+        .with_base_url(Some(server.uri()))
+        .unwrap();
+        let res = provider.fetch_items(1).await.unwrap();
+        assert_eq!(res.items.len(), 1);
+        assert!(res.truncated);
     }
 }

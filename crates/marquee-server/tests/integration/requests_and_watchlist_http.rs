@@ -1164,4 +1164,67 @@ async fn account_lists_and_multi_user_sharing_http_security_and_visibility() {
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT, "alice delete failed: {raw}");
+
+    // [M-7] RequireSystemSettings runs before Path(id), so malformed IDs return 403 (not 400).
+    for method in [Method::GET, Method::DELETE] {
+        let (st, _, raw, _) = send(
+            &app,
+            method.clone(),
+            "/api/v1/import-lists/not-an-int",
+            &bob_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{method} malformed ID must return 403 before path parse: {raw}"
+        );
+    }
+    let (st, _, raw, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/import-lists/not-an-int/sync",
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "POST sync malformed ID must return 403 before path parse: {raw}"
+    );
+
+    // [M-8] JsonObject rejects positional JSON arrays with structured 400 ErrorEnvelope.
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/account/lists/shared/{global_id}/visibility"),
+        &bob_hdrs,
+        Some(json!([true])),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "JsonObject must reject array body with 400: {raw}"
+    );
+
+    // [C-1] Personal list test/create rejects custom_json & custom_rss over HTTP.
+    let (st, _, raw, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/account/lists/test",
+        &alice_hdrs,
+        Some(json!({
+            "provider": "custom_json",
+            "config": { "url": "http://127.0.0.1:8080/internal", "limit": 10 }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "personal custom_json test must be rejected with 400: {raw}"
+    );
 }

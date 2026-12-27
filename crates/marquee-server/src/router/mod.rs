@@ -111,6 +111,7 @@ impl Modify for SecurityAddon {
         (name = "Account", description = "Self-service account links and request preferences"),
         (name = "Invites", description = "Shareable user invite management"),
         (name = "Watchlist", description = "Per-user media watchlist bookmarks"),
+        (name = "Import Lists", description = "External import lists, OAuth grants, and multi-user sharing"),
         (name = "Quality", description = "Quality definitions, profiles, custom/release/delay profiles, and sync sources"),
         (name = "Indexers", description = "Torznab/Newznab indexers and search"),
         (name = "Downloads", description = "Download clients, queue, grabs, delayed releases, history, and blocklist"),

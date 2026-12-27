@@ -644,6 +644,33 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
             Some(json!({ "poll_id": "nonexistent" })),
         ),
         (Method::POST, "/api/v1/import-lists/sync-all", None),
+        (Method::GET, "/api/v1/account/lists/1", None),
+        (
+            Method::POST,
+            "/api/v1/account/lists/test",
+            Some(json!({ "provider": "trakt", "config": { "list_kind": "chart", "chart": "trending" } })),
+        ),
+        (Method::GET, "/api/v1/account/lists/oauth/providers", None),
+        (
+            Method::POST,
+            "/api/v1/account/lists/providers/trakt/oauth/start",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/v1/account/lists/providers/trakt/oauth/poll",
+            Some(json!({ "poll_id": "nonexistent" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/account/lists/providers/mdblist/browse",
+            Some(json!({ "scope": "top" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/account/lists/providers/trakt/browse",
+            Some(json!({ "scope": "trending" })),
+        ),
         (Method::GET, "/api/v1/system/backups/staged-db-restore", None),
         (
             Method::POST,

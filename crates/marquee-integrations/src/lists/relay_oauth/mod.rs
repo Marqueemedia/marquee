@@ -1,18 +1,9 @@
 //! HTTP client for Marquee's unified Metadata Relay OAuth Broker (`/oauth/*`).
 //!
-//! Owns [`RelayOAuthClient`] and response parsers for relay capability discovery
-//! (`GET /oauth/providers`), stateless Device Code / PIN / `request_token` flows (Trakt, TMDB v4,
-//! Simkl, MDBList), and short-TTL Callback + atomic one-time Poll flows (AniList, MyAnimeList).
-//! DTO types live in `relay_oauth::types`. Does *not* own DB persistence, token encryption, or
-//! list syncing (`marquee-core::import_lists`).
-//!
-//! # Security Invariants
-//! - Uses pooled `HttpClientFactory::get_or_build_no_redirects(false, None)` and `validate_base_url`.
-//! - Uses a tighter 5s timeout for `/oauth/providers` capability discovery so degraded relays do
-//!   not stall page loads.
-//! - Never auto-retries rotating refresh-token calls (`trakt_refresh`, `mdblist_refresh`,
-//!   `mal_refresh`) — paces via `HttpResilience::acquire_rate_limit` only.
-//! - Redacts all secrets and URLs on every error path.
+//! Owns [`RelayOAuthClient`] for discovery, device/PIN/`request_token`, and callback+poll flows.
+//! DTOs live in `relay_oauth::types`. Does *not* own DB persistence or syncing (`marquee-core`).
+//! Invariants: pooled `get_or_build_no_redirects`, SSRF-checked HTTPS authorize URLs, never retries
+//! rotating refresh calls, and redacts all secrets on errors.
 
 mod types;
 
@@ -26,10 +17,10 @@ use serde::Deserialize;
 
 use crate::http::{
     HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_bytes, redact_secrets_in_text,
-    redact_url_secrets, validate_base_url,
+    redact_url_secrets, reject_cloud_metadata_url, reject_url_credentials, validate_base_url,
 };
 use crate::metadata::{TraktDeviceCode, TraktDevicePollResult, TraktOAuthToken};
-use crate::resilience::HttpResilience;
+use crate::resilience::{ClassifiedHttpError, HttpResilience};
 
 pub use types::{
     RelayCallbackStart, RelayMdbListDeviceStart, RelayOAuthPollResult, RelayOAuthProviders,
@@ -56,6 +47,28 @@ impl fmt::Debug for RelayOAuthClient {
             .field("has_bearer_token", &self.bearer_token.is_some())
             .finish()
     }
+}
+
+fn validate_relay_user_url(raw: &str, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        bail!("Relay {label} URL is empty or invalid");
+    }
+    let parsed = url::Url::parse(trimmed).with_context(|| format!("Invalid relay {label} URL"))?;
+    if parsed.scheme() != "https" {
+        bail!("Relay {label} URL must use https://");
+    }
+    reject_url_credentials(&parsed)?;
+    reject_cloud_metadata_url(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+fn require_non_blank(raw: &str, field: &str, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Relay {label} response missing {field}");
+    }
+    Ok(trimmed.to_string())
 }
 
 impl RelayOAuthClient {
@@ -112,9 +125,10 @@ impl RelayOAuthClient {
                 .body("{}");
         }
         let res = req.send().await.map_err(|e| {
+            let clean = e.without_url();
             anyhow::anyhow!(
                 "Relay OAuth request to {path} failed: {}",
-                redact_secrets_in_text(&e.without_url().to_string())
+                redact_secrets_in_text(&clean.to_string())
             )
         })?;
         let status = res.status();
@@ -126,24 +140,25 @@ impl RelayOAuthClient {
         let err_code = serde_json::from_slice::<serde_json::Value>(bytes)
             .ok()
             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
-        match (status, err_code.as_deref()) {
+        let msg = match (status, err_code.as_deref()) {
             (StatusCode::SERVICE_UNAVAILABLE, Some("provider_not_configured")) => {
-                anyhow::anyhow!("OAuth provider is not configured on the metadata relay")
+                "OAuth provider is not configured on the metadata relay".to_string()
             }
             (StatusCode::TOO_MANY_REQUESTS, _) => {
-                anyhow::anyhow!("Metadata relay OAuth rate limit exceeded; please retry shortly")
+                "Metadata relay OAuth rate limit exceeded; please retry shortly".to_string()
             }
             (StatusCode::FORBIDDEN, Some("invalid_poll_secret")) => {
-                anyhow::anyhow!("Invalid OAuth poll secret")
+                "Invalid OAuth poll secret".to_string()
             }
             (StatusCode::UNAUTHORIZED, Some("refresh_failed")) => {
-                anyhow::anyhow!("OAuth refresh token was rejected or revoked (please reconnect)")
+                "OAuth refresh token was rejected or revoked (please reconnect)".to_string()
             }
-            _ => anyhow::anyhow!(
+            _ => format!(
                 "Metadata relay OAuth endpoint {path} returned HTTP {}",
                 status.as_u16()
             ),
-        }
+        };
+        anyhow::Error::new(ClassifiedHttpError::from_status_and_retry(status, None, msg))
     }
 
     /// Queries `GET /oauth/providers` to discover which OAuth providers are enabled on the relay.
@@ -188,13 +203,13 @@ impl RelayOAuthClient {
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay Trakt PKCE start response")?;
-        if raw.state.trim().is_empty() || raw.poll_secret.trim().is_empty() {
-            bail!("Relay Trakt PKCE start response missing state or poll_secret");
-        }
+        let state = require_non_blank(&raw.state, "state", "Trakt PKCE start")?;
+        let poll_secret = require_non_blank(&raw.poll_secret, "poll_secret", "Trakt PKCE start")?;
+        let authorize_url = validate_relay_user_url(&raw.authorize_url, "Trakt authorize")?;
         Ok(RelayCallbackStart {
-            state: raw.state,
-            poll_secret: SecretString::from(raw.poll_secret),
-            authorize_url: raw.authorize_url,
+            state,
+            poll_secret: SecretString::from(poll_secret),
+            authorize_url,
             expires_in: raw.expires_in.clamp(60, 1800),
             interval: raw.interval.clamp(2, 30),
         })
@@ -285,10 +300,15 @@ impl RelayOAuthClient {
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay Trakt device code response")?;
+        let device_code =
+            require_non_blank(&raw.device_code, "device_code", "Trakt device start")?;
+        let user_code = require_non_blank(&raw.user_code, "user_code", "Trakt device start")?;
+        let verification_url =
+            validate_relay_user_url(&raw.verification_url, "Trakt verification")?;
         Ok(TraktDeviceCode {
-            device_code: raw.device_code,
-            user_code: raw.user_code,
-            verification_url: raw.verification_url,
+            device_code,
+            user_code,
+            verification_url,
             expires_in: raw.expires_in.clamp(60, 3600),
             interval: raw.interval.clamp(2, 30),
         })
@@ -376,9 +396,13 @@ impl RelayOAuthClient {
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay Trakt refresh response")?;
+        let access_token =
+            require_non_blank(&raw.access_token, "access_token", "Trakt refresh")?;
+        let refresh_token =
+            require_non_blank(&raw.refresh_token, "refresh_token", "Trakt refresh")?;
         Ok(TraktOAuthToken {
-            access_token: raw.access_token,
-            refresh_token: raw.refresh_token,
+            access_token,
+            refresh_token,
             expires_in: raw.expires_in.unwrap_or(86_400),
             created_at: raw
                 .created_at
@@ -404,9 +428,12 @@ impl RelayOAuthClient {
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay TMDB v4 start response")?;
+        let request_token =
+            require_non_blank(&raw.request_token, "request_token", "TMDB v4 start")?;
+        let authorize_url = validate_relay_user_url(&raw.authorize_url, "TMDB authorize")?;
         Ok(RelayTmdbStart {
-            request_token: SecretString::from(raw.request_token),
-            authorize_url: raw.authorize_url,
+            request_token: SecretString::from(request_token),
+            authorize_url,
             expires_in: raw.expires_in.clamp(60, 1800),
             interval: raw.interval.clamp(2, 30),
         })
@@ -473,9 +500,12 @@ impl RelayOAuthClient {
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay Simkl PIN start response")?;
+        let user_code = require_non_blank(&raw.user_code, "user_code", "Simkl PIN start")?;
+        let verification_url =
+            validate_relay_user_url(&raw.verification_url, "Simkl verification")?;
         Ok(RelaySimklPinStart {
-            user_code: raw.user_code,
-            verification_url: raw.verification_url,
+            user_code,
+            verification_url,
             expires_in: raw.expires_in.clamp(60, 1800),
             interval: raw.interval.clamp(2, 30),
         })
@@ -551,11 +581,22 @@ impl RelayOAuthClient {
         }
         let raw: Raw =
             serde_json::from_slice(&bytes).context("Invalid relay MDBList device start response")?;
+        let device_code =
+            require_non_blank(&raw.device_code, "device_code", "MDBList device start")?;
+        let user_code = require_non_blank(&raw.user_code, "user_code", "MDBList device start")?;
+        let verification_uri =
+            validate_relay_user_url(&raw.verification_uri, "MDBList verification")?;
+        let verification_uri_complete = raw
+            .verification_uri_complete
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| validate_relay_user_url(s, "MDBList verification_uri_complete"))
+            .transpose()?;
         Ok(RelayMdbListDeviceStart {
-            device_code: SecretString::from(raw.device_code),
-            user_code: raw.user_code,
-            verification_uri: raw.verification_uri,
-            verification_uri_complete: raw.verification_uri_complete,
+            device_code: SecretString::from(device_code),
+            user_code,
+            verification_uri,
+            verification_uri_complete,
             expires_in: raw.expires_in.clamp(60, 1800),
             interval: raw.interval.clamp(2, 30),
         })
@@ -614,10 +655,13 @@ impl RelayOAuthClient {
         }
         let raw: Raw = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid relay {provider} OAuth start response"))?;
+        let state = require_non_blank(&raw.state, "state", provider)?;
+        let poll_secret = require_non_blank(&raw.poll_secret, "poll_secret", provider)?;
+        let authorize_url = validate_relay_user_url(&raw.authorize_url, &format!("{provider} authorize"))?;
         Ok(RelayCallbackStart {
-            state: raw.state,
-            poll_secret: SecretString::from(raw.poll_secret),
-            authorize_url: raw.authorize_url,
+            state,
+            poll_secret: SecretString::from(poll_secret),
+            authorize_url,
             expires_in: raw.expires_in.clamp(60, 900),
             interval: raw.interval.clamp(2, 30),
         })
@@ -705,8 +749,8 @@ fn parse_generic_poll_response(bytes: &[u8], label: &str) -> Result<RelayOAuthPo
         }
         "pending" => Ok(RelayOAuthPollResult::Pending),
         "slow_down" => Ok(RelayOAuthPollResult::SlowDown),
-        "denied" | "denied_or_expired" => Ok(RelayOAuthPollResult::Denied),
-        "expired" => Ok(RelayOAuthPollResult::Expired),
+        "denied" => Ok(RelayOAuthPollResult::Denied),
+        "expired" | "denied_or_expired" => Ok(RelayOAuthPollResult::Expired),
         other => bail!("Unexpected relay {label} poll status '{other}'"),
     }
 }
@@ -724,12 +768,15 @@ fn parse_generic_token_response(bytes: &[u8], label: &str) -> Result<RelayOAuthT
     }
     let raw: Raw = serde_json::from_slice(bytes)
         .with_context(|| format!("Invalid relay {label} token response"))?;
+    let access_token = require_non_blank(&raw.access_token, "access_token", label)?;
+    let refresh_token = raw
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(SecretString::from);
     Ok(RelayOAuthToken {
-        access_token: SecretString::from(raw.access_token),
-        refresh_token: raw
-            .refresh_token
-            .filter(|s| !s.trim().is_empty())
-            .map(SecretString::from),
+        access_token: SecretString::from(access_token),
+        refresh_token,
         expires_in: raw.expires_in,
         token_type: raw.token_type,
     })

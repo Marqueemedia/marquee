@@ -22,7 +22,7 @@ use super::http_fetch::{
     validate_custom_auth_header_name, validate_feed_url,
 };
 use super::rss_parser::{RssParseOptions, parse_feed_xml};
-use super::{ExternalListItem, ImportListProvider};
+use super::{ImportListFetchResult, ImportListProvider};
 
 /// Provider-specific configuration stored in `import_lists.config_json` for Custom RSS/Atom feeds.
 ///
@@ -117,7 +117,7 @@ impl CustomRssImportListProvider {
             .map(|sec| (self.config.resolved_auth_header_name(), sec))
     }
 
-    async fn fetch_rss_items(&self, effective_limit: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_rss_items(&self, effective_limit: usize) -> Result<ImportListFetchResult> {
         self.config.validate()?;
         let bytes = fetch_feed_bytes(
             &self.http,
@@ -136,7 +136,7 @@ impl CustomRssImportListProvider {
         .await?;
 
         let xml = String::from_utf8(bytes).context("Custom RSS feed response was not valid UTF-8")?;
-        parse_feed_xml(
+        let parsed = parse_feed_xml(
             &xml,
             RssParseOptions {
                 default_media_type: self.config.default_media_type,
@@ -145,7 +145,8 @@ impl CustomRssImportListProvider {
                 scan_description_for_ids: true,
             },
             effective_limit,
-        )
+        )?;
+        Ok(ImportListFetchResult::new(parsed.items, parsed.truncated))
     }
 }
 
@@ -155,7 +156,7 @@ impl ImportListProvider for CustomRssImportListProvider {
         ImportListProviderType::CustomRss
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
         self.fetch_rss_items(effective_limit).await
     }
@@ -251,7 +252,7 @@ mod tests {
             },
             Some(SecretString::from("Bearer rss-tok-123".to_string())),
         );
-        let rss_items = rss_provider.fetch_items(50).await.unwrap();
+        let rss_items = rss_provider.fetch_items(50).await.unwrap().items;
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(rss_items.len(), 3);
         assert_eq!(rss_items[0].title, "Interstellar");
@@ -279,7 +280,7 @@ mod tests {
             },
             None,
         );
-        let atom_items = atom_provider.fetch_items(50).await.unwrap();
+        let atom_items = atom_provider.fetch_items(50).await.unwrap().items;
         assert_eq!(atom_items.len(), 1);
         assert_eq!(atom_items[0].media_type, MediaType::Series);
         assert_eq!(atom_items[0].tvdb_id, Some(403294));

@@ -1,18 +1,18 @@
 //! Import list provenance tracking and `sync_level` reconciliation for dropped items.
 //!
 //! Owns `record_managed_target_provenance` and `reconcile_sync_level` over
-//! `import_list_managed_targets` and `import_list_items`. Does *not* own provider fetching
-//! or item addition (`import_lists::sync`).
-//! Invariants: empty upstream fetches never trigger reconciliation (guarded by caller);
-//! targets managed by or currently present in any other enabled global `AddToLibrary` list
-//! are skipped; `remove_and_keep_files` always preserves files on disk.
+//! `import_list_managed_targets` and `import_list_items`. Does *not* own provider fetching (`sync/`).
+//! Invariants: fails closed on DB errors (never `.unwrap_or_default()`), chunks `.is_in(...)` at 500,
+//! honors `CancellationToken`, and skips targets owned by other enabled global `AddToLibrary` lists.
 
 use std::collections::HashSet;
 
 use chrono::Utc;
 use marquee_db::entities::{import_list_items, import_list_managed_targets, import_lists};
 use marquee_domain::{ImportListAction, ImportListSyncLevel, VersionTargetId};
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+use tokio_util::sync::CancellationToken;
 
 use super::ImportListService;
 use super::resolve::ResolvedListItem;
@@ -61,8 +61,11 @@ impl ImportListService {
         &self,
         list: &ImportListView,
         resolved: &[ResolvedListItem],
+        cancel: &CancellationToken,
         outcome: &mut ImportListSyncOutcome,
-    ) {
+    ) -> Result<(), CoreError> {
+        const DB_CHUNK_SIZE: usize = 500;
+
         let active_keys: HashSet<(String, i32)> = resolved
             .iter()
             .map(|item| (item.media_type.as_str().to_string(), item.tmdb_id))
@@ -70,19 +73,16 @@ impl ImportListService {
 
         let (managed, other_managed_target_ids, other_active_keys) = {
             let conn = self.db.read().conn();
-            let Ok(rows) = import_list_managed_targets::Entity::find()
+            let rows = import_list_managed_targets::Entity::find()
                 .filter(import_list_managed_targets::Column::ImportListId.eq(list.id.as_i64()))
                 .all(conn)
-                .await
-            else {
-                return;
-            };
+                .await?;
             let dropped: Vec<import_list_managed_targets::Model> = rows
                 .into_iter()
                 .filter(|r| !active_keys.contains(&(r.media_type.clone(), r.tmdb_id)))
                 .collect();
             if dropped.is_empty() {
-                return;
+                return Ok(());
             }
             let target_ids: Vec<i64> = dropped.iter().map(|r| r.version_target_id).collect();
             let other_list_ids: HashSet<i64> = import_lists::Entity::find()
@@ -91,38 +91,47 @@ impl ImportListService {
                 .filter(import_lists::Column::OwnerUserId.is_null())
                 .filter(import_lists::Column::Id.ne(list.id.as_i64()))
                 .all(conn)
-                .await
-                .unwrap_or_default()
+                .await?
                 .into_iter()
                 .map(|l| l.id)
                 .collect();
             let mut shared: HashSet<i64> = HashSet::new();
             let mut other_keys: HashSet<(String, i32)> = HashSet::new();
             if !other_list_ids.is_empty() {
-                for row in import_list_managed_targets::Entity::find()
-                    .filter(import_list_managed_targets::Column::VersionTargetId.is_in(target_ids))
-                    .all(conn)
-                    .await
-                    .unwrap_or_default()
-                {
-                    if other_list_ids.contains(&row.import_list_id) {
-                        shared.insert(row.version_target_id);
+                for chunk in target_ids.chunks(DB_CHUNK_SIZE) {
+                    for row in import_list_managed_targets::Entity::find()
+                        .filter(
+                            import_list_managed_targets::Column::VersionTargetId
+                                .is_in(chunk.iter().copied()),
+                        )
+                        .all(conn)
+                        .await?
+                    {
+                        if other_list_ids.contains(&row.import_list_id) {
+                            shared.insert(row.version_target_id);
+                        }
                     }
                 }
                 let other_ids_vec: Vec<i64> = other_list_ids.iter().copied().collect();
-                for item_row in import_list_items::Entity::find()
-                    .filter(import_list_items::Column::ImportListId.is_in(other_ids_vec))
-                    .all(conn)
-                    .await
-                    .unwrap_or_default()
-                {
-                    other_keys.insert((item_row.media_type, item_row.tmdb_id));
+                for chunk in other_ids_vec.chunks(DB_CHUNK_SIZE) {
+                    for item_row in import_list_items::Entity::find()
+                        .filter(
+                            import_list_items::Column::ImportListId.is_in(chunk.iter().copied()),
+                        )
+                        .all(conn)
+                        .await?
+                    {
+                        other_keys.insert((item_row.media_type, item_row.tmdb_id));
+                    }
                 }
             }
             (dropped, shared, other_keys)
         };
 
         for row in managed {
+            if cancel.is_cancelled() {
+                break;
+            }
             if other_managed_target_ids.contains(&row.version_target_id)
                 || other_active_keys.contains(&(row.media_type.clone(), row.tmdb_id))
             {
@@ -173,7 +182,7 @@ impl ImportListService {
                             tracing::warn!(
                                 import_list_id = list.id.as_i64(),
                                 version_target_id = row.version_target_id,
-                                error = %err,
+                                error = %redact_secrets_in_text(&err.to_string()),
                                 "Failed unmonitoring dropped import list item"
                             );
                             outcome.errors += 1;
@@ -190,7 +199,7 @@ impl ImportListService {
                             tracing::warn!(
                                 import_list_id = list.id.as_i64(),
                                 version_target_id = row.version_target_id,
-                                error = %err,
+                                error = %redact_secrets_in_text(&err.to_string()),
                                 "Failed removing dropped import list item"
                             );
                             outcome.errors += 1;
@@ -199,6 +208,7 @@ impl ImportListService {
                 }
             }
         }
+        Ok(())
     }
 
 }

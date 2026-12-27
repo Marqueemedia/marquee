@@ -362,7 +362,7 @@ pub async fn rotate_database_secret_key(
                 if let Some(ref ct) = row.secret_enc
                     && !ct.trim().is_empty()
                 {
-                    let aad = format!("import_list:{}:secret", row.id).into_bytes();
+                    let aad = crate::import_lists::import_list_secret_aad(row.id).into_bytes();
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
                     let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
                     let mut am: import_lists::ActiveModel = row.into();

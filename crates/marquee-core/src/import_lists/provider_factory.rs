@@ -1,18 +1,13 @@
-//! Runtime Import List provider construction, secret resolution, dry-run testing, and
-//! MDBList browsing.
+//! Runtime Import List provider construction, secret resolution, testing, and MDBList browsing.
 //!
-//! Owns `ImportListService` methods `test_list`, `test_list_for_actor`, `browse_mdblist_lists`,
-//! `resolve_list_secret`, `resolve_saved_secret_for_test`, and `build_provider`.
-//! Does *not* own DB CRUD (`import_lists::service`), OAuth start/poll (`import_lists::oauth`),
-//! or scheduled sync execution (`import_lists::sync`).
-//! Invariants: external HTTP runs outside DB transactions; saved secrets are guarded by
-//! `ensure_saved_secret_reuse_safe`; OAuth providers (`Trakt`, `MdbList`, `MyAnimeList`) retry
-//! once with `force_oauth_refresh = true` on unauthorized errors; Simkl extracts optional
-//! `client_id` from `SimklStoredSecret` JSON.
+//! Owns `test_list*`, `browse_mdblist_lists*`, `resolve_list_secret*`,
+//! `read_list_secret_and_ciphertext`, and `build_provider`. Does *not* own CRUD (`service.rs`),
+//! OAuth start/poll (`oauth/`), or sync execution (`sync/`).
+//! Invariants: external HTTP runs outside write TXs; user-pasted `secret_override` strings never
+//! trigger OAuth bundle parsing or relay refreshes; personal lists block arbitrary URL feeds.
 
 use marquee_db::entities::import_lists;
 use marquee_domain::{ImportListId, ImportListProviderType, UserId};
-use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::lists::{ImportListProviderClient, build_import_list_provider};
 use marquee_integrations::metadata::TmdbV4UserClient;
 use marquee_integrations::{ImportListProvider, MdbListApiError, MdbListSummary};
@@ -26,9 +21,20 @@ use super::oauth::{SimklStoredSecret, TmdbV4StoredSecret, is_oauth_unauthorized_
 use super::types::{ImportListTestOutcome, ListOwnerScope};
 use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, scrub_secret_message,
-    validate_provider_config, validate_provider_secret,
+    validate_oauth_handle, validate_provider_config, validate_provider_secret,
 };
 use crate::error::CoreError;
+
+/// Provenance of a raw secret passed into [`ImportListService::build_provider`].
+///
+/// Only `SavedOrGrant` secrets may be parsed as internal OAuth token bundles or trigger
+/// authenticated Metadata Relay refresh-token exchanges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SecretSource {
+    None,
+    ManualOverride,
+    SavedOrGrant,
+}
 
 impl ImportListService {
     pub async fn test_list(
@@ -85,6 +91,7 @@ impl ImportListService {
         clear_secret: bool,
         actor_user_id: UserId,
     ) -> Result<ImportListTestOutcome, CoreError> {
+        super::personal::reject_personal_arbitrary_feed(provider)?;
         self.test_list_scoped(
             provider,
             config,
@@ -130,18 +137,14 @@ impl ImportListService {
                 Some("secret_override"),
             ));
         }
-        if clean_gid.is_some()
-            && provider != ImportListProviderType::Trakt
-            && self
-                .provider_oauth_grants
-                .get(clean_gid.unwrap_or_default())
-                .await
-                .is_none()
-        {
-            return Err(CoreError::validation(
-                "OAuth authorization expired or invalid for this provider; please reconnect and try again",
-                Some("oauth_grant_id"),
-            ));
+        if let Some(gid) = clean_gid {
+            let _ = validate_oauth_handle(gid, "oauth_grant_id")?;
+            if self.provider_oauth_grants.get(gid).await.is_none() {
+                return Err(CoreError::validation(
+                    "OAuth authorization expired or invalid for this provider; please reconnect and try again",
+                    Some("oauth_grant_id"),
+                ));
+            }
         }
         if has_explicit_override
             && let Some(raw) = override_secret
@@ -149,30 +152,33 @@ impl ImportListService {
             validate_provider_secret(provider, config, raw)?;
         }
         // Only persist refreshed tokens back to `saved_list_id` when the secret actually came from
-        // `saved_list_id` (never when testing an unsaved `grant_id`, manual override, or cleared secret).
-        let (effective_key, persist_list_id) = if explicit_clear {
-            (None, None)
+        // `saved_list_id`, and only treat JSON as a refreshable OAuth bundle for SavedOrGrant.
+        let (effective_key, persist_list_id, secret_source) = if explicit_clear {
+            (None, None, SecretSource::None)
         } else if let Some(gid) = clean_gid {
-            let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
-                self.resolve_provider_grant_secret(gid, provider, actor_user_id)
-                    .await?
-            } else {
-                self.resolve_trakt_grant_secret(gid, actor_user_id).await?
-            };
-            (Some(resolved), None)
+            let resolved = self
+                .resolve_provider_grant_secret(gid, provider, actor_user_id)
+                .await?;
+            (Some(resolved), None, SecretSource::SavedOrGrant)
         } else if has_explicit_override {
             (
                 self.resolve_list_secret(override_secret, None, Some(provider))
                     .await?,
                 None,
+                SecretSource::ManualOverride,
             )
         } else if let Some(lid) = saved_list_id {
             let saved_secret = self
                 .resolve_saved_secret_for_test_scoped(provider, config, lid, scope)
                 .await?;
-            (saved_secret, Some(lid))
+            let src = if saved_secret.is_some() {
+                SecretSource::SavedOrGrant
+            } else {
+                SecretSource::None
+            };
+            (saved_secret, Some(lid), src)
         } else {
-            (None, None)
+            (None, None, SecretSource::None)
         };
         let allow_global_mdblist_fallback = scope == ListOwnerScope::GlobalOnly;
         let provider_impl = self
@@ -180,6 +186,7 @@ impl ImportListService {
                 provider,
                 config,
                 effective_key.as_deref().map(String::as_str),
+                secret_source,
                 persist_list_id,
                 clean_gid,
                 false,
@@ -187,19 +194,20 @@ impl ImportListService {
             )
             .await?;
         let items = match provider_impl.fetch_items(5).await {
-            Ok(items) => items,
-            Err(e) if effective_key.is_some() && is_oauth_unauthorized_error(provider, &e) => {
+            Ok(res) => res.items,
+            Err(e)
+                if secret_source == SecretSource::SavedOrGrant
+                    && effective_key.is_some()
+                    && is_oauth_unauthorized_error(provider, &e) =>
+            {
                 let retry_key = if let Some(gid) = clean_gid {
-                    let resolved = if self.provider_oauth_grants.get(gid).await.is_some() {
+                    Some(
                         self.resolve_provider_grant_secret(gid, provider, actor_user_id)
-                            .await?
-                    } else {
-                        self.resolve_trakt_grant_secret(gid, actor_user_id).await?
-                    };
-                    Some(resolved)
+                            .await?,
+                    )
                 } else {
                     self.resolve_list_secret_scoped(
-                        override_secret,
+                        None,
                         persist_list_id,
                         Some(provider),
                         Some(scope),
@@ -211,18 +219,23 @@ impl ImportListService {
                         provider,
                         config,
                         retry_key.as_deref().map(String::as_str),
+                        SecretSource::SavedOrGrant,
                         persist_list_id,
                         clean_gid,
                         true,
                         allow_global_mdblist_fallback,
                     )
                     .await?;
-                refreshed.fetch_items(5).await.map_err(|retry_err| {
-                    CoreError::External(scrub_secret_message(
-                        &retry_err.to_string(),
-                        retry_key.as_deref().map(String::as_str),
-                    ))
-                })?
+                refreshed
+                    .fetch_items(5)
+                    .await
+                    .map(|res| res.items)
+                    .map_err(|retry_err| {
+                        CoreError::External(scrub_secret_message(
+                            &retry_err.to_string(),
+                            retry_key.as_deref().map(String::as_str),
+                        ))
+                    })?
             }
             Err(e) => {
                 return Err(CoreError::External(scrub_secret_message(
@@ -306,7 +319,10 @@ impl ImportListService {
 
         let clean_gid = grant_id.map(str::trim).filter(|s| !s.is_empty());
         let clean_override = secret_override.map(str::trim).filter(|s| !s.is_empty());
-        let (raw_secret, persist_list_id) = if let Some(gid) = clean_gid {
+        if let Some(ov) = clean_override {
+            validate_provider_secret(ImportListProviderType::MdbList, &serde_json::json!({}), ov)?;
+        }
+        let (raw_secret, persist_list_id, secret_source) = if let Some(gid) = clean_gid {
             let resolved = self
                 .resolve_provider_grant_secret(
                     gid,
@@ -314,9 +330,13 @@ impl ImportListService {
                     Some(actor_user_id),
                 )
                 .await?;
-            (Some(resolved), None)
+            (Some(resolved), None, SecretSource::SavedOrGrant)
         } else if let Some(ov) = clean_override {
-            (Some(Zeroizing::new(ov.to_string())), None)
+            (
+                Some(Zeroizing::new(ov.to_string())),
+                None,
+                SecretSource::ManualOverride,
+            )
         } else if let Some(lid) = saved_list_id {
             let saved = self
                 .resolve_list_secret_scoped(
@@ -326,9 +346,14 @@ impl ImportListService {
                     Some(owner_scope),
                 )
                 .await?;
-            (saved, Some(lid))
+            let src = if saved.is_some() {
+                SecretSource::SavedOrGrant
+            } else {
+                SecretSource::None
+            };
+            (saved, Some(lid), src)
         } else {
-            (None, None)
+            (None, None, SecretSource::None)
         };
 
         if matches!(owner_scope, ListOwnerScope::OwnedBy(_)) && raw_secret.is_none() {
@@ -338,19 +363,16 @@ impl ImportListService {
             ));
         }
 
-        let is_oauth_bundle = raw_secret
-            .as_deref()
-            .map(String::as_str)
-            .map(str::trim)
-            .is_some_and(|s| s.starts_with('{'));
-
-        let build_client = |raw: Option<Zeroizing<String>>, force_refresh: bool| async move {
-            let effective_key = if raw
+        // Never treat user-pasted `secret_override` strings as refreshable OAuth token bundles.
+        let is_oauth_bundle = secret_source == SecretSource::SavedOrGrant
+            && raw_secret
                 .as_deref()
                 .map(String::as_str)
                 .map(str::trim)
-                .is_some_and(|s| s.starts_with('{'))
-            {
+                .is_some_and(|s| s.starts_with('{'));
+
+        let build_client = |raw: Option<Zeroizing<String>>, force_refresh: bool| async move {
+            let effective_key = if is_oauth_bundle {
                 self.resolve_refreshable_oauth_token(
                     ImportListProviderType::MdbList,
                     raw.as_deref().map(String::as_str),
@@ -406,15 +428,19 @@ impl ImportListService {
                     )
                     .await?
                 } else {
-                    raw_secret
+                    raw_secret.clone()
                 };
-                let refreshed_client = build_client(retry_secret, true).await?;
-                fetch_summaries(refreshed_client)
-                    .await
-                    .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
+                let refreshed_client = build_client(retry_secret.clone(), true).await?;
+                fetch_summaries(refreshed_client).await.map_err(|e| {
+                    CoreError::External(scrub_secret_message(
+                        &e.to_string(),
+                        retry_secret.as_deref().map(String::as_str),
+                    ))
+                })
             }
-            Err(err) => Err(CoreError::External(redact_secrets_in_text(
+            Err(err) => Err(CoreError::External(scrub_secret_message(
                 &err.to_string(),
+                raw_secret.as_deref().map(String::as_str),
             ))),
         }
     }
@@ -516,17 +542,59 @@ impl ImportListService {
         Ok(None)
     }
 
+    /// Reads both the stored ciphertext (for CAS updates during OAuth refresh) and the
+    /// decrypted plaintext secret for `list_id`.
+    pub(super) async fn read_list_secret_and_ciphertext(
+        &self,
+        list_id: ImportListId,
+        expected_provider: ImportListProviderType,
+    ) -> Result<(Option<String>, Option<Zeroizing<String>>), CoreError> {
+        let row = import_lists::Entity::find_by_id(list_id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Import list {} not found", list_id.as_i64()))
+            })?;
+        if row.provider != expected_provider.as_str() {
+            return Err(CoreError::validation(
+                format!(
+                    "Saved import list {} belongs to provider '{}', not '{}'",
+                    list_id.as_i64(),
+                    row.provider,
+                    expected_provider.as_str()
+                ),
+                Some("saved_list_id"),
+            ));
+        }
+        let Some(enc) = row.secret_enc.filter(|s| !s.trim().is_empty()) else {
+            return Ok((None, None));
+        };
+        let aad = import_list_secret_aad(list_id.as_i64());
+        let decrypted = self
+            .secret_key
+            .decrypt_with_aad(&enc, aad.as_bytes())
+            .map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Decrypt import list secret failed: {e}"))
+            })?;
+        Ok((
+            Some(enc),
+            Some(Zeroizing::new(decrypted.expose_secret().to_string())),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_provider(
         &self,
         provider: ImportListProviderType,
         config: &Value,
         override_secret: Option<&str>,
+        secret_source: SecretSource,
         saved_list_id: Option<ImportListId>,
         grant_id: Option<&str>,
         force_oauth_refresh: bool,
         allow_global_mdblist_fallback: bool,
     ) -> Result<Box<dyn ImportListProvider>, CoreError> {
+        let allow_oauth_refresh = secret_source == SecretSource::SavedOrGrant;
         let clean_secret = override_secret
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -539,10 +607,11 @@ impl ImportListService {
                         Some("secret_override"),
                     ));
                 }
-                // If an OAuth token bundle is stored in `secret_enc`, proactively refresh it via relay.
-                let effective_mdb_secret = if override_secret
-                    .map(str::trim)
-                    .is_some_and(|s| s.starts_with('{'))
+                // Only parse JSON / invoke relay refresh for server-side SavedOrGrant secrets.
+                let effective_mdb_secret = if allow_oauth_refresh
+                    && override_secret
+                        .map(str::trim)
+                        .is_some_and(|s| s.starts_with('{'))
                 {
                     self.resolve_refreshable_oauth_token(
                         ImportListProviderType::MdbList,
@@ -565,7 +634,9 @@ impl ImportListService {
                 )
             }
             ImportListProviderType::Trakt => {
-                let trakt_client = self.resolve_trakt_client(override_secret).await?;
+                let trakt_client = self
+                    .resolve_trakt_client(allow_oauth_refresh.then_some(override_secret).flatten())
+                    .await?;
                 let access_token = self
                     .resolve_trakt_access_token(
                         &trakt_client,
@@ -573,6 +644,7 @@ impl ImportListService {
                         saved_list_id,
                         grant_id,
                         force_oauth_refresh,
+                        allow_oauth_refresh,
                     )
                     .await?;
                 ImportListProviderClient::Trakt {
@@ -681,15 +753,18 @@ impl ImportListService {
                 base_url: None,
             },
             ImportListProviderType::MyAnimeList => {
-                let access_token = self
-                    .resolve_refreshable_oauth_token(
+                let access_token = if allow_oauth_refresh {
+                    self.resolve_refreshable_oauth_token(
                         ImportListProviderType::MyAnimeList,
                         override_secret,
                         saved_list_id,
                         grant_id,
                         force_oauth_refresh,
                     )
-                    .await?;
+                    .await?
+                } else {
+                    clean_secret
+                };
                 ImportListProviderClient::MyAnimeList {
                     http: self.http.clone(),
                     resilience: self.http_resilience.clone(),

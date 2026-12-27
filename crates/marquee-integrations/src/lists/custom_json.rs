@@ -26,7 +26,7 @@ use super::http_fetch::{
     sanitize_https_poster_url, validate_custom_auth_header_name, validate_feed_url,
 };
 use super::rss_parser::parse_leading_imdb_id;
-use super::{ExternalListItem, ImportListProvider};
+use super::{ExternalListItem, ImportListFetchResult, ImportListProvider};
 
 const MAX_SCANNED_JSON_ENTRIES: usize = 5_000;
 const MAX_OVERVIEW_CHARS: usize = 1_000;
@@ -124,7 +124,7 @@ impl CustomJsonImportListProvider {
             .map(|sec| (self.config.resolved_auth_header_name(), sec))
     }
 
-    async fn fetch_json_items(&self, effective_limit: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_json_items(&self, effective_limit: usize) -> Result<ImportListFetchResult> {
         self.config.validate()?;
         let bytes = fetch_feed_bytes(
             &self.http,
@@ -142,7 +142,11 @@ impl CustomJsonImportListProvider {
         )
         .await?;
 
-        parse_custom_json_items(&bytes, self.config.default_media_type, effective_limit)
+        parse_custom_json_items_with_truncation(
+            &bytes,
+            self.config.default_media_type,
+            effective_limit,
+        )
     }
 }
 
@@ -152,7 +156,7 @@ impl ImportListProvider for CustomJsonImportListProvider {
         ImportListProviderType::CustomJson
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
         self.fetch_json_items(effective_limit).await
     }
@@ -194,6 +198,15 @@ pub fn parse_custom_json_items(
     default_media_type: MediaType,
     max_items: usize,
 ) -> Result<Vec<ExternalListItem>> {
+    Ok(parse_custom_json_items_with_truncation(bytes, default_media_type, max_items)?.items)
+}
+
+/// Parses a Custom JSON payload returning both deduplicated items and whether entry/limit caps truncated the feed.
+pub fn parse_custom_json_items_with_truncation(
+    bytes: &[u8],
+    default_media_type: MediaType,
+    max_items: usize,
+) -> Result<ImportListFetchResult> {
     let clean_bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let root: Value =
         serde_json::from_slice(clean_bytes).context("Invalid Custom JSON feed payload")?;
@@ -224,11 +237,9 @@ pub fn parse_custom_json_items(
     let limit = max_items.clamp(1, 500);
     let mut items = Vec::with_capacity(array.len().min(limit));
     let mut seen: HashSet<JsonDedupKey> = HashSet::new();
+    let mut truncated = array.len() > MAX_SCANNED_JSON_ENTRIES;
 
     for entry in array.iter().take(MAX_SCANNED_JSON_ENTRIES) {
-        if items.len() >= limit {
-            break;
-        }
         let Some(obj) = entry.as_object() else {
             continue;
         };
@@ -236,11 +247,15 @@ pub fn parse_custom_json_items(
             parse_json_item_object(obj, envelope_fallback_mt, items.len() as i32 + 1)
             && seen.insert(json_dedup_key(&item))
         {
+            if items.len() >= limit {
+                truncated = true;
+                break;
+            }
             items.push(item);
         }
     }
 
-    Ok(items)
+    Ok(ImportListFetchResult::new(items, truncated))
 }
 
 fn parse_json_item_object(
@@ -481,7 +496,7 @@ mod tests {
             },
             Some(SecretString::from("custom-secret-999".to_string())),
         );
-        let items = radarr_provider.fetch_items(50).await.unwrap();
+        let items = radarr_provider.fetch_items(50).await.unwrap().items;
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].tmdb_id, Some(603));
@@ -503,7 +518,7 @@ mod tests {
             },
             None,
         );
-        let sl_items = stevenlu.fetch_items(50).await.unwrap();
+        let sl_items = stevenlu.fetch_items(50).await.unwrap().items;
         assert_eq!(sl_items.len(), 1);
         assert_eq!(sl_items[0].title, "Oppenheimer");
         assert_eq!(sl_items[0].imdb_id.as_deref(), Some("tt15398776"));
@@ -586,7 +601,7 @@ mod tests {
             },
             Some(SecretString::from("top-secret-header".to_string())),
         );
-        let items = cross_origin.fetch_items(10).await.unwrap();
+        let items = cross_origin.fetch_items(10).await.unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].tmdb_id, Some(123));
 

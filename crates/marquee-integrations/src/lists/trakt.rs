@@ -1,12 +1,10 @@
-//! Trakt import list provider adapter (full Sonarr v5 / Radarr parity).
+//! Trakt import list provider adapter (charts, custom lists, and user feeds).
 //!
 //! Owns [`TraktImportConfig`], [`TraktImportListKind`], [`TraktMediaScope`], and
-//! [`TraktImportListProvider`] implementing [`ImportListProvider`] over [`TraktClient`].
-//! Supports global charts (Trending, Popular, Anticipated, Box Office, Watched, Collected,
-//! Favorited + period/query filters), public/private custom user lists, and user feeds
-//! (Watchlist, Watched, Collection, Recommendations).
-//! Does *not* own DB persistence, OAuth token storage/refresh, or catalog mutations
-//! (`marquee-core::import_lists`).
+//! [`TraktImportListProvider`] over [`TraktClient`]. Does *not* own DB persistence, OAuth storage,
+//! or catalog mutations (`marquee-core::import_lists`).
+//! Invariants: interleaves movies/shows when `media_scope == All`, keeps constant page sizes, and
+//! reports `truncated` when page/item caps stop fetching early.
 
 use std::collections::HashSet;
 
@@ -23,7 +21,7 @@ use crate::metadata::{
     TraktUserFeed, parse_trakt_list_url, validate_trakt_slug_segment,
 };
 
-use super::{ExternalListItem, ImportListProvider};
+use super::{ExternalListItem, ImportListFetchResult, ImportListProvider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -293,18 +291,24 @@ fn interleave_buckets(
     collected: &mut Vec<ExternalListItem>,
     seen: &mut HashSet<TraktDedupKey>,
     limit: usize,
-) {
+) -> bool {
+    let mut overflow = false;
     let max_bucket = buckets.iter().map(Vec::len).max().unwrap_or(0);
     for idx in 0..max_bucket {
         for bucket in &buckets {
             if let Some(item) = bucket.get(idx) {
-                push_deduped(collected, seen, item.clone(), limit);
+                if collected.len() >= limit {
+                    overflow = true;
+                } else {
+                    push_deduped(collected, seen, item.clone(), limit);
+                }
             }
         }
-        if collected.len() >= limit {
+        if overflow {
             break;
         }
     }
+    overflow
 }
 
 #[async_trait]
@@ -313,12 +317,13 @@ impl ImportListProvider for TraktImportListProvider {
         ImportListProviderType::Trakt
     }
 
-    async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+    async fn fetch_items(&self, max_items: usize) -> Result<ImportListFetchResult> {
         const MAX_PAGES: u32 = 5;
         self.config.validate()?;
         let effective_limit = (self.config.limit.clamp(1, 500) as usize).min(max_items.max(1));
         let mut collected = Vec::with_capacity(effective_limit.min(100));
         let mut seen = HashSet::new();
+        let mut truncated = false;
 
         match self.config.list_kind {
             TraktImportListKind::Chart => {
@@ -359,18 +364,28 @@ impl ImportListProvider for TraktImportListProvider {
                             break;
                         }
                         bucket.extend(resp.items);
-                        if resp.page_count.is_some_and(|pc| page >= pc)
-                            || (resp.raw_count as u32) < page_size
-                        {
+                        let more_pages = resp
+                            .page_count
+                            .map(|pc| page < pc)
+                            .unwrap_or((resp.raw_count as u32) >= page_size);
+                        if !more_pages {
+                            break;
+                        }
+                        if bucket.len() >= per_kind_limit || page >= MAX_PAGES {
+                            truncated = true;
                             break;
                         }
                         page += 1;
                     }
-                    bucket.truncate(per_kind_limit);
+                    if bucket.len() > per_kind_limit {
+                        truncated = true;
+                        bucket.truncate(per_kind_limit);
+                    }
                     buckets.push(bucket);
                 }
                 // Interleave movies & shows when media_scope == All so Discover shelves stay balanced.
-                interleave_buckets(buckets, &mut collected, &mut seen, effective_limit);
+                truncated |=
+                    interleave_buckets(buckets, &mut collected, &mut seen, effective_limit);
             }
             TraktImportListKind::CustomList => {
                 let (username, list_slug) = self.config.resolve_custom_list_target()?;
@@ -393,11 +408,21 @@ impl ImportListProvider for TraktImportListProvider {
                         break;
                     }
                     for item in resp.items {
+                        if collected.len() >= effective_limit {
+                            truncated = true;
+                            break;
+                        }
                         push_deduped(&mut collected, &mut seen, item, effective_limit);
                     }
-                    if resp.page_count.is_some_and(|pc| page >= pc)
-                        || (resp.raw_count as u32) < page_size
-                    {
+                    let more_pages = resp
+                        .page_count
+                        .map(|pc| page < pc)
+                        .unwrap_or((resp.raw_count as u32) >= page_size);
+                    if !more_pages {
+                        break;
+                    }
+                    if collected.len() >= effective_limit || page >= MAX_PAGES {
+                        truncated = true;
                         break;
                     }
                     page += 1;
@@ -439,22 +464,32 @@ impl ImportListProvider for TraktImportListProvider {
                             break;
                         }
                         bucket.extend(resp.items);
-                        if resp.page_count.is_some_and(|pc| page >= pc)
-                            || (resp.raw_count as u32) < page_size
-                        {
+                        let more_pages = resp
+                            .page_count
+                            .map(|pc| page < pc)
+                            .unwrap_or((resp.raw_count as u32) >= page_size);
+                        if !more_pages {
+                            break;
+                        }
+                        if bucket.len() >= per_kind_limit || page >= MAX_PAGES {
+                            truncated = true;
                             break;
                         }
                         page += 1;
                     }
-                    bucket.truncate(per_kind_limit);
+                    if bucket.len() > per_kind_limit {
+                        truncated = true;
+                        bucket.truncate(per_kind_limit);
+                    }
                     buckets.push(bucket);
                 }
                 // Interleave movies & shows when media_scope == All so movies never starve shows.
-                interleave_buckets(buckets, &mut collected, &mut seen, effective_limit);
+                truncated |=
+                    interleave_buckets(buckets, &mut collected, &mut seen, effective_limit);
             }
         }
 
-        Ok(collected)
+        Ok(ImportListFetchResult::new(collected, truncated))
     }
 
     async fn test_connection(&self) -> Result<()> {
@@ -528,7 +563,7 @@ mod tests {
             Some(SecretString::from("tok-xyz".to_string())),
         );
 
-        let items = provider.fetch_items(25).await.unwrap();
+        let items = provider.fetch_items(25).await.unwrap().items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].media_type, MediaType::Movie);
         assert_eq!(items[0].tmdb_id, Some(603));
@@ -606,7 +641,7 @@ mod tests {
             None,
         );
 
-        let items = provider.fetch_items(120).await.unwrap();
+        let items = provider.fetch_items(120).await.unwrap().items;
         assert_eq!(items.len(), 120);
         assert_eq!(items[0].tmdb_id, Some(1001));
         assert_eq!(items[119].tmdb_id, Some(1120));
@@ -665,7 +700,7 @@ mod tests {
             Some(SecretString::from("tok-1".to_string())),
         );
 
-        let items = provider.fetch_items(5).await.unwrap();
+        let items = provider.fetch_items(5).await.unwrap().items;
         assert_eq!(items.len(), 5);
         assert_eq!(
             items.iter().filter(|i| i.media_type == MediaType::Movie).count(),
