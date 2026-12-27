@@ -354,6 +354,20 @@ pub fn target_search_dedup_key(target_id: impl std::fmt::Display) -> String {
     format!("target_search:{target_id}")
 }
 
+/// Returns an episode- or season-scoped dedup key when searching a single episode/season
+/// so parallel retries on different episodes of the same series do not deduplicate each other.
+pub fn target_search_scoped_dedup_key(
+    target_id: impl std::fmt::Display,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> String {
+    match (season, episode) {
+        (Some(s), Some(e)) => format!("target_search:{target_id}:s{s}:e{e}"),
+        (Some(s), None) => format!("target_search:{target_id}:s{s}"),
+        _ => target_search_dedup_key(target_id),
+    }
+}
+
 pub fn library_scan_dedup_key(library_id: impl std::fmt::Display) -> String {
     format!("scan:library:{library_id}")
 }

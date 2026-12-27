@@ -92,6 +92,7 @@ pub(super) async fn create_target(
                 source_kind: body.source_kind,
                 tag_ids: body.tag_ids,
                 inherit_library_defaults: body.inherit_library_defaults,
+                inherit_library_default_tags: body.inherit_library_default_tags,
             },
             body.routing_mode.unwrap_or(RoutingMode::Auto),
             body.routed_by_rule_id,

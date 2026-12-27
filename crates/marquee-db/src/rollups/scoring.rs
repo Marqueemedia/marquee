@@ -84,7 +84,7 @@ pub(super) fn hdr_rank(raw: &str) -> u8 {
     }
 }
 
-pub(super) fn file_source_name(file: &media_files::Model) -> &str {
+pub fn file_source_name(file: &media_files::Model) -> &str {
     file.original_filename
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -93,7 +93,7 @@ pub(super) fn file_source_name(file: &media_files::Model) -> &str {
 
 /// Parses `file_source_name(file)` and overlays persisted probed/edited `media_files` columns
 /// so offline rollup scoring respects `ffprobe` streams and manual file edits.
-pub(super) fn parse_file_with_metadata(file: &media_files::Model) -> ParsedRelease {
+pub fn parse_file_with_metadata(file: &media_files::Model) -> ParsedRelease {
     let mut parsed = parse_release_name(file_source_name(file));
     if let Some(v) = file.resolution.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         parsed.resolution = Some(v.to_string());
@@ -178,6 +178,7 @@ pub(super) fn evaluate_file_simple(
 
 pub(super) fn compute_file_cf_score(
     file: &media_files::Model,
+    covered_ep_count: usize,
     runtime_mins: Option<i32>,
     original_language: Option<&str>,
     profile: &QualityProfile,
@@ -191,8 +192,14 @@ pub(super) fn compute_file_cf_score(
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
         .unwrap_or_default();
+    let raw_size = u64::try_from(file.size_bytes).ok().filter(|&s| s > 0);
+    let size_bytes = if covered_ep_count > 1 {
+        raw_size.map(|b| (b / (covered_ep_count as u64)).max(1))
+    } else {
+        raw_size
+    };
     let ctx = ScoreContext {
-        size_bytes: u64::try_from(file.size_bytes).ok().filter(|&s| s > 0),
+        size_bytes,
         runtime_mins,
         original_language,
         indexer_flags: &stored_flags,
@@ -204,8 +211,10 @@ pub(super) fn compute_file_cf_score(
         .custom_format_score
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn file_meets_cutoff(
     file: &media_files::Model,
+    covered_ep_count: usize,
     runtime_mins: Option<i32>,
     original_language: Option<&str>,
     profile: Option<&QualityProfile>,
@@ -281,6 +290,7 @@ pub(super) fn file_meets_cutoff(
             .map(|rs| {
                 compute_file_cf_score(
                     file,
+                    covered_ep_count,
                     runtime_mins,
                     original_language,
                     profile,

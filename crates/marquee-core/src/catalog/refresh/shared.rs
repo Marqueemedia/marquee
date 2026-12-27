@@ -209,6 +209,7 @@ pub(in crate::catalog::refresh) async fn maybe_merge_rematch_owner_in_tx(
 #[derive(Clone)]
 pub(in crate::catalog::refresh) struct RefreshedMediaFields {
     pub(in crate::catalog::refresh) title: String,
+    pub(in crate::catalog::refresh) original_title: Option<String>,
     pub(in crate::catalog::refresh) sort_title: String,
     pub(in crate::catalog::refresh) year: Option<i32>,
     pub(in crate::catalog::refresh) overview: Option<String>,
@@ -245,6 +246,9 @@ pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
     };
     let mut am: media_items::ActiveModel = model.into();
     am.title = Set(fields.title);
+    if fields.original_title.is_some() || is_rematch {
+        am.original_title = Set(fields.original_title);
+    }
     am.sort_title = Set(fields.sort_title);
     am.year = Set(fields.year);
     am.overview = Set(fields.overview);

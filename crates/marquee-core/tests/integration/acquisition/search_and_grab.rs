@@ -496,6 +496,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -508,6 +509,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -545,6 +547,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -619,6 +622,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1025,6 +1029,7 @@ async fn indexer_and_download_client_tags_route_search_and_grab() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![anime_tag.id],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1179,6 +1184,7 @@ async fn interactive_search_allows_targets_without_quality_profile_and_exposes_l
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1461,6 +1467,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
                 episodes: (1..=3)
                     .map(|n| UpsertEpisodeInput {
                         episode_number: n,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1496,6 +1503,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2012,6 +2020,7 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2040,6 +2049,7 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2281,6 +2291,7 @@ async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_s
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2330,6 +2341,7 @@ async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_s
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2407,6 +2419,7 @@ async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_s
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2598,6 +2611,7 @@ async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_s
                 episodes: (1..=3)
                     .map(|ep| UpsertEpisodeInput {
                         episode_number: ep,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -2632,6 +2646,7 @@ async fn sweep_skips_profileless_preair_and_active_claims_without_starving_and_s
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2774,4 +2789,402 @@ async fn rss_sync_ranks_candidates_across_feeds_before_grabbing() {
         .unwrap();
     assert_eq!(tracked.len(), 1);
     assert_eq!(tracked[0].release_title, "Inception.2010.2160p.UHD.BluRay.REMUX.HEVC-HIGH");
+}
+
+#[tokio::test]
+async fn grab_failover_prefetches_single_use_torrent_once_and_stops_on_indexer_5xx() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, _item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+
+    // Minimal valid bencoded .torrent (single-file dict).
+    let torrent_bytes = b"d4:infod6:lengthi100e4:name9:Movie.mkv12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+    let idx_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/single-use.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/x-bittorrent")
+                .set_body_bytes(torrent_bytes.as_slice()),
+        )
+        .expect(1)
+        .mount(&idx_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/indexer-500.torrent"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&idx_srv)
+        .await;
+
+    let bad_client = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&bad_client)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&bad_client)
+        .await;
+
+    let good_client = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&good_client)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&good_client)
+        .await;
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "PrimaryFail".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: bad_client.uri(),
+            username: Some("admin".into()),
+            secret: Some("pass".into()),
+            category_movies: Some("movies".into()),
+            category_tv: Some("tv".into()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let good_dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "SecondaryOk".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: good_client.uri(),
+            username: Some("admin".into()),
+            secret: Some("pass".into()),
+            category_movies: Some("movies".into()),
+            category_tv: Some("tv".into()),
+            category_anime: None,
+            priority: 2,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. Failover succeeds while fetching the single-use tracker URL strictly once.
+    let ok_grab = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Movie.2025.1080p.WEB-DL-GRP".into(),
+            download_url: format!("{}/dl/single-use.torrent", idx_srv.uri()),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: Some("SingleUse".into()),
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: None,
+            size_bytes: Some(1_000_000_000),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_grab.client_id, good_dc.id);
+
+    // Release the active movie claim before testing the indexer 5xx abort path.
+    rt.acquisition
+        .mark_tracked_download_failed(ok_grab.id, false)
+        .await
+        .unwrap();
+
+    // 2. Indexer 5xx aborts immediately without re-fetching or hitting either client again.
+    let err = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Movie.2025.2160p.WEB-DL-GRP".into(),
+            download_url: format!("{}/dl/indexer-500.torrent", idx_srv.uri()),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: Some("Flaky".into()),
+            download_client_id: None,
+            quality: Some("WEBDL-2160p".into()),
+            custom_format_score: None,
+            size_bytes: Some(2_000_000_000),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::External(_)));
+}
+
+#[tokio::test]
+async fn whole_series_auto_search_queries_each_monitored_season_separately() {
+    use std::sync::Mutex;
+
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("tv_multi_season_auto");
+    std::fs::create_dir_all(&lib_root).unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "MultiSeason Auto TV".into(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![lib_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV MultiSeason Profile".into(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            language: "any".into(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".into(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: marquee_domain::quality::default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "TwoSeasonShow".into(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".into()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "919191".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S1 Ep1".into()),
+                        overview: None,
+                        air_date: Some("2024-01-01".into()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S2 Ep1".into()),
+                        overview: None,
+                        air_date: Some("2025-01-01".into()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let tv_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "TwoSeasonShow".into(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .unwrap();
+
+    let dc_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dc_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dc_srv)
+        .await;
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "QBit Multi".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dc_srv.uri(),
+            username: Some("admin".into()),
+            secret: Some("pass".into()),
+            category_movies: Some("movies".into()),
+            category_tv: Some("tv".into()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let seen_seasons = Arc::new(Mutex::new(Vec::<String>::new()));
+    let idx_srv = MockServer::start().await;
+    {
+        let seen = seen_seasons.clone();
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(move |req: &wiremock::Request| {
+                let s = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "season")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(s.clone());
+                let body = match s.as_str() {
+                    "1" => r#"<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>TwoSeasonShow.S01.1080p.WEB-DL-GRP</title><guid>s1-pack</guid><pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate><enclosure url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="2000000000"/><torznab:attr name="seeders" value="20"/></item></channel></rss>"#,
+                    "2" => r#"<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>TwoSeasonShow.S02.1080p.WEB-DL-GRP</title><guid>s2-pack</guid><pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate><enclosure url="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" length="2000000000"/><torznab:attr name="seeders" value="20"/></item></channel></rss>"#,
+                    _ => r#"<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>"#,
+                };
+                ResponseTemplate::new(200).set_body_string(body)
+            })
+            .mount(&idx_srv)
+            .await;
+    }
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "MultiSeason Idx".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: idx_srv.uri(),
+            api_key: Some(secrecy::SecretString::from("k".to_string())),
+            categories: vec![5000],
+            enabled: true,
+            enable_rss: false,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let out = rt
+        .acquisition
+        .auto_search_and_grab_detailed(tv_target.summary.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(out.grabbed, 2);
+    let recorded = seen_seasons.lock().unwrap().clone();
+    assert!(recorded.contains(&"1".to_string()));
+    assert!(recorded.contains(&"2".to_string()));
 }

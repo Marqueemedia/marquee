@@ -8,7 +8,7 @@
 pub mod cdh;
 mod clients;
 pub mod grab;
-mod history;
+pub(crate) mod history;
 mod indexers;
 mod prowlarr;
 pub mod search;
@@ -16,9 +16,10 @@ mod types;
 mod validation;
 
 pub use cdh::{
-    CdhCycleSummary, DownloadedPathScanRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
-    JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
-    JOB_TARGET_SEARCH, ProwlarrSyncJobHandler, QueueEntryView, TargetSearchJobHandler,
+    CdhCycleSummary, CdhFallbackSearchSpec, DownloadedPathScanRequest,
+    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
+    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, ProwlarrSyncJobHandler, QueueEntryView,
+    TargetSearchJobHandler,
 };
 pub use grab::{
     DelayedProcessSummary, GrabOutcome, GrabReleaseRequest, PendingDelayedGrabView,
@@ -244,9 +245,16 @@ impl AcquisitionService {
                         || r.provider.eq_ignore_ascii_case("tmdb_movie")
                 })
                 .and_then(|r| r.external_id.trim().parse::<i32>().ok());
+            let is_movie = item.media_type == MediaType::Movie.as_str();
+            let media_type_filter = if is_movie {
+                anime_id_mappings::Column::MediaType.eq("movie")
+            } else {
+                anime_id_mappings::Column::MediaType.ne("movie")
+            };
             if let Some(tvdb) = tvdb_id {
                 anilist_id = anime_id_mappings::Entity::find()
                     .filter(anime_id_mappings::Column::TvdbId.eq(tvdb))
+                    .filter(media_type_filter.clone())
                     .one(conn)
                     .await
                     .ok()
@@ -259,6 +267,7 @@ impl AcquisitionService {
             {
                 anilist_id = anime_id_mappings::Entity::find()
                     .filter(anime_id_mappings::Column::TmdbId.eq(tmdb))
+                    .filter(media_type_filter)
                     .one(conn)
                     .await
                     .ok()

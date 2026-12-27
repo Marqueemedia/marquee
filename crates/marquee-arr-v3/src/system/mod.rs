@@ -294,6 +294,7 @@ pub async fn parse_release(
     };
     let abs_nums: Vec<i32> = parsed.absolute_episode.into_iter().collect();
     let full_season = parsed.season.is_some() && ep_nums.is_empty() && abs_nums.is_empty();
+    let langs = crate::media::arr_languages_from_parsed(&parsed);
     Ok(Json(json!({
         "title": title,
         "parsedMovieInfo": {
@@ -301,6 +302,7 @@ pub async fn parse_release(
             "year": parsed.year.unwrap_or(0),
             "edition": parsed.edition,
             "releaseGroup": parsed.release_group,
+            "languages": langs,
             "quality": {
                 "quality": {
                     "name": quality_name,
@@ -314,6 +316,7 @@ pub async fn parse_release(
             "absoluteEpisodeNumbers": abs_nums,
             "fullSeason": full_season || parsed.is_batch,
             "releaseGroup": parsed.release_group,
+            "languages": langs,
             "quality": {
                 "quality": {
                     "name": quality_name,

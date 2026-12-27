@@ -228,6 +228,9 @@ pub struct CreateTargetBody {
     pub tag_ids: Vec<TagId>,
     #[serde(default)]
     pub inherit_library_defaults: bool,
+    /// Optional override for inheriting library default tags independently from the quality profile.
+    #[serde(default)]
+    pub inherit_library_default_tags: Option<bool>,
     /// When true and the created target is monitored, enqueues a background `target_search` job.
     #[serde(default)]
     pub search_on_add: bool,

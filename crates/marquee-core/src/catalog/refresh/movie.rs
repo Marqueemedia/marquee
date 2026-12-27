@@ -81,6 +81,7 @@ impl CatalogService {
             raw_ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
         }
         let title = sanitize_title_for_sync(&details.title, &existing.title);
+        let original_title = clean_opt_len(details.original_title.clone(), 512);
         let sort_title = compute_sort_title(&title);
         let status = clean_status(Some(&details.status));
         let overview = clean_opt_text(details.overview.clone());
@@ -97,6 +98,9 @@ impl CatalogService {
             clean_opt_len(details.digital_release_date.clone(), MAX_DATE_CHARS);
         let physical_release_date =
             clean_opt_len(details.physical_release_date.clone(), MAX_DATE_CHARS);
+        let studio = clean_opt_len(details.studio.clone(), 255);
+        let popularity = details.popularity.filter(|&p| p.is_finite() && p >= 0.0);
+        let youtube_trailer_id = clean_opt_len(details.youtube_trailer_id.clone(), 64);
         let genres = normalize_genres(&details.genres);
         let new_tmdb_id = details.tmdb_id;
 
@@ -152,6 +156,7 @@ impl CatalogService {
             .db
             .write_tx(|tx| {
                 let title = title.clone();
+                let original_title = original_title.clone();
                 let sort_title = sort_title.clone();
                 let status = status.clone();
                 let overview = overview.clone();
@@ -163,6 +168,8 @@ impl CatalogService {
                 let in_cinemas_date = in_cinemas_date.clone();
                 let digital_release_date = digital_release_date.clone();
                 let physical_release_date = physical_release_date.clone();
+                let studio = studio.clone();
+                let youtube_trailer_id = youtube_trailer_id.clone();
                 let ext_ids = ext_ids.clone();
                 let aliases = aliases.clone();
                 let genres = genres.clone();
@@ -207,6 +214,7 @@ impl CatalogService {
                         id,
                         RefreshedMediaFields {
                             title,
+                            original_title,
                             sort_title,
                             year,
                             overview,
@@ -250,30 +258,35 @@ impl CatalogService {
                     // Only stamp `collection_checked_at` inside write_tx when TMDB reports no
                     // collection; otherwise stamp after `sync_collection_from_tmdb` succeeds.
                     let checked_at = details.collection_tmdb_id.is_none().then_some(now);
+                    let has_trailer = youtube_trailer_id.is_some();
                     let md = movie_details::ActiveModel {
                         media_item_id: Set(id.as_i64()),
                         in_cinemas_date: Set(in_cinemas_date),
                         digital_release_date: Set(digital_release_date),
                         physical_release_date: Set(physical_release_date),
                         collection_checked_at: Set(checked_at),
+                        studio: Set(studio),
+                        popularity: Set(popularity),
+                        youtube_trailer_id: Set(youtube_trailer_id),
                     };
+                    let mut update_cols = vec![
+                        movie_details::Column::InCinemasDate,
+                        movie_details::Column::DigitalReleaseDate,
+                        movie_details::Column::PhysicalReleaseDate,
+                        movie_details::Column::Studio,
+                        movie_details::Column::Popularity,
+                    ];
+                    if checked_at.is_some() {
+                        update_cols.push(movie_details::Column::CollectionCheckedAt);
+                    }
+                    // Preserve a previously fetched trailer ID when relay mode omits `videos`.
+                    if has_trailer || is_rematch {
+                        update_cols.push(movie_details::Column::YoutubeTrailerId);
+                    }
                     movie_details::Entity::insert(md)
                         .on_conflict(
                             OnConflict::column(movie_details::Column::MediaItemId)
-                                .update_columns(if checked_at.is_some() {
-                                    vec![
-                                        movie_details::Column::InCinemasDate,
-                                        movie_details::Column::DigitalReleaseDate,
-                                        movie_details::Column::PhysicalReleaseDate,
-                                        movie_details::Column::CollectionCheckedAt,
-                                    ]
-                                } else {
-                                    vec![
-                                        movie_details::Column::InCinemasDate,
-                                        movie_details::Column::DigitalReleaseDate,
-                                        movie_details::Column::PhysicalReleaseDate,
-                                    ]
-                                })
+                                .update_columns(update_cols)
                                 .to_owned(),
                         )
                         .exec(tx)

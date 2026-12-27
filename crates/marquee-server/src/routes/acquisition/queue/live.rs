@@ -18,7 +18,7 @@ use axum::{
 use serde_json::json;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::{DEDUP_CDH, target_search_dedup_key};
+use marquee_core::jobs::{DEDUP_CDH, target_search_scoped_dedup_key};
 use marquee_core::{
     CoreError, EnqueueJobRequest, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_TARGET_SEARCH,
 };
@@ -283,11 +283,12 @@ async fn manual_import_download(
     let res = state
         .runtime
         .acquisition
-        .manual_import_tracked_download(
+        .manual_import_tracked_download_with_options(
             TrackedDownloadId::new(id),
             PathBuf::from(trimmed_path),
             body.version_target_id,
             body.episode_ids,
+            body.keep_open,
         )
         .await?;
     state
@@ -341,15 +342,28 @@ async fn mark_tracked_download_failed(
     if body.trigger_search
         && let Some(tid) = res.version_target_id
     {
+        let mut payload = json!({ "version_target_id": tid.as_i64() });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(s) = res.season_number {
+                obj.insert("season".to_string(), json!(s));
+            }
+            if let Some(e) = res.episode_number {
+                obj.insert("episode".to_string(), json!(e));
+            }
+        }
         match state
             .runtime
             .jobs
             .enqueue(EnqueueJobRequest {
                 kind: JOB_TARGET_SEARCH.to_string(),
                 queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                dedup_key: Some(target_search_scoped_dedup_key(
+                    tid.as_i64(),
+                    res.season_number,
+                    res.episode_number,
+                )),
                 priority: 10,
-                payload: json!({ "version_target_id": tid.as_i64() }),
+                payload,
                 max_attempts: 1,
                 created_by_user_id: Some(principal.user_id),
             })

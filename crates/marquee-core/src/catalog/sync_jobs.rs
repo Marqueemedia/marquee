@@ -37,7 +37,12 @@ impl JobHandler for AnimeMappingSyncJobHandler {
             .get("schedule_task_key")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
-        if is_scheduled {
+        let is_library_trigger = ctx
+            .payload
+            .get("trigger")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "anime_library_created");
+        if is_scheduled || is_library_trigger {
             let meta = ctx.runtime.settings.get_metadata().await?;
             if !meta.settings.anime_mapping_sync_enabled {
                 return Ok(Some(json!({

@@ -355,62 +355,78 @@ impl AcquisitionService {
             None
         };
 
+        // Step B: Prefetch payload once outside any DB transaction so failover never re-fetches
+        // single-use tracker URLs or retries indexer 5xx errors across clients.
         let mut last_err: Option<CoreError> = None;
         let mut chosen_client = live_primary_client.clone();
         let mut chosen_category = category_for_media_type(&live_primary_client, &item.media_type);
         let mut submitted_ext_id: Option<String> = None;
         let mut succeeded = false;
 
-        for (idx, cand) in eligible_clients.iter().enumerate() {
-            let client_to_use = if idx == 0 { &live_primary_client } else { cand };
-            let category = category_for_media_type(client_to_use, &item.media_type);
-            let client_tag_names = load_client_tag_names(self.db.read().conn(), client_to_use.id)
-                .await
-                .unwrap_or_default();
+        match self
+            .resolve_grab_payload(
+                download_url,
+                req.protocol,
+                allow_insecure,
+                indexer_proxy_url.as_deref(),
+            )
+            .await
+        {
+            Ok(resolved_payload) => {
+                for (idx, cand) in eligible_clients.iter().enumerate() {
+                    let client_to_use = if idx == 0 { &live_primary_client } else { cand };
+                    let category = category_for_media_type(client_to_use, &item.media_type);
+                    let client_tag_names =
+                        load_client_tag_names(self.db.read().conn(), client_to_use.id)
+                            .await
+                            .unwrap_or_default();
 
-            match self
-                .submit_to_client(
-                    client_to_use,
-                    download_url,
-                    &release_title,
-                    &category,
-                    &client_tag_names,
-                    req.protocol,
-                    info_hash_hint.as_deref(),
-                    allow_insecure,
-                    indexer_proxy_url.as_deref(),
-                    seed_ratio_limit,
-                    seed_time_limit_mins,
-                    req.published_at,
-                )
-                .await
-            {
-                Ok(ext_id) => {
-                    chosen_client = client_to_use.clone();
-                    chosen_category = category;
-                    submitted_ext_id = ext_id;
-                    succeeded = true;
-                    break;
-                }
-                Err(err) => {
-                    let can_failover =
-                        matches!(err, CoreError::External(_)) && idx + 1 < eligible_clients.len();
-                    if can_failover {
-                        tracing::warn!(
-                            tracked_download_id = tracked_row.id,
-                            failed_client = %client_to_use.name,
-                            next_client = %eligible_clients[idx + 1].name,
-                            error = %err,
-                            "Download client grab failed; failing over to next eligible client"
-                        );
+                    match self
+                        .submit_resolved_payload_to_client(
+                            client_to_use,
+                            &resolved_payload,
+                            &release_title,
+                            &category,
+                            &client_tag_names,
+                            req.protocol,
+                            info_hash_hint.as_deref(),
+                            seed_ratio_limit,
+                            seed_time_limit_mins,
+                            req.published_at,
+                        )
+                        .await
+                    {
+                        Ok(ext_id) => {
+                            chosen_client = client_to_use.clone();
+                            chosen_category = category;
+                            submitted_ext_id = ext_id;
+                            succeeded = true;
+                            break;
+                        }
+                        Err(err) => {
+                            let can_failover = matches!(err, CoreError::External(_))
+                                && idx + 1 < eligible_clients.len();
+                            if can_failover {
+                                tracing::warn!(
+                                    tracked_download_id = tracked_row.id,
+                                    failed_client = %client_to_use.name,
+                                    next_client = %eligible_clients[idx + 1].name,
+                                    error = %err,
+                                    "Download client grab failed; failing over to next eligible client"
+                                );
+                            }
+                            chosen_client = client_to_use.clone();
+                            chosen_category = category;
+                            last_err = Some(err);
+                            if !can_failover {
+                                break;
+                            }
+                        }
                     }
-                    chosen_client = client_to_use.clone();
-                    chosen_category = category;
-                    last_err = Some(err);
-                    if !can_failover {
-                        break;
-                    }
                 }
+            }
+            Err(err) => {
+                last_err = Some(err);
             }
         }
 

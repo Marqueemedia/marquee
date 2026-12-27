@@ -248,6 +248,7 @@ async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void
         external_ids: [{ provider: 'tmdb_movie', external_id: String(part.tmdb_movie_id) }],
         aliases: [],
         genres: [],
+        synced_now: false,
       });
       await createTarget(String(created.id), {
         library_id: String(lib.id),

@@ -54,6 +54,7 @@ impl AcquisitionService {
         };
         let aliases: Vec<String> = media_aliases::Entity::find()
             .filter(media_aliases::Column::MediaItemId.eq(item.id))
+            .order_by_asc(media_aliases::Column::Id)
             .all(conn)
             .await?
             .into_iter()

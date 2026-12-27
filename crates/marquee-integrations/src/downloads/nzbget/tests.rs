@@ -66,7 +66,6 @@ fn maps_nzbget_history_statuses_and_deleted_variants() {
         "WARNING/PASSWORD",
         "WARNING/SPACE",
         "WARNING/UNPACK",
-        "WARNING/SCRIPT",
     ] {
         assert_eq!(
             map_nzbget_history_status(warn),
@@ -74,6 +73,28 @@ fn maps_nzbget_history_statuses_and_deleted_variants() {
             "expected {warn} to map to failed"
         );
     }
+    assert_eq!(map_nzbget_history_status("WARNING/SCRIPT"), Some("completed"));
+    let (_, warn_script_item) = parse_nzbget_history_entry(
+        NzbgetHistoryEntry {
+            nzb_id: 77,
+            name: "Show.S01E01".into(),
+            category: "tv".into(),
+            status: "WARNING/SCRIPT".into(),
+            file_size_mb: 100,
+            final_dir: "/downloads/Show.S01E01".into(),
+            ..Default::default()
+        },
+        "1",
+        "NZBGet",
+    )
+    .unwrap();
+    assert_eq!(warn_script_item.status, "completed");
+    assert_eq!(
+        warn_script_item.status_detail.as_deref(),
+        Some("WARNING/SCRIPT")
+    );
+    assert!(warn_script_item.error_message.is_none());
+    assert_eq!(warn_script_item.progress_pct, 100.0);
     assert_eq!(map_nzbget_history_status("FAILURE/HEALTH"), Some("failed"));
     assert_eq!(map_nzbget_history_status("FAILURE/UNPACK"), Some("failed"));
 }
@@ -149,7 +170,7 @@ async fn add_download_sends_configured_priority_and_paused_flag() {
                 true,
                 "",
                 0,
-                "SCORE",
+                "FORCE",
                 []
             ]
         })))

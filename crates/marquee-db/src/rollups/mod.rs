@@ -28,6 +28,7 @@ use crate::entities::{
 
 use self::profile_loader::load_bad_groups_in_tx;
 pub use self::profile_loader::load_domain_quality_profile_in_tx;
+pub use self::scoring::{file_source_name, parse_file_with_metadata};
 use self::scoring::{
     compute_file_cf_score, compute_series_target_cutoff_met, episode_has_aired,
     evaluate_file_simple, file_meets_cutoff, hdr_rank, resolution_rank,
@@ -173,6 +174,22 @@ pub async fn recompute_target_rollups_with_policy(
         .all(tx)
         .await?;
 
+    let mut file_ep_joins: Vec<media_file_episodes::Model> = Vec::new();
+    let mut file_ep_counts: HashMap<i64, usize> = HashMap::new();
+    if media_type != "movie" && !files.is_empty() {
+        let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+        for chunk in file_ids.chunks(500) {
+            let joins = media_file_episodes::Entity::find()
+                .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+                .all(tx)
+                .await?;
+            for j in joins {
+                *file_ep_counts.entry(j.media_file_id).or_insert(0) += 1;
+                file_ep_joins.push(j);
+            }
+        }
+    }
+
     if rescore_files && let Some(prof) = profile {
         let active_simple = prof.simple_config.as_ref().filter(|c| c.enabled);
         if active_simple.is_some() || ruleset.is_some() {
@@ -196,8 +213,10 @@ pub async fn recompute_target_rollups_with_policy(
                         computed
                     }
                 } else if let Some(rs) = ruleset {
+                    let ep_cnt = file_ep_counts.get(&file.id).copied().unwrap_or(1);
                     let computed = compute_file_cf_score(
                         file,
+                        ep_cnt,
                         runtime_mins,
                         original_language,
                         prof,
@@ -274,10 +293,12 @@ pub async fn recompute_target_rollups_with_policy(
                 best_hdr = Some((rank, hdr.to_string()));
             }
         }
+        let ep_cnt = file_ep_counts.get(&file.id).copied().unwrap_or(1);
         file_cutoff_map.insert(
             file.id,
             file_meets_cutoff(
                 file,
+                ep_cnt,
                 runtime_mins,
                 original_language,
                 profile,
@@ -305,19 +326,10 @@ pub async fn recompute_target_rollups_with_policy(
         let mut ep_has_any_file: HashMap<i64, bool> = HashMap::new();
         let mut ep_meets_cutoff: HashMap<i64, bool> = HashMap::new();
 
-        if !files.is_empty() {
-            let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
-            for chunk in file_ids.chunks(500) {
-                let joins = media_file_episodes::Entity::find()
-                    .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
-                    .all(tx)
-                    .await?;
-                for j in joins {
-                    ep_has_any_file.insert(j.episode_id, true);
-                    if file_cutoff_map.get(&j.media_file_id).copied().unwrap_or(false) {
-                        ep_meets_cutoff.insert(j.episode_id, true);
-                    }
-                }
+        for j in file_ep_joins {
+            ep_has_any_file.insert(j.episode_id, true);
+            if file_cutoff_map.get(&j.media_file_id).copied().unwrap_or(false) {
+                ep_meets_cutoff.insert(j.episode_id, true);
             }
         }
 

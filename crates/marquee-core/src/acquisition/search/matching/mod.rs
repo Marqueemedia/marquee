@@ -19,5 +19,5 @@ pub(crate) use self::upgrade::{
 };
 pub(in crate::acquisition::search) use self::upgrade::{
     candidate_eval_for_upgrade, evaluate_upgrade_over_target, looks_like_tv_release,
-    normalize_candidate_size_bytes,
+    normalize_candidate_size_bytes, resolve_episodes_runtime_mins,
 };

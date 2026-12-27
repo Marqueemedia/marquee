@@ -50,6 +50,24 @@ impl AcquisitionService {
         target_id: VersionTargetId,
         episode_ids: Vec<EpisodeId>,
     ) -> Result<ImportFileResult, CoreError> {
+        self.manual_import_tracked_download_with_options(
+            tracked_id,
+            file_path,
+            target_id,
+            episode_ids,
+            false,
+        )
+        .await
+    }
+
+    pub async fn manual_import_tracked_download_with_options(
+        &self,
+        tracked_id: TrackedDownloadId,
+        file_path: PathBuf,
+        target_id: VersionTargetId,
+        episode_ids: Vec<EpisodeId>,
+        keep_open: bool,
+    ) -> Result<ImportFileResult, CoreError> {
         let media_cfg = load_media_management_config(&self.config_store).await?;
         if media_cfg.read_only_mode {
             return Err(CoreError::Forbidden(
@@ -220,7 +238,7 @@ impl AcquisitionService {
                         .write_tx(|tx| {
                             let claim_keys = claim_keys.clone();
                             Box::pin(async move {
-                                if !has_other_video {
+                                if !has_other_video && !keep_open {
                                     active_download_claims::Entity::delete_many()
                                         .filter(
                                             active_download_claims::Column::TrackedDownloadId
@@ -273,18 +291,23 @@ impl AcquisitionService {
                     0
                 };
 
-                if remaining_claims > 0 {
+                if keep_open || remaining_claims > 0 {
                     let revert = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
+                    let status_msg = if remaining_claims > 0 {
+                        format!(
+                            "Partially manually imported; {remaining_claims} episode claim(s) remaining"
+                        )
+                    } else {
+                        "Partially manually imported; awaiting remaining files".to_string()
+                    };
                     let _ = self
                         .transition_simple(
                             td.id,
                             importing_state,
                             revert,
-                            Some(&format!(
-                                "Partially manually imported; {remaining_claims} episode claim(s) remaining"
-                            )),
+                            Some(&status_msg),
                             None,
                         )
                         .await?;
@@ -341,7 +364,9 @@ impl AcquisitionService {
                             seeding_eps,
                             indexer_opt: indexer_opt.as_ref(),
                             output_path: &finalize_output_path,
+                            allow_local_cleanup: true,
                             any_already_in_place: already_in_place,
+                            read_only_mode: media_cfg.read_only_mode,
                             auto_cfg: &auto_cfg,
                             status_prefix: "Manually imported",
                         })
@@ -405,13 +430,19 @@ impl AcquisitionService {
                 && let Ok(adapter) = self.build_client_adapter(c)
             {
                 let ext_trimmed = ext_id.trim().to_string();
-                let found_live =
+                let queue_items =
                     match tokio::time::timeout(CLIENT_LOOKUP_TIMEOUT, adapter.list_queue()).await {
-                        Ok(Ok(items)) => items.into_iter().find(|i| {
-                            client_external_ids_match(i.client_type, &i.external_id, &ext_trimmed)
-                        }),
+                        Ok(Ok(items)) => Some(items),
                         Ok(Err(_)) | Err(_) => None,
                     };
+                let found_live = queue_items.as_ref().and_then(|items| {
+                    items
+                        .iter()
+                        .find(|i| {
+                            client_external_ids_match(i.client_type, &i.external_id, &ext_trimmed)
+                        })
+                        .cloned()
+                });
                 let found_live = match found_live {
                     Some(item) => Some(item),
                     None => tokio::time::timeout(
@@ -437,6 +468,30 @@ impl AcquisitionService {
                         allowed_roots.push(PathBuf::from(p));
                     }
                     matched_live_item = Some(item);
+                } else if allowed_roots.is_empty()
+                    && let Some(items) = queue_items
+                {
+                    // Same-host fallback when the item aged out of client history without RPM/relocate roots.
+                    for mut other in items {
+                        apply_mapped_path(&c.base_url, &cid_str, &mut other, &mappings);
+                        if let Some(raw) = other
+                            .mapped_output_path
+                            .as_deref()
+                            .or(other.remote_output_path.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let p = Path::new(raw);
+                            if let Some(parent) = p.parent()
+                                && parent.is_absolute()
+                                && validate_output_path_safety(parent, self.data_dir.as_deref())
+                                    .is_ok()
+                                && !allowed_roots.iter().any(|r| r == parent)
+                            {
+                                allowed_roots.push(parent.to_path_buf());
+                            }
+                        }
+                    }
                 }
             }
         }

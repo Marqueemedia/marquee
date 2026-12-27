@@ -246,6 +246,7 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
                 air_date: Some("2023-09-29".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -274,6 +275,7 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
                 air_date: Some("2023-09-29".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -567,6 +569,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(escaped_target, Err(CoreError::Validation { .. })));
@@ -590,6 +593,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -614,6 +618,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(colon_title_vt.is_ok(), "movie titles with colons should not be rejected as drive prefixes");
@@ -637,6 +642,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(drive_rel_vt, Err(CoreError::Validation { .. })));
@@ -761,6 +767,7 @@ async fn refresh_metadata_sets_last_sync_populates_network_preserves_anime_corre
                 air_date: Some("2023-09-29".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: Some(1),
                     scene_episode_number: Some(1),
@@ -993,6 +1000,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1005,6 +1013,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1041,6 +1050,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1488,6 +1498,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1597,6 +1608,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1630,6 +1642,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
                     air_date: Some("2025-01-01".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1649,6 +1662,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,

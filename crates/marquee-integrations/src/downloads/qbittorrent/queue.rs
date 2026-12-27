@@ -170,12 +170,16 @@ pub(super) async fn fetch_queue_paginated(
             added_on_page += 1;
 
             let is_metadata_stalled = matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
-            let is_stalled = t.state == "stalledDL";
             let safe_progress = if t.progress.is_finite() {
                 t.progress
             } else {
                 0.0
             };
+            let is_stalled = t.state == "stalledDL"
+                || (t.state == "forcedDL"
+                    && safe_progress < 1.0
+                    && t.dlspeed <= 0
+                    && t.num_seeds.unwrap_or(0) <= 0);
             let status = map_state(&t.state, safe_progress);
             let output_path = resolve_output_path(&t.content_path, &t.save_path, &t.name);
             let error_message = if status == "failed" {

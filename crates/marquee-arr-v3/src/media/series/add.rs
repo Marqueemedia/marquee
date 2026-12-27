@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH, UpsertSeriesInput,
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_METADATA_REFRESH,
+    JOB_TARGET_SEARCH, TargetListFilter, UpsertSeriesInput,
 };
 use marquee_domain::{
     ExternalIdProvider, MediaType, MinimumAvailability, MonitorNewItems, MonitorPreset,
@@ -24,10 +25,10 @@ use marquee_domain::{
 
 use super::METADATA_SYNC_TIMEOUT_SECS;
 use super::super::{
-    derive_root_and_folder_from_path, ext_id_int, load_mediacover_ctx,
+    derive_root_and_folder_from_path, ext_id_int, list_targets_with_filter, load_mediacover_ctx,
     resolve_routed_target_placement, resolve_scoped_root_folder, series_to_arr_json,
 };
-use crate::{ArrError, ArrRequireLibraryManage, ArrScopeExt};
+use crate::{ArrError, ArrRequireLibraryManage, ArrScope, ArrScopeExt};
 
 pub async fn add_series(
     State(runtime): State<Arc<AppRuntime>>,
@@ -89,13 +90,41 @@ pub async fn add_series(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let (pre_lib_id, _, _) = resolve_scoped_root_folder(
-        &runtime,
-        scope,
-        requested_media_type,
-        raw_req_root.as_deref(),
-    )
-    .await?;
+    let raw_path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
+        if raw_req_root.is_none() {
+            match derive_root_and_folder_from_path(
+                &runtime,
+                scope,
+                requested_media_type,
+                path_str,
+            )
+            .await?
+            {
+                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
+                None => (None, None),
+            }
+        } else {
+            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
+            let rel = path_str
+                .trim_end_matches('/')
+                .strip_prefix(root_norm)
+                .and_then(|s| s.strip_prefix('/'))
+                .map(|s| s.trim_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            (None, rel)
+        }
+    } else {
+        (None, None)
+    };
+    let effective_root = raw_req_root.or(derived_root);
+    let req_root = effective_root.as_deref();
+    let (pre_lib_id, _, _) =
+        resolve_scoped_root_folder(&runtime, scope, requested_media_type, req_root).await?;
     let media_type = runtime
         .libraries
         .list()
@@ -142,6 +171,44 @@ pub async fn add_series(
             .await
         {
             tmdb_id = Some(resolved);
+        }
+    }
+
+    if matches!(scope, ArrScope::Library(_)) {
+        let mut existing_item = None;
+        if let Some(tvdb) = tvdb_id {
+            existing_item = runtime
+                .catalog
+                .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
+                .await
+                .ok()
+                .flatten();
+        }
+        if existing_item.is_none()
+            && let Some(tmdb) = tmdb_id
+        {
+            existing_item = runtime
+                .catalog
+                .find_by_external_id(ExternalIdProvider::TmdbTv, &tmdb.to_string())
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Some(existing_item) = existing_item
+            && list_targets_with_filter(
+                &runtime,
+                TargetListFilter {
+                    library_id: Some(pre_lib_id),
+                    media_item_id: Some(existing_item.id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_ok_and(|rows| !rows.is_empty())
+        {
+            return Err(ArrError::bad_request(
+                "This series has already been added to this library",
+            ));
         }
     }
 
@@ -227,35 +294,6 @@ pub async fn add_series(
         }
     }
 
-    let raw_path = body
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
-        if raw_req_root.is_none() {
-            match derive_root_and_folder_from_path(&runtime, scope, media_type, path_str).await? {
-                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
-                None => (None, None),
-            }
-        } else {
-            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
-            let rel = path_str
-                .trim_end_matches('/')
-                .strip_prefix(root_norm)
-                .and_then(|s| s.strip_prefix('/'))
-                .map(|s| s.trim_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            (None, rel)
-        }
-    } else {
-        (None, None)
-    };
-
-    let effective_root = raw_req_root.or(derived_root);
-    let req_root = effective_root.as_deref();
-
     let folder_name = body
         .get("folder")
         .and_then(Value::as_str)
@@ -263,7 +301,9 @@ pub async fn add_series(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or(derived_folder)
-        .unwrap_or_else(|| title.clone());
+        .unwrap_or_else(|| {
+            marquee_core::sanitize_default_folder_name(&title, year, item.id.as_i64())
+        });
 
     let quality_profile_id = body
         .get("qualityProfileId")
@@ -327,6 +367,21 @@ pub async fn add_series(
             &tag_ids,
         )
         .await?;
+    if !list_targets_with_filter(
+        &runtime,
+        TargetListFilter {
+            library_id: Some(lib_id),
+            media_item_id: Some(item.id),
+            ..Default::default()
+        },
+    )
+    .await?
+    .is_empty()
+    {
+        return Err(ArrError::bad_request(
+            "This series has already been added to this library",
+        ));
+    }
 
     let monitor_new_items = match body
         .get("monitorNewItems")
@@ -359,12 +414,14 @@ pub async fn add_series(
                 source_kind: SourceKind::ArrApi,
                 tag_ids,
                 inherit_library_defaults: quality_profile_id.is_none(),
+                inherit_library_default_tags: Some(true),
             },
             routing_mode,
             routed_by_rule_id,
         )
         .await?;
 
+    let mut deferred_season_overrides: Vec<[Value; 2]> = Vec::new();
     if let Some(seasons_arr) = body.get("seasons").and_then(Value::as_array) {
         let allow_enable_target = monitored;
         let mode = explicit_monitor_preset.as_deref();
@@ -395,6 +452,10 @@ pub async fn add_series(
                     if selective_preset && s_mon {
                         continue;
                     }
+                    if item.seasons.is_empty() {
+                        deferred_season_overrides.push([json!(sn), json!(s_mon)]);
+                        continue;
+                    }
                     if let Ok(updated) = runtime
                         .targets
                         .set_season_monitoring_with_parent_flag(
@@ -411,8 +472,32 @@ pub async fn add_series(
             }
         }
     }
+    if !deferred_season_overrides.is_empty() {
+        let _ = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_METADATA_REFRESH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("metadata_refresh:item:{}:seasons", item.id.as_i64())),
+                priority: 8,
+                payload: json!({
+                    "post_refresh_season_overrides": {
+                        "media_item_id": item.id.as_i64(),
+                        "version_target_id": detail.summary.id.as_i64(),
+                        "allow_enable_target": monitored,
+                        "overrides": deferred_season_overrides,
+                    }
+                }),
+                max_attempts: 2,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
 
-    if search_for_missing || search_for_cutoff {
+    let should_search = detail.summary.monitored
+        && (search_for_missing
+            || (search_for_cutoff && detail.summary.file_count > 0 && !detail.summary.cutoff_met));
+    if should_search {
         let _ = runtime
             .jobs
             .enqueue(EnqueueJobRequest {

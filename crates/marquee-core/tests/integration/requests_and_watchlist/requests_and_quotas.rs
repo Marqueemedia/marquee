@@ -550,6 +550,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: None,
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -562,6 +563,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: None,
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -583,6 +585,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: None,
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -595,6 +598,7 @@ async fn per_season_tv_requests_additive_merge_and_import_reconciliation() {
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: None,
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -1204,6 +1208,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
                 air_date: None,
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1240,6 +1245,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
             source_kind: marquee_domain::SourceKind::Manual,
             tag_ids: Vec::new(),
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1264,6 +1270,7 @@ async fn stage1a_multi_target_availability_batched_policies_and_summary_parity()
             source_kind: marquee_domain::SourceKind::Manual,
             tag_ids: Vec::new(),
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

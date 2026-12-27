@@ -99,6 +99,7 @@ async fn duplicate_target_label_conflicts_and_deletes_emit_outbox_events() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -123,6 +124,7 @@ async fn duplicate_target_label_conflicts_and_deletes_emit_outbox_events() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(dup, Err(CoreError::Conflict(_))));
@@ -260,6 +262,7 @@ async fn bulk_update_targets_chunks_rollups_across_multiple_batches() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -353,6 +356,7 @@ async fn bulk_update_targets_batches_tags_and_deduplicates_media_events() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![tag_a.id],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -375,6 +379,7 @@ async fn bulk_update_targets_batches_tags_and_deduplicates_media_events() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![tag_a.id],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -408,4 +413,171 @@ async fn bulk_update_targets_batches_tags_and_deduplicates_media_events() {
         }
     }
     assert_eq!(media_events, 1);
+}
+
+#[tokio::test]
+async fn create_target_backfills_unassigned_collection_and_rejects_duplicate_target_or_folder() {
+    let (dir, rt) = setup_runtime().await;
+    let movies_dir = dir.path().join("movies-backfill");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Backfill".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![movies_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+    let col = rt
+        .catalog
+        .upsert_collection(crate::catalog::UpsertCollectionInput {
+            tmdb_id: 9001,
+            title: "Dune Collection".to_string(),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            parts: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(col.summary.library_id, None);
+
+    let item_a = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(155),
+            content_rating: None,
+            original_language: None,
+            collection_id: Some(col.summary.id),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let item_b = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune Two".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(166),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    rt.targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item_a.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Dune (2021)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Collection created without library defaults is backfilled from its first movie target.
+    let col_after = rt.catalog.get_collection(col.summary.id).await.unwrap();
+    assert_eq!(col_after.summary.library_id, Some(lib.id));
+    assert_eq!(col_after.summary.root_folder_id, Some(rf_id));
+
+    // Same movie, same folder & targeting under a different label -> 409 Conflict.
+    let dup_same = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item_a.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "OtherLabel".to_string(),
+            folder_path: "Dune (2021)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await;
+    assert!(matches!(dup_same, Err(CoreError::Conflict(_))));
+
+    // Different movie claiming the same folder_path in the same root folder -> 409 Conflict.
+    let dup_other = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item_b.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "dune (2021)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await;
+    assert!(matches!(dup_other, Err(CoreError::Conflict(_))));
 }

@@ -399,6 +399,7 @@ fn model_to_item_summary(
         id: MediaItemId::new(row.id),
         media_type,
         title: row.title,
+        original_title: row.original_title,
         sort_title: row.sort_title,
         year: row.year,
         status: row.status,
@@ -551,6 +552,7 @@ async fn hydrate_media_item_detail(
                     season_id: SeasonId::new(ep.season_id),
                     season_number: ep.season_number,
                     episode_number: ep.episode_number,
+                    tvdb_id: ep.tvdb_id,
                     absolute_number: ep.absolute_number,
                     scene_season_number: ep.scene_season_number,
                     scene_episode_number: ep.scene_episode_number,
@@ -638,6 +640,7 @@ async fn hydrate_media_item_detail(
         id: MediaItemId::new(row.id),
         media_type,
         title: row.title,
+        original_title: row.original_title,
         sort_title: row.sort_title,
         year: row.year,
         overview: row.overview,
@@ -665,11 +668,15 @@ async fn hydrate_media_item_detail(
             in_cinemas_date: md.in_cinemas_date,
             digital_release_date: md.digital_release_date,
             physical_release_date: md.physical_release_date,
+            studio: md.studio,
+            popularity: md.popularity,
+            youtube_trailer_id: md.youtube_trailer_id,
         }),
         series_details: series_details_row.map(|sd| SeriesDetailsView {
             series_type: sd.series_type.parse::<SeriesType>().unwrap_or(SeriesType::Standard),
             broadcast_type: sd.broadcast_type,
             network_name: sd.network_name,
+            air_time: sd.air_time,
             episode_ordering: sd
                 .episode_ordering
                 .parse::<EpisodeOrdering>()

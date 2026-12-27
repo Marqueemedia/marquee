@@ -5,12 +5,14 @@
 //! Invariant: emits consistent Radarr/Sonarr v3 `mediaInfo`, `images[]`, and `statistics` shapes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use chrono::Utc;
 use serde_json::{Value, json};
 
 use marquee_core::{MediaFileView, MediaItemDetail, VersionTargetDetail};
 use marquee_domain::parser::strip_known_extension;
+use marquee_domain::quality::CompiledRuleset;
 use marquee_domain::{ExternalIdProvider, MinimumAvailability, RatingSource};
 
 use super::formatting::{
@@ -22,13 +24,14 @@ use super::formatting::{
 };
 use super::mediacover::{arr_season_images_json, arr_target_images_json};
 use crate::ArrScope;
-use crate::quality::indexer_flag_name_to_id;
+use crate::quality::{arr_custom_formats_for_file, indexer_flag_name_to_id};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaCoverCtx {
     pub scope: ArrScope,
     pub base_path: String,
     pub cache_enabled: bool,
+    pub ruleset: Option<Arc<CompiledRuleset>>,
 }
 
 fn file_indexer_flags_mask(flags: &[String]) -> i64 {
@@ -77,6 +80,8 @@ pub(crate) fn movie_file_to_arr_json(
     target_id: i64,
     folder_abs: &str,
     cutoff_met: bool,
+    original_language: Option<&str>,
+    ruleset: Option<&CompiledRuleset>,
 ) -> Value {
     let full_path = join_abs_path(folder_abs, &file.relative_path);
     let original_path = file.original_filename.clone().unwrap_or_default();
@@ -98,7 +103,7 @@ pub(crate) fn movie_file_to_arr_json(
         "releaseGroup": file.release_group.clone().unwrap_or_default(),
         "edition": file.edition.clone().unwrap_or_default(),
         "quality": arr_quality_payload(file.quality_tier.as_deref()),
-        "customFormats": [],
+        "customFormats": arr_custom_formats_for_file(file, original_language, ruleset),
         "customFormatScore": file.custom_format_score.unwrap_or(0),
         "indexerFlags": file_indexer_flags_mask(&file.indexer_flags),
         "qualityCutoffNotMet": !cutoff_met,
@@ -113,6 +118,8 @@ pub(crate) fn episode_file_to_arr_json(
     season_number: i32,
     folder_abs: &str,
     cutoff_met: bool,
+    original_language: Option<&str>,
+    ruleset: Option<&CompiledRuleset>,
 ) -> Value {
     let full_path = join_abs_path(folder_abs, &file.relative_path);
     let original_path = file.original_filename.clone().unwrap_or_default();
@@ -134,7 +141,7 @@ pub(crate) fn episode_file_to_arr_json(
         "originalFilePath": original_path,
         "releaseGroup": file.release_group.clone().unwrap_or_default(),
         "quality": arr_quality_payload(file.quality_tier.as_deref()),
-        "customFormats": [],
+        "customFormats": arr_custom_formats_for_file(file, original_language, ruleset),
         "customFormatScore": file.custom_format_score.unwrap_or(0),
         "indexerFlags": file_indexer_flags_mask(&file.indexer_flags),
         "qualityCutoffNotMet": !cutoff_met,
@@ -155,10 +162,16 @@ pub(crate) fn movie_to_arr_json(
         .cloned()
         .unwrap_or_default();
     let folder_abs = join_abs_path(&root_path, &s.folder_path);
-    let primary_file = target
-        .files
-        .first()
-        .map(|f| movie_file_to_arr_json(f, s.id.as_i64(), &folder_abs, s.cutoff_met));
+    let primary_file = target.files.first().map(|f| {
+        movie_file_to_arr_json(
+            f,
+            s.id.as_i64(),
+            &folder_abs,
+            s.cutoff_met,
+            item.original_language.as_deref(),
+            cover_ctx.ruleset.as_deref(),
+        )
+    });
     let min_avail = match s.minimum_availability {
         MinimumAvailability::Announced => "announced",
         MinimumAvailability::InCinemas => "inCinemas",
@@ -242,7 +255,7 @@ pub(crate) fn movie_to_arr_json(
     let mut obj = json!({
         "id": s.id.as_i64(),
         "title": item.title,
-        "originalTitle": item.title,
+        "originalTitle": item.original_title.as_deref().unwrap_or(&item.title),
         "originalLanguage": arr_original_language(item.original_language.as_deref()),
         "alternateTitles": build_alternate_titles_json(item),
         "sortTitle": item.sort_title,
@@ -266,9 +279,9 @@ pub(crate) fn movie_to_arr_json(
         "imdbId": ext_id_str(item, ExternalIdProvider::Imdb).unwrap_or_default(),
         "tmdbId": ext_id_int(item, ExternalIdProvider::TmdbMovie).unwrap_or(0),
         "certification": item.content_rating.clone().unwrap_or_default(),
-        "studio": "",
-        "youTubeTrailerId": "",
-        "popularity": 0.0,
+        "studio": item.movie_details.as_ref().and_then(|d| d.studio.as_deref()).unwrap_or(""),
+        "youTubeTrailerId": item.movie_details.as_ref().and_then(|d| d.youtube_trailer_id.as_deref()).unwrap_or(""),
+        "popularity": item.movie_details.as_ref().and_then(|d| d.popularity).unwrap_or(0.0),
         "ratings": ratings,
         "genres": item.genres.iter().map(|g| g.name.clone()).collect::<Vec<_>>(),
         "tags": s.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
@@ -547,7 +560,7 @@ pub(crate) fn series_to_arr_json(
         "ended": norm_status == "ended",
         "overview": item.overview.clone().unwrap_or_default(),
         "network": item.series_details.as_ref().and_then(|d| d.network_name.clone()).unwrap_or_default(),
-        "airTime": "",
+        "airTime": item.series_details.as_ref().and_then(|d| d.air_time.as_deref()).unwrap_or(""),
         "images": images,
         "originalLanguage": arr_original_language(item.original_language.as_deref()),
         "seasons": seasons,
@@ -559,7 +572,11 @@ pub(crate) fn series_to_arr_json(
         "seasonFolder": s.use_season_folders,
         "monitored": s.monitored,
         "monitorNewItems": s.monitor_new_items.as_str(),
-        "useSceneNumbering": false,
+        "useSceneNumbering": item.seasons.iter().flat_map(|ss| &ss.episodes).any(|e| {
+            e.scene_season_number.is_some()
+                || e.scene_episode_number.is_some()
+                || e.scene_absolute_number.is_some()
+        }),
         "runtime": item.runtime_mins.unwrap_or(0),
         "tvdbId": ext_id_int(item, ExternalIdProvider::Tvdb).unwrap_or(0),
         "tmdbId": ext_id_int(item, ExternalIdProvider::TmdbTv).unwrap_or(0),

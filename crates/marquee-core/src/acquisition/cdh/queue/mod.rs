@@ -7,7 +7,7 @@
 
 mod recovery;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration as StdDuration;
 
 use chrono::Utc;
@@ -18,7 +18,8 @@ use marquee_db::entities::{
     tracked_downloads,
 };
 use marquee_domain::{
-    ActivityEventType, DownloadClientId, DownloadClientType, DownloadEvent, DownloadState,
+    ActivityEventType, DownloadClientId, DownloadClientType, DownloadEvent, DownloadProtocol,
+    DownloadState,
 };
 use marquee_integrations::downloads::{QueueItem, client_external_ids_match};
 use marquee_integrations::http::redact_secrets_in_text;
@@ -33,13 +34,16 @@ use crate::events::DomainEvent;
 
 impl AcquisitionService {
     pub async fn list_queue(&self) -> Result<Vec<QueueEntryView>, CoreError> {
-        let (clients, active_rows, ep_map) = {
+        let (clients, all_clients_by_id, active_rows, ep_map) = {
             let conn = self.db.read().conn();
-            let clients = download_clients::Entity::find()
-                .filter(download_clients::Column::Enabled.eq(true))
+            let all_clients = download_clients::Entity::find()
                 .order_by_asc(download_clients::Column::Priority)
                 .all(conn)
                 .await?;
+            let enabled_clients: Vec<download_clients::Model> =
+                all_clients.iter().filter(|c| c.enabled).cloned().collect();
+            let by_id: HashMap<i64, download_clients::Model> =
+                all_clients.into_iter().map(|c| (c.id, c)).collect();
             let active_rows = tracked_downloads::Entity::find()
                 .filter(
                     tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]),
@@ -47,26 +51,31 @@ impl AcquisitionService {
                 .all(conn)
                 .await?;
             let ep_map = load_tracked_episodes_map(conn, &active_rows).await?;
-            (clients, active_rows, ep_map)
+            (enabled_clients, by_id, active_rows, ep_map)
         };
         let mappings = self.load_remote_path_rules().await?;
 
         let mut tracked_by_client: HashMap<i64, Vec<(String, TrackedDownloadView)>> =
             HashMap::new();
         let mut tracked_exact: HashMap<(i64, String), TrackedDownloadView> = HashMap::new();
+        let mut unmatched_tracked: Vec<(tracked_downloads::Model, TrackedDownloadView)> =
+            Vec::with_capacity(active_rows.len());
         for r in active_rows {
+            let eps = ep_map.get(&r.id).cloned().unwrap_or_default();
+            let view = model_to_tracked_view(r.clone(), eps);
             if let (Some(cid), Some(ext_id)) = (r.client_id, r.external_id.clone()) {
                 let norm = ext_id.trim().to_ascii_lowercase();
-                if norm.is_empty() {
-                    continue;
+                if !norm.is_empty() {
+                    tracked_exact
+                        .entry((cid, norm.clone()))
+                        .or_insert_with(|| view.clone());
+                    tracked_by_client
+                        .entry(cid)
+                        .or_default()
+                        .push((norm, view.clone()));
                 }
-                let eps = ep_map.get(&r.id).cloned().unwrap_or_default();
-                let view = model_to_tracked_view(r, eps);
-                tracked_exact
-                    .entry((cid, norm.clone()))
-                    .or_insert_with(|| view.clone());
-                tracked_by_client.entry(cid).or_default().push((norm, view));
             }
+            unmatched_tracked.push((r, view));
         }
 
         let mut list_futs = Vec::with_capacity(clients.len());
@@ -91,6 +100,7 @@ impl AcquisitionService {
             .await;
 
         let mut entries = Vec::new();
+        let mut matched_td_ids: HashSet<i64> = HashSet::new();
         for (cid, base_url, mut items) in fetched {
             let cid_str = cid.to_string();
             let client_tracked = tracked_by_client.get(&cid);
@@ -112,11 +122,81 @@ impl AcquisitionService {
                         })
                     })
                     .cloned();
+                if let Some(ref td_view) = tracked {
+                    matched_td_ids.insert(td_view.id.as_i64());
+                }
                 entries.push(QueueEntryView {
                     item: item.clone(),
                     tracked_download: tracked,
                 });
             }
+        }
+
+        // Surface non-terminal tracked downloads missing from live client queues (e.g. Blackhole
+        // watch-folder jobs awaiting pickup, NeedsManualImport items, or offline clients).
+        for (td, view) in unmatched_tracked {
+            if matched_td_ids.contains(&td.id) {
+                continue;
+            }
+            let client_row = td.client_id.and_then(|cid| all_clients_by_id.get(&cid));
+            let state = td
+                .state
+                .parse::<DownloadState>()
+                .unwrap_or(DownloadState::Queued);
+            let (status, progress_pct) = match state {
+                DownloadState::NeedsManualImport => ("completed", 100.0),
+                DownloadState::Importing => ("importing", 100.0),
+                DownloadState::ImportedSeeding => ("seeding", 100.0),
+                DownloadState::Relocating => ("moving", 100.0),
+                DownloadState::Downloading => ("downloading", 0.0),
+                _ => ("queued", 0.0),
+            };
+            let protocol = td
+                .protocol
+                .parse::<DownloadProtocol>()
+                .unwrap_or(DownloadProtocol::Torrent);
+            let client_type = client_row
+                .and_then(|c| c.client_type.parse::<DownloadClientType>().ok())
+                .unwrap_or(if protocol == DownloadProtocol::Usenet {
+                    DownloadClientType::Sabnzbd
+                } else {
+                    DownloadClientType::Qbittorrent
+                });
+            let size_bytes = td.size_bytes.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+            let remaining_bytes = if progress_pct >= 100.0 { 0 } else { size_bytes };
+            entries.push(QueueEntryView {
+                item: QueueItem {
+                    client_id: td.client_id.unwrap_or(0).to_string(),
+                    client_name: client_row
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    client_type,
+                    protocol,
+                    external_id: td
+                        .external_id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("tracked:{}", td.id)),
+                    title: td.release_title,
+                    category: td.category,
+                    labels: Vec::new(),
+                    status: status.to_string(),
+                    status_detail: Some(state.as_str().to_string()),
+                    size_bytes,
+                    remaining_bytes,
+                    progress_pct,
+                    download_speed_bps: 0,
+                    eta_seconds: None,
+                    seed_ratio: None,
+                    seed_time_secs: None,
+                    is_metadata_stalled: false,
+                    is_stalled: false,
+                    seeder_count: None,
+                    remote_output_path: None,
+                    mapped_output_path: None,
+                    error_message: td.status_message,
+                },
+                tracked_download: Some(view),
+            });
         }
 
         Ok(entries)
@@ -256,7 +336,12 @@ impl AcquisitionService {
                             .await?;
 
                         if blocklist {
-                            download_blocklist::ActiveModel {
+                            let ep_ids =
+                                crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                                    tx, td_id,
+                                )
+                                .await?;
+                            let bl = download_blocklist::ActiveModel {
                                 media_item_id: Set(td.media_item_id),
                                 indexer_name: Set(td.indexer_name.clone()),
                                 protocol: Set(td.protocol.clone()),
@@ -268,12 +353,16 @@ impl AcquisitionService {
                             }
                             .insert(tx)
                             .await?;
+                            crate::acquisition::history::episodes::record_blocklist_episodes_tx(
+                                tx, bl.id, &ep_ids,
+                            )
+                            .await?;
 
-                            activity_history::ActiveModel {
+                            let hist = activity_history::ActiveModel {
                                 event_type: Set(ActivityEventType::Blocklisted.as_str().to_string()),
                                 media_item_id: Set(td.media_item_id),
                                 version_target_id: Set(td.version_target_id),
-                                episode_id: Set(None),
+                                episode_id: Set(ep_ids.first().copied()),
                                 tracked_download_id: Set(Some(td_id)),
                                 source_title: Set(td.release_title),
                                 quality: Set(td.quality),
@@ -288,6 +377,10 @@ impl AcquisitionService {
                                 ..Default::default()
                             }
                             .insert(tx)
+                            .await?;
+                            crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                                tx, hist.id, &ep_ids,
+                            )
                             .await?;
                         }
                     }

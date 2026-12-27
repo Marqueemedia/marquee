@@ -211,6 +211,7 @@ async fn credits_sync_person_search_detail_and_library_browse_filter() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();

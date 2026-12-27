@@ -61,6 +61,7 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: Some(1),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -73,6 +74,7 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: Some(2),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -85,6 +87,7 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                         },
                         UpsertEpisodeInput {
                             episode_number: 3,
+                            tvdb_id: None,
                             absolute_number: Some(3),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -105,6 +108,7 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(4),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -219,6 +223,7 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                     air_date: Some("2025-05-01".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -299,6 +304,7 @@ async fn anime_correlation_clears_stale_xem_scene_fields_and_updates_delayed_air
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: Some(2),
                         scene_episode_number: Some(99),
@@ -311,6 +317,7 @@ async fn anime_correlation_clears_stale_xem_scene_fields_and_updates_delayed_air
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: Some(2),
                         scene_season_number: Some(2),
                         scene_episode_number: Some(100),

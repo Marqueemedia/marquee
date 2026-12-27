@@ -37,6 +37,10 @@ pub struct ClientCapabilities {
     /// True when `remove(_, true)` actually deletes downloaded payload files on disk/client.
     /// `false` for rTorrent (`d.erase` removes metadata only).
     pub supports_delete_files: bool,
+    /// True when `remove(_, true)` removes completed payload files from disk directly via the
+    /// client API. `false` for SABnzbd, NZBGet, and rTorrent where completed payloads remain on
+    /// disk unless cleaned up locally by Marquee.
+    pub remove_deletes_completed_files: bool,
     /// True when the client supports per-download seed ratio limits.
     pub supports_seed_ratio_limit: bool,
     /// True when the client supports per-download seed time limits.
@@ -72,6 +76,12 @@ pub fn client_capabilities(client_type: DownloadClientType) -> ClientCapabilitie
         ),
         supports_post_import_category: matches!(client_type, DownloadClientType::Qbittorrent),
         supports_delete_files: !matches!(client_type, DownloadClientType::Rtorrent),
+        remove_deletes_completed_files: !matches!(
+            client_type,
+            DownloadClientType::Sabnzbd
+                | DownloadClientType::Nzbget
+                | DownloadClientType::Rtorrent
+        ),
         supports_seed_ratio_limit: matches!(
             client_type,
             DownloadClientType::Qbittorrent

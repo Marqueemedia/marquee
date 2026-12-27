@@ -105,7 +105,7 @@ impl AcquisitionService {
                         }
                     })?;
 
-                    activity_history::ActiveModel {
+                    let hist = activity_history::ActiveModel {
                         event_type: Set(ActivityEventType::Grabbed.as_str().to_string()),
                         media_item_id: Set(Some(item_id)),
                         version_target_id: Set(Some(target_id)),
@@ -127,6 +127,10 @@ impl AcquisitionService {
                         ..Default::default()
                     }
                     .insert(tx)
+                    .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx, hist.id, &ep_ids_tx,
+                    )
                     .await?;
 
                     OutboxDispatcher::enqueue_in_tx(
@@ -275,6 +279,7 @@ impl AcquisitionService {
                 let effective_quality = ctx.effective_quality.clone();
                 let indexer_name = ctx.indexer_name.clone();
                 let client_name = ctx.client_name.clone();
+                let ep_ids_tx = ctx.ep_ids_raw.clone();
                 let tracked_id = ctx.tracked_id;
                 let item_id = ctx.item_id;
                 let target_id = ctx.target_id;
@@ -295,7 +300,7 @@ impl AcquisitionService {
                         .filter(active_download_claims::Column::TrackedDownloadId.eq(tracked_id))
                         .exec(tx)
                         .await?;
-                    activity_history::ActiveModel {
+                    let hist = activity_history::ActiveModel {
                         event_type: Set(ActivityEventType::Failed.as_str().to_string()),
                         media_item_id: Set(Some(item_id)),
                         version_target_id: Set(Some(target_id)),
@@ -312,6 +317,10 @@ impl AcquisitionService {
                         ..Default::default()
                     }
                     .insert(tx)
+                    .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx, hist.id, &ep_ids_tx,
+                    )
                     .await?;
                     Ok::<_, CoreError>(())
                 })

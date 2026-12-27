@@ -245,7 +245,7 @@ pub async fn add_download(
             add_paused,
             "",
             0,
-            "SCORE",
+            "FORCE",
             []
         ]),
     )
@@ -525,7 +525,7 @@ pub async fn remove_download(
 
 fn map_nzbget_history_status(raw_status: &str) -> Option<&'static str> {
     let upper = raw_status.trim().to_ascii_uppercase();
-    if upper.starts_with("SUCCESS") {
+    if upper.starts_with("SUCCESS") || upper == "WARNING/SCRIPT" {
         Some("completed")
     } else if upper.starts_with("FAILURE")
         || upper.starts_with("WARNING")

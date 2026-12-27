@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use marquee_db::entities::{indexers, tracked_download_episodes, tracked_downloads};
-use marquee_domain::{DownloadClientType, DownloadProtocol, EpisodeId};
+use marquee_domain::{DownloadClientType, DownloadProtocol, EpisodeId, VersionTargetId};
 use marquee_integrations::downloads::{
     QueueItem, RemotePathMappingRule, apply_remote_path_mappings, client_external_ids_match,
 };
@@ -43,6 +43,7 @@ use crate::settings::AutomationSettings;
 use super::SQL_IN_CHUNK_SIZE;
 use super::grab::TrackedDownloadView;
 
+pub(super) use self::transitions::resolve_search_scope_for_episodes;
 pub use self::jobs::{
     CdhJobHandler, MissingUpgradeSweepJobHandler, ProcessDelayedGrabsJobHandler,
     ProwlarrSyncJobHandler, RssSyncJobHandler, TargetSearchJobHandler,
@@ -62,6 +63,13 @@ pub struct QueueEntryView {
     pub tracked_download: Option<TrackedDownloadView>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct CdhFallbackSearchSpec {
+    pub version_target_id: VersionTargetId,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CdhCycleSummary {
     pub clients_polled: usize,
@@ -72,6 +80,8 @@ pub struct CdhCycleSummary {
     pub needs_manual: usize,
     pub removed: usize,
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_searches: Vec<CdhFallbackSearchSpec>,
 }
 
 pub(super) fn external_ids_match(
@@ -167,6 +177,7 @@ pub(super) fn is_ready_to_import(
 
 pub(super) fn is_seeding_finished(
     item: &QueueItem,
+    release_title: &str,
     episode_ids: &[EpisodeId],
     cfg: &AutomationSettings,
     indexer: Option<&indexers::Model>,
@@ -190,7 +201,13 @@ pub(super) fn is_seeding_finished(
         .or(cfg.default_seed_ratio_limit)
         .filter(|r| r.is_finite() && *r >= 0.0);
 
-    let is_season_pack = episode_ids.len() > 1;
+    let effective_title = if !release_title.trim().is_empty() {
+        release_title
+    } else {
+        item.title.as_str()
+    };
+    let parsed = marquee_domain::parser::parse_release_name(effective_title);
+    let is_season_pack = episode_ids.len() > 1 && parsed.is_batch;
     let time_limit_mins = if is_season_pack {
         indexer
             .and_then(|i| i.season_pack_seed_time_mins)

@@ -7,17 +7,198 @@
 //! inside `root_path`, and preserves compound subtitle suffixes within 255 UTF-8 bytes.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::parser::{is_anime_extra_filename, is_video_file, parse_release_name};
 use uuid::Uuid;
 
 use super::TransferredExtra;
 use crate::media_fs::{
     TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_group_fallback,
-    ensure_within_root, is_case_only_same_file, normalize_rel_path,
+    ensure_within_root, is_case_only_same_file, is_ignored_video_extra_filename,
+    is_probable_sample_filename, normalize_rel_path,
 };
+
+fn collect_sidecar_candidates(
+    src_dir: &Path,
+    source_path: &Path,
+    src_stem: &str,
+    prefix: &str,
+    prefix_lower: &str,
+    own_stem_lower: &str,
+    allowed_exts: &HashSet<String>,
+) -> Vec<(PathBuf, String)> {
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return Vec::new();
+    };
+    let mut dir_files = Vec::new();
+    let mut sub_dirs = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_file() {
+            dir_files.push(path);
+        } else if ft.is_dir() {
+            sub_dirs.push(path);
+        }
+    }
+
+    let other_video_stems_lower: Vec<String> = dir_files
+        .iter()
+        .filter(|p| p.as_path() != source_path)
+        .filter(|p| is_video_file(p))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() > own_stem_lower.len() && s.starts_with(own_stem_lower))
+        .collect();
+
+    // Exclude `source_path` itself so this check gives the exact same result whether called
+    // before or after `TransferMode::Move` has already removed `source_path` from `src_dir`.
+    let no_other_videos_in_src_dir = dir_files
+        .iter()
+        .filter(|p| p.as_path() != source_path)
+        .filter(|p| is_video_file(p))
+        .filter(|p| {
+            !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                is_probable_sample_filename(n)
+                    || is_ignored_video_extra_filename(n)
+                    || is_anime_extra_filename(n)
+            })
+        })
+        .count()
+        == 0;
+    let src_parsed = parse_release_name(src_stem);
+    let src_has_ep = src_parsed.season.is_some() || src_parsed.episode.is_some();
+
+    let mut candidates = Vec::new();
+    for extra_src in &dir_files {
+        if extra_src == source_path {
+            continue;
+        }
+        let Some(name) = extra_src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name_lower = name.to_ascii_lowercase();
+        if !name_lower.starts_with(prefix_lower) {
+            continue;
+        }
+        if sidecar_belongs_to_sibling_video(&name_lower, own_stem_lower, &other_video_stems_lower) {
+            continue;
+        }
+        let Some(ext) = extra_src.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
+            continue;
+        }
+        candidates.push((extra_src.clone(), name[prefix.len()..].to_string()));
+    }
+
+    for sub_dir in sub_dirs {
+        let Some(sub_name) = sub_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !matches!(sub_name.to_ascii_lowercase().as_str(), "subs" | "subtitles") {
+            continue;
+        }
+        let Ok(sub_entries_iter) = std::fs::read_dir(&sub_dir) else {
+            continue;
+        };
+        let sub_entries: Vec<(std::fs::FileType, PathBuf)> = sub_entries_iter
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                Some((ft, e.path()))
+            })
+            .collect();
+        let sub_dir_has_subdirs = sub_entries.iter().any(|(ft, _)| ft.is_dir());
+
+        for (ft, sub_path) in sub_entries {
+            if ft.is_dir() {
+                let Some(child_dir_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !child_dir_name.eq_ignore_ascii_case(src_stem) {
+                    continue;
+                }
+                let Ok(nested_entries) = std::fs::read_dir(&sub_path) else {
+                    continue;
+                };
+                for nested in nested_entries.filter_map(Result::ok) {
+                    let Ok(nft) = nested.file_type() else {
+                        continue;
+                    };
+                    if nft.is_symlink() || !nft.is_file() {
+                        continue;
+                    }
+                    let nested_path = nested.path();
+                    let Some(name) = nested_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let Some(ext) = nested_path.extension().and_then(|e| e.to_str()) else {
+                        continue;
+                    };
+                    if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let name_lower = name.to_ascii_lowercase();
+                    let suffix = if name_lower.starts_with(prefix_lower) {
+                        name[prefix.len()..].to_string()
+                    } else {
+                        name.to_string()
+                    };
+                    candidates.push((nested_path, suffix));
+                }
+            } else if ft.is_file() {
+                let Some(name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(ext) = sub_path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
+                    continue;
+                }
+                let name_lower = name.to_ascii_lowercase();
+                if name_lower.starts_with(prefix_lower) {
+                    if !sidecar_belongs_to_sibling_video(
+                        &name_lower,
+                        own_stem_lower,
+                        &other_video_stems_lower,
+                    ) {
+                        let suffix = name[prefix.len()..].to_string();
+                        candidates.push((sub_path, suffix));
+                    }
+                } else if no_other_videos_in_src_dir && !sub_dir_has_subdirs {
+                    let sub_parsed = parse_release_name(name);
+                    let sub_has_ep = sub_parsed.season.is_some() || sub_parsed.episode.is_some();
+                    if src_has_ep
+                        && sub_has_ep
+                        && (sub_parsed.season != src_parsed.season
+                            || sub_parsed.episode != src_parsed.episode)
+                    {
+                        continue;
+                    }
+                    let suffix = name.to_string();
+                    candidates.push((sub_path, suffix));
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transfer_sidecars(
@@ -57,47 +238,20 @@ pub(super) fn transfer_sidecars(
         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
-
-    let Ok(entries) = std::fs::read_dir(src_dir) else {
-        return (extra_rel_paths, extras);
-    };
-    let dir_entries: Vec<_> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_file()))
-        .map(|e| e.path())
-        .collect();
     let own_stem_lower = src_stem.to_ascii_lowercase();
-    let other_video_stems_lower: Vec<String> = dir_entries
-        .iter()
-        .filter(|p| p.as_path() != source_path)
-        .filter(|p| marquee_domain::parser::is_video_file(p))
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| s.len() > own_stem_lower.len() && s.starts_with(&own_stem_lower))
-        .collect();
+
+    let candidates = collect_sidecar_candidates(
+        src_dir,
+        source_path,
+        src_stem,
+        &prefix,
+        &prefix_lower,
+        &own_stem_lower,
+        &allowed_exts,
+    );
     let mut used_sidecar_names: HashSet<String> = HashSet::new();
 
-    for extra_src in dir_entries {
-        if extra_src == source_path {
-            continue;
-        }
-        let Some(name) = extra_src.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let name_lower = name.to_ascii_lowercase();
-        if !name_lower.starts_with(&prefix_lower) {
-            continue;
-        }
-        if sidecar_belongs_to_sibling_video(&name_lower, &own_stem_lower, &other_video_stems_lower)
-        {
-            continue;
-        }
-        let Some(ext) = extra_src.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
-            continue;
-        }
+    for (extra_src, suffix) in candidates {
         let src_str_lossy = source_path.to_string_lossy();
         let extra_src_str = extra_src.to_string_lossy();
         if matches!(
@@ -107,8 +261,7 @@ pub(super) fn transfer_sidecars(
             continue;
         }
 
-        let suffix = &name[prefix.len()..];
-        let mut dest_extra_name = sanitize_and_cap_sidecar_name(dest_stem, suffix);
+        let mut dest_extra_name = sanitize_and_cap_sidecar_name(dest_stem, &suffix);
         if !used_sidecar_names.insert(dest_extra_name.to_ascii_lowercase()) {
             for n in 2..=99 {
                 let tagged = format!("{n}.{suffix}");
@@ -322,5 +475,198 @@ mod tests {
         assert!(rels.is_empty());
         assert!(extras.is_empty());
         assert!(dir_collision.is_dir(), "existing directory must never be staged as sidecar backup");
+    }
+
+    #[test]
+    fn transfer_sidecars_imports_from_subs_and_subtitles_dirs_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("movie_dl");
+        let subs_dir = src_dir.join("Subs");
+        let subtitles_dir = src_dir.join("Subtitles");
+        let lib_root = tmp.path().join("lib");
+        let target_dir = lib_root.join("Movie (2025)");
+        std::fs::create_dir_all(&subs_dir).unwrap();
+        std::fs::create_dir_all(&subtitles_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let src_video = src_dir.join("Movie.2025.mkv");
+        let dest_video = target_dir.join("Movie (2025).mkv");
+        std::fs::write(&src_video, b"video").unwrap();
+        std::fs::write(&dest_video, b"video").unwrap();
+        std::fs::write(subs_dir.join("2_English.srt"), b"en").unwrap();
+        std::fs::write(subtitles_dir.join("3_French.srt"), b"fr").unwrap();
+        // Sample video must not disqualify single-video discovery.
+        std::fs::write(src_dir.join("sample.mkv"), b"sample").unwrap();
+
+        let cfg = MediaManagementConfig {
+            import_extra_files: true,
+            extra_file_extensions: vec!["srt".to_string()],
+            ..MediaManagementConfig::default()
+        };
+        let hygiene = CompiledHygienePolicy::compile(&marquee_domain::hygiene::HygienePolicy::default());
+        let (rels, extras) = transfer_sidecars(
+            &lib_root,
+            &src_video,
+            &dest_video,
+            &target_dir,
+            &target_dir,
+            TransferOutcome::Copied,
+            TransferMode::Copy,
+            None,
+            None,
+            &cfg,
+            &hygiene,
+        );
+        assert_eq!(rels.len(), 2);
+        assert_eq!(extras.len(), 2);
+        assert!(target_dir.join("Movie (2025).2_English.srt").is_file());
+        assert!(target_dir.join("Movie (2025).3_French.srt").is_file());
+    }
+
+    #[test]
+    fn transfer_sidecars_multi_episode_dir_only_imports_matching_stem_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("season_dl");
+        let subs_ep1 = src_dir.join("Subs").join("Ep1");
+        let subs_ep2 = src_dir.join("Subs").join("Ep2");
+        let lib_root = tmp.path().join("lib");
+        let target_dir = lib_root.join("Show");
+        std::fs::create_dir_all(&subs_ep1).unwrap();
+        std::fs::create_dir_all(&subs_ep2).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let ep1_src = src_dir.join("Ep1.mkv");
+        let ep2_src = src_dir.join("Ep2.mkv");
+        let dest_ep1 = target_dir.join("Show - S01E01.mkv");
+        std::fs::write(&ep1_src, b"v1").unwrap();
+        std::fs::write(&ep2_src, b"v2").unwrap();
+        std::fs::write(&dest_ep1, b"v1").unwrap();
+        std::fs::write(subs_ep1.join("2_English.srt"), b"ep1-en").unwrap();
+        std::fs::write(subs_ep2.join("2_English.srt"), b"ep2-en").unwrap();
+        std::fs::write(src_dir.join("Subs").join("unmatched.srt"), b"loose").unwrap();
+
+        let cfg = MediaManagementConfig {
+            import_extra_files: true,
+            extra_file_extensions: vec!["srt".to_string()],
+            ..MediaManagementConfig::default()
+        };
+        let hygiene = CompiledHygienePolicy::compile(&marquee_domain::hygiene::HygienePolicy::default());
+        let (rels, _) = transfer_sidecars(
+            &lib_root,
+            &ep1_src,
+            &dest_ep1,
+            &target_dir,
+            &target_dir,
+            TransferOutcome::Copied,
+            TransferMode::Copy,
+            None,
+            None,
+            &cfg,
+            &hygiene,
+        );
+        assert_eq!(rels, vec!["Show - S01E01.2_English.srt".to_string()]);
+        assert!(target_dir.join("Show - S01E01.2_English.srt").is_file());
+        assert!(!target_dir.join("Show - S01E01.unmatched.srt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_sidecars_ignores_symlinked_subs_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("dl");
+        let outside = tmp.path().join("outside");
+        let lib_root = tmp.path().join("lib");
+        let target_dir = lib_root.join("Movie");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        std::fs::write(outside.join("2_English.srt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, src_dir.join("Subs")).unwrap();
+        let src_video = src_dir.join("Movie.mkv");
+        let dest_video = target_dir.join("Movie.mkv");
+        std::fs::write(&src_video, b"v").unwrap();
+        std::fs::write(&dest_video, b"v").unwrap();
+
+        let cfg = MediaManagementConfig {
+            import_extra_files: true,
+            extra_file_extensions: vec!["srt".to_string()],
+            ..MediaManagementConfig::default()
+        };
+        let hygiene = CompiledHygienePolicy::compile(&marquee_domain::hygiene::HygienePolicy::default());
+        let (rels, extras) = transfer_sidecars(
+            &lib_root,
+            &src_video,
+            &dest_video,
+            &target_dir,
+            &target_dir,
+            TransferOutcome::Copied,
+            TransferMode::Copy,
+            None,
+            None,
+            &cfg,
+            &hygiene,
+        );
+        assert!(rels.is_empty());
+        assert!(extras.is_empty());
+    }
+
+    #[test]
+    fn transfer_sidecars_move_mode_imports_single_movie_subs_and_protects_season_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = MediaManagementConfig {
+            import_extra_files: true,
+            extra_file_extensions: vec!["srt".to_string()],
+            ..MediaManagementConfig::default()
+        };
+        let hygiene = CompiledHygienePolicy::compile(&marquee_domain::hygiene::HygienePolicy::default());
+
+        // 1. After Move already removed single movie video from `src_dir`, loose Subs/2_English.srt still imports.
+        let movie_dl = tmp.path().join("usenet_movie");
+        std::fs::create_dir_all(movie_dl.join("Subs")).unwrap();
+        std::fs::write(movie_dl.join("Subs").join("2_English.srt"), b"en").unwrap();
+        let lib_root = tmp.path().join("lib");
+        let movie_target = lib_root.join("Movie (2025)");
+        std::fs::create_dir_all(&movie_target).unwrap();
+        let dest_movie = movie_target.join("Movie (2025).mkv");
+        std::fs::write(&dest_movie, b"v").unwrap();
+        let (movie_rels, _) = transfer_sidecars(
+            &lib_root,
+            &movie_dl.join("Movie.2025.mkv"), // already moved off disk
+            &dest_movie,
+            &movie_target,
+            &movie_target,
+            TransferOutcome::Moved,
+            TransferMode::Move,
+            None,
+            None,
+            &cfg,
+            &hygiene,
+        );
+        assert_eq!(movie_rels, vec!["Movie (2025).2_English.srt".to_string()]);
+
+        // 2. Final moved episode of a season pack with Subs/<ep>/ subdir must NOT sweep loose Subs/unmatched.srt.
+        let pack_dl = tmp.path().join("pack_dl");
+        std::fs::create_dir_all(pack_dl.join("Subs").join("Show.S01E01")).unwrap();
+        std::fs::write(pack_dl.join("Subs").join("unmatched.srt"), b"loose").unwrap();
+        std::fs::write(pack_dl.join("Subs").join("Show.S01E01.en.srt"), b"ep1").unwrap();
+        let show_target = lib_root.join("Show");
+        std::fs::create_dir_all(&show_target).unwrap();
+        let dest_ep2 = show_target.join("Show - S01E02.mkv");
+        std::fs::write(&dest_ep2, b"v2").unwrap();
+        let (ep2_rels, _) = transfer_sidecars(
+            &lib_root,
+            &pack_dl.join("Show.S01E02.mkv"),
+            &dest_ep2,
+            &show_target,
+            &show_target,
+            TransferOutcome::Moved,
+            TransferMode::Move,
+            None,
+            None,
+            &cfg,
+            &hygiene,
+        );
+        assert!(ep2_rels.is_empty(), "got unexpected sidecars: {ep2_rels:?}");
     }
 }

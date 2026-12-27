@@ -36,7 +36,7 @@
 | **Download Client** | rTorrent XML-RPC | https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html | `marquee-integrations/src/downloads/rtorrent.rs` | None | `d.erase` does not delete local files; relocate/seed-limits unsupported |
 | **Notifications** | Discord / Email / Telegram / Pushover / Gotify / ntfy / Webhook / Apprise / Custom Script | See §7 below | `marquee-integrations/src/notifications/{mod,discord,email,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth + Email channel + Apprise stateless/stateful + hardened Custom Script local hook |
 | **Email (SMTP)** | Outbound SMTP (`STARTTLS` / SMTPS / Plaintext) | RFC 5321 · RFC 5322 · https://docs.rs/lettre | `marquee-integrations/src/email/{mod,templates}.rs`, `marquee-core/src/{settings/email,notifications/email_outbox,invites/email}.rs` | Outbox retries (permanent 5xx vs transient 4xx) | 100% `rustls` (`aws-lc-rs`), cloud-metadata hostname + resolved-IP connect anti-SSRF (no DNS-rebinding TOCTOU), CRLF header sanitization, `Zeroize` drop + error redaction |
-| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**) & outbox handler moved out of `settings/` into `importer/cross_seed.rs`; configurable `allow_insecure_tls` optional future enhancement |
+| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Implemented `cross_seed_allow_insecure_tls` with origin/TLS-downgrade secret binding and Cross-Seed v6 mutually exclusive payloads (see §7.3) |
 
 ---
 
@@ -605,10 +605,9 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 ### 7.3 Cross-Seed Webhook
 - **Official Docs:** https://www.cross-seed.org/docs/reference/api
 - **Code Locations:** `crates/marquee-integrations/src/cross_seed.rs`, `crates/marquee-core/src/importer/cross_seed.rs`
-- **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header), JSON `{"path": "...", "infoHash"?: "..."}` via `CrossSeedOutboxHandler` delegating to `send_cross_seed_webhook`.
-- **Known Gaps:** Hardcodes `allow_insecure_tls = false`.
-- **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed; configurable `allow_insecure_tls`.
-- **Never Use:** Passing `apikey` in query string when `X-Api-Key` header is supported (Cross-Seed v6+); calling synchronously inside the import DB transaction.
+- **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header, configurable `cross_seed_allow_insecure_tls` with origin/TLS-downgrade secret binding). Emits Cross-Seed v6 mutually exclusive JSON: `{"infoHash": "..."}` when a valid v1/v2 infoHash is available, otherwise `{"path": "..."}`.
+- **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed.
+- **Never Use:** Sending both `infoHash` and `path` in the same Cross-Seed v6 webhook payload (returns HTTP `400`); passing `apikey` in query string when `X-Api-Key` header is supported (Cross-Seed v6+); calling synchronously inside the import DB transaction.
 
 ### 7.4 Unified Metadata Relay OAuth Broker & Import List OAuth Providers
 - **Code Locations:**

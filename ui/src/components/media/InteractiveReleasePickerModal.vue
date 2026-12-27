@@ -2,10 +2,11 @@
 /**
  * Interactive indexer release search, filtering, and grab modal.
  */
-import { toRef } from 'vue';
+import { computed, toRef } from 'vue';
 import { AlertTriangle, Loader2, Search } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import type { EpisodeResponse, MediaType } from '@/api/media';
+import { useAuthStore } from '@/stores/auth';
 import OverrideEpisodePicker from './release-picker/OverrideEpisodePicker.vue';
 import ReleaseCardList from './release-picker/ReleaseCardList.vue';
 import ReleaseTable from './release-picker/ReleaseTable.vue';
@@ -41,6 +42,8 @@ const emit = defineEmits<{
   grabbed: [];
 }>();
 
+const auth = useAuthStore();
+
 const {
   loading,
   error,
@@ -54,6 +57,8 @@ const {
   grabStatus,
   overridePrompt,
   confirmRejectedOverride,
+  visibleDownloadClients,
+  selectedClientId,
   allReleases,
   hasQualityProfile,
   acceptedCount,
@@ -73,6 +78,7 @@ const {
   scopeEpisodeIds: toRef(props, 'scopeEpisodeIds'),
   availableEpisodes: toRef(props, 'availableEpisodes'),
   canGrab: toRef(props, 'canGrab'),
+  canListClients: computed(() => auth.hasPermission('system.settings')),
   onGrabbed: () => emit('grabbed'),
 });
 </script>
@@ -179,6 +185,23 @@ const {
             <option value="all">All Protocols</option>
             <option value="torrent">Torrent</option>
             <option value="usenet">Usenet</option>
+          </select>
+
+          <select
+            v-if="canGrab && visibleDownloadClients.length > 0"
+            v-model="selectedClientId"
+            data-testid="interactive-client-select"
+            class="field w-auto max-w-full text-base sm:text-sm"
+            aria-label="Download client override"
+          >
+            <option value="">Client: Auto</option>
+            <option
+              v-for="client in visibleDownloadClients"
+              :key="String(client.id)"
+              :value="String(client.id)"
+            >
+              {{ client.name }} ({{ client.protocol }})
+            </option>
           </select>
 
           <select v-model="sortBy" class="field w-auto max-w-full text-base sm:text-sm" aria-label="Sort releases">

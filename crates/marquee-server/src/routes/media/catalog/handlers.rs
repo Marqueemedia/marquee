@@ -576,6 +576,7 @@ pub(super) async fn sync_media_episodes(
                 .into_iter()
                 .map(|e| UpsertEpisodeInput {
                     episode_number: e.episode_number,
+                    tvdb_id: e.tvdb_id,
                     absolute_number: e.absolute_number,
                     scene_season_number: e.scene_season_number,
                     scene_episode_number: e.scene_episode_number,

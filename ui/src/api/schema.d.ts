@@ -4576,6 +4576,7 @@ export interface components {
             details: unknown;
             download_client_name?: string | null;
             episode_id?: components["schemas"]["EpisodeId"] | null;
+            episode_ids?: components["schemas"]["EpisodeId"][];
             event_type: components["schemas"]["ActivityEventType"];
             id: components["schemas"]["ActivityHistoryId"];
             indexer_name?: string | null;
@@ -4588,6 +4589,7 @@ export interface components {
         };
         AddBlocklistBody: {
             download_id?: string | null;
+            episode_ids?: components["schemas"]["EpisodeId"][];
             indexer_name?: string | null;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
             protocol: components["schemas"]["DownloadProtocol"];
@@ -4760,6 +4762,7 @@ export interface components {
             broadcast_pre_air_guard_enabled?: boolean;
             /** Format: int32 */
             cdh_interval_seconds: number;
+            cross_seed_allow_insecure_tls?: boolean;
             cross_seed_webhook_url?: string | null;
             /** Format: double */
             default_seed_ratio_limit?: number | null;
@@ -4828,6 +4831,7 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             download_id?: string | null;
+            episode_ids?: components["schemas"]["EpisodeId"][];
             id: components["schemas"]["BlocklistId"];
             indexer_name?: string | null;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
@@ -5290,6 +5294,8 @@ export interface components {
         CreateTargetBody: {
             edition?: string | null;
             folder_path: string;
+            /** @description Optional override for inheriting library default tags independently from the quality profile. */
+            inherit_library_default_tags?: boolean | null;
             inherit_library_defaults?: boolean;
             label?: string;
             library_id: components["schemas"]["LibraryId"];
@@ -5686,6 +5692,8 @@ export interface components {
             /** Format: int32 */
             season_number: number;
             title?: string | null;
+            /** Format: int64 */
+            tvdb_id?: number | null;
             version_target_id?: components["schemas"]["VersionTargetId"] | null;
         };
         /** @example 1 */
@@ -5714,6 +5722,8 @@ export interface components {
             /** Format: int32 */
             season_number: number;
             title?: string | null;
+            /** Format: int64 */
+            tvdb_id?: number | null;
         };
         EpisodeSyncResponse: {
             episodes_upserted: number;
@@ -6380,6 +6390,7 @@ export interface components {
         ManualImportBody: {
             episode_ids?: components["schemas"]["EpisodeId"][];
             file_path: string;
+            keep_open?: boolean;
             version_target_id: components["schemas"]["VersionTargetId"];
         };
         ManualImportCandidateResponse: {
@@ -6549,6 +6560,7 @@ export interface components {
             media_type: components["schemas"]["MediaType"];
             movie_details?: components["schemas"]["MovieDetailsResponse"] | null;
             original_language?: string | null;
+            original_title?: string | null;
             overview?: string | null;
             poster_rev?: string | null;
             poster_url?: string | null;
@@ -6583,6 +6595,7 @@ export interface components {
             /** Format: int32 */
             imdb_votes?: number | null;
             media_type: components["schemas"]["MediaType"];
+            original_title?: string | null;
             poster_rev?: string | null;
             poster_url?: string | null;
             sort_title: string;
@@ -6884,6 +6897,10 @@ export interface components {
             digital_release_date?: string | null;
             in_cinemas_date?: string | null;
             physical_release_date?: string | null;
+            /** Format: double */
+            popularity?: number | null;
+            studio?: string | null;
+            youtube_trailer_id?: string | null;
         };
         /** @enum {string} */
         MultiEpisodeStyle: "extend" | "duplicate" | "repeat" | "scene" | "range" | "prefixed_range";
@@ -7011,6 +7028,7 @@ export interface components {
                 details: unknown;
                 download_client_name?: string | null;
                 episode_id?: components["schemas"]["EpisodeId"] | null;
+                episode_ids?: components["schemas"]["EpisodeId"][];
                 event_type: components["schemas"]["ActivityEventType"];
                 id: components["schemas"]["ActivityHistoryId"];
                 indexer_name?: string | null;
@@ -7035,6 +7053,7 @@ export interface components {
                 /** Format: date-time */
                 created_at: string;
                 download_id?: string | null;
+                episode_ids?: components["schemas"]["EpisodeId"][];
                 id: components["schemas"]["BlocklistId"];
                 indexer_name?: string | null;
                 media_item_id?: components["schemas"]["MediaItemId"] | null;
@@ -7117,6 +7136,8 @@ export interface components {
                 /** Format: int32 */
                 season_number: number;
                 title?: string | null;
+                /** Format: int64 */
+                tvdb_id?: number | null;
                 version_target_id?: components["schemas"]["VersionTargetId"] | null;
             }[];
             next_cursor?: string | null;
@@ -7240,6 +7261,7 @@ export interface components {
                 /** Format: int32 */
                 imdb_votes?: number | null;
                 media_type: components["schemas"]["MediaType"];
+                original_title?: string | null;
                 poster_rev?: string | null;
                 poster_url?: string | null;
                 sort_title: string;
@@ -7490,6 +7512,11 @@ export interface components {
             revision?: components["schemas"]["ReleaseRevision"];
             /** Format: int32 */
             season?: number | null;
+            /**
+             * Format: int32
+             * @description Inclusive end season for multi-season packs (e.g., `S01-S05` -> `Some(5)`).
+             */
+            season_end?: number | null;
             title: string;
             /** @description True when the release is tagged `Uncensored` / `UNCEN`. */
             uncensored?: boolean;
@@ -8043,12 +8070,14 @@ export interface components {
         };
         RequestMediaBody: {
             backdrop_url?: string | null;
+            episode_ordering?: components["schemas"]["EpisodeOrdering"] | null;
             folder_path?: string | null;
             imdb_id?: string | null;
             label?: string | null;
             library_id?: components["schemas"]["LibraryId"] | null;
             media_type: components["schemas"]["MediaType"];
             minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
+            monitor_new_items?: components["schemas"]["MonitorNewItems"] | null;
             monitor_preset?: components["schemas"]["MonitorPreset"] | null;
             monitored?: boolean;
             overview?: string | null;
@@ -8056,6 +8085,7 @@ export interface components {
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
             search_on_add?: boolean;
+            series_type?: components["schemas"]["SeriesType"] | null;
             tag_ids?: components["schemas"]["TagId"][];
             title: string;
             /** Format: int32 */
@@ -8491,6 +8521,7 @@ export interface components {
             season_number: number;
         };
         SeriesDetailsResponse: {
+            air_time?: string | null;
             broadcast_type?: string | null;
             episode_ordering: components["schemas"]["EpisodeOrdering"];
             network_name?: string | null;
@@ -9064,6 +9095,7 @@ export interface components {
             broadcast_pre_air_guard_enabled?: boolean;
             /** Format: int32 */
             cdh_interval_seconds: number;
+            cross_seed_allow_insecure_tls?: boolean;
             /** @description Optional secret update on PUT (`None` preserves existing, `Some("")` clears). */
             cross_seed_api_key?: string | null;
             cross_seed_webhook_url?: string | null;
@@ -9395,6 +9427,8 @@ export interface components {
             /** Format: int32 */
             scene_season_number?: number | null;
             title?: string | null;
+            /** Format: int64 */
+            tvdb_id?: number | null;
         };
         UpsertMovieBody: {
             aliases?: components["schemas"]["MediaAliasDto"][];

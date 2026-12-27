@@ -829,3 +829,326 @@ async fn manual_import_zero_claim_moved_pack_stays_needs_manual_until_last_file(
         .unwrap();
     assert_eq!(td_after.state, DownloadState::Imported.as_str());
 }
+
+#[tokio::test]
+async fn manual_import_keep_open_keeps_torrent_pack_open_until_final_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("manual_import_keep_open.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+    let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+
+    let mut mm_cfg = MediaManagementConfig::preset_trash();
+    mm_cfg.use_hardlinks = true;
+    mm_cfg.use_ffprobe = false;
+    rt.importer
+        .update_media_management_config(mm_cfg)
+        .await
+        .unwrap();
+
+    let lib_root = dir.path().join("tv_lib");
+    let dl_dir = dir.path().join("dl_pack");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let ep1_src = dl_dir.join("Batch.S01E01.1080p.WEB-DL.mkv");
+    let ep2_src = dl_dir.join("Batch.S01E02.1080p.WEB-DL.mkv");
+    std::fs::write(&ep1_src, b"ep1-video").unwrap();
+    std::fs::write(&ep2_src, b"ep2-video").unwrap();
+
+    rt.acquisition
+        .create_remote_path_mapping(crate::SaveRemotePathMappingInput {
+            host: "*".to_string(),
+            remote_path: dl_dir.to_string_lossy().to_string(),
+            local_path: dl_dir.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let (td_id, target_id, ep1_id, ep2_id) = db
+        .write_tx(|tx| {
+            let root_str = lib_root.to_string_lossy().to_string();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Series".to_string()),
+                    media_type: Set("series".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(root_str),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let show = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Batch".to_string()),
+                    sort_title: Set("batch".to_string()),
+                    year: Set(Some(2025)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep1 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    title: Set(Some("One".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep2 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(2),
+                    title: Set(Some("Two".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(show.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Batch (2025)".to_string()),
+                    monitored: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let client = download_clients::ActiveModel {
+                    name: Set("OfflineQbit".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:1".to_string()),
+                    priority: Set(1),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    add_paused: Set(false),
+                    ignore_tls_errors: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(show.id)),
+                    version_target_id: Set(Some(target.id)),
+                    client_id: Set(Some(client.id)),
+                    external_id: Set(Some("cccccccccccccccccccccccccccccccccccccccc".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Batch.S01.1080p.WEB-DL".to_string()),
+                    state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, crate::error::CoreError>((td.id, target.id, ep1.id, ep2.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    rt.acquisition
+        .manual_import_tracked_download_with_options(
+            TrackedDownloadId::new(td_id),
+            ep1_src,
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep1_id)],
+            true,
+        )
+        .await
+        .unwrap();
+    let td_mid = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_mid.state, DownloadState::NeedsManualImport.as_str());
+
+    rt.acquisition
+        .manual_import_tracked_download_with_options(
+            TrackedDownloadId::new(td_id),
+            ep2_src,
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep2_id)],
+            false,
+        )
+        .await
+        .unwrap();
+    let td_after = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_after.state, DownloadState::Imported.as_str());
+}
+
+#[tokio::test]
+async fn manual_import_uses_same_host_sibling_queue_roots_when_item_aged_out() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("manual_same_host.db").display()
+    );
+    let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+    let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+    let mut mm_cfg = MediaManagementConfig::preset_trash();
+    mm_cfg.use_ffprobe = false;
+    rt.importer
+        .update_media_management_config(mm_cfg)
+        .await
+        .unwrap();
+
+    let lib_root = dir.path().join("movies_lib");
+    let same_host_dl = dir.path().join("downloads");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    std::fs::create_dir_all(&same_host_dl).unwrap();
+    let aged_out_src = same_host_dl.join("Aged.Movie.2025.1080p.WEB-DL.mkv");
+    std::fs::write(&aged_out_src, b"aged-video").unwrap();
+    let sibling_live_path = same_host_dl.join("Other.Movie.2025.mkv");
+
+    let qbit_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "name": "Other.Movie.2025",
+                "state": "uploading",
+                "size": 1000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "content_path": sibling_live_path.to_string_lossy().to_string()
+            }
+        ])))
+        .mount(&qbit_srv)
+        .await;
+
+    let now = Utc::now().fixed_offset();
+    let (td_id, target_id) = db
+        .write_tx(|tx| {
+            let root_str = lib_root.to_string_lossy().to_string();
+            let qbit_uri = qbit_srv.uri();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(root_str),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let m = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Aged Movie".to_string()),
+                    sort_title: Set("aged movie".to_string()),
+                    year: Set(Some(2025)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(m.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Aged Movie (2025)".to_string()),
+                    monitored: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let client = download_clients::ActiveModel {
+                    name: Set("SameHostQbit".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set(qbit_uri),
+                    priority: Set(1),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    add_paused: Set(false),
+                    ignore_tls_errors: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(m.id)),
+                    version_target_id: Set(Some(target.id)),
+                    client_id: Set(Some(client.id)),
+                    external_id: Set(Some("dddddddddddddddddddddddddddddddddddddddd".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Aged.Movie.2025.1080p.WEB-DL".to_string()),
+                    state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, crate::error::CoreError>((td.id, target.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let imported = rt
+        .acquisition
+        .manual_import_tracked_download(
+            TrackedDownloadId::new(td_id),
+            aged_out_src,
+            VersionTargetId::new(target_id),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(imported.destination_path.exists());
+}

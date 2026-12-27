@@ -378,6 +378,7 @@ async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -476,6 +477,7 @@ async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -524,6 +526,7 @@ async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -612,6 +615,7 @@ async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
                 episodes: (1..=4)
                     .map(|en| UpsertEpisodeInput {
                         episode_number: en,
+                        tvdb_id: None,
                         absolute_number: if is_anime {
                             Some((sn - 1) * 4 + en)
                         } else {
@@ -664,6 +668,7 @@ async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -756,6 +761,7 @@ async fn import_movies_and_shows_with_multi_library_routing_and_versions() {
                     source_kind: SourceKind::Manual,
                     tag_ids: vec![],
                     inherit_library_defaults: false,
+                    inherit_library_default_tags: None,
                 })
                 .await
                 .unwrap();

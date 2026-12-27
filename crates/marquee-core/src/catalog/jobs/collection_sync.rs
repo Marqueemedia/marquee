@@ -530,6 +530,7 @@ impl JobHandler for CollectionSyncJobHandler {
                             source_kind: SourceKind::Collection,
                             tag_ids: Vec::new(),
                             inherit_library_defaults: true,
+                            inherit_library_default_tags: None,
                         },
                         routing_mode,
                         routed_by_rule_id,

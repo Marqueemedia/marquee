@@ -316,3 +316,75 @@ pub(super) async fn record_import_exclusion_in_tx(
     Ok(())
 }
 
+/// Removes any `import_exclusions` rows matching `item`'s media type and TMDB/TVDB IDs inside the
+/// caller's write transaction so manual / Arr v3 re-adds transparently unblock future list syncs.
+pub(super) async fn clear_import_exclusions_for_item_in_tx(
+    tx: &DatabaseTransaction,
+    item: &media_items::Model,
+) -> Result<u64, CoreError> {
+    let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
+    let tmdb_provider = ExternalIdProvider::tmdb_for(media_type);
+    let ext_rows = media_external_ids::Entity::find()
+        .filter(media_external_ids::Column::MediaItemId.eq(item.id))
+        .filter(
+            media_external_ids::Column::Provider.is_in([
+                tmdb_provider.as_str().to_string(),
+                ExternalIdProvider::Tvdb.as_str().to_string(),
+            ]),
+        )
+        .all(tx)
+        .await?;
+
+    let mut tmdb_id = None;
+    let mut tvdb_id = None;
+    for ext in ext_rows {
+        if let Ok(parsed) = ext.external_id.trim().parse::<i32>()
+            && parsed > 0
+        {
+            if ext.provider == tmdb_provider.as_str() {
+                tmdb_id = Some(parsed);
+            } else if ext.provider == ExternalIdProvider::Tvdb.as_str() {
+                tvdb_id = Some(parsed);
+            }
+        }
+    }
+
+    if tmdb_id.is_none() && tvdb_id.is_none() {
+        return Ok(0);
+    }
+
+    // Sonarr v3 stores exclusions under "series" even for anime catalog items, while Marquee
+    // deletions of anime targets store "anime"; match both types for non-movie items.
+    let scope_types: Vec<&str> = match media_type {
+        MediaType::Series | MediaType::Anime => vec!["anime", "series"],
+        MediaType::Movie => vec!["movie"],
+    };
+
+    let mut lock_keys: Vec<String> = Vec::new();
+    for mt in &scope_types {
+        if let Some(tid) = tmdb_id {
+            lock_keys.push(format!("catalog:exclusion:{mt}:tmdb:{tid}"));
+        }
+        if let Some(tvdb) = tvdb_id {
+            lock_keys.push(format!("catalog:exclusion:{mt}:tvdb:{tvdb}"));
+        }
+    }
+    lock_keys.sort();
+    let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+    marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
+
+    let mut id_cond = Condition::any();
+    if let Some(tid) = tmdb_id {
+        id_cond = id_cond.add(import_exclusions::Column::TmdbId.eq(tid));
+    }
+    if let Some(tvdb) = tvdb_id {
+        id_cond = id_cond.add(import_exclusions::Column::TvdbId.eq(tvdb));
+    }
+    let res = import_exclusions::Entity::delete_many()
+        .filter(import_exclusions::Column::MediaType.is_in(scope_types))
+        .filter(id_cond)
+        .exec(tx)
+        .await?;
+    Ok(res.rows_affected)
+}
+

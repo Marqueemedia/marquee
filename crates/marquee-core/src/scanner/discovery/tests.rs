@@ -103,6 +103,7 @@ fn daily_air_date_takes_precedence_over_bare_number_in_year_season_folder() {
         scene_season_number: None,
         scene_episode_number: None,
         scene_absolute_number: None,
+        tvdb_id: None,
         title: None,
         overview: None,
         air_date: Some(air_date.to_string()),

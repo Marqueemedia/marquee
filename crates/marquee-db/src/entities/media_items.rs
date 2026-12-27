@@ -8,6 +8,7 @@ pub struct Model {
     pub id: i64,
     pub media_type: String,
     pub title: String,
+    pub original_title: Option<String>,
     pub sort_title: String,
     pub year: Option<i32>,
     pub overview: Option<String>,

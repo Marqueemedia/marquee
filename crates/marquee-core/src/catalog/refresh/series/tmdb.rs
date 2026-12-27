@@ -149,6 +149,10 @@ impl CatalogService {
         let ext_ids = normalize_external_ids(&raw_ext_ids)?;
 
         let title = sanitize_title_for_sync(&details.title, &existing.title);
+        let original_title = clean_opt_len(
+            details.original_name.clone(),
+            crate::catalog::validation::MAX_TITLE_CHARS,
+        );
         let sort_title = compute_sort_title(&title);
         let status = clean_status(Some(&details.status));
         let overview = clean_opt_text(details.overview.clone());
@@ -215,6 +219,7 @@ impl CatalogService {
             rematch_merge_keys: vec![(ExternalIdProvider::TmdbTv, details.tmdb_id)],
             fields: RefreshedMediaFields {
                 title,
+                original_title,
                 sort_title,
                 year: details.year,
                 overview,
@@ -237,6 +242,7 @@ impl CatalogService {
             xem_mappings,
             cour_contexts,
             cleaned_network,
+            air_time: None,
             tvmaze_broadcast_type: tvmaze.broadcast_type,
             auto_daily,
             always_upsert_series_details: false,

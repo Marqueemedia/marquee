@@ -119,6 +119,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
                     source_kind: SourceKind::Manual,
                     tag_ids: vec![],
                     inherit_library_defaults: false,
+                    inherit_library_default_tags: None,
                 })
                 .await
                 .unwrap();
@@ -164,6 +165,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
                     source_kind: SourceKind::Manual,
                     tag_ids: vec![],
                     inherit_library_defaults: false,
+                    inherit_library_default_tags: None,
                 })
                 .await
                 .unwrap();
@@ -372,6 +374,7 @@ async fn multi_library_conflict_policies_and_folder_layout_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -699,6 +702,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -813,6 +817,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -835,6 +840,7 @@ async fn routing_rule_condition_matrix_and_upgrade_permutations() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -451,7 +451,8 @@ pub(in crate::acquisition::search) fn release_matches_item_constraints(
     {
         return false;
     }
-    if !ext_confirmed
+    if item.media_type == "movie"
+        && !ext_confirmed
         && let (Some(ry), Some(iy)) = (parsed.year, item.year)
         && (ry - iy).abs() > 1
     {

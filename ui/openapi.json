@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.28"
+    "version": "2.0.0-rc.29"
   },
   "paths": {
     "/api/v1/account/lists": {
@@ -26796,6 +26796,12 @@
               }
             ]
           },
+          "episode_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeId"
+            }
+          },
           "event_type": {
             "$ref": "#/components/schemas/ActivityEventType"
           },
@@ -26872,6 +26878,12 @@
               "string",
               "null"
             ]
+          },
+          "episode_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeId"
+            }
           },
           "indexer_name": {
             "type": [
@@ -27529,6 +27541,9 @@
             "type": "integer",
             "format": "int32"
           },
+          "cross_seed_allow_insecure_tls": {
+            "type": "boolean"
+          },
           "cross_seed_webhook_url": {
             "type": [
               "string",
@@ -27732,6 +27747,12 @@
               "string",
               "null"
             ]
+          },
+          "episode_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeId"
+            }
           },
           "id": {
             "$ref": "#/components/schemas/BlocklistId"
@@ -29707,6 +29728,13 @@
           "folder_path": {
             "type": "string"
           },
+          "inherit_library_default_tags": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional override for inheriting library default tags independently from the quality profile."
+          },
           "inherit_library_defaults": {
             "type": "boolean"
           },
@@ -31193,6 +31221,13 @@
               "null"
             ]
           },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "version_target_id": {
             "oneOf": [
               {
@@ -31300,6 +31335,13 @@
               "string",
               "null"
             ]
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -33842,6 +33884,9 @@
           "file_path": {
             "type": "string"
           },
+          "keep_open": {
+            "type": "boolean"
+          },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
           }
@@ -34626,6 +34671,12 @@
               "null"
             ]
           },
+          "original_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "overview": {
             "type": [
               "string",
@@ -34770,6 +34821,12 @@
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
+          },
+          "original_title": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "poster_rev": {
             "type": [
@@ -35791,6 +35848,25 @@
               "string",
               "null"
             ]
+          },
+          "popularity": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "studio": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "youtube_trailer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -36290,6 +36366,12 @@
                     }
                   ]
                 },
+                "episode_ids": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EpisodeId"
+                  }
+                },
                 "event_type": {
                   "$ref": "#/components/schemas/ActivityEventType"
                 },
@@ -36411,6 +36493,12 @@
                     "string",
                     "null"
                   ]
+                },
+                "episode_ids": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EpisodeId"
+                  }
                 },
                 "id": {
                   "$ref": "#/components/schemas/BlocklistId"
@@ -36770,6 +36858,13 @@
                     "string",
                     "null"
                   ]
+                },
+                "tvdb_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64"
                 },
                 "version_target_id": {
                   "oneOf": [
@@ -37270,6 +37365,12 @@
                 },
                 "media_type": {
                   "$ref": "#/components/schemas/MediaType"
+                },
+                "original_title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "poster_rev": {
                   "type": [
@@ -38295,6 +38396,14 @@
               "null"
             ],
             "format": "int32"
+          },
+          "season_end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Inclusive end season for multi-season packs (e.g., `S01-S05` -> `Some(5)`)."
           },
           "title": {
             "type": "string"
@@ -40454,6 +40563,16 @@
               "null"
             ]
           },
+          "episode_ordering": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeOrdering"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "folder_path": {
             "type": [
               "string",
@@ -40490,6 +40609,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MinimumAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitor_new_items": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorNewItems"
               },
               {
                 "type": "null"
@@ -40543,6 +40672,16 @@
           },
           "search_on_add": {
             "type": "boolean"
+          },
+          "series_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SeriesType"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tag_ids": {
             "type": "array",
@@ -42242,6 +42381,12 @@
           "episode_ordering"
         ],
         "properties": {
+          "air_time": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "broadcast_type": {
             "type": [
               "string",
@@ -44443,6 +44588,9 @@
             "type": "integer",
             "format": "int32"
           },
+          "cross_seed_allow_insecure_tls": {
+            "type": "boolean"
+          },
           "cross_seed_api_key": {
             "type": [
               "string",
@@ -45945,6 +46093,13 @@
               "string",
               "null"
             ]
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },

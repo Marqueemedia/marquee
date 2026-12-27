@@ -266,6 +266,8 @@ pub async fn remove_download(
 ) -> Result<()> {
     let hash = validate_rtorrent_hash(external_id)?;
     if delete_files {
+        // Best-effort stop before erase so open file handles release prior to local cleanup.
+        let _ = xmlrpc_call(http, conn, "d.stop", &[hash.as_str()]).await;
         tracing::warn!(
             hash,
             "rTorrent XML-RPC d.erase removes the torrent from the client without deleting local files on disk"

@@ -57,6 +57,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: Some(1),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -69,6 +70,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: Some(2),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -89,6 +91,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(3),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -615,6 +618,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -669,6 +673,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -692,6 +697,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1001,6 +1007,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
                 source_kind: SourceKind::Scan,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -1093,6 +1100,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

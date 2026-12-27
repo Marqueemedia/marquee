@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, MediaFileView, MediaItemDetail, VersionTargetDetail};
+use marquee_domain::quality::CompiledRuleset;
 use marquee_domain::{EpisodeId, MediaFileId, MediaType, VersionTargetId};
 
 use super::{
@@ -34,6 +35,8 @@ pub(crate) fn format_target_episodes_arr(
     include_episode_file: bool,
     rf_map: Option<&HashMap<i64, String>>,
     series_json: Option<&Value>,
+    grabbed_eps: Option<&HashSet<(i64, i64)>>,
+    ruleset: Option<&CompiledRuleset>,
 ) -> Vec<Value> {
     let mut ep_meta: HashMap<i64, &marquee_core::EpisodeView> = HashMap::new();
     for season in &item.seasons {
@@ -81,17 +84,19 @@ pub(crate) fn format_target_episodes_arr(
         let air_date_utc = meta
             .and_then(|m| m.air_timestamp.map(|ts| json!(ts)))
             .or_else(|| format_arr_utc_datetime(air_date_str.as_deref()).map(|s| json!(s)));
+        let grabbed = grabbed_eps
+            .is_some_and(|g| g.contains(&(target.summary.id.as_i64(), tep.episode_id.as_i64())));
         let mut obj = json!({
             "id": tep.episode_id.as_i64(),
             "seriesId": target.summary.id.as_i64(),
-            "tvdbId": 0,
+            "tvdbId": meta.and_then(|m| m.tvdb_id).unwrap_or(0),
             "episodeFileId": file_id,
             "seasonNumber": tep.season_number,
             "episodeNumber": tep.episode_number,
             "title": meta.and_then(|m| m.title.clone()).unwrap_or_default(),
             "overview": meta.and_then(|m| m.overview.clone()).unwrap_or_default(),
             "runtime": meta.and_then(|m| m.runtime_mins).or(item.runtime_mins).unwrap_or(0),
-            "grabbed": false,
+            "grabbed": grabbed,
             "unverifiedSceneNumbering": false,
             "hasFile": tep.has_file,
             "monitored": tep.monitored,
@@ -124,6 +129,8 @@ pub(crate) fn format_target_episodes_arr(
                         tep.season_number,
                         &folder_abs,
                         tep.cutoff_met,
+                        item.original_language.as_deref(),
+                        ruleset,
                     ),
                 );
             }
@@ -136,12 +143,15 @@ pub(crate) fn format_target_episodes_arr(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_single_episode_arr(
     target: &VersionTargetDetail,
     item: &MediaItemDetail,
     episode_id: i64,
     include_episode_file: bool,
     rf_map: Option<&HashMap<i64, String>>,
+    grabbed_eps: Option<&HashSet<(i64, i64)>>,
+    ruleset: Option<&CompiledRuleset>,
 ) -> Option<Value> {
     let filter = HashSet::from([episode_id]);
     format_target_episodes_arr(
@@ -153,6 +163,8 @@ pub(crate) fn format_single_episode_arr(
         include_episode_file,
         rf_map,
         None,
+        grabbed_eps,
+        ruleset,
     )
     .into_iter()
     .next()
@@ -191,11 +203,23 @@ pub async fn list_episodes(
     } else {
         None
     };
+    let ruleset = if let Some(ref ctx) = cover_ctx {
+        ctx.ruleset.clone()
+    } else if include_episode_file {
+        runtime.quality.compiled_ruleset().await.ok()
+    } else {
+        None
+    };
 
     if let Some(sid) = series_id {
         let (target, item) =
             load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(sid), false, "Series")
                 .await?;
+        let grabbed_eps = runtime
+            .acquisition
+            .active_grabbed_episodes_for_targets(&[target.summary.id])
+            .await
+            .ok();
         let sj = cover_ctx
             .as_ref()
             .zip(rf_map.as_ref())
@@ -209,6 +233,8 @@ pub async fn list_episodes(
             include_episode_file,
             rf_map.as_ref(),
             sj.as_ref(),
+            grabbed_eps.as_ref(),
+            ruleset.as_deref(),
         );
         return Ok(Json(Value::Array(out)));
     }
@@ -244,6 +270,11 @@ pub async fn list_episodes(
             }
             Err(e) => return Err(e),
         };
+        let grabbed_eps = runtime
+            .acquisition
+            .active_grabbed_episodes_for_targets(&[target.summary.id])
+            .await
+            .ok();
         let sj = cover_ctx
             .as_ref()
             .zip(rf_map.as_ref())
@@ -257,6 +288,8 @@ pub async fn list_episodes(
             include_episode_file,
             rf_map.as_ref(),
             sj.as_ref(),
+            grabbed_eps.as_ref(),
+            ruleset.as_deref(),
         );
         return Ok(Json(Value::Array(out)));
     }
@@ -286,6 +319,11 @@ pub async fn list_episodes(
     if target_ids.is_empty() {
         return Ok(Json(Value::Array(Vec::new())));
     }
+    let grabbed_eps = runtime
+        .acquisition
+        .active_grabbed_episodes_for_targets(&target_ids)
+        .await
+        .ok();
     let pairs = runtime
         .targets
         .load_arr_targets_batch(&target_ids, true)
@@ -305,6 +343,8 @@ pub async fn list_episodes(
             include_episode_file,
             rf_map.as_ref(),
             sj.as_ref(),
+            grabbed_eps.as_ref(),
+            ruleset.as_deref(),
         ));
     }
     Ok(Json(Value::Array(out)))
@@ -335,14 +375,27 @@ pub async fn get_episode(
     } else {
         None
     };
-    let sj = if include_series {
-        let ctx = load_mediacover_ctx(&runtime, scope).await;
-        rf_map
-            .as_ref()
-            .map(|rfm| series_to_arr_json(&target, &item, rfm, &ctx))
+    let cover_ctx = if include_series {
+        Some(load_mediacover_ctx(&runtime, scope).await)
     } else {
         None
     };
+    let ruleset = if let Some(ref ctx) = cover_ctx {
+        ctx.ruleset.clone()
+    } else if include_episode_file {
+        runtime.quality.compiled_ruleset().await.ok()
+    } else {
+        None
+    };
+    let sj = cover_ctx
+        .as_ref()
+        .zip(rf_map.as_ref())
+        .map(|(ctx, rfm)| series_to_arr_json(&target, &item, rfm, ctx));
+    let grabbed_eps = runtime
+        .acquisition
+        .active_grabbed_episodes_for_targets(&[target.summary.id])
+        .await
+        .ok();
     let filter = HashSet::from([id]);
     let ep = format_target_episodes_arr(
         &target,
@@ -353,6 +406,8 @@ pub async fn get_episode(
         include_episode_file,
         rf_map.as_ref(),
         sj.as_ref(),
+        grabbed_eps.as_ref(),
+        ruleset.as_deref(),
     )
     .into_iter()
     .next()
@@ -391,11 +446,27 @@ pub async fn update_episode(
             .set_episode_monitoring(target.summary.id, &[EpisodeId::new(id)], monitored)
             .await?;
     }
+    let grabbed_eps = runtime
+        .acquisition
+        .active_grabbed_episodes_for_targets(&[target.summary.id])
+        .await
+        .ok();
     let filter = HashSet::from([id]);
-    let ep = format_target_episodes_arr(&target, &item, None, Some(&filter), None, false, None, None)
-        .into_iter()
-        .next()
-        .ok_or_else(|| ArrError::not_found(format!("Episode {id} not found")))?;
+    let ep = format_target_episodes_arr(
+        &target,
+        &item,
+        None,
+        Some(&filter),
+        None,
+        false,
+        None,
+        None,
+        grabbed_eps.as_ref(),
+        None,
+    )
+    .into_iter()
+    .next()
+    .ok_or_else(|| ArrError::not_found(format!("Episode {id} not found")))?;
     Ok(Json(ep))
 }
 
@@ -445,6 +516,11 @@ pub async fn monitor_episodes(
             .targets
             .set_episode_monitoring(target.summary.id, &ep_ids, body.monitored)
             .await?;
+        let grabbed_eps = runtime
+            .acquisition
+            .active_grabbed_episodes_for_targets(&[updated.summary.id])
+            .await
+            .ok();
         let out = format_target_episodes_arr(
             &updated,
             &item,
@@ -453,6 +529,8 @@ pub async fn monitor_episodes(
             None,
             false,
             None,
+            None,
+            grabbed_eps.as_ref(),
             None,
         );
         return Ok(Json(Value::Array(out)));
@@ -474,6 +552,11 @@ pub async fn monitor_episodes(
     let mut ordered_tids: Vec<VersionTargetId> = eps_by_target.keys().copied().collect();
     ordered_tids.sort_by_key(|t| t.as_i64());
 
+    let grabbed_eps = runtime
+        .acquisition
+        .active_grabbed_episodes_for_targets(&ordered_tids)
+        .await
+        .ok();
     let mut out = Vec::new();
     for tid in ordered_tids {
         let matching = eps_by_target.remove(&tid).unwrap_or_default();
@@ -493,6 +576,8 @@ pub async fn monitor_episodes(
             None,
             false,
             None,
+            None,
+            grabbed_eps.as_ref(),
             None,
         ));
     }

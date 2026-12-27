@@ -51,6 +51,12 @@ fn is_archive_path(path: &Path) -> bool {
         && bytes[2].is_ascii_digit()
 }
 
+pub(super) enum ImportPlanOutcome {
+    Ready(Vec<(PathBuf, Vec<EpisodeId>)>),
+    AwaitingArchiveExtraction,
+    NeedsManual(String),
+}
+
 pub(super) fn has_unextracted_archives(all_paths: &[PathBuf]) -> bool {
     all_paths.iter().any(|p| is_archive_path(p))
 }
@@ -61,7 +67,7 @@ fn plan_series_import_files(
     video_files: &[(PathBuf, Option<String>, u64)],
     all_paths: &[PathBuf],
     td_ep_ids: &[EpisodeId],
-) -> Result<Vec<(PathBuf, Vec<EpisodeId>)>, String> {
+) -> ImportPlanOutcome {
     let has_archives = has_unextracted_archives(all_paths);
 
     // Filter out obvious sample clips before single-file or episode mapping so a sample
@@ -83,12 +89,11 @@ fn plan_series_import_files(
             .collect();
         if non_sample_owned.is_empty() {
             if has_archives {
-                return Err(
-                    "Season pack contains unextracted archive files (.rar/.zip/.7z); waiting for extraction or manual import"
-                        .to_string(),
-                );
+                return ImportPlanOutcome::AwaitingArchiveExtraction;
             }
-            return Err("Download contains only sample video files".to_string());
+            return ImportPlanOutcome::NeedsManual(
+                "Download contains only sample video files".to_string(),
+            );
         }
         &non_sample_owned
     } else {
@@ -96,7 +101,7 @@ fn plan_series_import_files(
     };
 
     if candidates.len() == 1 && td_ep_ids.len() == 1 {
-        return Ok(vec![(candidates[0].0.clone(), td_ep_ids.to_vec())]);
+        return ImportPlanOutcome::Ready(vec![(candidates[0].0.clone(), td_ep_ids.to_vec())]);
     }
 
     let mut best_by_eps: BTreeMap<Vec<EpisodeId>, (PathBuf, u64)> = BTreeMap::new();
@@ -147,16 +152,13 @@ fn plan_series_import_files(
             && !has_archives
             && let Some((largest_path, _, _)) = candidates.iter().max_by_key(|(_, _, sz)| *sz)
         {
-            return Ok(vec![(largest_path.clone(), td_ep_ids.to_vec())]);
+            return ImportPlanOutcome::Ready(vec![(largest_path.clone(), td_ep_ids.to_vec())]);
         }
         if td_ep_ids.len() > 1 && has_archives {
-            return Err(
-                "Season pack contains unextracted archive files (.rar/.zip/.7z); waiting for extraction or manual import"
-                    .to_string(),
-            );
+            return ImportPlanOutcome::AwaitingArchiveExtraction;
         }
         if candidates.len() == 1 && td_ep_ids.len() > 1 {
-            return Err(
+            return ImportPlanOutcome::NeedsManual(
                 "Single video file in multi-episode download could not be mapped to specific episode(s)"
                     .to_string(),
             );
@@ -165,7 +167,33 @@ fn plan_series_import_files(
             .first()
             .map(String::as_str)
             .unwrap_or("unknown");
-        return Err(format!("Could not map completed file '{first}' to an episode"));
+        return ImportPlanOutcome::NeedsManual(format!(
+            "Could not map completed file '{first}' to an episode"
+        ));
+    }
+
+    let covered_eps: BTreeSet<EpisodeId> =
+        best_by_eps.keys().flatten().copied().collect();
+    if td_ep_ids.len() > 1 {
+        let uncovered_count = td_ep_ids
+            .iter()
+            .filter(|eid| !covered_eps.contains(eid))
+            .count();
+        if uncovered_count > 0 && has_archives {
+            return ImportPlanOutcome::AwaitingArchiveExtraction;
+        }
+        if uncovered_count > 0 && !unmatched_files.is_empty() {
+            let preview = unmatched_files
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return ImportPlanOutcome::NeedsManual(format!(
+                "Season pack partially matched ({uncovered_count} claimed episode(s) missing while {} unmatched video file(s) remain: {preview})",
+                unmatched_files.len()
+            ));
+        }
     }
 
     if !unmatched_files.is_empty() {
@@ -182,7 +210,7 @@ fn plan_series_import_files(
         .map(|(eps, (path, _))| (path, eps))
         .collect();
     plan.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(plan)
+    ImportPlanOutcome::Ready(plan)
 }
 
 /// Fallback matcher for bare episode filenames (e.g. `01.mkv`) inside a season-named directory
@@ -224,16 +252,22 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         disc: &DiscoveredDownloadFiles,
         td_ep_ids: &[EpisodeId],
-    ) -> Result<Vec<(PathBuf, Vec<EpisodeId>)>, String> {
+    ) -> ImportPlanOutcome {
         let Some(item_id) = td.media_item_id else {
-            return Err("Tracked download has no media_item_id".to_string());
+            return ImportPlanOutcome::NeedsManual(
+                "Tracked download has no media_item_id".to_string(),
+            );
         };
         let conn = self.db.read().conn();
-        let item = media_items::Entity::find_by_id(item_id)
-            .one(conn)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Referenced media item does not exist".to_string())?;
+        let item = match media_items::Entity::find_by_id(item_id).one(conn).await {
+            Ok(Some(i)) => i,
+            Ok(None) => {
+                return ImportPlanOutcome::NeedsManual(
+                    "Referenced media item does not exist".to_string(),
+                );
+            }
+            Err(e) => return ImportPlanOutcome::NeedsManual(e.to_string()),
+        };
 
         if item.media_type == "movie" {
             // Pick largest non-sample video file for single-movie release
@@ -251,18 +285,23 @@ impl AcquisitionService {
                 }
             }
             let Some((_, path)) = best else {
-                return Err("No non-sample movie video file found".to_string());
+                return ImportPlanOutcome::NeedsManual(
+                    "No non-sample movie video file found".to_string(),
+                );
             };
-            return Ok(vec![(path, Vec::new())]);
+            return ImportPlanOutcome::Ready(vec![(path, Vec::new())]);
         }
 
-        let item_episodes = episodes::Entity::find()
+        let item_episodes = match episodes::Entity::find()
             .filter(episodes::Column::MediaItemId.eq(item.id))
             .order_by_asc(episodes::Column::SeasonNumber)
             .order_by_asc(episodes::Column::EpisodeNumber)
             .all(conn)
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(eps) => eps,
+            Err(e) => return ImportPlanOutcome::NeedsManual(e.to_string()),
+        };
 
         plan_series_import_files(
             &item.media_type,
@@ -457,6 +496,7 @@ mod tests {
             scene_season_number: None,
             scene_episode_number: None,
             scene_absolute_number: None,
+            tvdb_id: None,
             title: Some(format!("Ep {episode}")),
             overview: None,
             air_date: None,
@@ -495,7 +535,11 @@ mod tests {
             ),
         ];
 
-        let plan = plan_series_import_files("series", &eps, &video_files, &[], &td_eps).unwrap();
+        let ImportPlanOutcome::Ready(plan) =
+            plan_series_import_files("series", &eps, &video_files, &[], &td_eps)
+        else {
+            panic!("expected Ready import plan");
+        };
         assert_eq!(plan.len(), 2);
         assert_eq!(
             plan[0],
@@ -528,9 +572,48 @@ mod tests {
             PathBuf::from("/dl/Show.S01/Show.S01.r00"),
         ];
 
-        let err = plan_series_import_files("series", &eps, &video_files, &all_paths, &td_eps)
-            .unwrap_err();
-        assert!(err.contains("unextracted archive"));
+        assert!(matches!(
+            plan_series_import_files("series", &eps, &video_files, &all_paths, &td_eps),
+            ImportPlanOutcome::AwaitingArchiveExtraction
+        ));
+    }
+
+    #[test]
+    fn season_pack_partial_extraction_waits_and_unmatched_with_missing_ep_needs_manual() {
+        let eps = vec![mk_ep(101, 1, 1), mk_ep(102, 1, 2)];
+        let td_eps = vec![EpisodeId::new(101), EpisodeId::new(102)];
+        let partial_videos = vec![(
+            PathBuf::from("/dl/Show.S01/Show.S01E01.1080p.WEB-DL-GRP.mkv"),
+            Some("Show.S01".to_string()),
+            1_800_000_000,
+        )];
+        let partial_archives = vec![
+            PathBuf::from("/dl/Show.S01/Show.S01E01.1080p.WEB-DL-GRP.mkv"),
+            PathBuf::from("/dl/Show.S01/Show.S01E02.rar"),
+        ];
+        assert!(matches!(
+            plan_series_import_files("series", &eps, &partial_videos, &partial_archives, &td_eps),
+            ImportPlanOutcome::AwaitingArchiveExtraction
+        ));
+
+        let mixed_videos = vec![
+            (
+                PathBuf::from("/dl/Show.S01/Show.S01E01.1080p.WEB-DL-GRP.mkv"),
+                Some("Show.S01".to_string()),
+                1_800_000_000,
+            ),
+            (
+                PathBuf::from("/dl/Show.S01/obfuscated_second_episode.mkv"),
+                Some("Show.S01".to_string()),
+                1_700_000_000,
+            ),
+        ];
+        let ImportPlanOutcome::NeedsManual(msg) =
+            plan_series_import_files("series", &eps, &mixed_videos, &[], &td_eps)
+        else {
+            panic!("expected NeedsManual for partial pack with unmatched video");
+        };
+        assert!(msg.contains("partially matched"));
     }
 
     #[test]
@@ -550,7 +633,11 @@ mod tests {
             ),
         ];
 
-        let plan = plan_series_import_files("series", &eps, &video_files, &[], &td_eps).unwrap();
+        let ImportPlanOutcome::Ready(plan) =
+            plan_series_import_files("series", &eps, &video_files, &[], &td_eps)
+        else {
+            panic!("expected Ready import plan");
+        };
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].0, PathBuf::from("/dl/job1/a1b2c3d4e5f6.mkv"));
         assert_eq!(plan[0].1, vec![EpisodeId::new(101)]);
@@ -606,7 +693,11 @@ mod tests {
             1_800_000_000,
         )];
 
-        let plan = plan_series_import_files("series", &eps, &video_files, &[], &td_eps).unwrap();
+        let ImportPlanOutcome::Ready(plan) =
+            plan_series_import_files("series", &eps, &video_files, &[], &td_eps)
+        else {
+            panic!("expected Ready import plan");
+        };
         assert_eq!(
             plan,
             vec![(
@@ -620,8 +711,11 @@ mod tests {
             Some("Show.S01".to_string()),
             1_800_000_000,
         )];
-        let err = plan_series_import_files("series", &eps, &unknown_single, &[], &td_eps)
-            .unwrap_err();
+        let ImportPlanOutcome::NeedsManual(err) =
+            plan_series_import_files("series", &eps, &unknown_single, &[], &td_eps)
+        else {
+            panic!("expected NeedsManual for unmapped single file in multi-ep pack");
+        };
         assert!(err.contains("could not be mapped to specific episode"));
     }
 }

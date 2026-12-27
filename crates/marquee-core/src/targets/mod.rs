@@ -22,6 +22,7 @@ pub use quick_add::{QuickAddMediaInput, QuickAddMediaResult};
 pub use relocation::TargetMoveJobHandler;
 pub(crate) use relocation::remap_folder_path_for_dest_root;
 pub use types::*;
+pub use validation::sanitize_default_folder_name;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};

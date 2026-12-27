@@ -82,6 +82,7 @@ async fn preview_reconcile_hydrates_items_genres_tags_and_siblings_across_sql_ch
                         id: Set(item_id),
                         media_type: Set(MediaType::Movie.as_str().to_string()),
                         title: Set(title.clone()),
+                        original_title: Set(None),
                         sort_title: Set(title.to_lowercase()),
                         year: Set(Some(year)),
                         overview: Set(None),

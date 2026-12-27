@@ -82,6 +82,7 @@ const selectedLibrary = computed(
 const availableRootFolders = computed(() => selectedLibrary.value?.root_folders ?? []);
 
 const labelTouched = ref(false);
+const tagsTouched = ref(false);
 const destinationOverridden = ref(false);
 const evalResult = ref<EvaluateRoutingResponse | null>(null);
 const evaluatingRouting = ref(false);
@@ -144,6 +145,7 @@ function onManualDestinationChange(): void {
 function hydrateCreateForm(): void {
   formError.value = '';
   labelTouched.value = false;
+  tagsTouched.value = false;
   destinationOverridden.value = false;
   evalResult.value = null;
   const existingLibIds = new Set(props.targets.map((t) => String(t.summary.library_id)));
@@ -176,7 +178,7 @@ function hydrateCreateForm(): void {
   form.use_season_folders = defaultLib?.default_use_season_folders ?? true;
   form.monitored = true;
   form.search_on_add = false;
-  form.tag_ids = [];
+  form.tag_ids = (defaultLib?.default_tags ?? []).map((t) => String(t.id));
   form.routing_mode = 'auto';
   void runLiveRoutingEval();
 }
@@ -271,6 +273,9 @@ watch(
     if (roots.length && !roots.some((r) => String(r.id) === form.root_folder_id)) {
       form.root_folder_id = String(roots[0]!.id);
     }
+    if (props.mode === 'create' && !tagsTouched.value && selectedLibrary.value) {
+      form.tag_ids = (selectedLibrary.value.default_tags ?? []).map((t) => String(t.id));
+    }
     if (!applyingRoutingEval && props.mode === 'create' && !labelTouched.value && selectedLibrary.value) {
       const hasOtherLibraries = props.targets.some(
         (t) => String(t.summary.library_id) !== form.library_id,
@@ -283,6 +288,7 @@ watch(
 );
 
 function toggleTag(tagId: string): void {
+  tagsTouched.value = true;
   const idx = form.tag_ids.indexOf(tagId);
   if (idx >= 0) form.tag_ids.splice(idx, 1);
   else form.tag_ids.push(tagId);
@@ -318,6 +324,8 @@ async function submitTarget(): Promise<void> {
         monitored: form.monitored,
         search_on_add: props.canGrab ? form.search_on_add : false,
         tag_ids: form.tag_ids,
+        inherit_library_defaults: !form.quality_profile_id,
+        inherit_library_default_tags: !tagsTouched.value,
         routing_mode: form.routing_mode,
         routed_by_rule_id:
           form.routing_mode === 'auto' && evalResult.value?.evaluation.matched_rule_id

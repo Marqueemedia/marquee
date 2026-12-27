@@ -191,6 +191,7 @@ impl ImportListService {
                 source_kind: SourceKind::Manual,
                 tag_ids: list.tag_ids.clone(),
                 inherit_library_defaults: true,
+                inherit_library_default_tags: None,
             })
             .await?;
 

@@ -186,6 +186,7 @@ impl CatalogService {
                             digital_release_date: Set(digital_release_date),
                             physical_release_date: Set(physical_release_date),
                             collection_checked_at: Set(None),
+                            ..Default::default()
                         }
                         .insert(tx)
                         .await?;
@@ -440,6 +441,7 @@ impl CatalogService {
                             network_name: Set(network_name),
                             episode_ordering: Set(input.episode_ordering.as_str().to_string()),
                             tmdb_episode_group_id: Set(tmdb_episode_group_id),
+                            ..Default::default()
                         }
                         .insert(tx)
                         .await?;

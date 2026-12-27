@@ -166,6 +166,7 @@ impl ScannerService {
                 source_kind: SourceKind::Scan,
                 tag_ids: ctx.default_tag_ids.clone(),
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await;
 

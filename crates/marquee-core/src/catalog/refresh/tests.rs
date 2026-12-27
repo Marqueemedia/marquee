@@ -284,6 +284,7 @@ fn detect_daily_series_distinguishes_daily_talk_from_weekly_and_scripted() {
             .enumerate()
             .map(|(i, d)| UpsertEpisodeInput {
                 episode_number: (i + 1) as i32,
+                tvdb_id: None,
                 absolute_number: None,
                 scene_season_number: None,
                 scene_episode_number: None,

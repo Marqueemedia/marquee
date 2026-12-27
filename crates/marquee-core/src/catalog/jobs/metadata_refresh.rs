@@ -38,6 +38,61 @@ impl JobHandler for MetadataRefreshJobHandler {
             })));
         }
 
+        if let Some(ov) = ctx.payload.get("post_refresh_season_overrides")
+            && let (Some(mid), Some(tid)) = (
+                ov.get("media_item_id").and_then(Value::as_i64),
+                ov.get("version_target_id").and_then(Value::as_i64),
+            )
+        {
+            let allow_enable_target = ov
+                .get("allow_enable_target")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let overrides: Vec<(i32, bool)> = ov
+                .get("overrides")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let p = pair.as_array()?;
+                            let sn = i32::try_from(p.first()?.as_i64()?).ok()?;
+                            let mon = p.get(1)?.as_bool()?;
+                            Some((sn, mon))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ctx.runtime
+                .catalog
+                .refresh_media_metadata(
+                    MediaItemId::new(mid),
+                    Some(&ctx.runtime.quality),
+                    &ctx.runtime.settings,
+                )
+                .await?;
+            let mut applied = 0usize;
+            for (sn, s_mon) in overrides {
+                if ctx
+                    .runtime
+                    .targets
+                    .set_season_monitoring_with_parent_flag(
+                        marquee_domain::VersionTargetId::new(tid),
+                        sn,
+                        s_mon,
+                        allow_enable_target,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    applied += 1;
+                }
+            }
+            return Ok(Some(json!({
+                "refreshed": 1,
+                "season_overrides_applied": applied,
+            })));
+        }
+
         let limit = ctx
             .payload
             .get("limit")

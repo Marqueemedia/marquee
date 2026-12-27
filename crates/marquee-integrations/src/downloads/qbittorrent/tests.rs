@@ -584,3 +584,82 @@ async fn add_download_rejects_http_200_html_proxy_login_page() {
     .unwrap_err();
     assert!(err.to_string().contains("unexpected response"));
 }
+
+#[tokio::test]
+async fn fetch_queue_flags_forced_dl_as_stalled_only_when_incomplete_zero_speed_and_no_seeds() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "1111111111111111111111111111111111111111",
+                "name": "Forced.Stalled.2025",
+                "state": "forcedDL",
+                "size": 1000,
+                "amount_left": 750,
+                "progress": 0.25,
+                "dlspeed": 0,
+                "num_seeds": 0,
+                "content_path": "/downloads/Forced.Stalled.2025"
+            },
+            {
+                "hash": "2222222222222222222222222222222222222222",
+                "name": "Forced.Downloading.2025",
+                "state": "forcedDL",
+                "size": 1000,
+                "amount_left": 750,
+                "progress": 0.25,
+                "dlspeed": 50000,
+                "num_seeds": 0,
+                "content_path": "/downloads/Forced.Downloading.2025"
+            },
+            {
+                "hash": "3333333333333333333333333333333333333333",
+                "name": "Forced.WithSeeds.2025",
+                "state": "forcedDL",
+                "size": 1000,
+                "amount_left": 750,
+                "progress": 0.25,
+                "dlspeed": 0,
+                "num_seeds": 2,
+                "content_path": "/downloads/Forced.WithSeeds.2025"
+            },
+            {
+                "hash": "4444444444444444444444444444444444444444",
+                "name": "Forced.Complete.2025",
+                "state": "forcedDL",
+                "size": 1000,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "num_seeds": 0,
+                "content_path": "/downloads/Forced.Complete.2025"
+            }
+        ])))
+        .mount(&srv)
+        .await;
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::Qbittorrent,
+        base_url: srv.uri(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: None,
+    };
+    let factory = HttpClientFactory::new_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let items = fetch_queue(&http, &factory, &conn, &HttpResilience::new(), "1", "qBit")
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items[0].is_stalled);
+    assert!(!items[1].is_stalled);
+    assert!(!items[2].is_stalled);
+    assert!(!items[3].is_stalled);
+}

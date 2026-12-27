@@ -524,6 +524,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -767,6 +768,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -789,6 +791,7 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -34,6 +34,7 @@ pub(super) fn plan_series_sweep_scopes(
     series_type: Option<&str>,
     item_episodes: &[episodes::Model],
     ep_mon_map: Option<&HashMap<i64, bool>>,
+    ep_cutoff_map: Option<&HashMap<i64, bool>>,
     covered_ep_ids: Option<&HashSet<i64>>,
     active_ep_claims: Option<&HashSet<i64>>,
     pre_air_eps: Option<&HashSet<i64>>,
@@ -65,10 +66,13 @@ pub(super) fn plan_series_sweep_scopes(
             continue;
         }
         let has_file = covered_ep_ids.is_some_and(|set| set.contains(&ep.id));
+        let ep_cutoff_met = ep_cutoff_map
+            .and_then(|m| m.get(&ep.id).copied())
+            .unwrap_or(cutoff_met);
         match sweep_mode {
             SweepMode::Missing if has_file => continue,
-            SweepMode::Cutoff if !has_file || cutoff_met => continue,
-            SweepMode::All if has_file && cutoff_met => continue,
+            SweepMode::Cutoff if !has_file || ep_cutoff_met => continue,
+            SweepMode::All if has_file && ep_cutoff_met => continue,
             _ => {}
         }
         by_season.entry(ep.season_number).or_default().push(ep);
@@ -92,11 +96,15 @@ pub(super) fn plan_series_sweep_scopes(
     ordered_seasons.sort_by_key(|(not_missing, season, _)| (*not_missing, *season));
 
     let mut scopes = Vec::new();
-    for (_, season, eps) in ordered_seasons {
+    for (_, season, mut eps) in ordered_seasons {
         if scopes.len() >= MAX_SWEEP_SCOPES_PER_SERIES {
             break;
         }
         if is_daily || eps.len() <= 2 {
+            if is_daily {
+                // Search newest daily episodes first so recent air dates aren't starved.
+                eps.sort_by_key(|ep| std::cmp::Reverse((ep.season_number, ep.episode_number)));
+            }
             for ep in eps {
                 if scopes.len() >= MAX_SWEEP_SCOPES_PER_SERIES {
                     break;
@@ -227,6 +235,7 @@ mod tests {
             scene_season_number: None,
             scene_episode_number: None,
             scene_absolute_number: None,
+            tvdb_id: None,
             title: None,
             overview: None,
             air_date: Some(tomorrow.clone()),
@@ -261,6 +270,9 @@ mod tests {
             digital_release_date: Some(tomorrow),
             physical_release_date: None,
             collection_checked_at: None,
+            studio: None,
+            popularity: None,
+            youtube_trailer_id: None,
         };
         assert!(is_movie_pre_air("released", Some(&future_movie), now.date_naive(), 0));
         assert!(is_movie_pre_air("in_cinemas", Some(&future_movie), now.date_naive(), 0));
@@ -291,6 +303,7 @@ mod tests {
             scene_season_number: None,
             scene_episode_number: None,
             scene_absolute_number: None,
+            tvdb_id: None,
             title: title.map(str::to_string),
             overview: None,
             air_date: Some((now + Duration::days(days_offset)).format("%Y-%m-%d").to_string()),
@@ -347,6 +360,7 @@ mod tests {
             scene_season_number: None,
             scene_episode_number: None,
             scene_absolute_number: None,
+            tvdb_id: None,
             title: Some(format!("S{season}E{ep}")),
             overview: None,
             air_date: Some("2020-01-01".to_string()),
@@ -374,6 +388,7 @@ mod tests {
             Some("standard"),
             &eps,
             None,
+            None,
             Some(&covered),
             None,
             None,
@@ -388,6 +403,7 @@ mod tests {
             false,
             Some("standard"),
             &eps,
+            None,
             None,
             Some(&covered),
             None,
@@ -405,6 +421,7 @@ mod tests {
             Some("standard"),
             &eps,
             None,
+            None,
             Some(&covered),
             None,
             None,
@@ -414,5 +431,79 @@ mod tests {
         );
         assert_eq!(all_scopes[0], (Some(6), Some(1)));
         assert_eq!(all_scopes.len(), 4);
+    }
+
+    #[test]
+    fn plan_series_sweep_scopes_uses_per_episode_cutoff_and_daily_newest_first() {
+        let make_ep = |id: i64, season: i32, ep: i32| episodes::Model {
+            id,
+            media_item_id: 1,
+            season_id: season as i64,
+            season_number: season,
+            episode_number: ep,
+            absolute_number: None,
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            tvdb_id: None,
+            title: Some(format!("S{season}E{ep}")),
+            overview: None,
+            air_date: Some("2020-01-01".to_string()),
+            air_timestamp: None,
+            runtime_mins: Some(45),
+        };
+        let mut eps = Vec::new();
+        let mut covered = HashSet::new();
+        let mut ep_cutoff = HashMap::new();
+        let mut next_id = 1i64;
+        for s in 1..=5 {
+            for e in 1..=3 {
+                eps.push(make_ep(next_id, s, e));
+                covered.insert(next_id);
+                ep_cutoff.insert(next_id, s <= 4);
+                next_id += 1;
+            }
+        }
+        let now = Utc::now();
+        let cutoff_scopes = plan_series_sweep_scopes(
+            SweepMode::Cutoff,
+            false,
+            Some("standard"),
+            &eps,
+            None,
+            Some(&ep_cutoff),
+            Some(&covered),
+            None,
+            None,
+            false,
+            EpisodeTitleRequired::Never,
+            now,
+        );
+        assert_eq!(cutoff_scopes, vec![(Some(5), None)]);
+
+        let daily_eps: Vec<episodes::Model> = (1..=6).map(|e| make_ep(e, 1, e as i32)).collect();
+        let daily_scopes = plan_series_sweep_scopes(
+            SweepMode::Missing,
+            false,
+            Some("daily"),
+            &daily_eps,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            EpisodeTitleRequired::Never,
+            now,
+        );
+        assert_eq!(
+            daily_scopes,
+            vec![
+                (Some(1), Some(6)),
+                (Some(1), Some(5)),
+                (Some(1), Some(4)),
+                (Some(1), Some(3)),
+            ]
+        );
     }
 }

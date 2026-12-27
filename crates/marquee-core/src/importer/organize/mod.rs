@@ -264,6 +264,7 @@ impl ImportService {
                         let quality = file_row.quality_tier.clone();
                         let cf_score = file_row.custom_format_score;
 
+                        let file_id_i64 = file_row.id;
                         let mut active: media_files::ActiveModel = file_row.into();
                         active.relative_path = Set(mv.new_rel.clone());
                         if backfilled_orig.is_some() {
@@ -271,11 +272,16 @@ impl ImportService {
                         }
                         active.update(tx).await?;
 
-                        activity_history::ActiveModel {
+                        let ep_ids =
+                            crate::acquisition::history::episodes::load_media_file_episode_ids_tx(
+                                tx, file_id_i64,
+                            )
+                            .await?;
+                        let hist = activity_history::ActiveModel {
                             event_type: Set(ActivityEventType::Relocated.as_str().to_string()),
                             media_item_id: Set(Some(media_item_id)),
                             version_target_id: Set(Some(target_id_i64)),
-                            episode_id: Set(None),
+                            episode_id: Set(ep_ids.first().copied()),
                             tracked_download_id: Set(None),
                             source_title: Set(title.chars().take(512).collect()),
                             quality: Set(quality),
@@ -294,6 +300,10 @@ impl ImportService {
                             ..Default::default()
                         }
                         .insert(tx)
+                        .await?;
+                        crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                            tx, hist.id, &ep_ids,
+                        )
                         .await?;
 
                         if enqueue_media_server_refresh {

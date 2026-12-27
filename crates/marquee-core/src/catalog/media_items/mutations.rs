@@ -202,6 +202,7 @@ impl CatalogService {
                                         MAX_DATE_CHARS,
                                     )),
                                     collection_checked_at: Set(None),
+                                    ..Default::default()
                                 }
                                 .insert(tx)
                                 .await?;
@@ -283,6 +284,7 @@ impl CatalogService {
                                     input.tmdb_episode_group_id.flatten(),
                                     MAX_EPISODE_GROUP_CHARS,
                                 )),
+                                ..Default::default()
                             }
                             .insert(tx)
                             .await?;

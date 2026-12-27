@@ -11,6 +11,7 @@ use chrono::{NaiveDate, Utc};
 use serde_json::{Value, json};
 
 use marquee_core::{LibraryView, MediaItemDetail, VersionTargetDetail};
+use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::normalize_language_code_or_name;
 use marquee_domain::{ExternalIdProvider, MinimumAvailability};
 
@@ -122,15 +123,28 @@ pub(crate) fn parse_audio_channels_f64(raw: Option<&str>) -> f64 {
     }
 }
 
+pub(crate) fn lookup_arr_language(token: &str) -> Option<(i32, &'static str)> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("multi") {
+        return None;
+    }
+    let normalized = normalize_language_code_or_name(trimmed).unwrap_or(trimmed);
+    let canonical = match normalized {
+        "Portuguese (Brazil)" => "Portuguese",
+        "Spanish (Latino)" => "Spanish",
+        "Mandarin" | "Cantonese" => "Chinese",
+        other if other.eq_ignore_ascii_case("multi") => return None,
+        other => other,
+    };
+    crate::system::LANGUAGES
+        .iter()
+        .find(|(_, lname)| lname.eq_ignore_ascii_case(canonical))
+        .copied()
+}
+
 pub(crate) fn arr_original_language(raw: Option<&str>) -> Value {
-    if let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical = normalize_language_code_or_name(token).unwrap_or(token);
-        if let Some((id, name)) = crate::system::LANGUAGES
-            .iter()
-            .find(|(_, lname)| lname.eq_ignore_ascii_case(canonical))
-        {
-            return json!({ "id": id, "name": name });
-        }
+    if let Some((id, name)) = raw.and_then(lookup_arr_language) {
+        return json!({ "id": id, "name": name });
     }
     json!({ "id": 1, "name": "English" })
 }
@@ -248,11 +262,8 @@ pub(crate) fn arr_languages_from_audio(raw: Option<&str>) -> Vec<Value> {
     let mut seen_ids = HashSet::new();
     let mut out = Vec::new();
     for token in split_language_tokens(raw) {
-        let canonical = normalize_language_code_or_name(&token).unwrap_or(token.as_str());
-        if let Some((id, name)) = crate::system::LANGUAGES
-            .iter()
-            .find(|(_, lname)| lname.eq_ignore_ascii_case(canonical))
-            && seen_ids.insert(*id)
+        if let Some((id, name)) = lookup_arr_language(&token)
+            && seen_ids.insert(id)
         {
             out.push(json!({ "id": id, "name": name }));
         }
@@ -261,6 +272,29 @@ pub(crate) fn arr_languages_from_audio(raw: Option<&str>) -> Vec<Value> {
         out.push(json!({ "id": 1, "name": "English" }));
     }
     out
+}
+
+pub(crate) fn arr_languages_from_parsed(parsed: &ParsedRelease) -> Vec<Value> {
+    let mut seen_ids = HashSet::new();
+    let mut out = Vec::new();
+    for lang in &parsed.languages {
+        if let Some((id, name)) = lookup_arr_language(lang)
+            && seen_ids.insert(id)
+        {
+            out.push(json!({ "id": id, "name": name }));
+        }
+    }
+    if parsed.dual_audio && seen_ids.insert(1) {
+        out.push(json!({ "id": 1, "name": "English" }));
+    }
+    if out.is_empty() {
+        out.push(json!({ "id": 1, "name": "English" }));
+    }
+    out
+}
+
+pub(crate) fn arr_languages_from_release_title(title: &str) -> Vec<Value> {
+    arr_languages_from_parsed(&parse_release_name(title))
 }
 
 pub(crate) fn format_media_info_languages(raw: Option<&str>) -> String {

@@ -575,4 +575,17 @@ fn audit_phase1_tech_languages_revisions_and_episodes() {
     // Pathological unclosed delimiter input completes without O(N^2) slowdown.
     let pathological = format!("{} (1080p)", "[a".repeat(2000));
     let _ = parse_release_name(&pathological);
+
+    // Form 2 (`SEASON 1`) rejects partial packs and extracts season ranges.
+    let part_pack = parse_release_name("Show.Season.1.Part.1.1080p.WEB-DL-GRP");
+    assert!(
+        !part_pack.is_batch,
+        "partial pack 'Season 1 Part 1' must not be treated as a full season pack"
+    );
+    let vol_pack = parse_release_name("Show.Season.2.Vol.1.1080p.BluRay-GRP");
+    assert!(!vol_pack.is_batch);
+    let range_pack = parse_release_name("Show.Season.1-5.1080p.BluRay-GRP");
+    assert_eq!(range_pack.season, Some(1));
+    assert!(range_pack.is_batch);
+    assert_eq!(range_pack.season_end, Some(5));
 }

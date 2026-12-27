@@ -247,6 +247,7 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1260,6 +1261,7 @@ async fn cdh_never_deletes_already_in_place_library_file_or_shared_hash_while_si
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -19,7 +19,7 @@ use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
 
-use super::super::discovery::DiscoveredDownloadFiles;
+use super::super::discovery::{DiscoveredDownloadFiles, ImportPlanOutcome};
 use super::super::finalize::FinalizeImportedRequest;
 use super::super::{
     CdhCycleSummary, external_ids_match, is_seeding_finished, load_tracked_episodes_map,
@@ -198,9 +198,15 @@ impl AcquisitionService {
             None
         };
 
-        let seeding_done = live_item
-            .as_ref()
-            .is_some_and(|live| is_seeding_finished(live, &td_eps, &auto_cfg, indexer_opt.as_ref()));
+        let seeding_done = live_item.as_ref().is_some_and(|live| {
+            is_seeding_finished(
+                live,
+                &td.release_title,
+                &td_eps,
+                &auto_cfg,
+                indexer_opt.as_ref(),
+            )
+        });
         let remove_completed = client_row.as_ref().is_some_and(|c| c.remove_completed);
         let client_type = client_row
             .as_ref()
@@ -239,8 +245,16 @@ impl AcquisitionService {
         }
 
         let import_plan = match self.plan_import_files(&td, disc, &td_eps).await {
-            Ok(p) => p,
-            Err(reason) => {
+            ImportPlanOutcome::Ready(p) => p,
+            ImportPlanOutcome::AwaitingArchiveExtraction => {
+                let clean = "Season pack contains unextracted archive files (.rar/.zip/.7z); waiting for extraction or manual import".to_string();
+                self.mark_needs_manual(td.id, importing_state, &clean, &mut summary)
+                    .await?;
+                summary.errors.push(clean);
+                self.events.publish(DomainEvent::QueueUpdated);
+                return Ok(summary);
+            }
+            ImportPlanOutcome::NeedsManual(reason) => {
                 let clean = redact_urls_in_text(&reason);
                 self.mark_needs_manual(td.id, importing_state, &clean, &mut summary)
                     .await?;
@@ -250,6 +264,7 @@ impl AcquisitionService {
             }
         };
 
+        let is_multi_file = import_plan.len() > 1;
         let target_id = VersionTargetId::new(target_id_raw);
         let mut import_errors = Vec::new();
         let mut imported_count = 0usize;
@@ -279,7 +294,11 @@ impl AcquisitionService {
                     mode: effective_mode,
                     replace_existing: true,
                     tracked_download_id: Some(TrackedDownloadId::new(td.id)),
-                    source_title: Some(td.release_title.clone()),
+                    source_title: if is_multi_file {
+                        None
+                    } else {
+                        Some(td.release_title.clone())
+                    },
                     protocol: Some(protocol),
                     indexer_name: td.indexer_name.clone(),
                     download_client_name: client_row.as_ref().map(|c| c.name.clone()),
@@ -320,6 +339,22 @@ impl AcquisitionService {
             return Ok(summary);
         }
 
+        // Never run `remove_dir_all` on a caller-supplied scan directory unless it matches
+        // the live download client's exact output path for this tracked download.
+        let allow_local_cleanup = live_item
+            .as_ref()
+            .and_then(|item| {
+                item.mapped_output_path
+                    .as_deref()
+                    .or(item.remote_output_path.as_deref())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|live_out| {
+                let a = req.scan_path.to_string_lossy().replace('\\', "/");
+                let b = live_out.replace('\\', "/");
+                a.trim_end_matches('/') == b.trim_end_matches('/')
+            });
         if self
             .finalize_imported_tracked_download(FinalizeImportedRequest {
                 td: &td,
@@ -330,7 +365,9 @@ impl AcquisitionService {
                 seeding_eps: &td_eps,
                 indexer_opt: indexer_opt.as_ref(),
                 output_path: &req.scan_path,
+                allow_local_cleanup,
                 any_already_in_place,
+                read_only_mode: media_cfg.read_only_mode,
                 auto_cfg: &auto_cfg,
                 status_prefix: "Imported via path scan",
             })

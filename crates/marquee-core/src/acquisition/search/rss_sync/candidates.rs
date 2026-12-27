@@ -33,6 +33,7 @@ pub(super) struct RssCandidateGrab {
     pub(super) is_movie: bool,
     pub(super) ep_ids: Vec<i64>,
     pub(super) indexer_id: i64,
+    pub(super) indexer_priority: i32,
     pub(super) prefers_protocol_override: bool,
     pub(super) prefers_protocol_tiebreak: bool,
     pub(super) is_season_pack: bool,
@@ -166,13 +167,22 @@ impl AcquisitionService {
                     }) {
                         continue;
                     }
-                    if state.broadcast_pre_air_guard_enabled
-                        && eps.iter().all(|eid| {
+                    let pre_air_hit = if sp {
+                        eps.iter().any(|eid| {
                             item_eps
                                 .iter()
                                 .find(|e| e.id == eid.as_i64())
                                 .is_some_and(|e| is_episode_pre_air(e, state.now))
                         })
+                    } else {
+                        eps.iter().all(|eid| {
+                            item_eps
+                                .iter()
+                                .find(|e| e.id == eid.as_i64())
+                                .is_some_and(|e| is_episode_pre_air(e, state.now))
+                        })
+                    };
+                    if state.broadcast_pre_air_guard_enabled && pre_air_hit
                     {
                         continue;
                     }
@@ -212,8 +222,13 @@ impl AcquisitionService {
                     .unwrap_or(&[]);
                 let empty_fmap = HashMap::new();
                 let empty_mon = HashMap::new();
+                let empty_runtimes = HashMap::new();
                 let f_ep_map = lazy.file_ep_by_target.get(&target.id).unwrap_or(&empty_fmap);
                 let ep_mon = target_ep_mon.unwrap_or(&empty_mon);
+                let ep_runtime_by_id = lazy
+                    .ep_runtime_by_item
+                    .get(&item.id)
+                    .unwrap_or(&empty_runtimes);
 
                 let eval_out = evaluate_release_for_target(&TargetReleaseEvalInput {
                     release_title: &rel.title,
@@ -233,6 +248,7 @@ impl AcquisitionService {
                     tag_ids,
                     target_media_type,
                     matched_ep_ids: &ep_ids,
+                    ep_runtime_by_id,
                     existing_files: target_files,
                     file_ep_map: f_ep_map,
                     target_ep_mon: ep_mon,
@@ -291,6 +307,7 @@ impl AcquisitionService {
                     is_movie: item.media_type == "movie",
                     ep_ids: ep_ids_raw,
                     indexer_id: idx_row.id,
+                    indexer_priority: idx_row.priority,
                     prefers_protocol_override,
                     prefers_protocol_tiebreak,
                     is_season_pack,
@@ -343,6 +360,7 @@ pub(super) fn sort_rss_candidates(
                     && b.is_freeleech;
                 b_fl.cmp(&a_fl)
             })
+            .then_with(|| a.indexer_priority.cmp(&b.indexer_priority))
             .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
     });
 }
@@ -356,11 +374,13 @@ mod tests {
         let mk = |target_id: i64,
                   prefers_protocol_override: bool,
                   prefers_protocol_tiebreak: bool,
+                  indexer_priority: i32,
                   seeders: i32| RssCandidateGrab {
             target_id,
             is_movie: true,
             ep_ids: Vec::new(),
             indexer_id: 1,
+            indexer_priority,
             prefers_protocol_override,
             prefers_protocol_tiebreak,
             is_season_pack: false,
@@ -392,7 +412,7 @@ mod tests {
 
         let mut cands = Vec::new();
         for i in 0..40 {
-            cands.push(mk(i, i % 5 == 0, i % 2 == 0, (i % 7) as i32));
+            cands.push(mk(i, i % 5 == 0, i % 2 == 0, (i % 3) as i32, (i % 7) as i32));
         }
         let fl_map = HashMap::new();
         sort_rss_candidates(&mut cands, &fl_map);
@@ -402,5 +422,9 @@ mod tests {
                 .windows(2)
                 .all(|w| w[0].prefers_protocol_override >= w[1].prefers_protocol_override)
         );
+
+        let mut prio_tie = vec![mk(1, false, false, 10, 500), mk(2, false, false, 1, 5)];
+        sort_rss_candidates(&mut prio_tie, &fl_map);
+        assert_eq!(prio_tie[0].target_id, 2);
     }
 }

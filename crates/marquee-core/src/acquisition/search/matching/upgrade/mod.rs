@@ -13,10 +13,11 @@ mod tests;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use marquee_db::entities::{episodes, media_files};
-use marquee_domain::parser::{ParsedRelease, parse_release_name};
+use marquee_db::rollups::parse_file_with_metadata;
+use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::{
-    QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade_with_policy,
-    score_release_with_context,
+    QualityProfile, ReleaseEvaluation, ScoreContext, effective_quality_rank,
+    is_upgrade_with_policy, score_parsed_release_with_context, score_release_with_context,
 };
 use marquee_domain::{EpisodeId, PropersRepacksPolicy};
 use marquee_integrations::quality_sync::{SeaDexEntry, match_release_to_seadex};
@@ -66,18 +67,21 @@ pub(crate) fn match_release_to_item_episodes(
                 }
             }
         } else if parsed.is_batch {
-            let mut scene_matched = BTreeSet::new();
-            for ep in item_episodes {
-                if ep.scene_season_number == Some(s) {
-                    scene_matched.insert(ep.id);
-                }
-            }
-            if !scene_matched.is_empty() {
-                matched = scene_matched;
-            } else {
+            let s_end = parsed.season_end.filter(|&e| e > s).unwrap_or(s);
+            for cur_s in s..=s_end {
+                let mut scene_matched = BTreeSet::new();
                 for ep in item_episodes {
-                    if ep.season_number == s {
-                        matched.insert(ep.id);
+                    if ep.scene_season_number == Some(cur_s) {
+                        scene_matched.insert(ep.id);
+                    }
+                }
+                if !scene_matched.is_empty() {
+                    matched.extend(scene_matched);
+                } else {
+                    for ep in item_episodes {
+                        if ep.season_number == cur_s {
+                            matched.insert(ep.id);
+                        }
                     }
                 }
             }
@@ -152,6 +156,37 @@ pub(in crate::acquisition::search) fn normalize_candidate_size_bytes(
     }
 }
 
+/// Computes the average positive runtime (in minutes) across `ep_ids` using per-episode runtimes
+/// with `fallback_item_runtime` for any episode lacking one. Matches `normalize_candidate_size_bytes`
+/// so multi-episode MB/min scoring compares average per-episode size against average runtime.
+pub(in crate::acquisition::search) fn resolve_episodes_runtime_mins(
+    ep_ids: &[i64],
+    ep_runtime_by_id: &HashMap<i64, i32>,
+    fallback_item_runtime: Option<i32>,
+) -> Option<i32> {
+    let fallback = fallback_item_runtime.filter(|&m| m > 0);
+    let mut sum: i64 = 0;
+    let mut count: i64 = 0;
+    for &eid in ep_ids {
+        if let Some(mins) = ep_runtime_by_id
+            .get(&eid)
+            .copied()
+            .filter(|&m| m > 0)
+            .or(fallback)
+        {
+            sum += i64::from(mins);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        i32::try_from((sum + count / 2) / count)
+            .ok()
+            .filter(|&m| m > 0)
+    } else {
+        fallback
+    }
+}
+
 /// Score a candidate release for upgrade comparison against on-disk `media_files` without
 /// non-persisted `indexer_flags` so transient flags cannot trigger infinite upgrade loops.
 #[allow(clippy::too_many_arguments)]
@@ -209,10 +244,10 @@ fn score_media_file(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&f.relative_path);
-    let seadex_match = seadex_entry.and_then(|entry| {
-        let parsed = parse_release_name(name);
-        match_release_to_seadex(entry, None, &parsed)
-    });
+    // Overlay persisted probed/edited `media_files` metadata (resolution, codec, HDR, audio,
+    // quality_tier) so clean filenames like `Movie (2024).mkv` are not downgraded as SD.
+    let parsed = parse_file_with_metadata(f);
+    let seadex_match = seadex_entry.and_then(|entry| match_release_to_seadex(entry, None, &parsed));
     let ctx = ScoreContext {
         size_bytes: override_size_bytes
             .or_else(|| u64::try_from(f.size_bytes).ok().filter(|&s| s > 0)),
@@ -226,7 +261,41 @@ fn score_media_file(
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
     };
-    score_release_with_context(name, profile, ruleset, &ctx)
+    let mut eval = score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx);
+    if let Some(tier) = f
+        .quality_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(q_item) = profile
+            .qualities
+            .iter()
+            .find(|q| q.name.eq_ignore_ascii_case(tier))
+    {
+        let tier_changed = !eval.quality.eq_ignore_ascii_case(&q_item.name);
+        eval.quality = q_item.name.clone();
+        eval.quality_rank = effective_quality_rank(&profile.qualities, &q_item.name);
+        if tier_changed {
+            eval.quality_allowed = q_item.allowed;
+            if q_item.allowed {
+                eval.rejection_reasons
+                    .retain(|r| !r.contains("is not allowed in profile"));
+            } else {
+                let msg = format!(
+                    "Quality '{}' is not allowed in profile '{}'",
+                    q_item.name, profile.name
+                );
+                if !eval.rejection_reasons.contains(&msg) {
+                    eval.rejection_reasons.push(msg);
+                }
+            }
+            eval.accepted = eval.rejection_reasons.is_empty();
+        } else if !q_item.allowed {
+            eval.quality_allowed = false;
+            eval.accepted = false;
+        }
+    }
+    eval
 }
 
 fn pick_best_eval<'a>(
@@ -256,6 +325,7 @@ pub(crate) struct UpgradeTargetContext<'a> {
     pub file_ep_map: &'a HashMap<i64, Vec<i64>>,
     pub target_ep_mon: &'a HashMap<i64, bool>,
     pub runtime_mins: Option<i32>,
+    pub ep_runtime_by_id: &'a HashMap<i64, i32>,
     pub original_language: Option<&'a str>,
     pub release_year: Option<i32>,
     pub community_bad_groups: &'a [String],
@@ -352,12 +422,17 @@ pub(crate) fn evaluate_upgrade_over_target(
                 } else {
                     None
                 };
+                let file_runtime = resolve_episodes_runtime_mins(
+                    f_eps,
+                    target_ctx.ep_runtime_by_id,
+                    runtime_mins,
+                );
                 file_evals.insert(
                     f.id,
                     score_media_file(
                         f,
                         per_ep_size,
-                        runtime_mins,
+                        file_runtime,
                         original_language,
                         release_year,
                         community_bad_groups,

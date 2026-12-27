@@ -225,6 +225,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
                 air_date: Some("2022-02-18".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -369,6 +370,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: None,
+            episode_ids: Vec::new(),
             indexer_name: Some("AutobrrTest".to_string()),
             protocol: DownloadProtocol::Torrent,
             release_title: block_title.to_string(),
@@ -766,6 +768,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
                 air_date: Some("2022-09-21".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,

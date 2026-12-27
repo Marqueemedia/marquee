@@ -10,6 +10,7 @@ import type { QualityProfileResponse } from '@/api/quality';
 import type { EvaluateRoutingResponse, VersionFolderLayout } from '@/api/routing';
 import type {
   MinimumAvailability,
+  MonitorNewItems,
   MonitorPreset,
   RoutingMode,
   VersionTargetSummaryResponse,
@@ -32,6 +33,7 @@ export interface DraftVersionTarget {
   preferredLanguage: string;
   monitored: boolean;
   monitorPreset: MonitorPreset;
+  monitorNewItems: MonitorNewItems;
   minimumAvailability: MinimumAvailability;
   useSeasonFolders: boolean;
   tagIds: string[];

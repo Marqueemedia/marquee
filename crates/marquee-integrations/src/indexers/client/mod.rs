@@ -44,6 +44,8 @@ const RESERVED_EXTRA_PARAMS: &[&str] = &[
     "apikey",
     "api_key",
     "limit",
+    "offset",
+    "maxage",
     "q",
     "imdbid",
     "tmdbid",
@@ -185,9 +187,34 @@ pub async fn fetch_rss_feed(
     config: &IndexerConfig,
     categories: &[i32],
 ) -> Result<Vec<RawRelease>> {
+    fetch_rss_feed_page(
+        http,
+        resilience,
+        config,
+        categories,
+        0,
+        INDEXER_DEFAULT_LIMIT,
+    )
+    .await
+}
+
+/// Fetch a single page of RSS feed items using `offset` and `limit`.
+/// Plain `TorrentRss` feeds do not support pagination and return an empty page for `offset > 0`.
+pub async fn fetch_rss_feed_page(
+    http: &HttpClientFactory,
+    resilience: &HttpResilience,
+    config: &IndexerConfig,
+    categories: &[i32],
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<RawRelease>> {
+    if config.protocol == IndexerProtocol::TorrentRss && offset > 0 {
+        return Ok(Vec::new());
+    }
     let q = SearchQueryParams {
         categories: categories.to_vec(),
-        limit: Some(INDEXER_DEFAULT_LIMIT),
+        limit: Some(limit),
+        offset: (offset > 0).then_some(offset),
         ..Default::default()
     };
     search_indexer(http, resilience, config, &q).await
@@ -481,15 +508,13 @@ async fn search_indexer_inner(
             .map_err(|e| map_indexer_err_redacted(e, config))?;
         }
 
-        if items.is_empty()
-            && let Some(abs_ep) = query.absolute_episode.filter(|&a| a > 0)
-        {
+        if let Some(abs_ep) = query.absolute_episode.filter(|&a| a > 0) {
             let mut abs_q = query.clone();
             if abs_q.categories.is_empty() {
                 abs_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
             }
             abs_q.query = Some(format!("{title} {abs_ep:02}"));
-            items = run_indexer_query(
+            match run_indexer_query(
                 http,
                 resilience,
                 config,
@@ -500,11 +525,22 @@ async fn search_indexer_inner(
                 true,
             )
             .await
-            .map_err(|e| map_indexer_err_redacted(e, config))?;
+            {
+                Ok(abs_items) => merge_unique_releases(&mut items, abs_items),
+                Err(err) if items.is_empty() => {
+                    return Err(map_indexer_err_redacted(err, config));
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        indexer_id = config.id,
+                        error = %map_indexer_err_redacted(err, config),
+                        "Stage 3b absolute-episode anime query failed after earlier hits; keeping existing results"
+                    );
+                }
+            }
         }
     } else if items.is_empty()
         && search_type == "movie"
-        && movie_needs_generic_fallback
         && let Some(title) = trimmed_title
     {
         let mut text_q = query.clone();
@@ -516,7 +552,7 @@ async fn search_indexer_inner(
         } else {
             append_movie_year_if_missing(title, query.year)
         });
-        items = run_indexer_query(
+        match run_indexer_query(
             http,
             resilience,
             config,
@@ -527,10 +563,23 @@ async fn search_indexer_inner(
             true,
         )
         .await
-        .map_err(|e| map_indexer_err_redacted(e, config))?;
+        {
+            Ok(extra) => items = extra,
+            Err(err) if movie_needs_generic_fallback => {
+                return Err(map_indexer_err_redacted(err, config));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    indexer_id = config.id,
+                    error = %map_indexer_err_redacted(err, config),
+                    "Movie Stage-3 generic search fallback failed; returning empty list"
+                );
+            }
+        }
     }
 
     if config.protocol == IndexerProtocol::Newznab
+        && !query.interactive
         && let Some(max_days) = config.retention_days.filter(|&d| d > 0)
     {
         let max_hours = f64::from(max_days) * 24.0;
@@ -596,7 +645,16 @@ async fn run_indexer_query(
         }
     }
 
-    let cats = resolve_search_categories(&query.categories, &config.categories, effective_t);
+    let cat_search_type = if effective_t == "search" {
+        match query.media_type {
+            Some(MediaType::Movie) => "movie",
+            Some(MediaType::Series | MediaType::Anime) => "tvsearch",
+            None => "search",
+        }
+    } else {
+        effective_t
+    };
+    let cats = resolve_search_categories(&query.categories, &config.categories, cat_search_type);
     if !cats.is_empty() {
         let joined = cats
             .iter()
@@ -608,6 +666,17 @@ async fn run_indexer_query(
 
     let limit = query.limit.unwrap_or(INDEXER_DEFAULT_LIMIT).clamp(1, 500);
     params.push(("limit", limit.to_string()));
+
+    if let Some(offset) = query.offset.filter(|&o| o > 0) {
+        params.push(("offset", offset.to_string()));
+    }
+
+    if config.protocol == IndexerProtocol::Newznab
+        && !query.interactive
+        && let Some(max_days) = config.retention_days.filter(|&d| d > 0)
+    {
+        params.push(("maxage", max_days.to_string()));
+    }
 
     let mut owned_extra: Vec<(String, String)> = Vec::new();
     if let Some(extra) = config.additional_params.as_deref() {

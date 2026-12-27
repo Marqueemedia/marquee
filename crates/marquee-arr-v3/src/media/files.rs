@@ -36,12 +36,13 @@ pub async fn list_movie_files(
     }
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let ruleset = runtime.quality.compiled_ruleset().await.ok();
     let movie_id = q.get_i64("movieId");
     let file_id_filter = q.get_i64_set("movieFileIds");
 
     let mut out = Vec::new();
     if let Some(mid) = movie_id {
-        let (detail, _) =
+        let (detail, item) =
             load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(mid), true, "Movie")
                 .await?;
         let root = rf_map
@@ -60,6 +61,8 @@ pub async fn list_movie_files(
                 detail.summary.id.as_i64(),
                 &folder_abs,
                 detail.summary.cutoff_met,
+                item.original_language.as_deref(),
+                ruleset.as_deref(),
             ));
         }
     } else {
@@ -74,13 +77,19 @@ pub async fn list_movie_files(
             .filter(|s| movie_lib_ids.contains(&s.library_id.as_i64()))
             .collect();
         let tids: Vec<VersionTargetId> = summaries.iter().map(|s| s.id).collect();
+        let media_ids: Vec<_> = summaries.iter().map(|s| s.media_item_id).collect();
         let files_map = runtime.targets.list_media_files_for_targets(&tids).await?;
+        let lang_map = runtime
+            .targets
+            .original_languages_for_media_ids(&media_ids)
+            .await?;
         for s in summaries {
             let root = rf_map
                 .get(&s.root_folder_id.as_i64())
                 .cloned()
                 .unwrap_or_default();
             let folder_abs = join_abs_path(&root, &s.folder_path);
+            let orig_lang = lang_map.get(&s.media_item_id).map(String::as_str);
             if let Some(files) = files_map.get(&s.id) {
                 for f in files {
                     if let Some(ref allow) = file_id_filter
@@ -93,6 +102,8 @@ pub async fn list_movie_files(
                         s.id.as_i64(),
                         &folder_abs,
                         s.cutoff_met,
+                        orig_lang,
+                        ruleset.as_deref(),
                     ));
                 }
             }
@@ -113,7 +124,7 @@ pub async fn get_movie_file(
         .get_media_file(MediaFileId::new(id))
         .await
         .map_err(|_| not_found_media_file(id))?;
-    let (target, _) = load_scoped_target_and_item(
+    let (target, item) = load_scoped_target_and_item(
         &runtime,
         scope,
         file.version_target_id,
@@ -124,6 +135,7 @@ pub async fn get_movie_file(
     .map_err(|_| not_found_media_file(id))?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let ruleset = runtime.quality.compiled_ruleset().await.ok();
     let root = rf_map
         .get(&target.summary.root_folder_id.as_i64())
         .cloned()
@@ -134,6 +146,8 @@ pub async fn get_movie_file(
         target.summary.id.as_i64(),
         &folder_abs,
         target.summary.cutoff_met,
+        item.original_language.as_deref(),
+        ruleset.as_deref(),
     )))
 }
 
@@ -176,12 +190,13 @@ pub async fn list_episode_files(
     }
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let ruleset = runtime.quality.compiled_ruleset().await.ok();
     let series_id = q.get_i64("seriesId");
     let file_id_filter = q.get_i64_set("episodeFileIds");
 
     let mut out = Vec::new();
     if let Some(sid) = series_id {
-        let (detail, _) = load_scoped_target_and_item(
+        let (detail, item) = load_scoped_target_and_item(
             &runtime,
             scope,
             VersionTargetId::new(sid),
@@ -216,6 +231,8 @@ pub async fn list_episode_files(
                 season_num,
                 &folder_abs,
                 detail.summary.cutoff_met,
+                item.original_language.as_deref(),
+                ruleset.as_deref(),
             ));
         }
     } else {
@@ -249,6 +266,11 @@ pub async fn list_episode_files(
             }
         }
         let ep_season_map = runtime.targets.episode_seasons_batch(&first_ep_ids).await?;
+        let media_ids: Vec<_> = summaries.iter().map(|s| s.media_item_id).collect();
+        let lang_map = runtime
+            .targets
+            .original_languages_for_media_ids(&media_ids)
+            .await?;
         for s in summaries {
             let Some(files) = files_map.get(&s.id) else {
                 continue;
@@ -258,6 +280,7 @@ pub async fn list_episode_files(
                 .cloned()
                 .unwrap_or_default();
             let folder_abs = join_abs_path(&root, &s.folder_path);
+            let orig_lang = lang_map.get(&s.media_item_id).map(String::as_str);
             for f in files {
                 if let Some(ref allow) = file_id_filter
                     && !allow.contains(&f.id.as_i64())
@@ -275,6 +298,8 @@ pub async fn list_episode_files(
                     season_num,
                     &folder_abs,
                     s.cutoff_met,
+                    orig_lang,
+                    ruleset.as_deref(),
                 ));
             }
         }
@@ -294,7 +319,7 @@ pub async fn get_episode_file(
         .get_media_file(MediaFileId::new(id))
         .await
         .map_err(|_| not_found_media_file(id))?;
-    let (target, _) = load_scoped_target_and_item(
+    let (target, item) = load_scoped_target_and_item(
         &runtime,
         scope,
         file.version_target_id,
@@ -305,6 +330,7 @@ pub async fn get_episode_file(
     .map_err(|_| not_found_media_file(id))?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let ruleset = runtime.quality.compiled_ruleset().await.ok();
     let root = rf_map
         .get(&target.summary.root_folder_id.as_i64())
         .cloned()
@@ -327,6 +353,8 @@ pub async fn get_episode_file(
         season_num,
         &folder_abs,
         target.summary.cutoff_met,
+        item.original_language.as_deref(),
+        ruleset.as_deref(),
     )))
 }
 

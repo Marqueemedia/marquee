@@ -180,6 +180,7 @@ pub(super) async fn setup_movie_target(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

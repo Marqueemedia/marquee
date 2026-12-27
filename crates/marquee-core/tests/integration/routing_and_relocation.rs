@@ -242,6 +242,7 @@ async fn move_target_moves_files_sidecars_and_enqueues_dual_outbox() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -373,6 +374,7 @@ async fn move_target_collision_policies_fail_keep_both_and_replace_existing() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -426,6 +428,7 @@ async fn move_target_collision_policies_fail_keep_both_and_replace_existing() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -531,6 +534,7 @@ async fn move_target_collision_policies_fail_keep_both_and_replace_existing() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -635,6 +639,7 @@ async fn update_target_retag_produces_routing_suggestion_and_auto_move() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -778,6 +783,7 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -835,6 +841,7 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -936,6 +943,7 @@ async fn target_service_security_and_safety_guards() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1381,6 +1389,7 @@ async fn filesystem_safety_audit_regressions() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1434,6 +1443,7 @@ async fn filesystem_safety_audit_regressions() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             },
             RoutingMode::Auto,
             None,
@@ -1552,6 +1562,7 @@ async fn filesystem_safety_audit_regressions() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1753,6 +1764,7 @@ async fn standalone_movie_keep_both_updates_folder_path_and_relative_path() {
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1787,6 +1799,7 @@ async fn standalone_movie_keep_both_updates_folder_path_and_relative_path() {
             source_kind: SourceKind::Scan,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1884,6 +1897,7 @@ async fn relocation_blocks_submitting_and_relocating_downloads_on_moving_and_rep
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1907,6 +1921,7 @@ async fn relocation_blocks_submitting_and_relocating_downloads_on_moving_and_rep
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

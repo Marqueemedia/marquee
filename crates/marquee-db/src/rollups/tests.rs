@@ -99,6 +99,7 @@ fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
     );
     assert!(file_meets_cutoff(
         &regular_bd,
+        1,
         Some(24),
         Some("ja"),
         Some(&archival),
@@ -120,6 +121,7 @@ fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
     );
     assert!(!file_meets_cutoff(
         &subbed_bd,
+        1,
         Some(24),
         Some("ja"),
         Some(&dual_audio),
@@ -134,6 +136,7 @@ fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
     );
     assert!(file_meets_cutoff(
         &dual_bd,
+        1,
         Some(24),
         Some("ja"),
         Some(&dual_audio),
@@ -180,6 +183,7 @@ fn simple_rollup_self_heals_disallowed_cutoff_and_ignores_stale_negative_cf_scor
 
     assert!(file_meets_cutoff(
         &file,
+        1,
         Some(120),
         Some("en"),
         Some(&profile),
@@ -216,6 +220,7 @@ fn advanced_cutoff_clamps_unreachable_trash_default_and_enforces_language_gate()
     assert!(
         file_meets_cutoff(
             &fr_file,
+            1,
             Some(100),
             Some("fr"),
             Some(&profile),
@@ -234,6 +239,7 @@ fn advanced_cutoff_clamps_unreachable_trash_default_and_enforces_language_gate()
     assert!(
         !file_meets_cutoff(
             &en_file,
+            1,
             Some(100),
             Some("fr"),
             Some(&profile),
@@ -252,4 +258,69 @@ fn series_target_cutoff_met_handles_future_episodes_preset_without_false_upgrade
     assert!(!compute_series_target_cutoff_met(0, 1, 0, 0, true, true));
     assert!(compute_series_target_cutoff_met(8, 9, 8, 16, true, true));
     assert!(!compute_series_target_cutoff_met(8, 9, 8, 16, false, true));
+}
+
+#[test]
+fn multi_episode_file_normalizes_size_for_cutoff_check() {
+    use marquee_domain::CustomFormatId;
+    use marquee_domain::quality::{CompiledRuleset, CustomFormat, FormatCondition};
+
+    let size_cf = CustomFormat {
+        id: CustomFormatId::new(77),
+        name: "Sized 1.5-2.5 GiB".to_string(),
+        description: None,
+        category: "size".to_string(),
+        include_when_renaming: false,
+        conditions: vec![FormatCondition {
+            name: "Size".to_string(),
+            condition_type: "size".to_string(),
+            pattern: "1.5..2.5".to_string(),
+            negate: false,
+            required: true,
+        }],
+        source: "custom".to_string(),
+        external_id: None,
+    };
+    let ruleset = CompiledRuleset::from_custom_formats(&[size_cf]);
+    let profile = QualityProfile {
+        id: QualityProfileId::new(20),
+        name: "Sized Series".to_string(),
+        media_type: "series".to_string(),
+        language: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "WEBDL-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 100,
+        min_upgrade_increment: 1,
+        qualities: default_all_tiers(true),
+        format_scores: BTreeMap::from([(CustomFormatId::new(77), 100)]),
+        source: "custom".to_string(),
+        external_id: None,
+        simple_config: None,
+    };
+    let mut double_ep = make_file("Show.S01E01E02.1080p.WEB-DL.x264-GRP.mkv", "WEBDL-1080p", None);
+    double_ep.size_bytes = 4 * 1024 * 1024 * 1024; // 4 GiB total => 2 GiB/ep
+
+    // Without normalization (covered_ep_count=1), 4 GiB falls outside 1.5..=2.5 GiB => cutoff NOT met.
+    assert!(!file_meets_cutoff(
+        &double_ep,
+        1,
+        Some(45),
+        Some("en"),
+        Some(&profile),
+        Some(&ruleset),
+        &[],
+        DEFAULT_SEADEX_MIN_BONUS_DELTA,
+    ));
+    // With normalization (covered_ep_count=2), 2 GiB/ep matches the +100 CF => cutoff MET.
+    assert!(file_meets_cutoff(
+        &double_ep,
+        2,
+        Some(45),
+        Some("en"),
+        Some(&profile),
+        Some(&ruleset),
+        &[],
+        DEFAULT_SEADEX_MIN_BONUS_DELTA,
+    ));
 }

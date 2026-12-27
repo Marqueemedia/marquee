@@ -73,9 +73,19 @@ async fn bootstrap_sets_achievable_advanced_cutoffs_housekeeping_and_staggered_d
         "expected weekly imdb_ratings_sync schedule"
     );
 
+    let anime_sync = schedules
+        .iter()
+        .find(|s| s.task_key == "anime_mapping_sync")
+        .expect("expected anime_mapping_sync schedule");
+    assert_eq!(anime_sync.interval_secs, 86_400);
+    assert!(
+        anime_sync.next_run_at <= (Utc::now() + chrono::Duration::minutes(2)).fixed_offset(),
+        "fresh install must schedule anime_mapping_sync quickly instead of waiting 24h"
+    );
+
     let mut daily_next_runs: Vec<i64> = schedules
         .iter()
-        .filter(|s| s.interval_secs == 86_400)
+        .filter(|s| s.interval_secs == 86_400 && s.task_key != "anime_mapping_sync")
         .map(|s| s.next_run_at.timestamp())
         .collect();
     daily_next_runs.sort_unstable();

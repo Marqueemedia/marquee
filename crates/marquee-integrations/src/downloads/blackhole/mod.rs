@@ -6,6 +6,10 @@
 //! Does *not* own Read-Only Safe Mode enforcement (`marquee-core`).
 //! Quirks: rejects symlink roots/entries, caps files at 16 MiB and queue scans at 5,000 entries.
 
+mod scan;
+
+pub use self::scan::{fetch_queue, fetch_queue_with_categories};
+
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -14,15 +18,14 @@ use uuid::Uuid;
 use marquee_domain::DownloadClientType;
 
 use crate::downloads::{
-    AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, ResolvedNzbPayload,
-    ResolvedTorrentPayload, client_protocol, extract_torrent_infohash, looks_like_nzb_xml,
+    AddDownloadRequest, ClientConnection, ClientTestResult, ResolvedNzbPayload,
+    ResolvedTorrentPayload, extract_torrent_infohash, extract_torrent_name, looks_like_nzb_xml,
     resolve_nzb_payload_with_proxy, resolve_torrent_payload_with_proxy, starts_with_ascii_ci,
     validate_download_url,
 };
 use crate::http::HttpClientFactory;
 
 const MAX_BLACKHOLE_FILE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_QUEUE_ENTRIES: usize = 5_000;
 const KNOWN_VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "flv", "mpg", "mpeg",
 ];
@@ -410,6 +413,11 @@ pub async fn add_download(
 
     let stem = sanitize_filename_stem(&add.title);
     let (ext, bytes) = resolve_blackhole_payload(http_factory, conn, add).await?;
+    let torrent_info_name = if ext == "torrent" {
+        extract_torrent_name(&bytes).map(|n| sanitize_filename_stem(&n))
+    } else {
+        None
+    };
 
     let target_dir_owned = target_dir.clone();
     let stem_owned = stem.clone();
@@ -527,119 +535,7 @@ pub async fn add_download(
     .await
     .context("Blackhole write task panicked")??;
 
-    Ok(Some(persisted_stem))
-}
-
-fn should_skip_queue_entry(name: &str) -> bool {
-    if name.starts_with('.') || name.starts_with("_UNPACK_") {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".part")
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".!qb")
-        || lower.ends_with(".crdownload")
-        || lower.ends_with(".aria2")
-        || lower.ends_with(".filepart")
-        || lower.ends_with(".torrent")
-        || lower.ends_with(".nzb")
-        || lower.ends_with(".magnet")
-}
-
-pub async fn fetch_queue(
-    conn: &ClientConnection,
-    client_id: &str,
-    client_name: &str,
-) -> Result<Vec<QueueItem>> {
-    let Some(completed_raw) = conn
-        .completed_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(Vec::new());
-    };
-
-    let completed_canonical =
-        validate_and_resolve_dir(completed_raw, "Blackhole completed folder").await?;
-    let client_id_owned = client_id.to_string();
-    let client_name_owned = client_name.to_string();
-    let client_type = conn.client_type;
-    let protocol = client_protocol(client_type);
-
-    tokio::task::spawn_blocking(move || -> Result<Vec<QueueItem>> {
-        let mut items = Vec::new();
-        let read_dir = std::fs::read_dir(&completed_canonical).with_context(|| {
-            format!(
-                "Failed to read completed folder {}",
-                completed_canonical.display()
-            )
-        })?;
-        for entry_res in read_dir.take(MAX_QUEUE_ENTRIES) {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
-            if should_skip_queue_entry(&name) {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if sym_meta.file_type().is_symlink() {
-                tracing::warn!(
-                    path = %path.display(),
-                    "ignoring symlink inside Blackhole completed folder"
-                );
-                continue;
-            }
-            let Ok(resolved) = std::fs::canonicalize(&path) else {
-                continue;
-            };
-            if !resolved.starts_with(&completed_canonical) || resolved == completed_canonical {
-                tracing::warn!(
-                    path = %path.display(),
-                    "ignoring entry resolving outside Blackhole completed folder"
-                );
-                continue;
-            }
-            let size_bytes = if sym_meta.is_file() {
-                sym_meta.len()
-            } else {
-                0
-            };
-
-            items.push(QueueItem {
-                client_id: client_id_owned.clone(),
-                client_name: client_name_owned.clone(),
-                client_type,
-                protocol,
-                external_id: name.clone(),
-                title: name,
-                category: None,
-                labels: Vec::new(),
-                status: "completed".to_string(),
-                status_detail: None,
-                size_bytes,
-                remaining_bytes: 0,
-                progress_pct: 100.0,
-                download_speed_bps: 0,
-                eta_seconds: None,
-                seed_ratio: None,
-                seed_time_secs: None,
-                is_metadata_stalled: false,
-                is_stalled: false,
-                seeder_count: None,
-                remote_output_path: Some(resolved.to_string_lossy().to_string()),
-                mapped_output_path: None,
-                error_message: None,
-            });
-        }
-        Ok(items)
-    })
-    .await
-    .context("Blackhole queue scan task panicked")?
+    Ok(Some(torrent_info_name.unwrap_or(persisted_stem)))
 }
 
 fn cleanup_unconsumed_watch_files(watch_dir: &Path, stem: &str) {
@@ -665,6 +561,15 @@ pub async fn remove_download(
     conn: &ClientConnection,
     external_id: &str,
     delete_files: bool,
+) -> Result<()> {
+    remove_download_with_categories(conn, external_id, delete_files, &[]).await
+}
+
+pub async fn remove_download_with_categories(
+    conn: &ClientConnection,
+    external_id: &str,
+    delete_files: bool,
+    categories: &[String],
 ) -> Result<()> {
     if !delete_files {
         return Ok(());
@@ -697,6 +602,11 @@ pub async fn remove_download(
 
     let ext_id_owned = ext_id.to_string();
     let ext_stem = sanitize_filename_stem(strip_known_video_extension(ext_id));
+    let clean_cats: Vec<String> = categories
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
 
     tokio::task::spawn_blocking(move || -> Result<()> {
         if let Some(ref watch) = watch_base {
@@ -715,49 +625,92 @@ pub async fn remove_download(
                 },
             )?;
 
-        let (target_name, meta) = match cap_dir.symlink_metadata(&ext_id_owned) {
-            Ok(m) => (ext_id_owned.clone(), m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if ext_stem == "marquee-download" {
-                    return Ok(());
+        fn find_in_dir(
+            dir: &cap_std::fs::Dir,
+            ext_id: &str,
+            ext_stem: &str,
+        ) -> Result<Option<(String, cap_std::fs::Metadata)>> {
+            match dir.symlink_metadata(ext_id) {
+                Ok(m) => Ok(Some((ext_id.to_string(), m))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if ext_stem == "marquee-download" {
+                        return Ok(None);
+                    }
+                    let mut matches = Vec::new();
+                    for entry_res in dir.entries()? {
+                        let Ok(entry) = entry_res else {
+                            continue;
+                        };
+                        let entry_name = entry.file_name().to_string_lossy().to_string();
+                        if entry_name.starts_with('.') || !matches_external_id(&entry_name, ext_id)
+                        {
+                            continue;
+                        }
+                        if let Ok(m) = dir.symlink_metadata(&entry_name) {
+                            matches.push((entry_name, m));
+                        }
+                    }
+                    if matches.len() > 1 {
+                        bail!(
+                            "Ambiguous Blackhole stem '{ext_id}' matched {} entries; refusing to delete",
+                            matches.len()
+                        );
+                    }
+                    Ok(matches.into_iter().next())
                 }
-                let mut matches = Vec::new();
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        let (owner_dir, target_name, meta) =
+            if let Some((name, m)) = find_in_dir(&cap_dir, &ext_id_owned, &ext_stem)? {
+                (cap_dir, name, m)
+            } else {
+                let mut cat_matches: Vec<(cap_std::fs::Dir, String, cap_std::fs::Metadata)> =
+                    Vec::new();
                 for entry_res in cap_dir.entries()? {
                     let Ok(entry) = entry_res else {
                         continue;
                     };
                     let entry_name = entry.file_name().to_string_lossy().to_string();
-                    if entry_name.starts_with('.') {
+                    if !clean_cats
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&entry_name))
+                    {
                         continue;
                     }
-                    if !matches_external_id(&entry_name, &ext_id_owned) {
+                    let Ok(dir_meta) = cap_dir.symlink_metadata(&entry_name) else {
+                        continue;
+                    };
+                    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
                         continue;
                     }
-                    if let Ok(m) = cap_dir.symlink_metadata(&entry_name) {
-                        matches.push((entry_name, m));
+                    let Ok(sub_dir) = cap_dir.open_dir(&entry_name) else {
+                        continue;
+                    };
+                    if let Some((name, m)) = find_in_dir(&sub_dir, &ext_id_owned, &ext_stem)? {
+                        cat_matches.push((sub_dir, name, m));
                     }
                 }
-                if matches.len() > 1 {
+                if cat_matches.len() > 1 {
                     bail!(
-                        "Ambiguous Blackhole stem '{ext_id_owned}' matched {} entries; refusing to delete",
-                        matches.len()
+                        "Ambiguous Blackhole entry '{ext_id_owned}' matched {} category folders; refusing to delete",
+                        cat_matches.len()
                     );
                 }
-                match matches.into_iter().next() {
-                    Some(pair) => pair,
+                match cat_matches.into_iter().next() {
+                    Some(found) => found,
                     None => return Ok(()),
                 }
-            }
-            Err(e) => return Err(e.into()),
-        };
+            };
 
         if meta.file_type().is_symlink() {
             bail!("Refusing to delete symlink inside Blackhole completed folder");
         }
         if meta.is_dir() {
-            cap_dir.remove_dir_all(&target_name)?;
+            owner_dir.remove_dir_all(&target_name)?;
         } else {
-            cap_dir.remove_file(&target_name)?;
+            owner_dir.remove_file(&target_name)?;
         }
         Ok(())
     })

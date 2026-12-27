@@ -27,7 +27,7 @@ use sea_orm::{
 };
 
 use marquee_db::entities::{
-    episodes, libraries, library_default_tags, media_items, root_folders,
+    collections, episodes, libraries, library_default_tags, media_items, root_folders,
     version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_db::rollups::{
@@ -51,6 +51,33 @@ use crate::targets::validation::{
     validate_folder_path, validate_label, validate_preferred_language, verify_tags_exist,
 };
 
+
+fn canonical_relative_folder_key(folder_path: &str, root_path: &str) -> String {
+    let clean = |raw: &str| {
+        let mut parts = Vec::new();
+        let replaced = raw.trim().replace('\\', "/");
+        for seg in replaced.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            parts.push(seg);
+        }
+        parts.join("/")
+    };
+    let root_norm = clean(root_path);
+    let mut folder_norm = clean(folder_path);
+    if !root_norm.is_empty() {
+        let root_lc = root_norm.to_ascii_lowercase();
+        let folder_lc = folder_norm.to_ascii_lowercase();
+        if folder_lc == root_lc {
+            folder_norm.clear();
+        } else if let Some(rest) = folder_lc.strip_prefix(&format!("{root_lc}/")) {
+            let start = folder_norm.len() - rest.len();
+            folder_norm = folder_norm[start..].to_string();
+        }
+    }
+    folder_norm.to_ascii_lowercase()
+}
 
 impl TargetService {
 
@@ -174,6 +201,77 @@ impl TargetService {
                         None
                     };
 
+                    // Reject cross-item folder collisions AND duplicate same-item targets under a
+                    // different label with identical (edition, preferred_language, quality_profile_id).
+                    let canon_folder = canonical_relative_folder_key(&folder_path, &rf.path);
+                    let norm_edition = edition.as_deref().map(|s| s.trim().to_ascii_lowercase());
+                    let norm_lang = preferred_language.as_deref().map(|s| s.trim().to_ascii_lowercase());
+                    let resolved_pid_raw = resolved_profile_id.map(QualityProfileId::as_i64);
+                    // Clear exclusions BEFORE locking `media_items` via `version_targets::insert`
+                    // so PG lock ordering matches `delete_target`/`delete_media_item` (`catalog:exclusion:*` -> `media_items`).
+                    let will_clear_exclusions =
+                        matches!(input.source_kind, SourceKind::Manual | SourceKind::ArrApi);
+
+                    let folder_lock_key = format!("target:folder:{}:{canon_folder}", rf.id);
+                    type SiblingFolderRow = (
+                        i64,
+                        i64,
+                        i64,
+                        String,
+                        String,
+                        Option<String>,
+                        Option<String>,
+                        Option<i64>,
+                    );
+                    let rf_siblings: Vec<SiblingFolderRow> = version_targets::Entity::find()
+                        .select_only()
+                        .column(version_targets::Column::Id)
+                        .column(version_targets::Column::MediaItemId)
+                        .column(version_targets::Column::LibraryId)
+                        .column(version_targets::Column::Label)
+                        .column(version_targets::Column::FolderPath)
+                        .column(version_targets::Column::Edition)
+                        .column(version_targets::Column::PreferredLanguage)
+                        .column(version_targets::Column::QualityProfileId)
+                        .filter(version_targets::Column::RootFolderId.eq(rf.id))
+                        .into_tuple()
+                        .all(tx)
+                        .await?;
+                    for (
+                        _sib_id,
+                        sib_media_item_id,
+                        sib_library_id,
+                        sib_label,
+                        sib_folder_raw,
+                        sib_edition,
+                        sib_lang,
+                        sib_pid,
+                    ) in rf_siblings
+                    {
+                        if canonical_relative_folder_key(&sib_folder_raw, &rf.path) != canon_folder
+                        {
+                            continue;
+                        }
+                        if sib_media_item_id != item.id {
+                            return Err(CoreError::Conflict(format!(
+                                "Folder '{folder_path}' in root folder '{}' is already assigned to another media item",
+                                rf.path
+                            )));
+                        }
+                        if sib_library_id == lib.id
+                            && sib_edition.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                                == norm_edition
+                            && sib_lang.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                                == norm_lang
+                            && sib_pid == resolved_pid_raw
+                        {
+                            return Err(CoreError::Conflict(format!(
+                                "An identical version target already exists for this media item in library '{}' under label '{}'",
+                                lib.name, sib_label
+                            )));
+                        }
+                    }
+
                     let profile = match resolved_profile_id {
                         Some(pid) => load_domain_quality_profile_in_tx(tx, pid).await?,
                         None => None,
@@ -188,7 +286,10 @@ impl TargetService {
                     verify_tags_exist(tx, &explicit_tags).await?;
                     let mut all_tag_ids: BTreeSet<i64> =
                         explicit_tags.iter().map(|t| t.as_i64()).collect();
-                    if input.inherit_library_defaults {
+                    let inherit_tags = input
+                        .inherit_library_default_tags
+                        .unwrap_or(input.inherit_library_defaults);
+                    if inherit_tags {
                         let lib_tags = library_default_tags::Entity::find()
                             .filter(library_default_tags::Column::LibraryId.eq(lib.id))
                             .all(tx)
@@ -197,6 +298,16 @@ impl TargetService {
                             all_tag_ids.insert(lt.tag_id);
                         }
                     }
+
+                    // Acquire advisory locks in strict global order before `version_targets::insert`
+                    // (which locks `media_items` FOR KEY SHARE on PostgreSQL).
+                    if will_clear_exclusions {
+                        crate::targets::exclusions::clear_import_exclusions_for_item_in_tx(
+                            tx, &item,
+                        )
+                        .await?;
+                    }
+                    marquee_db::acquire_tx_advisory_locks(tx, &[folder_lock_key.as_str()]).await?;
 
                     let inserted = version_targets::ActiveModel {
                         media_item_id: Set(item.id),
@@ -271,6 +382,22 @@ impl TargetService {
                             now_utc,
                         )
                         .await?;
+                    }
+
+                    // Backfill default library/root folder/profile on a collection created during
+                    // initial movie metadata refresh before any version target existed.
+                    if let Some(cid) = item.collection_id
+                        && let Some(col_row) = collections::Entity::find_by_id(cid).one(tx).await?
+                        && col_row.library_id.is_none()
+                    {
+                        let mut active_col: collections::ActiveModel = col_row.into();
+                        active_col.library_id = Set(Some(lib.id));
+                        active_col.root_folder_id = Set(Some(rf.id));
+                        if active_col.quality_profile_id.as_ref().is_none() {
+                            active_col.quality_profile_id =
+                                Set(resolved_profile_id.map(QualityProfileId::as_i64));
+                        }
+                        active_col.update(tx).await?;
                     }
 
                     recompute_target_rollups(

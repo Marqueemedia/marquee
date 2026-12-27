@@ -126,6 +126,17 @@ impl ReadModelService {
                     tvdb_id: tvdb,
                     imdb_id: imdb,
                     local_media_item_id: Some(MediaItemId::new(item.id)),
+                    original_title: item.original_title,
+                    backdrop_url: item.backdrop_url,
+                    status: Some(item.status),
+                    original_language: item.original_language,
+                    runtime_mins: item.runtime_mins,
+                    content_rating: item.content_rating,
+                    tmdb_rating: item.tmdb_rating,
+                    tmdb_votes: item.tmdb_votes,
+                    imdb_rating: item.imdb_rating,
+                    imdb_votes: item.imdb_votes,
+                    ..Default::default()
                 });
             }
         }
@@ -209,6 +220,15 @@ impl ReadModelService {
                                 tvdb_id: Some(ext.tvdb_id),
                                 imdb_id: ext.imdb_id,
                                 local_media_item_id: None,
+                                original_title: ext.original_name,
+                                backdrop_url: ext.backdrop_url,
+                                status: ext.status,
+                                original_language: ext.original_language,
+                                runtime_mins: ext.runtime_mins,
+                                genres: ext.genres,
+                                content_rating: ext.content_rating,
+                                air_time: ext.airs_time,
+                                ..Default::default()
                             });
                         }
                     }
@@ -249,6 +269,10 @@ impl ReadModelService {
                                 tvdb_id: Some(hit.tvdb_id),
                                 imdb_id: hit.imdb_id.or_else(|| Some(imdb.to_string())),
                                 local_media_item_id: None,
+                                original_title: hit.original_name,
+                                status: hit.status,
+                                original_language: hit.original_language,
+                                ..Default::default()
                             });
                         }
                     }
@@ -329,6 +353,15 @@ impl ReadModelService {
                                     tvdb_id: Some(ext.tvdb_id),
                                     imdb_id: ext.imdb_id,
                                     local_media_item_id: None,
+                                    original_title: ext.original_name,
+                                    backdrop_url: ext.backdrop_url,
+                                    status: ext.status,
+                                    original_language: ext.original_language,
+                                    runtime_mins: ext.runtime_mins,
+                                    genres: ext.genres,
+                                    content_rating: ext.content_rating,
+                                    air_time: ext.airs_time,
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -372,6 +405,10 @@ impl ReadModelService {
                                 tvdb_id: Some(h.tvdb_id),
                                 imdb_id: h.imdb_id,
                                 local_media_item_id: None,
+                                original_title: h.original_name,
+                                status: h.status,
+                                original_language: h.original_language,
+                                ..Default::default()
                             });
                         }
                     }
@@ -423,6 +460,10 @@ impl ReadModelService {
                                 tvdb_id: Some(tvdb),
                                 imdb_id: None,
                                 local_media_item_id: None,
+                                original_title: hit.original_title,
+                                backdrop_url: hit.backdrop_url,
+                                tmdb_rating: hit.vote_average,
+                                ..Default::default()
                             });
                         }
                     }
@@ -458,6 +499,10 @@ impl ReadModelService {
                                 tvdb_id: None,
                                 imdb_id: Some(imdb.to_string()),
                                 local_media_item_id: None,
+                                original_title: hit.original_title,
+                                backdrop_url: hit.backdrop_url,
+                                tmdb_rating: hit.vote_average,
+                                ..Default::default()
                             });
                         }
                     }
@@ -503,6 +548,16 @@ impl ReadModelService {
                                 tvdb_id: details.tvdb_id,
                                 imdb_id: details.imdb_id,
                                 local_media_item_id: None,
+                                original_title: details.original_name,
+                                backdrop_url: details.backdrop_url,
+                                status: Some(details.status),
+                                original_language: details.original_language,
+                                runtime_mins: details.runtime_mins,
+                                genres: details.genres,
+                                content_rating: details.content_rating,
+                                tmdb_rating: details.vote_average,
+                                tmdb_votes: details.vote_count,
+                                ..Default::default()
                             });
                         }
                     }
@@ -533,6 +588,10 @@ impl ReadModelService {
                                 tvdb_id: None,
                                 imdb_id: None,
                                 local_media_item_id: None,
+                                original_title: h.original_title,
+                                backdrop_url: h.backdrop_url,
+                                tmdb_rating: h.vote_average,
+                                ..Default::default()
                             });
                         }
                     }

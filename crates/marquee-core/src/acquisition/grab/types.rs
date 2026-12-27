@@ -93,6 +93,7 @@ pub struct PendingDelayedGrabView {
     pub version_target_id: VersionTargetId,
     pub indexer_id: Option<IndexerId>,
     pub indexer_name: Option<String>,
+    pub download_client_id: Option<DownloadClientId>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
     pub quality: Option<String>,
@@ -170,6 +171,7 @@ pub(crate) fn model_to_delayed_view(
         version_target_id: VersionTargetId::new(r.version_target_id),
         indexer_id: r.indexer_id.map(IndexerId::new),
         indexer_name: r.indexer_name,
+        download_client_id: r.download_client_id.map(DownloadClientId::new),
         protocol: r
             .protocol
             .parse::<DownloadProtocol>()

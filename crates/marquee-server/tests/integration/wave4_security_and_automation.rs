@@ -716,6 +716,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
                 source_kind: SourceKind::Manual,
                 tag_ids: Vec::new(),
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -953,6 +954,7 @@ async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_sea
             source_kind: marquee_domain::SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -31,7 +31,8 @@ use crate::http::{HttpClientFactory, reject_cloud_metadata_url, reject_url_crede
 use crate::resilience::HttpResilience;
 
 pub use self::infohash::{
-    extract_magnet_infohash, extract_torrent_infohash, normalize_infohash, validate_torrent_hash,
+    extract_magnet_infohash, extract_torrent_infohash, extract_torrent_name, normalize_infohash,
+    validate_torrent_hash,
 };
 pub(crate) use self::path_mapping::join_safe_output_path;
 pub use self::path_mapping::{
@@ -67,6 +68,7 @@ pub struct HttpDownloadClient {
     client_name: String,
     conn: ClientConnection,
     resilience: HttpResilience,
+    blackhole_categories: Vec<String>,
 }
 
 impl std::fmt::Debug for HttpDownloadClient {
@@ -92,7 +94,13 @@ impl HttpDownloadClient {
             client_name: client_name.into(),
             conn,
             resilience: default_read_resilience(),
+            blackhole_categories: Vec::new(),
         }
+    }
+
+    pub fn with_categories(mut self, categories: Vec<String>) -> Self {
+        self.blackhole_categories = categories;
+        self
     }
 
     async fn client(&self) -> Result<reqwest::Client> {
@@ -158,7 +166,13 @@ impl DownloadClient for HttpDownloadClient {
 
     async fn list_queue(&self) -> Result<Vec<QueueItem>> {
         if is_blackhole(self.conn.client_type) {
-            return blackhole::fetch_queue(&self.conn, &self.client_id, &self.client_name).await;
+            return blackhole::fetch_queue_with_categories(
+                &self.conn,
+                &self.client_id,
+                &self.client_name,
+                &self.blackhole_categories,
+            )
+            .await;
         }
         let http = self.client().await?;
         match self.conn.client_type {
@@ -226,7 +240,13 @@ impl DownloadClient for HttpDownloadClient {
                 .await
             }
             DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => {
-                blackhole::fetch_queue(&self.conn, &self.client_id, &self.client_name).await
+                blackhole::fetch_queue_with_categories(
+                    &self.conn,
+                    &self.client_id,
+                    &self.client_name,
+                    &self.blackhole_categories,
+                )
+                .await
             }
         }
     }
@@ -270,7 +290,13 @@ impl DownloadClient for HttpDownloadClient {
 
     async fn remove(&self, external_id: &str, delete_files: bool) -> Result<()> {
         if is_blackhole(self.conn.client_type) {
-            return blackhole::remove_download(&self.conn, external_id, delete_files).await;
+            return blackhole::remove_download_with_categories(
+                &self.conn,
+                external_id,
+                delete_files,
+                &self.blackhole_categories,
+            )
+            .await;
         }
         let http = self.client().await?;
         match self.conn.client_type {

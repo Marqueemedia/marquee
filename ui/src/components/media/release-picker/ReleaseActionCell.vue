@@ -43,7 +43,7 @@ const key = () => releaseKey(props.release);
       :class="release.accepted ? 'btn-primary' : ''"
       :disabled="Boolean(grabbingKey) || !canGrab"
       :title="!canGrab ? 'Requires queue.manage permission' : undefined"
-      @click="emit('grab', release, !release.accepted)"
+      @click="emit('grab', release, true)"
     >
       <Loader2 v-if="grabbingKey === key()" class="h-3.5 w-3.5 animate-spin" />
       <Download v-else class="h-3.5 w-3.5" />
@@ -78,7 +78,7 @@ const key = () => releaseKey(props.release);
         :class="release.accepted ? 'btn-primary' : ''"
         :disabled="Boolean(grabbingKey) || !canGrab"
         :title="!canGrab ? 'Requires queue.manage permission' : undefined"
-        @click="emit('grab', release, !release.accepted)"
+        @click="emit('grab', release, true)"
       >
         <Loader2 v-if="grabbingKey === key()" class="h-3.5 w-3.5 animate-spin" />
         <Download v-else class="h-3.5 w-3.5" />

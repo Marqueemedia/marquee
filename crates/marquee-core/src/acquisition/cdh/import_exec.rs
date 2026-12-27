@@ -25,7 +25,7 @@ use crate::importer::{ImportFileRequest, ImportMode};
 use crate::media_fs::TransferOutcome;
 use crate::settings::AutomationSettings;
 
-use super::discovery::{discover_output_files, validate_output_path_safety};
+use super::discovery::{ImportPlanOutcome, discover_output_files, validate_output_path_safety};
 use super::finalize::FinalizeImportedRequest;
 use super::{
     CdhCycleSummary, has_active_unpack_markers, path_is_within,
@@ -377,6 +377,38 @@ impl AcquisitionService {
             return Ok(());
         }
 
+        let preplanned = if !disc.video_files.is_empty()
+            && !matches!(disk_verdict, HygieneVerdict::Blocked { .. })
+        {
+            let outcome = self.plan_import_files(td, &disc, td_eps).await;
+            if matches!(outcome, ImportPlanOutcome::AwaitingArchiveExtraction) {
+                let wait_mins = i64::from(compiled_hygiene.packed_archive_wait_mins());
+                if self
+                    .handle_packed_archive_only(
+                        td,
+                        cur_state,
+                        client_row,
+                        existing_adapter,
+                        ext_id,
+                        live,
+                        td_eps,
+                        media_cfg,
+                        auto_cfg,
+                        compiled_hygiene.block_packed_archives(),
+                        wait_mins,
+                        summary,
+                    )
+                    .await?
+                {
+                    *any_changed = true;
+                }
+                return Ok(());
+            }
+            Some(outcome)
+        } else {
+            None
+        };
+
         let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
             return Ok(());
         };
@@ -419,7 +451,7 @@ impl AcquisitionService {
                     existing_adapter,
                 )
                 .await;
-                self.try_trigger_fallback_search(td, td_eps).await;
+                self.queue_fallback_search_if_eligible(td, td_eps, summary).await;
             }
             return Ok(());
         }
@@ -441,9 +473,21 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        let import_plan = match self.plan_import_files(td, &disc, td_eps).await {
-            Ok(p) => p,
-            Err(reason) => {
+        let import_plan = match preplanned.unwrap_or(ImportPlanOutcome::NeedsManual(
+            "No video files found in completed download".to_string(),
+        )) {
+            ImportPlanOutcome::Ready(p) => p,
+            ImportPlanOutcome::AwaitingArchiveExtraction => {
+                self.mark_needs_manual(
+                    td.id,
+                    importing_state,
+                    "Season pack contains unextracted archive files (.rar/.zip/.7z); waiting for extraction or manual import",
+                    summary,
+                )
+                .await?;
+                return Ok(());
+            }
+            ImportPlanOutcome::NeedsManual(reason) => {
                 let clean_reason = redact_urls_in_text(&reason);
                 tracing::warn!(
                     tracked_download_id = td.id,
@@ -457,6 +501,7 @@ impl AcquisitionService {
             }
         };
 
+        let is_multi_file = import_plan.len() > 1;
         let mut import_errors = Vec::new();
         let mut imported_count = 0usize;
         let mut all_corrupt_media_errors = true;
@@ -480,7 +525,11 @@ impl AcquisitionService {
                     mode,
                     replace_existing: true,
                     tracked_download_id: Some(TrackedDownloadId::new(td.id)),
-                    source_title: Some(td.release_title.clone()),
+                    source_title: if is_multi_file {
+                        None
+                    } else {
+                        Some(td.release_title.clone())
+                    },
                     protocol: Some(protocol),
                     indexer_name: td.indexer_name.clone(),
                     download_client_name: Some(client_row.name.clone()),
@@ -551,7 +600,7 @@ impl AcquisitionService {
                         existing_adapter,
                     )
                     .await;
-                    self.try_trigger_fallback_search(td, td_eps).await;
+                    self.queue_fallback_search_if_eligible(td, td_eps, summary).await;
                 }
                 return Ok(());
             }
@@ -584,7 +633,9 @@ impl AcquisitionService {
                 seeding_eps: td_eps,
                 indexer_opt,
                 output_path: &output_path,
+                allow_local_cleanup: true,
                 any_already_in_place,
+                read_only_mode: media_cfg.read_only_mode,
                 auto_cfg,
                 status_prefix: "Imported",
             })

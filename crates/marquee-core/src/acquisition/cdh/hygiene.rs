@@ -340,7 +340,8 @@ impl AcquisitionService {
                     existing_adapter,
                 )
                 .await;
-                self.try_trigger_fallback_search(td, td_eps).await;
+                self.queue_fallback_search_if_eligible(td, td_eps, summary)
+                    .await;
             }
             return Ok(transitioned);
         }

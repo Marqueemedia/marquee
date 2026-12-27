@@ -31,6 +31,7 @@ mod m20270101_000028_sonarr_radarr_parity_track_a;
 mod m20270101_000029_media_artwork_cache;
 mod m20270101_000030_indexers_base_url_text;
 mod m20270101_000031_media_artwork_evicted_state;
+mod m20270102_000032_pipeline_and_metadata_parity;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -70,6 +71,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000029_media_artwork_cache::Migration),
             Box::new(m20270101_000030_indexers_base_url_text::Migration),
             Box::new(m20270101_000031_media_artwork_evicted_state::Migration),
+            Box::new(m20270102_000032_pipeline_and_metadata_parity::Migration),
         ]
     }
 }

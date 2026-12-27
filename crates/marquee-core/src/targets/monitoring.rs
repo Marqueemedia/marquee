@@ -168,6 +168,19 @@ impl TargetService {
                 Some("episode_ids"),
             ));
         }
+        self.set_episode_monitoring_inner(target_id, raw_ep_ids, monitored, allow_enable_target)
+            .await
+    }
+
+    /// Single-transaction episode monitoring updater used by both bounded HTTP batch endpoints
+    /// and internal full-season / multi-season helpers (all internal SQL is already chunked).
+    async fn set_episode_monitoring_inner(
+        &self,
+        target_id: VersionTargetId,
+        raw_ep_ids: Vec<i64>,
+        monitored: bool,
+        allow_enable_target: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
         let ruleset = self.quality.compiled_ruleset().await?;
 
         let media_item_id = self
@@ -316,22 +329,14 @@ impl TargetService {
         if ep_ids.is_empty() {
             return self.get_target(target_id).await;
         }
-        let mut latest = None;
-        for chunk in ep_ids.chunks(500) {
-            latest = Some(
-                self.set_episode_monitoring_with_parent_flag(
-                    target_id,
-                    chunk,
-                    monitored,
-                    allow_enable_target,
-                )
-                .await?,
-            );
-        }
-        match latest {
-            Some(detail) => Ok(detail),
-            None => self.get_target(target_id).await,
-        }
+        let raw_ep_ids: Vec<i64> = ep_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.set_episode_monitoring_inner(target_id, raw_ep_ids, monitored, allow_enable_target)
+            .await
     }
 
     /// Enables or disables monitoring across multiple seasons in a single batched operation
@@ -370,7 +375,13 @@ impl TargetService {
         if ep_ids.is_empty() {
             return self.get_target(target_id).await;
         }
-        self.set_episode_monitoring_with_parent_flag(target_id, &ep_ids, monitored, true)
+        let raw_ep_ids: Vec<i64> = ep_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.set_episode_monitoring_inner(target_id, raw_ep_ids, monitored, true)
             .await
     }
 }

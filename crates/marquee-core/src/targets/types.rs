@@ -111,6 +111,9 @@ pub struct CreateVersionTargetInput {
     pub source_kind: SourceKind,
     pub tag_ids: Vec<TagId>,
     pub inherit_library_defaults: bool,
+    /// When `Some(true)`/`Some(false)`, overrides `inherit_library_defaults` specifically for
+    /// library default tags (so passing an explicit `quality_profile_id` doesn't suppress tags).
+    pub inherit_library_default_tags: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]

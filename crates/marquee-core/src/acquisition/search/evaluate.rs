@@ -27,7 +27,7 @@ use crate::quality::DelayProfileView;
 
 use super::matching::{
     UpgradeTargetContext, candidate_eval_for_upgrade, evaluate_upgrade_over_target,
-    normalize_candidate_size_bytes,
+    normalize_candidate_size_bytes, resolve_episodes_runtime_mins,
 };
 
 pub(super) struct TargetReleaseEvalInput<'a> {
@@ -48,6 +48,7 @@ pub(super) struct TargetReleaseEvalInput<'a> {
     pub(super) tag_ids: &'a [TagId],
     pub(super) target_media_type: Option<MediaType>,
     pub(super) matched_ep_ids: &'a [EpisodeId],
+    pub(super) ep_runtime_by_id: &'a HashMap<i64, i32>,
     pub(super) existing_files: &'a [media_files::Model],
     pub(super) file_ep_map: &'a HashMap<i64, Vec<i64>>,
     pub(super) target_ep_mon: &'a HashMap<i64, bool>,
@@ -73,6 +74,16 @@ pub(super) fn evaluate_release_for_target(
 ) -> TargetReleaseEvalOutput {
     let normalized_size =
         normalize_candidate_size_bytes(input.size_bytes, input.matched_ep_ids.len());
+    let effective_runtime = if input.item.media_type == "movie" || input.matched_ep_ids.is_empty() {
+        input.item.runtime_mins
+    } else {
+        let matched_raw: Vec<i64> = input.matched_ep_ids.iter().map(|e| e.as_i64()).collect();
+        resolve_episodes_runtime_mins(
+            &matched_raw,
+            input.ep_runtime_by_id,
+            input.item.runtime_mins,
+        )
+    };
     let seadex_match = input
         .seadex_entry
         .and_then(|entry| match_release_to_seadex(entry, input.info_hash, input.parsed));
@@ -84,7 +95,7 @@ pub(super) fn evaluate_release_for_target(
     let (eval, mut rejections) = if let Some(ref eff_prof) = effective_profile {
         let score_ctx = ScoreContext {
             size_bytes: normalized_size,
-            runtime_mins: input.item.runtime_mins,
+            runtime_mins: effective_runtime,
             indexer_flags: input.flags,
             original_language: input.item.original_language.as_deref(),
             release_year: input.item.year,
@@ -186,7 +197,7 @@ pub(super) fn evaluate_release_for_target(
             &eval,
             input.flags,
             normalized_size,
-            input.item.runtime_mins,
+            effective_runtime,
             input.item.original_language.as_deref(),
             input.item.year,
             input.bad_groups,
@@ -204,6 +215,7 @@ pub(super) fn evaluate_release_for_target(
                 file_ep_map: input.file_ep_map,
                 target_ep_mon: input.target_ep_mon,
                 runtime_mins: input.item.runtime_mins,
+                ep_runtime_by_id: input.ep_runtime_by_id,
                 original_language: input.item.original_language.as_deref(),
                 release_year: input.item.year,
                 community_bad_groups: input.bad_groups,

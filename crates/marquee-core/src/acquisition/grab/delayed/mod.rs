@@ -19,8 +19,8 @@ use marquee_db::{PageRequest, Paginated, PgLockExt};
 use marquee_domain::quality::{effective_quality_rank, resolve_quality_name};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::{
-    DelayedGrabState, DownloadProtocol, EpisodeId, IndexerId, MediaItemId, MediaType,
-    PendingDelayedGrabId, QualityProfileId, TagId,
+    DelayedGrabState, DownloadClientId, DownloadProtocol, EpisodeId, IndexerId, MediaItemId,
+    MediaType, PendingDelayedGrabId, QualityProfileId, TagId,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -164,7 +164,62 @@ impl AcquisitionService {
             }
         }
 
+        let cand_tier_rank = domain_prof
+            .as_ref()
+            .and_then(|p| effective_quality_rank(&p.qualities, &effective_quality))
+            .unwrap_or(usize::MAX);
+
         if grab_after_at <= now {
+            // Check overlapping pending holds before executing an immediate grab so an inferior
+            // release whose own delay elapsed cannot preempt a better pending hold.
+            let conn = self.db.read().conn();
+            let existing_pending = pending_delayed_grabs::Entity::find()
+                .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target.id))
+                .filter(
+                    pending_delayed_grabs::Column::State.eq(DelayedGrabState::Pending.as_str()),
+                )
+                .all(conn)
+                .await?;
+            let existing_ep_map = load_delayed_episodes_map(conn, &existing_pending).await?;
+            for prev in existing_pending {
+                let prev_eps_typed = existing_ep_map.get(&prev.id).cloned().unwrap_or_default();
+                let mut prev_eps: Vec<i64> = prev_eps_typed.iter().map(|e| e.as_i64()).collect();
+                prev_eps.sort_unstable();
+                if !episodes_overlap(&prev_eps, &ep_ids_raw) {
+                    continue;
+                }
+                let prev_rank = domain_prof
+                    .as_ref()
+                    .and_then(|p| {
+                        prev.quality
+                            .as_deref()
+                            .and_then(|q| effective_quality_rank(&p.qualities, q))
+                    })
+                    .unwrap_or(usize::MAX);
+                let prev_cf = prev.custom_format_score.unwrap_or(0);
+                let prev_proto = prev.protocol.parse::<DownloadProtocol>().ok();
+                if should_keep_existing_delayed_hold(
+                    DelayedHoldCandidate {
+                        protocol: prev_proto,
+                        quality_rank: prev_rank,
+                        cf_score: prev_cf,
+                        episode_count: prev_eps.len(),
+                    },
+                    DelayedHoldCandidate {
+                        protocol: Some(req.protocol),
+                        quality_rank: cand_tier_rank,
+                        cf_score,
+                        episode_count: ep_ids_raw.len(),
+                    },
+                    global_override,
+                    effective_pref,
+                ) {
+                    return Ok(GrabOutcome::Delayed(model_to_delayed_view(
+                        prev,
+                        prev_eps_typed,
+                    )));
+                }
+            }
             let td = self.grab_release(req).await?;
             return Ok(GrabOutcome::Grabbed(td));
         }
@@ -176,10 +231,6 @@ impl AcquisitionService {
             req.protocol,
             grab_after_at.to_rfc3339()
         );
-        let cand_tier_rank = domain_prof
-            .as_ref()
-            .and_then(|p| effective_quality_rank(&p.qualities, &effective_quality))
-            .unwrap_or(usize::MAX);
 
         let dp_id = dp.id.as_i64();
         let now_fixed = now.fixed_offset();
@@ -320,6 +371,7 @@ impl AcquisitionService {
                         version_target_id: Set(target.id),
                         indexer_id: Set(req.indexer_id.map(IndexerId::as_i64)),
                         indexer_name: Set(indexer_name),
+                        download_client_id: Set(req.download_client_id.map(DownloadClientId::as_i64)),
                         protocol: Set(req.protocol.as_str().to_string()),
                         release_title: Set(release_title),
                         download_url_enc: Set(String::new()),

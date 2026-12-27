@@ -111,12 +111,21 @@ impl AcquisitionService {
                     rejections.push("Matched episode(s) are not monitored".to_string());
                 }
                 if ctx.auto_cfg.broadcast_pre_air_guard_enabled
-                    && eps.iter().all(|eid| {
-                        item_eps
-                            .iter()
-                            .find(|e| e.id == eid.as_i64())
-                            .is_some_and(|e| is_episode_pre_air(e, ctx.now))
-                    })
+                    && if sp {
+                        eps.iter().any(|eid| {
+                            item_eps
+                                .iter()
+                                .find(|e| e.id == eid.as_i64())
+                                .is_some_and(|e| is_episode_pre_air(e, ctx.now))
+                        })
+                    } else {
+                        eps.iter().all(|eid| {
+                            item_eps
+                                .iter()
+                                .find(|e| e.id == eid.as_i64())
+                                .is_some_and(|e| is_episode_pre_air(e, ctx.now))
+                        })
+                    }
                 {
                     rejections.push("Matched episode(s) have not aired yet".to_string());
                 }
@@ -161,6 +170,15 @@ impl AcquisitionService {
             .quality_profile_id
             .and_then(|pid| eval_state.profiles_cache.get(&pid));
 
+        let ep_runtime_by_id: HashMap<i64, i32> = eval_state
+            .episodes_by_item
+            .get(&item.id)
+            .map(|eps| {
+                eps.iter()
+                    .filter_map(|e| e.runtime_mins.filter(|&m| m > 0).map(|m| (e.id, m)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let eval_out = evaluate_release_for_target(&TargetReleaseEvalInput {
             release_title: &ctx.title,
             parsed: &ctx.parsed,
@@ -179,6 +197,7 @@ impl AcquisitionService {
             tag_ids,
             target_media_type: media_type,
             matched_ep_ids: &ep_ids,
+            ep_runtime_by_id: &ep_runtime_by_id,
             existing_files: target_files,
             file_ep_map: f_ep_map,
             target_ep_mon,

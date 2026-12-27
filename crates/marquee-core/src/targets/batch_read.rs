@@ -215,6 +215,40 @@ impl TargetService {
         Ok(out)
     }
 
+    /// Batch-loads `media_item_id -> original_language` in chunked `IN` queries for Arr v3 CF scoring.
+    pub async fn original_languages_for_media_ids(
+        &self,
+        media_ids: &[MediaItemId],
+    ) -> Result<HashMap<MediaItemId, String>, CoreError> {
+        let raw_ids: Vec<i64> = media_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if raw_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.db.read().conn();
+        let mut out = HashMap::with_capacity(raw_ids.len());
+        for chunk in raw_ids.chunks(BATCH_CHUNK_SIZE) {
+            let rows: Vec<(i64, Option<String>)> = media_items::Entity::find()
+                .select_only()
+                .column(media_items::Column::Id)
+                .column(media_items::Column::OriginalLanguage)
+                .filter(media_items::Column::Id.is_in(chunk.to_vec()))
+                .into_tuple()
+                .all(conn)
+                .await?;
+            for (mid, lang_opt) in rows {
+                if let Some(lang) = lang_opt {
+                    out.insert(MediaItemId::new(mid), lang);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Batch-loads `(VersionTargetDetail, MediaItemDetail)` pairs for Arr v3 list/projection routes,
     /// skipping unused credits, aliases, ratings, and routing-suggestion evaluations.
     pub async fn load_arr_targets_batch(
@@ -429,6 +463,7 @@ impl TargetService {
                         season_id: SeasonId::new(ep.season_id),
                         season_number: ep.season_number,
                         episode_number: ep.episode_number,
+                        tvdb_id: ep.tvdb_id,
                         absolute_number: ep.absolute_number,
                         scene_season_number: ep.scene_season_number,
                         scene_episode_number: ep.scene_episode_number,
@@ -514,11 +549,15 @@ impl TargetService {
                 in_cinemas_date: md.in_cinemas_date.clone(),
                 digital_release_date: md.digital_release_date.clone(),
                 physical_release_date: md.physical_release_date.clone(),
+                studio: md.studio.clone(),
+                popularity: md.popularity,
+                youtube_trailer_id: md.youtube_trailer_id.clone(),
             });
             let series_details_view = series_map.get(&item_row.id).map(|sd| SeriesDetailsView {
                 series_type: sd.series_type.parse::<SeriesType>().unwrap_or(SeriesType::Standard),
                 broadcast_type: sd.broadcast_type.clone(),
                 network_name: sd.network_name.clone(),
+                air_time: sd.air_time.clone(),
                 episode_ordering: sd
                     .episode_ordering
                     .parse::<EpisodeOrdering>()
@@ -530,6 +569,7 @@ impl TargetService {
                 id: MediaItemId::new(item_row.id),
                 media_type,
                 title: item_row.title.clone(),
+                original_title: item_row.original_title.clone(),
                 sort_title: item_row.sort_title.clone(),
                 year: item_row.year,
                 overview: item_row.overview.clone(),

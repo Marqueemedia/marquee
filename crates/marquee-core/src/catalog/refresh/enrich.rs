@@ -58,6 +58,7 @@ pub(super) async fn fetch_tmdb_aired_seasons(
                     .into_iter()
                     .map(|e| UpsertEpisodeInput {
                         episode_number: e.episode_number,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -111,6 +112,7 @@ pub(super) fn group_tvdb_episodes_into_seasons(
             .or_default()
             .push(UpsertEpisodeInput {
                 episode_number: ep.episode_number,
+                tvdb_id: (ep.id > 0).then_some(ep.id),
                 absolute_number: ep.absolute_number,
                 scene_season_number: None,
                 scene_episode_number: None,
@@ -231,6 +233,7 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                             .into_iter()
                             .map(|e| UpsertEpisodeInput {
                                 episode_number: e.episode_number,
+                                tvdb_id: None,
                                 absolute_number: None,
                                 scene_season_number: None,
                                 scene_episode_number: None,
@@ -282,6 +285,7 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                                 .or_default()
                                 .push(UpsertEpisodeInput {
                                     episode_number: ep.episode_number,
+                                    tvdb_id: (ep.id > 0).then_some(ep.id),
                                     absolute_number: ep.absolute_number,
                                     scene_season_number: None,
                                     scene_episode_number: None,

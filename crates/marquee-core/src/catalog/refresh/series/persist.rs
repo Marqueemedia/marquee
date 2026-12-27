@@ -52,6 +52,7 @@ impl CatalogService {
                 let xem_mappings = input.xem_mappings.clone();
                 let cour_contexts = input.cour_contexts.clone();
                 let cleaned_network = input.cleaned_network.clone();
+                let air_time = input.air_time.clone();
                 let tvmaze_broadcast_type = input.tvmaze_broadcast_type.clone();
                 let auto_daily = input.auto_daily;
                 let always_upsert_series_details = input.always_upsert_series_details;
@@ -139,6 +140,7 @@ impl CatalogService {
                     if always_upsert_series_details
                         || is_rematch
                         || cleaned_network.is_some()
+                        || air_time.is_some()
                         || tvmaze_broadcast_type.is_some()
                         || auto_daily
                     {
@@ -159,6 +161,11 @@ impl CatalogService {
                             } else {
                                 cleaned_network.or(existing_sd.network_name.clone())
                             };
+                            let next_air_time = if is_rematch {
+                                air_time
+                            } else {
+                                air_time.or(existing_sd.air_time.clone())
+                            };
                             let next_broadcast = if is_rematch {
                                 tvmaze_broadcast_type
                             } else {
@@ -168,6 +175,7 @@ impl CatalogService {
                                 existing_sd.series_type == SeriesType::Standard.as_str();
                             let mut sd_am: series_details::ActiveModel = existing_sd.into();
                             sd_am.network_name = Set(next_network);
+                            sd_am.air_time = Set(next_air_time);
                             sd_am.broadcast_type = Set(next_broadcast);
                             if is_rematch {
                                 sd_am.series_type = Set(detected_series_type.as_str().to_string());
@@ -184,6 +192,7 @@ impl CatalogService {
                                 series_type: Set(detected_series_type.as_str().to_string()),
                                 broadcast_type: Set(tvmaze_broadcast_type),
                                 network_name: Set(cleaned_network),
+                                air_time: Set(air_time),
                                 episode_ordering: Set(rematch_ordering.as_str().to_string()),
                                 tmdb_episode_group_id: Set(None),
                             }

@@ -182,6 +182,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -280,6 +281,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -777,6 +779,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -789,6 +792,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: Some(2),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -829,6 +833,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1051,6 +1056,7 @@ async fn wave2a_delayed_grab_backoff_max_retries_circuit_breaker_and_fallback_pr
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1420,6 +1426,7 @@ async fn wave2a_delayed_grab_enforces_claims_blocklist_monitoring_and_unaccepted
     rt.acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: Some(item.id),
+            episode_ids: Vec::new(),
             release_title: "Inception.2010.1080p.BluRay.x264-BLOCKME".to_string(),
             protocol: DownloadProtocol::Torrent,
             indexer_name: None,
@@ -1642,6 +1649,7 @@ async fn phase0_delay_profile_per_media_type_and_disabled_protocol_rejected() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

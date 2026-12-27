@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, BlocklistEntryView, BlocklistFilter, PageRequest, TargetListFilter};
 use marquee_domain::parser::parse_release_name;
-use marquee_domain::quality::resolve_quality_name;
+use marquee_domain::quality::{ScoreContext, resolve_quality_name};
 use marquee_domain::{BlocklistId, DownloadProtocol, LibraryId, MediaItemId, MediaType, VersionTargetId};
 
 use crate::media::{
-    arr_quality_payload, list_targets_with_filter, load_mediacover_ctx,
+    arr_languages_from_parsed, arr_quality_payload, list_targets_with_filter, load_mediacover_ctx,
     load_target_detail_and_item_map, movie_to_arr_json, series_to_arr_json,
 };
+use crate::quality::arr_custom_formats_for_parsed;
 use crate::{
     ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
     ArrScopeExt, resolve_scope_media_types,
@@ -93,15 +94,21 @@ fn blocklist_entry_to_arr(
     };
     let parsed = parse_release_name(&entry.release_title);
     let qname = resolve_quality_name(&parsed);
+    let custom_formats = arr_custom_formats_for_parsed(
+        &entry.release_title,
+        &parsed,
+        &ScoreContext::default(),
+        cover_ctx.ruleset.as_deref(),
+    );
     let mut obj = json!({
         "id": entry.id.as_i64(),
         "movieId": movie_id,
         "seriesId": series_id,
-        "episodeIds": [],
+        "episodeIds": entry.episode_ids.iter().map(|e| e.as_i64()).collect::<Vec<_>>(),
         "sourceTitle": entry.release_title,
-        "languages": [{ "id": 1, "name": "English" }],
+        "languages": arr_languages_from_parsed(&parsed),
         "quality": arr_quality_payload(Some(&qname)),
-        "customFormats": [],
+        "customFormats": custom_formats,
         "date": entry.created_at,
         "protocol": entry.protocol.as_str(),
         "indexer": entry.indexer_name.clone().unwrap_or_default(),

@@ -12,15 +12,17 @@
 use std::path::Path;
 
 use chrono::Utc;
-use marquee_db::entities::{download_clients, indexers, tracked_downloads};
+use marquee_db::entities::{download_clients, indexers, remote_path_mappings, root_folders, tracked_downloads};
 use marquee_domain::{DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState, EpisodeId};
 use marquee_integrations::downloads::{DownloadClient, QueueItem, client_capabilities};
 use marquee_integrations::http::redact_secrets_in_text;
+use sea_orm::EntityTrait;
 
 use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 use crate::settings::AutomationSettings;
 
+use super::discovery::validate_output_path_safety;
 use super::{build_cross_seed_outbox_event, is_seeding_finished};
 
 pub(super) struct FinalizeImportedRequest<'a> {
@@ -32,9 +34,127 @@ pub(super) struct FinalizeImportedRequest<'a> {
     pub(super) seeding_eps: &'a [EpisodeId],
     pub(super) indexer_opt: Option<&'a indexers::Model>,
     pub(super) output_path: &'a Path,
+    pub(super) allow_local_cleanup: bool,
     pub(super) any_already_in_place: bool,
+    pub(super) read_only_mode: bool,
     pub(super) auto_cfg: &'a AutomationSettings,
     pub(super) status_prefix: &'a str,
+}
+
+fn is_equal_or_ancestor_norm(candidate: &Path, target: &Path) -> bool {
+    let c_s = candidate.to_string_lossy().replace('\\', "/");
+    let t_s = target.to_string_lossy().replace('\\', "/");
+    let c_trim = c_s.trim_end_matches('/');
+    let t_trim = t_s.trim_end_matches('/');
+    if c_trim.is_empty() {
+        return true;
+    }
+    if cfg!(windows) {
+        let cl = c_trim.to_ascii_lowercase();
+        let tl = t_trim.to_ascii_lowercase();
+        tl == cl || tl.strip_prefix(&cl).is_some_and(|r| r.starts_with('/'))
+    } else {
+        t_trim == c_trim
+            || t_trim
+                .strip_prefix(c_trim)
+                .is_some_and(|r| r.starts_with('/'))
+    }
+}
+
+fn validate_cleanup_path_against_protected_roots(
+    candidate: &Path,
+    root_folder_paths: &[String],
+    mapping_local_paths: &[String],
+    seed_relocate_paths: &[String],
+) -> Result<(), String> {
+    for rf in root_folder_paths {
+        let trimmed = rf.trim();
+        if !trimmed.is_empty()
+            && (is_equal_or_ancestor_norm(candidate, Path::new(trimmed))
+                || is_equal_or_ancestor_norm(Path::new(trimmed), candidate))
+        {
+            return Err(format!(
+                "Refusing to delete '{}' because it overlaps library root folder '{trimmed}'",
+                candidate.display()
+            ));
+        }
+    }
+    for mp in mapping_local_paths {
+        let trimmed = mp.trim();
+        if !trimmed.is_empty() && is_equal_or_ancestor_norm(candidate, Path::new(trimmed)) {
+            return Err(format!(
+                "Refusing to delete '{}' because it equals or contains remote path mapping root '{trimmed}'",
+                candidate.display()
+            ));
+        }
+    }
+    for sr in seed_relocate_paths {
+        let trimmed = sr.trim();
+        if !trimmed.is_empty() && is_equal_or_ancestor_norm(candidate, Path::new(trimmed)) {
+            return Err(format!(
+                "Refusing to delete '{}' because it equals or contains seed relocate path '{trimmed}'",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Safely removes a completed download payload from disk for clients whose remove API does not
+/// delete local files (SABnzbd, NZBGet, rTorrent). Refuses symlinks, data_dir overlap,
+/// library root folders (ancestors or descendants), remote-path-mapping roots, and
+/// `seed_relocate_path` roots (re-checked after `canonicalize`).
+pub(super) async fn cleanup_completed_output_path(
+    output_path: &Path,
+    data_dir: Option<&Path>,
+    root_folder_paths: &[String],
+    mapping_local_paths: &[String],
+    seed_relocate_paths: &[String],
+) -> Result<(), String> {
+    validate_output_path_safety(output_path, data_dir).map_err(|e| e.to_string())?;
+    validate_cleanup_path_against_protected_roots(
+        output_path,
+        root_folder_paths,
+        mapping_local_paths,
+        seed_relocate_paths,
+    )?;
+    let target = output_path.to_path_buf();
+    let data_dir_owned = data_dir.map(Path::to_path_buf);
+    let roots_owned = root_folder_paths.to_vec();
+    let mappings_owned = mapping_local_paths.to_vec();
+    let seed_owned = seed_relocate_paths.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let meta = match std::fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Failed inspecting '{}': {e}", target.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to delete symlink '{}'",
+                target.display()
+            ));
+        }
+        if let Ok(canon) = std::fs::canonicalize(&target) {
+            validate_output_path_safety(&canon, data_dir_owned.as_deref())
+                .map_err(|e| e.to_string())?;
+            validate_cleanup_path_against_protected_roots(
+                &canon,
+                &roots_owned,
+                &mappings_owned,
+                &seed_owned,
+            )?;
+        }
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("Failed removing directory '{}': {e}", target.display()))
+        } else {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("Failed removing file '{}': {e}", target.display()))
+        }
+    })
+    .await
+    .map_err(|e| format!("Completed download cleanup task panicked: {e}"))?
 }
 
 impl AcquisitionService {
@@ -64,7 +184,13 @@ impl AcquisitionService {
             true
         } else {
             req.live_item.is_some_and(|live| {
-                is_seeding_finished(live, req.seeding_eps, req.auto_cfg, req.indexer_opt)
+                is_seeding_finished(
+                    live,
+                    &req.td.release_title,
+                    req.seeding_eps,
+                    req.auto_cfg,
+                    req.indexer_opt,
+                )
             })
         };
 
@@ -248,20 +374,174 @@ impl AcquisitionService {
                     )
                     .await;
             }
-        } else if remove_via_seeding_stage
-            && let Ok(done_state) = DownloadState::ImportedSeeding.transition(DownloadEvent::SeedingCompleted)
-        {
-            let _ = self
-                .transition_simple(
-                    req.td.id,
-                    DownloadState::ImportedSeeding,
-                    done_state,
-                    Some(&format!("{}; seeding goal met", req.status_prefix)),
-                    None,
-                )
-                .await;
+        } else {
+            if req.allow_local_cleanup
+                && !req.read_only_mode
+                && !req.any_already_in_place
+                && client_type.is_some_and(|ct| !client_capabilities(ct).remove_deletes_completed_files)
+            {
+                self.cleanup_completed_files_best_effort(req.td.id, req.output_path)
+                    .await;
+            }
+            if remove_via_seeding_stage
+                && let Ok(done_state) =
+                    DownloadState::ImportedSeeding.transition(DownloadEvent::SeedingCompleted)
+            {
+                let _ = self
+                    .transition_simple(
+                        req.td.id,
+                        DownloadState::ImportedSeeding,
+                        done_state,
+                        Some(&format!("{}; seeding goal met", req.status_prefix)),
+                        None,
+                    )
+                    .await;
+            }
         }
 
         Ok(true)
+    }
+
+    pub(super) async fn cleanup_completed_files_best_effort(
+        &self,
+        tracked_download_id: i64,
+        output_path: &Path,
+    ) {
+        let conn = self.db.read().conn();
+        let root_paths: Vec<String> = root_folders::Entity::find()
+            .all(conn)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        let mapping_paths: Vec<String> = remote_path_mappings::Entity::find()
+            .all(conn)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.local_path)
+            .collect();
+        let seed_relocate_paths: Vec<String> = download_clients::Entity::find()
+            .all(conn)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| c.seed_relocate_path)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if let Err(err) = cleanup_completed_output_path(
+            output_path,
+            self.data_dir.as_deref(),
+            &root_paths,
+            &mapping_paths,
+            &seed_relocate_paths,
+        )
+        .await
+        {
+            tracing::warn!(
+                tracked_download_id,
+                output_path = %output_path.display(),
+                error = %err,
+                "CDH completed download disk cleanup skipped or failed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_completed_output_path_refuses_roots_mappings_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("media");
+        let downloads = tmp.path().join("downloads");
+        let job_dir = downloads.join("Movie.2025.1080p");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::write(job_dir.join("Movie.2025.mkv"), b"video").unwrap();
+
+        let root_str = root.to_string_lossy().to_string();
+        let dl_str = downloads.to_string_lossy().to_string();
+
+        // Refuse library root folder, its ancestor, and paths inside it.
+        let nested_in_root = root.join("Inception (2010)");
+        std::fs::create_dir_all(&nested_in_root).unwrap();
+        assert!(
+            cleanup_completed_output_path(&root, None, std::slice::from_ref(&root_str), &[], &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            cleanup_completed_output_path(tmp.path(), None, std::slice::from_ref(&root_str), &[], &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            cleanup_completed_output_path(
+                &nested_in_root,
+                None,
+                std::slice::from_ref(&root_str),
+                &[],
+                &[]
+            )
+            .await
+            .is_err()
+        );
+        assert!(nested_in_root.exists());
+        // Refuse remote path mapping root, its ancestor, and seed_relocate_path root.
+        let seed_root = tmp.path().join("seeding");
+        let seed_str = seed_root.to_string_lossy().to_string();
+        assert!(
+            cleanup_completed_output_path(
+                &downloads,
+                None,
+                std::slice::from_ref(&root_str),
+                std::slice::from_ref(&dl_str),
+                &[]
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            cleanup_completed_output_path(
+                tmp.path(),
+                None,
+                &[],
+                std::slice::from_ref(&dl_str),
+                &[]
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            cleanup_completed_output_path(&seed_root, None, &[], &[], std::slice::from_ref(&seed_str))
+                .await
+                .is_err()
+        );
+        // Refuse symlink inside downloads.
+        let sym = downloads.join("link_job");
+        std::os::unix::fs::symlink(&job_dir, &sym).unwrap();
+        assert!(
+            cleanup_completed_output_path(
+                &sym,
+                None,
+                std::slice::from_ref(&root_str),
+                std::slice::from_ref(&dl_str),
+                &[]
+            )
+            .await
+            .is_err()
+        );
+        assert!(job_dir.exists());
+
+        // Valid job subdirectory is deleted cleanly.
+        cleanup_completed_output_path(&job_dir, None, &[root_str], &[dl_str], &[seed_str])
+            .await
+            .unwrap();
+        assert!(!job_dir.exists());
     }
 }

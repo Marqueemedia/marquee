@@ -173,15 +173,11 @@ pub(crate) async fn resolve_scoped_root_folder(
         )));
     }
 
-    for l in matching_libs
-        .iter()
-        .filter(|l| l.media_type == wanted_media_type)
-        .chain(
-            matching_libs
-                .iter()
-                .filter(|l| l.media_type != wanted_media_type),
-        )
-    {
+    let mut prioritized = matching_libs;
+    prioritized.sort_by_key(|l| {
+        std::cmp::Reverse((l.media_type == wanted_media_type, l.enabled, l.is_default))
+    });
+    for l in &prioritized {
         if let Some(rf) = l
             .root_folders
             .iter()

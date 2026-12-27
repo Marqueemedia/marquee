@@ -108,6 +108,9 @@ pub struct MovieDetailsView {
     pub in_cinemas_date: Option<String>,
     pub digital_release_date: Option<String>,
     pub physical_release_date: Option<String>,
+    pub studio: Option<String>,
+    pub popularity: Option<f64>,
+    pub youtube_trailer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +118,7 @@ pub struct SeriesDetailsView {
     pub series_type: SeriesType,
     pub broadcast_type: Option<String>,
     pub network_name: Option<String>,
+    pub air_time: Option<String>,
     pub episode_ordering: EpisodeOrdering,
     pub tmdb_episode_group_id: Option<String>,
 }
@@ -124,6 +128,7 @@ pub struct MediaItemSummary {
     pub id: MediaItemId,
     pub media_type: MediaType,
     pub title: String,
+    pub original_title: Option<String>,
     pub sort_title: String,
     pub year: Option<i32>,
     pub status: String,
@@ -146,6 +151,7 @@ pub struct EpisodeView {
     pub season_id: SeasonId,
     pub season_number: i32,
     pub episode_number: i32,
+    pub tvdb_id: Option<i64>,
     pub absolute_number: Option<i32>,
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,
@@ -174,6 +180,7 @@ pub struct MediaItemDetail {
     pub id: MediaItemId,
     pub media_type: MediaType,
     pub title: String,
+    pub original_title: Option<String>,
     pub sort_title: String,
     pub year: Option<i32>,
     pub overview: Option<String>,
@@ -287,6 +294,7 @@ pub struct UpdateMediaItemInput {
 #[derive(Debug, Clone)]
 pub struct UpsertEpisodeInput {
     pub episode_number: i32,
+    pub tvdb_id: Option<i64>,
     pub absolute_number: Option<i32>,
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,
@@ -354,6 +362,7 @@ pub struct EpisodeDetailView {
     pub season_id: SeasonId,
     pub season_number: i32,
     pub episode_number: i32,
+    pub tvdb_id: Option<i64>,
     pub absolute_number: Option<i32>,
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,

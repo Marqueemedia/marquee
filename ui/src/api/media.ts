@@ -4,6 +4,8 @@
 import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
 export type MediaType = Schema<'MediaType'>;
+export type SeriesType = Schema<'SeriesType'>;
+export type EpisodeOrdering = Schema<'EpisodeOrdering'>;
 export type MediaItemSummaryResponse = Schema<'MediaItemSummaryResponse'>;
 export type MediaItemSummaryPage = Schema<'Paginated_MediaItemSummaryResponse'>;
 export type MediaItemDetailResponse = Schema<'MediaItemDetailResponse'>;

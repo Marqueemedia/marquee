@@ -126,6 +126,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .expect("create target A");
@@ -174,6 +175,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .expect("create target B");
@@ -265,6 +267,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -277,6 +280,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: Some(2),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -313,6 +317,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .expect("create target C");
@@ -909,6 +914,7 @@ async fn browse_has_versions_filter() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .expect("create Dune version");
@@ -958,6 +964,7 @@ async fn browse_has_versions_filter() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .expect("create Arrival HD");
@@ -981,6 +988,7 @@ async fn browse_has_versions_filter() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .expect("create Arrival 4K");
@@ -1029,6 +1037,7 @@ async fn browse_has_versions_filter() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .expect("create Ex Machina");
@@ -1658,6 +1667,7 @@ async fn audit_regression_root_folders_hooks_routing_wanted_and_discover() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .expect("create target");

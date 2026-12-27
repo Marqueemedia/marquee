@@ -24,9 +24,9 @@ pub use files::{
     get_episode_file, get_movie_file, list_episode_files, list_extra_files, list_movie_files,
 };
 pub(crate) use formatting::{
-    arr_original_language, arr_quality_payload, ext_id_int, format_arr_utc_datetime,
-    join_abs_path, make_clean_title, make_title_slug, normalize_sonarr_status,
-    root_folder_path_map,
+    arr_languages_from_parsed, arr_languages_from_release_title, arr_original_language,
+    arr_quality_payload, ext_id_int, format_arr_utc_datetime, join_abs_path, make_clean_title,
+    make_title_slug, normalize_radarr_status, normalize_sonarr_status, root_folder_path_map,
 };
 pub use lookup::{lookup_movie_by_imdb, lookup_movie_by_tmdb, lookup_movies, lookup_series};
 pub(crate) use mappers::{
@@ -102,5 +102,43 @@ mod tests {
     fn title_slug_generation_is_clean() {
         assert_eq!(make_title_slug("Dune: Part Two"), "dune-part-two");
         assert_eq!(make_title_slug("  Severance!  "), "severance");
+    }
+
+    #[test]
+    fn arr_languages_from_parsed_normalizes_regional_dialects_and_dual_audio() {
+        use super::formatting::{arr_languages_from_parsed, arr_languages_from_release_title};
+        use marquee_domain::parser::ParsedRelease;
+
+        let parsed = ParsedRelease {
+            languages: vec![
+                "Portuguese (Brazil)".to_string(),
+                "Spanish (Latino)".to_string(),
+                "Mandarin".to_string(),
+                "Cantonese".to_string(),
+                "Multi".to_string(),
+            ],
+            dual_audio: true,
+            ..Default::default()
+        };
+        let langs = arr_languages_from_parsed(&parsed);
+        assert_eq!(
+            langs,
+            vec![
+                json!({ "id": 18, "name": "Portuguese" }),
+                json!({ "id": 3, "name": "Spanish" }),
+                json!({ "id": 10, "name": "Chinese" }),
+                json!({ "id": 1, "name": "English" }),
+            ]
+        );
+        // Empty / Multi-only falls back to English.
+        assert_eq!(
+            arr_languages_from_parsed(&ParsedRelease {
+                languages: vec!["Multi".to_string()],
+                ..Default::default()
+            }),
+            vec![json!({ "id": 1, "name": "English" })]
+        );
+        let from_title = arr_languages_from_release_title("Show.S01E01.1080p.GERMAN.WEB-DL-GRP");
+        assert_eq!(from_title, vec![json!({ "id": 4, "name": "German" })]);
     }
 }

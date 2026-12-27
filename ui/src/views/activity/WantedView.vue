@@ -18,6 +18,7 @@ import {
   getWantedMissing,
   type WantedItemResponse,
 } from '@/api/dashboard';
+import { getMedia, type EpisodeResponse } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
 import { episodeCode, formatDate } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
@@ -51,6 +52,8 @@ const selectedKeys = ref<Set<string>>(new Set());
 const batchProgress = ref<{ current: number; total: number } | null>(null);
 const rowSearchingKey = ref<string | null>(null);
 const interactiveTarget = ref<WantedItemResponse | null>(null);
+const interactiveEpisodes = ref<EpisodeResponse[]>([]);
+let interactiveEpisodesSeq = 0;
 const feedback = ref('');
 
 const interactiveScopeLabel = computed(() => {
@@ -62,6 +65,23 @@ const interactiveScopeLabel = computed(() => {
 function openInteractiveSearch(item: WantedItemResponse): void {
   if (!canInteractiveSearch.value) return;
   interactiveTarget.value = item;
+  interactiveEpisodes.value = [];
+  const seq = ++interactiveEpisodesSeq;
+  if (item.media_type !== 'movie') {
+    void getMedia(String(item.media_item_id))
+      .then((detail) => {
+        if (!isUnmounted && seq === interactiveEpisodesSeq) {
+          interactiveEpisodes.value = detail.seasons.flatMap((s) => s.episodes);
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function closeInteractiveSearch(): void {
+  interactiveEpisodesSeq += 1;
+  interactiveTarget.value = null;
+  interactiveEpisodes.value = [];
 }
 
 function handleInteractiveGrabbed(): void {
@@ -462,8 +482,9 @@ async function searchSelected(): Promise<void> {
       :season="interactiveTarget?.season_number ?? null"
       :episode="interactiveTarget?.episode_number ?? null"
       :scope-episode-ids="interactiveTarget?.episode_id ? [String(interactiveTarget.episode_id)] : []"
+      :available-episodes="interactiveEpisodes"
       :can-grab="canSearchQueue"
-      @close="interactiveTarget = null"
+      @close="closeInteractiveSearch"
       @grabbed="handleInteractiveGrabbed"
     />
   </div>

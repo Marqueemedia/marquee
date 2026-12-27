@@ -28,8 +28,78 @@ use crate::acquisition::{AcquisitionService, classify_indexer_error};
 use crate::error::CoreError;
 
 const MAX_FUTURE_RSS_SKEW_MINS: i64 = 5;
+const RSS_PAGE_SIZE: usize = 100;
+const MAX_RSS_PAGES: usize = 5;
+const RSS_PUBDATE_SKEW_GRACE_SECS: i64 = 120;
 
 pub(super) type RssWatermark = (String, Option<DateTime<FixedOffset>>);
+
+/// Filters paginated RSS pages against the previous watermark GUID and `pubDate` without
+/// breaking mid-page on `last_rss_guid` (so out-of-order releases after the watermark on the
+/// same page are still examined). Returns `(page_new_releases, hit_last_guid, unique_on_page,
+/// any_recent_on_page, has_any_pub_date)`.
+fn filter_rss_page(
+    fetched: Vec<RawRelease>,
+    last_rss_guid: Option<&str>,
+    last_rss_pub_date: Option<DateTime<FixedOffset>>,
+    seen_guids: &mut HashSet<String>,
+) -> (Vec<RawRelease>, bool, usize, bool, bool) {
+    let mut page_new = Vec::new();
+    let mut hit_last_guid = false;
+    let mut unique_on_page = 0usize;
+    let mut has_any_pub_date = false;
+    let mut any_recent_on_page = false;
+    let cutoff_pub =
+        last_rss_pub_date.map(|dt| dt - Duration::seconds(RSS_PUBDATE_SKEW_GRACE_SECS));
+
+    for rel in fetched {
+        if !seen_guids.insert(rel.guid.clone()) {
+            continue;
+        }
+        unique_on_page += 1;
+        if let Some(rel_pub) = rel.published_at {
+            has_any_pub_date = true;
+            if cutoff_pub.is_none_or(|cut| rel_pub.fixed_offset() >= cut) {
+                any_recent_on_page = true;
+            }
+        }
+        if last_rss_guid == Some(rel.guid.as_str()) {
+            hit_last_guid = true;
+            if last_rss_pub_date.is_none() {
+                // Feeds without `pubDate` are strictly positional; everything after the
+                // watermark GUID was already seen on the previous poll.
+                break;
+            }
+            continue;
+        }
+        if hit_last_guid {
+            // Only keep genuinely newer out-of-order releases after the watermark GUID; skip
+            // equal-timestamp and timestamp-less items to prevent infinite re-fetching.
+            let strictly_newer = last_rss_pub_date.is_some_and(|last_pub| {
+                rel.published_at
+                    .is_some_and(|dt| dt.fixed_offset() > last_pub)
+            });
+            if !strictly_newer {
+                continue;
+            }
+        } else if last_rss_guid.is_some()
+            && let Some(cut) = cutoff_pub
+            && let Some(rel_pub) = rel.published_at
+            && rel_pub.fixed_offset() < cut
+        {
+            continue;
+        }
+        page_new.push(rel);
+    }
+
+    (
+        page_new,
+        hit_last_guid,
+        unique_on_page,
+        any_recent_on_page,
+        has_any_pub_date,
+    )
+}
 
 /// Selects the highest safe RSS watermark from `releases`, ignoring items whose `published_at`
 /// is skewed more than 5 minutes in the future (falling back to clamping at `now` if needed).
@@ -50,6 +120,30 @@ fn select_rss_watermark(releases: &[RawRelease], now: DateTime<Utc>) -> Option<R
             (r.guid.clone(), clamped)
         })
     })
+}
+
+/// Merges a freshly selected RSS watermark monotonically against the previously persisted
+/// watermark so out-of-order grace-window items never regress `last_rss_pub_date` (avoiding
+/// oscillation) and timestamp-less items never wipe `last_rss_pub_date` to `NULL`.
+fn merge_monotonic_rss_watermark(
+    candidate: Option<RssWatermark>,
+    prev_pub: Option<DateTime<FixedOffset>>,
+    hit_last_guid: bool,
+    page_fetch_incomplete: bool,
+) -> Option<RssWatermark> {
+    if page_fetch_incomplete {
+        return None;
+    }
+    let (new_guid, new_pub_opt) = candidate?;
+    match (prev_pub, new_pub_opt) {
+        (Some(prev), Some(next)) if next < prev => None,
+        (Some(prev), None) if hit_last_guid => {
+            let _ = prev;
+            None
+        }
+        (Some(prev), None) => Some((new_guid, Some(prev))),
+        (_, next_opt) => Some((new_guid, next_opt)),
+    }
 }
 
 impl AcquisitionService {
@@ -201,57 +295,92 @@ impl AcquisitionService {
             }
         };
         let cats: Vec<i32> = serde_json::from_str(&idx_row.categories_json).unwrap_or_default();
-        let started = Instant::now();
-        let rss_res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(CoreError::BadRequest("RSS sync cancelled".into()));
-            }
-            res = client.rss(&cats) => res,
-        };
-        let fetched = match rss_res {
-            Ok(items) => {
-                let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
-                    .await;
-                summary.indexers_polled += 1;
-                items
-            }
-            Err(err) => {
-                let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                let (retry_after, is_local) = classify_indexer_error(&err);
-                let msg = redact_secrets_in_text(&err.to_string());
-                self.record_indexer_outcome(
-                    idx_row.id,
-                    false,
-                    latency,
-                    Some(msg.clone()),
-                    retry_after,
-                    is_local,
-                )
-                .await;
-                summary.errors.push(format!("{}: {}", idx_row.name, msg));
-                return Ok(None);
-            }
-        };
-
         let mut new_releases = Vec::new();
-        for rel in fetched {
-            if idx_row.last_rss_guid.as_deref() == Some(rel.guid.as_str()) {
+        let mut seen_guids: HashSet<String> = HashSet::new();
+        let mut saw_last_guid = false;
+        let mut page_fetch_incomplete = false;
+
+        for page in 0..MAX_RSS_PAGES {
+            let offset = page * RSS_PAGE_SIZE;
+            let started = Instant::now();
+            let rss_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(CoreError::BadRequest("RSS sync cancelled".into()));
+                }
+                res = client.rss_page(&cats, offset, RSS_PAGE_SIZE) => res,
+            };
+            let fetched = match rss_res {
+                Ok(items) => {
+                    if page == 0 {
+                        let latency =
+                            i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                        self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
+                            .await;
+                        summary.indexers_polled += 1;
+                    }
+                    items
+                }
+                Err(err) => {
+                    if page == 0 {
+                        let latency =
+                            i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                        let (retry_after, is_local) = classify_indexer_error(&err);
+                        let msg = redact_secrets_in_text(&err.to_string());
+                        self.record_indexer_outcome(
+                            idx_row.id,
+                            false,
+                            latency,
+                            Some(msg.clone()),
+                            retry_after,
+                            is_local,
+                        )
+                        .await;
+                        summary.errors.push(format!("{}: {}", idx_row.name, msg));
+                        return Ok(None);
+                    }
+                    page_fetch_incomplete = true;
+                    tracing::warn!(
+                        indexer_id = idx_row.id,
+                        indexer = %idx_row.name,
+                        offset,
+                        error = %redact_secrets_in_text(&err.to_string()),
+                        "RSS pagination request failed; keeping earlier pages and withholding watermark"
+                    );
+                    break;
+                }
+            };
+
+            let fetched_len = fetched.len();
+            let (page_new, hit_last_guid, unique_on_page, any_recent_on_page, has_any_pub_date) =
+                filter_rss_page(
+                    fetched,
+                    idx_row.last_rss_guid.as_deref(),
+                    idx_row.last_rss_pub_date,
+                    &mut seen_guids,
+                );
+            saw_last_guid |= hit_last_guid;
+            new_releases.extend(page_new);
+
+            if idx_row.last_rss_guid.is_none()
+                || hit_last_guid
+                || fetched_len < RSS_PAGE_SIZE
+                || unique_on_page == 0
+                || (idx_row.last_rss_pub_date.is_some()
+                    && has_any_pub_date
+                    && !any_recent_on_page)
+            {
                 break;
             }
-            if idx_row.last_rss_guid.is_some()
-                && let Some(last_pub) = idx_row.last_rss_pub_date
-                && let Some(rel_pub) = rel.published_at
-                && rel_pub.fixed_offset() < last_pub
-            {
-                continue;
-            }
-            new_releases.push(rel);
         }
         summary.releases_fetched += new_releases.len();
 
-        let top_watermark = select_rss_watermark(&new_releases, now);
+        let top_watermark = merge_monotonic_rss_watermark(
+            select_rss_watermark(&new_releases, now),
+            idx_row.last_rss_pub_date,
+            saw_last_guid,
+            page_fetch_incomplete,
+        );
         Ok(Some((new_releases, top_watermark)))
     }
 
@@ -332,5 +461,88 @@ mod tests {
         let (guid2, pub_dt2) = select_rss_watermark(&only_future, now).unwrap();
         assert_eq!(guid2, "future-only");
         assert_eq!(pub_dt2.unwrap().with_timezone(&Utc), now);
+    }
+
+    #[test]
+    fn filter_rss_page_keeps_out_of_order_items_after_watermark_guid() {
+        let now = Utc::now();
+        let last_pub = (now - Duration::minutes(10)).fixed_offset();
+        let newer = now - Duration::minutes(2);
+        let slightly_older_within_grace = now - Duration::minutes(11);
+        let very_old = now - Duration::hours(2);
+
+        let page = vec![
+            raw_rel("new-1", Some(newer)),
+            raw_rel("within-grace", Some(slightly_older_within_grace)),
+            raw_rel("watermark", Some(last_pub.with_timezone(&Utc))),
+            raw_rel("out-of-order-new", Some(newer)),
+            raw_rel("same-ts", Some(last_pub.with_timezone(&Utc))),
+            raw_rel("no-ts", None),
+            raw_rel("too-old", Some(very_old)),
+        ];
+        let mut seen = HashSet::new();
+        let (kept, hit_wm, unique, any_recent, has_pub) =
+            filter_rss_page(page, Some("watermark"), Some(last_pub), &mut seen);
+        let kept_guids: Vec<&str> = kept.iter().map(|r| r.guid.as_str()).collect();
+        assert_eq!(
+            kept_guids,
+            vec!["new-1", "within-grace", "out-of-order-new"]
+        );
+        assert!(hit_wm);
+        assert_eq!(unique, 7);
+        assert!(any_recent);
+        assert!(has_pub);
+
+        // Timestamp-less feed breaks strictly at watermark GUID and skips subsequent items.
+        let positional_page = vec![
+            raw_rel("pos-new", None),
+            raw_rel("watermark", None),
+            raw_rel("pos-old", None),
+        ];
+        let mut seen_pos = HashSet::new();
+        let (kept_pos, hit_pos, _, _, _) =
+            filter_rss_page(positional_page, Some("watermark"), None, &mut seen_pos);
+        let kept_pos_guids: Vec<&str> = kept_pos.iter().map(|r| r.guid.as_str()).collect();
+        assert_eq!(kept_pos_guids, vec!["pos-new"]);
+        assert!(hit_pos);
+
+        // Second page repeating the same items (indexer ignored offset) reports unique == 0.
+        let dup_page = vec![raw_rel("new-1", Some(newer)), raw_rel("watermark", None)];
+        let (kept2, _hit2, unique2, _, _) =
+            filter_rss_page(dup_page, Some("watermark"), Some(last_pub), &mut seen);
+        assert!(kept2.is_empty());
+        assert_eq!(unique2, 0);
+    }
+
+    #[test]
+    fn merge_monotonic_rss_watermark_never_regresses_or_wipes_timestamp() {
+        let now = Utc::now().fixed_offset();
+        let older = now - Duration::minutes(1);
+        let newer = now + Duration::minutes(1);
+
+        // Grace-window older item must NOT regress watermark backward.
+        assert_eq!(
+            merge_monotonic_rss_watermark(Some(("late".into(), Some(older))), Some(now), true, false),
+            None
+        );
+        // Timestamp-less item above watermark must NOT wipe last_rss_pub_date to NULL.
+        assert_eq!(
+            merge_monotonic_rss_watermark(Some(("nots".into(), None)), Some(now), true, false),
+            None
+        );
+        assert_eq!(
+            merge_monotonic_rss_watermark(Some(("nots".into(), None)), Some(now), false, false),
+            Some(("nots".into(), Some(now)))
+        );
+        // Incomplete page fetch withholds watermark advancement.
+        assert_eq!(
+            merge_monotonic_rss_watermark(Some(("new".into(), Some(newer))), Some(now), false, true),
+            None
+        );
+        // Strictly newer item advances watermark.
+        assert_eq!(
+            merge_monotonic_rss_watermark(Some(("new".into(), Some(newer))), Some(now), true, false),
+            Some(("new".into(), Some(newer)))
+        );
     }
 }

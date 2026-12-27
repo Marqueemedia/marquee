@@ -117,11 +117,13 @@ impl ImportService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&src_file_name);
+        let file_runtime_mins =
+            resolve_import_runtime_mins(&matched_episodes, ctx.media_item.runtime_mins);
         let mut meta = extract_file_metadata_with_context(
             &src_file_name,
             Some(orig_name),
             size_bytes,
-            ctx.media_item.runtime_mins,
+            file_runtime_mins,
             ctx.media_item.original_language.as_deref(),
             &[],
             ctx.media_item.year,
@@ -163,11 +165,13 @@ impl ImportService {
                 ),
                 None => None,
             };
+            let re_file_runtime_mins =
+                resolve_import_runtime_mins(&matched_episodes, ctx.media_item.runtime_mins);
             meta = extract_file_metadata_with_context(
                 &src_file_name,
                 Some(orig_name),
                 size_bytes,
-                ctx.media_item.runtime_mins,
+                re_file_runtime_mins,
                 ctx.media_item.original_language.as_deref(),
                 &[],
                 ctx.media_item.year,
@@ -254,8 +258,15 @@ impl ImportService {
             );
         }
 
+        let had_overlapping_ep = req.replace_existing
+            && ctx.media_item.media_type != "movie"
+            && ctx.existing_files.iter().any(|f| {
+                ctx.file_ep_map
+                    .get(&f.id)
+                    .is_some_and(|eps| eps.iter().any(|e| ep_ids_raw.contains(e)))
+            });
         let is_upgrade = prepared.disk_transfer.outcome != TransferOutcome::AlreadyInPlace
-            && !prepared.other_superseded_ids.is_empty();
+            && (!prepared.other_superseded_ids.is_empty() || had_overlapping_ep);
         let dest_parent_str = prepared
             .dest_abs
             .parent()
@@ -307,6 +318,7 @@ impl ImportService {
             ep_ids_raw: ep_ids_raw.clone(),
             primary_episode_id: matched_episodes.first().map(|e| e.id),
             superseded_ids: prepared.superseded_ids,
+            replace_existing: req.replace_existing,
             replaced_rel_paths: prepared.replaced_rel_paths.clone(),
             extra_rel_paths: prepared.disk_transfer.extra_rel_paths.clone(),
             meta,
@@ -411,6 +423,35 @@ impl ImportService {
     }
 }
 
+/// Sums positive per-episode runtimes across `matched_episodes` (falling back to
+/// `fallback_item_runtime` per episode) so full-file MB/min checks account for double-length
+/// premieres and multi-episode files without dividing `size_bytes`.
+fn resolve_import_runtime_mins(
+    matched_episodes: &[marquee_db::entities::episodes::Model],
+    fallback_item_runtime: Option<i32>,
+) -> Option<i32> {
+    if matched_episodes.is_empty() {
+        return fallback_item_runtime;
+    }
+    let fallback = fallback_item_runtime.filter(|&m| m > 0);
+    let mut sum: i64 = 0;
+    let mut any = false;
+    for ep in matched_episodes {
+        if let Some(mins) = ep.runtime_mins.filter(|&m| m > 0).or(fallback) {
+            sum += i64::from(mins);
+            any = true;
+        }
+    }
+    if any {
+        i32::try_from(sum)
+            .ok()
+            .filter(|&m| m > 0)
+            .or(fallback_item_runtime)
+    } else {
+        fallback_item_runtime
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +529,7 @@ mod tests {
                 id: 1,
                 media_type: "movie".into(),
                 title: "Movie".into(),
+                original_title: None,
                 sort_title: "movie".into(),
                 year: Some(2025),
                 overview: None,
@@ -525,5 +567,36 @@ mod tests {
         assert!(should_attempt_import_relocation(&empty, false));
         assert!(should_attempt_import_relocation(&populated, true));
         assert!(!should_attempt_import_relocation(&populated, false));
+    }
+
+    #[test]
+    fn resolve_import_runtime_mins_sums_multi_episode_and_double_length_runtimes() {
+        let mk_ep = |id: i64, runtime_mins: Option<i32>| marquee_db::entities::episodes::Model {
+            id,
+            media_item_id: 1,
+            season_id: 1,
+            season_number: 1,
+            episode_number: id as i32,
+            absolute_number: None,
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            tvdb_id: None,
+            title: None,
+            overview: None,
+            air_date: None,
+            air_timestamp: None,
+            runtime_mins,
+        };
+        assert_eq!(resolve_import_runtime_mins(&[], Some(45)), Some(45));
+        assert_eq!(resolve_import_runtime_mins(&[mk_ep(1, Some(90))], Some(45)), Some(90));
+        assert_eq!(
+            resolve_import_runtime_mins(&[mk_ep(1, Some(45)), mk_ep(2, Some(60))], Some(42)),
+            Some(105)
+        );
+        assert_eq!(
+            resolve_import_runtime_mins(&[mk_ep(1, Some(90)), mk_ep(2, None)], Some(45)),
+            Some(135)
+        );
     }
 }

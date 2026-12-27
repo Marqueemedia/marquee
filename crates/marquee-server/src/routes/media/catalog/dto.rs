@@ -14,8 +14,8 @@ use marquee_core::{
 };
 use marquee_domain::{
     CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId, LibraryId, MediaFileId,
-    MediaItemId, MediaType, MinimumAvailability, MonitorPreset, PersonId, QualityProfileId,
-    RootFolderId, SeasonId, SeriesType, TagId, VersionTargetId,
+    MediaItemId, MediaType, MinimumAvailability, MonitorNewItems, MonitorPreset, PersonId,
+    QualityProfileId, RootFolderId, SeasonId, SeriesType, TagId, VersionTargetId,
 };
 
 use super::super::targets::VersionTargetDetailResponse;
@@ -107,6 +107,12 @@ pub struct MovieDetailsResponse {
     pub in_cinemas_date: Option<String>,
     pub digital_release_date: Option<String>,
     pub physical_release_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub studio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub popularity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_trailer_id: Option<String>,
 }
 
 impl From<MovieDetailsView> for MovieDetailsResponse {
@@ -115,6 +121,9 @@ impl From<MovieDetailsView> for MovieDetailsResponse {
             in_cinemas_date: v.in_cinemas_date,
             digital_release_date: v.digital_release_date,
             physical_release_date: v.physical_release_date,
+            studio: v.studio,
+            popularity: v.popularity,
+            youtube_trailer_id: v.youtube_trailer_id,
         }
     }
 }
@@ -124,6 +133,8 @@ pub struct SeriesDetailsResponse {
     pub series_type: SeriesType,
     pub broadcast_type: Option<String>,
     pub network_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_time: Option<String>,
     pub episode_ordering: EpisodeOrdering,
     pub tmdb_episode_group_id: Option<String>,
 }
@@ -134,6 +145,7 @@ impl From<SeriesDetailsView> for SeriesDetailsResponse {
             series_type: v.series_type,
             broadcast_type: v.broadcast_type,
             network_name: v.network_name,
+            air_time: v.air_time,
             episode_ordering: v.episode_ordering,
             tmdb_episode_group_id: v.tmdb_episode_group_id,
         }
@@ -146,6 +158,8 @@ pub struct EpisodeResponse {
     pub season_id: SeasonId,
     pub season_number: i32,
     pub episode_number: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tvdb_id: Option<i64>,
     pub absolute_number: Option<i32>,
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,
@@ -164,6 +178,7 @@ impl From<EpisodeView> for EpisodeResponse {
             season_id: v.season_id,
             season_number: v.season_number,
             episode_number: v.episode_number,
+            tvdb_id: v.tvdb_id,
             absolute_number: v.absolute_number,
             scene_season_number: v.scene_season_number,
             scene_episode_number: v.scene_episode_number,
@@ -210,6 +225,8 @@ pub struct MediaItemSummaryResponse {
     pub id: MediaItemId,
     pub media_type: MediaType,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
     pub sort_title: String,
     pub year: Option<i32>,
     pub status: String,
@@ -234,6 +251,7 @@ impl From<MediaItemSummary> for MediaItemSummaryResponse {
             id: v.id,
             media_type: v.media_type,
             title: v.title,
+            original_title: v.original_title,
             sort_title: v.sort_title,
             year: v.year,
             status: v.status,
@@ -280,6 +298,8 @@ pub struct MediaItemDetailResponse {
     pub id: MediaItemId,
     pub media_type: MediaType,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
     pub sort_title: String,
     pub year: Option<i32>,
     pub overview: Option<String>,
@@ -326,6 +346,7 @@ impl From<MediaItemDetail> for MediaItemDetailResponse {
             id: v.id,
             media_type: v.media_type,
             title: v.title,
+            original_title: v.original_title,
             sort_title: v.sort_title,
             year: v.year,
             overview: v.overview,
@@ -471,6 +492,8 @@ pub struct UpdateMediaItemBody {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpsertEpisodeBody {
     pub episode_number: i32,
+    #[serde(default)]
+    pub tvdb_id: Option<i64>,
     pub absolute_number: Option<i32>,
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,
@@ -567,6 +590,8 @@ pub struct EpisodeDetailResponse {
     pub season_id: SeasonId,
     pub season_number: i32,
     pub episode_number: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tvdb_id: Option<i64>,
     pub absolute_number: Option<i32>,
     pub scene_season_number: Option<i32>,
     pub scene_episode_number: Option<i32>,
@@ -591,6 +616,7 @@ impl From<EpisodeDetailView> for EpisodeDetailResponse {
             season_id: v.season_id,
             season_number: v.season_number,
             episode_number: v.episode_number,
+            tvdb_id: v.tvdb_id,
             absolute_number: v.absolute_number,
             scene_season_number: v.scene_season_number,
             scene_episode_number: v.scene_episode_number,
@@ -630,6 +656,12 @@ pub struct RequestMediaBody {
     pub monitored: bool,
     #[serde(default)]
     pub monitor_preset: Option<MonitorPreset>,
+    #[serde(default)]
+    pub monitor_new_items: Option<MonitorNewItems>,
+    #[serde(default)]
+    pub series_type: Option<SeriesType>,
+    #[serde(default)]
+    pub episode_ordering: Option<EpisodeOrdering>,
     #[serde(default)]
     pub minimum_availability: Option<MinimumAvailability>,
     #[serde(default = "default_true")]

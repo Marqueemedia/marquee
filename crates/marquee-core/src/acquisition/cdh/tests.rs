@@ -117,22 +117,29 @@ fn paused_or_completed_100pct_torrent_must_satisfy_configured_seed_limits() {
     };
 
     let paused_under = sample_torrent_item("paused", 100.0, Some(0.2), Some(600));
-    assert!(!is_seeding_finished(&paused_under, &[], &cfg, None));
+    assert!(!is_seeding_finished(&paused_under, "", &[], &cfg, None));
     let completed_under = sample_torrent_item("completed", 100.0, Some(0.2), Some(600));
-    assert!(!is_seeding_finished(&completed_under, &[], &cfg, None));
+    assert!(!is_seeding_finished(&completed_under, "", &[], &cfg, None));
 
     let paused_ratio_met = sample_torrent_item("paused", 100.0, Some(1.0), Some(600));
-    assert!(is_seeding_finished(&paused_ratio_met, &[], &cfg, None));
+    assert!(is_seeding_finished(&paused_ratio_met, "", &[], &cfg, None));
 
     let completed_time_met = sample_torrent_item("completed", 100.0, Some(0.2), Some(1440 * 60));
-    assert!(is_seeding_finished(&completed_time_met, &[], &cfg, None));
+    assert!(is_seeding_finished(&completed_time_met, "", &[], &cfg, None));
 
     let no_limits = AutomationSettings::default();
-    assert!(is_seeding_finished(&paused_under, &[], &no_limits, None));
-    assert!(is_seeding_finished(&completed_under, &[], &no_limits, None));
+    assert!(is_seeding_finished(&paused_under, "", &[], &no_limits, None));
+    assert!(is_seeding_finished(
+        &completed_under,
+        "",
+        &[],
+        &no_limits,
+        None
+    ));
     let seeding_no_limits = sample_torrent_item("seeding", 100.0, Some(0.2), Some(600));
     assert!(!is_seeding_finished(
         &seeding_no_limits,
+        "",
         &[],
         &no_limits,
         None
@@ -184,6 +191,7 @@ fn paused_season_pack_respects_indexer_season_pack_seed_time_limit() {
     let under_pack = sample_torrent_item("completed", 100.0, Some(0.5), Some(1500 * 60));
     assert!(!is_seeding_finished(
         &under_pack,
+        "Show.S01.1080p.WEB-DL",
         &season_eps,
         &cfg,
         Some(&indexer)
@@ -191,6 +199,15 @@ fn paused_season_pack_respects_indexer_season_pack_seed_time_limit() {
     let met_pack = sample_torrent_item("completed", 100.0, Some(0.5), Some(2880 * 60));
     assert!(is_seeding_finished(
         &met_pack,
+        "Show.S01.1080p.WEB-DL",
+        &season_eps,
+        &cfg,
+        Some(&indexer)
+    ));
+    // Multi-episode release (S01E01E02) uses regular seed_time_limit_mins, not season_pack_seed_time_mins.
+    assert!(is_seeding_finished(
+        &under_pack,
+        "Show.S01E01E02.1080p.WEB-DL",
         &season_eps,
         &cfg,
         Some(&indexer)
@@ -368,7 +385,7 @@ fn torrent_blackhole_is_seeding_finished_even_with_explicit_seed_limits() {
     };
     let mut bh = sample_torrent_item("completed", 100.0, None, None);
     bh.client_type = DownloadClientType::TorrentBlackhole;
-    assert!(is_seeding_finished(&bh, &[], &cfg, None));
+    assert!(is_seeding_finished(&bh, "", &[], &cfg, None));
 }
 
 #[test]
@@ -384,4 +401,180 @@ fn resolve_relocate_target_for_tracked_prefers_matching_label_for_transmission()
         "/data/seeding/movies"
     );
     assert_eq!(resolve_relocate_target("/{category}", None), "");
+}
+
+#[test]
+fn anime_batch_is_recognized_as_season_pack_for_seed_time() {
+    let cfg = AutomationSettings::default();
+    let now = chrono::Utc::now().fixed_offset();
+    let indexer = indexers::Model {
+        id: 1,
+        name: "AnimeTracker".to_string(),
+        protocol: "torznab".to_string(),
+        base_url: "https://anime.example".to_string(),
+        api_key_enc: None,
+        categories_json: "[]".to_string(),
+        enabled: true,
+        enable_rss: true,
+        enable_interactive_search: true,
+        enable_automatic_search: true,
+        priority: 25,
+        rate_limit_per_min: 30,
+        minimum_seeders: 1,
+        use_proxy: false,
+        download_client_id: None,
+        api_path: "/api".to_string(),
+        additional_params: None,
+        retention_days: None,
+        allow_insecure_tls: false,
+        total_queries: 0,
+        total_failures: 0,
+        consecutive_failures: 0,
+        avg_response_ms: 0,
+        last_error: None,
+        backoff_until: None,
+        last_checked_at: None,
+        seed_ratio_limit: Some(2.0),
+        seed_time_limit_mins: Some(1440),
+        season_pack_seed_time_mins: Some(2880),
+        freeleech_mode: "none".to_string(),
+        skip_stalled_strikes: false,
+        last_rss_guid: None,
+        last_rss_pub_date: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let eps = vec![EpisodeId::new(1), EpisodeId::new(2), EpisodeId::new(3)];
+    let under_pack = sample_torrent_item("completed", 100.0, Some(0.5), Some(1500 * 60));
+    assert!(!is_seeding_finished(
+        &under_pack,
+        "[SubsPlease] Frieren S02 - 01-12 [Batch] [1080p]",
+        &eps,
+        &cfg,
+        Some(&indexer)
+    ));
+}
+
+#[tokio::test]
+async fn suppressed_fourth_fallback_does_not_mark_fallback_triggered() {
+    use chrono::Utc;
+    use marquee_db::entities::{libraries, media_items, root_folders, tracked_downloads, version_targets};
+    use marquee_domain::DownloadState;
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("fallback_cap.db").display()
+    );
+    let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+    let key = std::sync::Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+    let rt = crate::runtime::AppRuntime::new(db.clone(), key);
+    let now = Utc::now().fixed_offset();
+
+    let fourth = db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Movies".into()),
+                    media_type: Set("movie".into()),
+                    default_monitor_preset: Set("all".into()),
+                    default_minimum_availability: Set("released".into()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/movies".into()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let media = media_items::ActiveModel {
+                    media_type: Set("movie".into()),
+                    title: Set("Cap Test".into()),
+                    sort_title: Set("cap test".into()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(media.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".into()),
+                    folder_path: Set("Cap Test".into()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".into()),
+                    monitor_new_items: Set("all".into()),
+                    minimum_availability: Set("released".into()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".into()),
+                    routing_mode: Set("auto".into()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                for i in 0..3 {
+                    tracked_downloads::ActiveModel {
+                        media_item_id: Set(Some(media.id)),
+                        version_target_id: Set(Some(vt.id)),
+                        protocol: Set("torrent".into()),
+                        release_title: Set(format!("Prior.Fail.{i}")),
+                        state: Set(DownloadState::Failed.as_str().to_string()),
+                        fallback_triggered: Set(true),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                let fourth = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(media.id)),
+                    version_target_id: Set(Some(vt.id)),
+                    protocol: Set("torrent".into()),
+                    release_title: Set("Fourth.Fail".into()),
+                    state: Set(DownloadState::Failed.as_str().to_string()),
+                    fallback_triggered: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>(fourth)
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut summary = CdhCycleSummary::default();
+    let triggered = rt
+        .acquisition
+        .queue_fallback_search_if_eligible(&fourth, &[], &mut summary)
+        .await;
+    assert!(!triggered);
+    let fourth_row = tracked_downloads::Entity::find_by_id(fourth.id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !fourth_row.fallback_triggered,
+        "suppressed fallback must leave fallback_triggered=false"
+    );
 }

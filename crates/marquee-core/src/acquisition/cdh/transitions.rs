@@ -28,11 +28,58 @@ use crate::events::DomainEvent;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
-use super::{CdhCycleSummary, external_ids_match};
+use super::{CdhCycleSummary, CdhFallbackSearchSpec, external_ids_match, load_tracked_episodes_map};
 
 const UNPACK_WAIT_WINDOW_MINS: i64 = 45;
+const MAX_FALLBACK_RETRIES_PER_WINDOW: usize = 3;
+const FALLBACK_RETRY_WINDOW_HOURS: i64 = 2;
 pub(super) const UNPACK_WAIT_STATUS_PREFIX: &str =
     "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_ / .tmp / .!ut)";
+
+/// Resolves `(season_number, episode_number)` scope for follow-up searches over a set of episode IDs.
+/// Single episode -> `(Some(s), Some(e))`; multiple episodes in one season -> `(Some(s), None)`; else `(None, None)`.
+pub(in crate::acquisition) async fn resolve_search_scope_for_episodes(
+    conn: &sea_orm::DatabaseConnection,
+    ep_ids: &[EpisodeId],
+) -> (Option<i32>, Option<i32>) {
+    if ep_ids.len() == 1 {
+        match episodes::Entity::find_by_id(ep_ids[0].as_i64())
+            .one(conn)
+            .await
+        {
+            Ok(Some(ep)) => (Some(ep.season_number), Some(ep.episode_number)),
+            _ => (None, None),
+        }
+    } else if ep_ids.len() > 1 {
+        let raw_ids: Vec<i64> = ep_ids.iter().map(|e| e.as_i64()).collect();
+        let mut seasons: HashSet<i32> = HashSet::new();
+        let mut query_ok = true;
+        for chunk in raw_ids.chunks(500) {
+            match episodes::Entity::find()
+                .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+                .all(conn)
+                .await
+            {
+                Ok(rows) => {
+                    for ep in rows {
+                        seasons.insert(ep.season_number);
+                    }
+                }
+                Err(_) => {
+                    query_ok = false;
+                    break;
+                }
+            }
+        }
+        if query_ok && seasons.len() == 1 {
+            (seasons.into_iter().next(), None)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    }
+}
 
 impl AcquisitionService {
     /// Checks whether any other non-terminal tracked download on `client_id` shares `ext_id`,
@@ -72,7 +119,7 @@ impl AcquisitionService {
 
     /// Removes a failed download from the download client when `remove_failed` is enabled,
     /// Read-Only Safe Mode is off, and no other non-terminal tracked download shares `ext_id`.
-    pub(super) async fn try_remove_failed_from_client(
+    pub(in crate::acquisition) async fn try_remove_failed_from_client(
         &self,
         td_id: i64,
         client_row: &download_clients::Model,
@@ -279,8 +326,13 @@ impl AcquisitionService {
                             .exec(tx)
                             .await?;
 
+                        let ep_ids =
+                            crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                                tx, td_id,
+                            )
+                            .await?;
                         if auto_blocklist {
-                            download_blocklist::ActiveModel {
+                            let bl = download_blocklist::ActiveModel {
                                 media_item_id: Set(row.media_item_id),
                                 indexer_name: Set(row.indexer_name.clone()),
                                 protocol: Set(row.protocol.clone()),
@@ -292,13 +344,17 @@ impl AcquisitionService {
                             }
                             .insert(tx)
                             .await?;
+                            crate::acquisition::history::episodes::record_blocklist_episodes_tx(
+                                tx, bl.id, &ep_ids,
+                            )
+                            .await?;
                         }
 
-                        activity_history::ActiveModel {
+                        let hist = activity_history::ActiveModel {
                             event_type: Set(history_event.as_str().to_string()),
                             media_item_id: Set(row.media_item_id),
                             version_target_id: Set(row.version_target_id),
-                            episode_id: Set(None),
+                            episode_id: Set(ep_ids.first().copied()),
                             tracked_download_id: Set(Some(td_id)),
                             source_title: Set(row.release_title.clone()),
                             quality: Set(row.quality.clone()),
@@ -311,6 +367,10 @@ impl AcquisitionService {
                             ..Default::default()
                         }
                         .insert(tx)
+                        .await?;
+                        crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                            tx, hist.id, &ep_ids,
+                        )
                         .await?;
 
                         if next_state == DownloadState::Failed {
@@ -520,19 +580,77 @@ impl AcquisitionService {
             .await
     }
 
-    pub(super) async fn try_trigger_fallback_search(
+    /// Atomically claims `fallback_triggered` on `td`, enforces a rolling cap of 3 automatic
+    /// fallback retries per `(version_target_id, episode_set)` within 2 hours, and appends a
+    /// scoped search spec to `summary.fallback_searches` for `CdhJobHandler` to enqueue on
+    /// `QueueClass::ExternalApi`.
+    pub(super) async fn queue_fallback_search_if_eligible(
         &self,
         td: &tracked_downloads::Model,
         td_eps: &[EpisodeId],
-    ) {
+        summary: &mut CdhCycleSummary,
+    ) -> bool {
         if td.fallback_triggered {
-            return;
+            return false;
         }
         let Some(target_id) = td.version_target_id else {
-            return;
+            return false;
         };
         let td_id = td.id;
-        let now = Utc::now().fixed_offset();
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
+        let cutoff = (now_utc - Duration::hours(FALLBACK_RETRY_WINDOW_HOURS)).fixed_offset();
+
+        let prior_failed_rows = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::VersionTargetId.eq(target_id))
+            .filter(tracked_downloads::Column::Id.ne(td_id))
+            .filter(tracked_downloads::Column::State.eq(DownloadState::Failed.as_str()))
+            .filter(tracked_downloads::Column::FallbackTriggered.eq(true))
+            .filter(tracked_downloads::Column::UpdatedAt.gte(cutoff))
+            .all(self.db.read().conn())
+            .await
+            .unwrap_or_default();
+
+        let recent_count = if td_eps.is_empty() {
+            prior_failed_rows.len()
+        } else {
+            let want_eps: HashSet<i64> = td_eps.iter().map(|e| e.as_i64()).collect();
+            let ep_map = load_tracked_episodes_map(self.db.read().conn(), &prior_failed_rows)
+                .await
+                .unwrap_or_default();
+            prior_failed_rows
+                .iter()
+                .filter(|row| match ep_map.get(&row.id) {
+                    Some(eps) if !eps.is_empty() => {
+                        eps.iter().any(|e| want_eps.contains(&e.as_i64()))
+                    }
+                    _ => true,
+                })
+                .count()
+        };
+
+        if recent_count >= MAX_FALLBACK_RETRIES_PER_WINDOW {
+            tracing::warn!(
+                tracked_download_id = td_id,
+                target_id,
+                recent_count,
+                window_hours = FALLBACK_RETRY_WINDOW_HOURS,
+                "CDH suppressing automatic fallback search after reaching rolling retry cap"
+            );
+            return false;
+        }
+
+        let (season, episode) =
+            resolve_search_scope_for_episodes(self.db.read().conn(), td_eps).await;
+        let spec = CdhFallbackSearchSpec {
+            version_target_id: VersionTargetId::new(target_id),
+            season,
+            episode,
+        };
+        if summary.fallback_searches.contains(&spec) {
+            return false;
+        }
+
         let claimed = self
             .db
             .write_tx(|tx| {
@@ -556,62 +674,10 @@ impl AcquisitionService {
             .await
             .unwrap_or(false);
         if !claimed {
-            return;
+            return false;
         }
 
-        let (season, episode) = if td_eps.len() == 1 {
-            match episodes::Entity::find_by_id(td_eps[0].as_i64())
-                .one(self.db.read().conn())
-                .await
-            {
-                Ok(Some(ep)) => (Some(ep.season_number), Some(ep.episode_number)),
-                _ => (None, None),
-            }
-        } else if td_eps.len() > 1 {
-            let ep_ids: Vec<i64> = td_eps.iter().map(|e| e.as_i64()).collect();
-            let mut seasons: HashSet<i32> = HashSet::new();
-            let mut query_ok = true;
-            for chunk in ep_ids.chunks(500) {
-                match episodes::Entity::find()
-                    .filter(episodes::Column::Id.is_in(chunk.to_vec()))
-                    .all(self.db.read().conn())
-                    .await
-                {
-                    Ok(rows) => {
-                        for ep in rows {
-                            seasons.insert(ep.season_number);
-                        }
-                    }
-                    Err(_) => {
-                        query_ok = false;
-                        break;
-                    }
-                }
-            }
-            if query_ok && seasons.len() == 1 {
-                (seasons.into_iter().next(), None)
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
-        if let Err(err) = self
-            .auto_search_and_grab_detailed_with_options(
-                VersionTargetId::new(target_id),
-                season,
-                episode,
-                true,
-            )
-            .await
-        {
-            tracing::warn!(
-                tracked_download_id = td_id,
-                target_id,
-                error = %redact_secrets_in_text(&err.to_string()),
-                "CDH automatic fallback search failed"
-            );
-        }
+        summary.fallback_searches.push(spec);
+        true
     }
 }

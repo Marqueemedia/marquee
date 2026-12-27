@@ -1,5 +1,6 @@
 pub mod active_download_claims;
 pub mod activity_history;
+pub mod activity_history_episodes;
 pub mod anime_id_mappings;
 pub mod api_keys;
 pub mod audit_logs;
@@ -9,6 +10,7 @@ pub mod custom_formats;
 pub mod delay_profile_tags;
 pub mod delay_profiles;
 pub mod download_blocklist;
+pub mod download_blocklist_episodes;
 pub mod download_client_tags;
 pub mod download_clients;
 pub mod episodes;

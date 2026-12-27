@@ -19,10 +19,11 @@ import type { MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
 import type { VersionFolderLayout } from '@/api/routing';
 import type { TagResponse } from '@/api/tags';
-import type { MonitorPreset, RoutingMode } from '@/api/targets';
+import type { MonitorNewItems, MonitorPreset, RoutingMode } from '@/api/targets';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 import {
   EDITION_PRESETS,
+  MONITOR_NEW_ITEMS_OPTIONS,
   MONITOR_PRESET_OPTIONS,
   TARGET_LANGUAGE_OPTIONS,
 } from '@/lib/targets';
@@ -53,6 +54,7 @@ const emit = defineEmits<{
   updatePreferredLanguage: [key: string, language: string];
   updateMonitored: [key: string, monitored: boolean];
   updateMonitorPreset: [key: string, preset: MonitorPreset];
+  updateMonitorNewItems: [key: string, mode: MonitorNewItems];
   toggleTag: [key: string, tagId: string];
   createTag: [key: string, name: string];
   updateFolderPath: [key: string, folderPath: string];
@@ -348,23 +350,42 @@ function advancedSummary(draft: DraftVersionTarget): string {
             </div>
           </div>
 
-          <!-- TV / Anime Per-Version Monitor Preset -->
-          <div v-else class="min-w-0 space-y-1 sm:col-span-2">
-            <label :for="`add-mon-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
-              Monitor Preset
-            </label>
-            <select
-              :id="`add-mon-${draft.key}`"
-              data-testid="version-monitor-preset-select"
-              :value="draft.monitorPreset"
-              :disabled="draft.created || submitting"
-              class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
-              @change="emit('updateMonitorPreset', draft.key, ($event.target as HTMLSelectElement).value as MonitorPreset)"
-            >
-              <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
-              </option>
-            </select>
+          <!-- TV / Anime Per-Version Monitor Preset & Future Items -->
+          <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:col-span-2">
+            <div class="min-w-0 space-y-1">
+              <label :for="`add-mon-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Monitor Preset
+              </label>
+              <select
+                :id="`add-mon-${draft.key}`"
+                data-testid="version-monitor-preset-select"
+                :value="draft.monitorPreset"
+                :disabled="draft.created || submitting"
+                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+                @change="emit('updateMonitorPreset', draft.key, ($event.target as HTMLSelectElement).value as MonitorPreset)"
+              >
+                <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+            <div class="min-w-0 space-y-1">
+              <label :for="`add-mon-new-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Monitor New Items
+              </label>
+              <select
+                :id="`add-mon-new-${draft.key}`"
+                data-testid="version-monitor-new-items-select"
+                :value="draft.monitorNewItems"
+                :disabled="draft.created || submitting"
+                class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+                @change="emit('updateMonitorNewItems', draft.key, ($event.target as HTMLSelectElement).value as MonitorNewItems)"
+              >
+                <option v-for="opt in MONITOR_NEW_ITEMS_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
           </div>
 
           <!-- Tags (always visible, with inline tag creation) -->

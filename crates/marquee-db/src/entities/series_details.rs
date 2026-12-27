@@ -9,6 +9,7 @@ pub struct Model {
     pub series_type: String,
     pub broadcast_type: Option<String>,
     pub network_name: Option<String>,
+    pub air_time: Option<String>,
     pub episode_ordering: String,
     pub tmdb_episode_group_id: Option<String>,
 }

@@ -145,6 +145,7 @@ impl ScannerService {
                                 .or_default()
                                 .push(UpsertEpisodeInput {
                                     episode_number: ep.episode_number,
+                                    tvdb_id: (ep.id > 0).then_some(ep.id),
                                     absolute_number: ep.absolute_number,
                                     scene_season_number: None,
                                     scene_episode_number: None,
@@ -348,6 +349,7 @@ impl ScannerService {
                                             .into_iter()
                                             .map(|e| UpsertEpisodeInput {
                                                 episode_number: e.episode_number,
+                                                tvdb_id: None,
                                                 absolute_number: None,
                                                 scene_season_number: None,
                                                 scene_episode_number: None,

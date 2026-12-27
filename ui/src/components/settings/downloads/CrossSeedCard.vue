@@ -27,6 +27,7 @@ const emit = defineEmits<{
 const saving = ref(false);
 const form = reactive({
   webhook_url: props.automation?.cross_seed_webhook_url ?? '',
+  allow_insecure_tls: props.automation?.cross_seed_allow_insecure_tls ?? false,
   api_key: '',
   clear_api_key: false,
   show_api_key: false,
@@ -37,6 +38,7 @@ watch(
   (auto) => {
     if (!auto) return;
     form.webhook_url = auto.cross_seed_webhook_url ?? '';
+    form.allow_insecure_tls = auto.cross_seed_allow_insecure_tls ?? false;
     form.api_key = '';
     form.clear_api_key = false;
   },
@@ -49,10 +51,12 @@ async function saveCrossSeed(): Promise<void> {
     const saved = await putAutomationSettings({
       ...current,
       cross_seed_webhook_url: form.webhook_url.trim() || null,
+      cross_seed_allow_insecure_tls: form.allow_insecure_tls,
       cross_seed_api_key: form.clear_api_key ? '' : form.api_key.trim() || null,
     });
     emit('update:automation', saved);
     form.webhook_url = saved.cross_seed_webhook_url ?? '';
+    form.allow_insecure_tls = saved.cross_seed_allow_insecure_tls ?? false;
     form.api_key = '';
     form.clear_api_key = false;
     emit('feedback', 'Cross-Seed webhook settings saved.');
@@ -132,6 +136,18 @@ async function saveCrossSeed(): Promise<void> {
           </button>
         </div>
       </div>
+
+      <label class="flex items-start gap-2.5 cursor-pointer">
+        <input
+          v-model="form.allow_insecure_tls"
+          type="checkbox"
+          class="mt-0.5 accent-[var(--accent)]"
+        />
+        <span class="text-xs text-muted">
+          <span class="text-fg font-medium">Allow self-signed / insecure TLS certificates</span>
+          — Skip TLS certificate verification when connecting to the Cross-Seed webhook over HTTPS on a trusted LAN.
+        </span>
+      </label>
     </div>
     <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
       <button type="submit" class="btn btn-primary" :disabled="saving">

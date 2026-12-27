@@ -29,6 +29,28 @@ use super::types::{
 };
 
 
+/// Sanitizes a catalog title and optional release year into a safe default relative folder name,
+/// stripping control characters and OS-forbidden path separators.
+pub fn sanitize_default_folder_name(title: &str, year: Option<i32>, fallback_id: i64) -> String {
+    let safe_title: String = title
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let cleaned = safe_title.trim().trim_matches('.');
+    let base = if cleaned.is_empty() {
+        format!("media-{fallback_id}")
+    } else {
+        cleaned.to_string()
+    };
+    match year {
+        Some(y) => format!("{base} ({y})"),
+        None => base,
+    }
+}
+
 pub(super) fn validate_label(raw: &str) -> Result<String, CoreError> {
     let clean = raw.trim().to_string();
     if clean.is_empty() || clean.len() > 64 {

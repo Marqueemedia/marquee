@@ -506,6 +506,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(bad_cross, Err(CoreError::Validation { .. })));
@@ -529,6 +530,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await;
     assert!(matches!(bad_rf, Err(CoreError::Validation { .. })));
@@ -553,6 +555,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -578,6 +581,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             source_kind: SourceKind::Manual,
             tag_ids: vec![tag_4k.id],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -822,6 +826,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -842,6 +847,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: None,
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -854,6 +860,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: None,
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -874,6 +881,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -914,6 +922,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1014,6 +1023,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
                 air_date: None,
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 2,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1327,6 +1337,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1343,6 +1354,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1355,6 +1367,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1467,6 +1480,7 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
                     air_date: Some("2025-01-01".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1486,6 +1500,7 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
                     air_date: Some("2026-12-01".to_string()),
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1522,6 +1537,7 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1684,6 +1700,7 @@ async fn phase0_tvdb_only_exclusion_and_monitor_new_items_none() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1699,6 +1716,7 @@ async fn phase0_tvdb_only_exclusion_and_monitor_new_items_none() {
                 air_date: None,
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1729,6 +1747,7 @@ async fn phase0_tvdb_only_exclusion_and_monitor_new_items_none() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1748,6 +1767,7 @@ async fn phase0_tvdb_only_exclusion_and_monitor_new_items_none() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(2),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1767,4 +1787,650 @@ async fn phase0_tvdb_only_exclusion_and_monitor_new_items_none() {
     let after_s2 = rt.targets.get_target(vt.summary.id).await.unwrap();
     let ep_s2 = after_s2.episodes.iter().find(|e| e.season_number == 2).unwrap();
     assert!(!ep_s2.monitored, "subsequent sync must leave new episodes unmonitored when monitor_new_items=None");
+}
+
+#[tokio::test]
+async fn manual_readd_clears_import_exclusion_while_scan_preserves_it() {
+    let (_dir, rt) = test_runtime().await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Excl".into(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/tmp/movies-excl".into()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Excluded Film".into(),
+            year: Some(2023),
+            overview: None,
+            status: Some("released".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".into()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "554433".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Movie,
+            tmdb_id: Some(554433),
+            tvdb_id: None,
+            title: "Excluded Film".into(),
+            year: Some(2023),
+        })
+        .await
+        .unwrap();
+
+    // Scan source must leave the exclusion intact.
+    let scan_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "ScanCopy".into(),
+            folder_path: "Excluded Film (2023) [Scan]".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Scan,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .unwrap();
+    assert!(
+        rt.targets
+            .is_excluded(MediaType::Movie, 554433)
+            .await
+            .unwrap()
+    );
+    rt.targets
+        .delete_target(scan_vt.summary.id, false, false)
+        .await
+        .unwrap();
+
+    // Deleting the last target prunes the orphaned media_item; re-upsert before manual re-add.
+    let movie_readd = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Excluded Film".into(),
+            year: Some(2023),
+            overview: None,
+            status: Some("released".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".into()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "554433".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    // Manual re-add must clear the matching exclusion atomically.
+    let _manual_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_readd.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "Excluded Film (2023)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !rt.targets
+            .is_excluded(MediaType::Movie, 554433)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn first_season_monitor_new_items_all_and_seasons_monitoring_over_500_eps() {
+    let (_dir, rt) = test_runtime().await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Long".into(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::FirstSeason,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/tmp/tv-long".into()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "FirstSeason Show".into(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(24),
+            content_rating: None,
+            original_language: Some("en".into()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let s1_eps: Vec<UpsertEpisodeInput> = (1..=3)
+        .map(|n| UpsertEpisodeInput {
+            episode_number: n,
+            tvdb_id: None,
+            absolute_number: Some(n),
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            title: Some(format!("S1E{n}")),
+            overview: None,
+            air_date: Some("2024-01-01".into()),
+            air_timestamp: None,
+            runtime_mins: Some(24),
+        })
+        .collect();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".into()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: s1_eps.clone(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "FirstSeason Show".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::FirstSeason,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .unwrap();
+
+    // Subsequent sync adds Season 2 (505 episodes) -> must be monitored when monitor_new_items=All
+    // AND set_seasons_monitoring must chunk cleanly above 500 episodes.
+    let s2_eps: Vec<UpsertEpisodeInput> = (1..=505)
+        .map(|n| UpsertEpisodeInput {
+            episode_number: n,
+            tvdb_id: None,
+            absolute_number: Some(3 + n),
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            title: Some(format!("S2E{n}")),
+            overview: None,
+            air_date: Some("2025-01-01".into()),
+            air_timestamp: None,
+            runtime_mins: Some(24),
+        })
+        .collect();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: s1_eps,
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: s2_eps,
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let after_sync = rt.targets.get_target(vt.summary.id).await.unwrap();
+    let s2_after: Vec<_> = after_sync
+        .episodes
+        .iter()
+        .filter(|e| e.season_number == 2)
+        .collect();
+    assert_eq!(s2_after.len(), 505);
+    assert!(
+        s2_after.iter().all(|e| e.monitored),
+        "first_season + monitor_new_items=all must monitor newly synced Season 2 episodes"
+    );
+
+    let unmon = rt
+        .targets
+        .set_seasons_monitoring(vt.summary.id, &[2], false)
+        .await
+        .unwrap();
+    assert!(
+        unmon
+            .episodes
+            .iter()
+            .filter(|e| e.season_number == 2)
+            .all(|e| !e.monitored)
+    );
+}
+
+#[tokio::test]
+async fn diff_review_targets_exclusions_folder_collision_and_none_preset_sync() {
+    let (_dir, rt) = test_runtime().await;
+    let movie_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".into(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec!["/media/movies".into()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let anime_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Anime".into(),
+            media_type: MediaType::Anime,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::None,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/media/anime".into()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // H-7: Adding a movie via SourceKind::ArrApi clears matching import exclusion.
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Movie,
+            tmdb_id: Some(777001),
+            tvdb_id: None,
+            title: "ArrApi Movie".into(),
+            year: Some(2025),
+        })
+        .await
+        .unwrap();
+    assert!(rt.targets.is_excluded(MediaType::Movie, 777001).await.unwrap());
+    let mov = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "ArrApi Movie".into(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "777001".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "ArrApi Movie (2025)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::ArrApi,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !rt.targets.is_excluded(MediaType::Movie, 777001).await.unwrap(),
+        "SourceKind::ArrApi target creation must clear matching import exclusion"
+    );
+
+    // M-5: Relative folder_path collides with root-prefixed absolute folder_path on same root.
+    let mov2 = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Collide Film".into(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "777002".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let collide_err = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov2.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "/media/movies/ArrApi Movie (2025)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(collide_err, CoreError::Conflict(_)));
+
+    // M-2: Creating an Anime target clears a Series exclusion sharing the same TVDB ID.
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Series,
+            tmdb_id: None,
+            tvdb_id: Some(888001),
+            title: "Anime Show".into(),
+            year: Some(2025),
+        })
+        .await
+        .unwrap();
+    assert!(
+        rt.targets
+            .is_excluded_any(MediaType::Series, None, Some(888001))
+            .await
+            .unwrap()
+    );
+    let anime = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Anime,
+            title: "Anime Show".into(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(24),
+            content_rating: None,
+            original_language: Some("ja".into()),
+            series_type: SeriesType::Anime,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "888001".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let mk_ep = |n: i32| UpsertEpisodeInput {
+        episode_number: n,
+        tvdb_id: None,
+        absolute_number: Some(n),
+        scene_season_number: None,
+        scene_episode_number: None,
+        scene_absolute_number: None,
+        title: Some(format!("Ep {n}")),
+        overview: None,
+        air_date: Some("2025-01-01".into()),
+        air_timestamp: None,
+        runtime_mins: Some(24),
+    };
+    rt.catalog
+        .sync_seasons_and_episodes(
+            anime.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".into()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![mk_ep(1)],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let vt_mon = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: anime.id,
+            library_id: anime_lib.id,
+            root_folder_id: anime_lib.root_folders[0].id,
+            label: "Monitored".into(),
+            folder_path: "Anime Show Mon".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::None,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let vt_unmon = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: anime.id,
+            library_id: anime_lib.id,
+            root_folder_id: anime_lib.root_folders[0].id,
+            label: "Unmonitored".into(),
+            folder_path: "Anime Show Unmon".into(),
+            quality_profile_id: None,
+            monitored: false,
+            monitor_preset: MonitorPreset::None,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !rt.targets
+            .is_excluded_any(MediaType::Series, None, Some(888001))
+            .await
+            .unwrap(),
+        "Creating an Anime target must clear matching Series import exclusions"
+    );
+
+    // M-4: On subsequent sync with MonitorPreset::None + monitor_new_items=All,
+    // monitored target monitors new non-special episodes while unmonitored target leaves them false.
+    rt.catalog
+        .sync_seasons_and_episodes(
+            anime.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![mk_ep(1), mk_ep(2)],
+                },
+                UpsertSeasonInput {
+                    season_number: 0,
+                    name: Some("Specials".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![mk_ep(1)],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let mon_after = rt.targets.get_target(vt_mon.summary.id).await.unwrap();
+    assert!(
+        mon_after
+            .episodes
+            .iter()
+            .any(|e| e.season_number == 1 && e.episode_number == 2 && e.monitored)
+    );
+    assert!(
+        mon_after
+            .episodes
+            .iter()
+            .any(|e| e.season_number == 0 && e.episode_number == 1 && !e.monitored)
+    );
+    let unmon_after = rt.targets.get_target(vt_unmon.summary.id).await.unwrap();
+    assert!(unmon_after.episodes.iter().all(|e| !e.monitored));
 }

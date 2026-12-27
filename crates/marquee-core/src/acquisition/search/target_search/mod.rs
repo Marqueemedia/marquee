@@ -51,6 +51,7 @@ pub(super) struct TargetEvalEnv<'a> {
     pub(super) block_titles: HashSet<String>,
     pub(super) block_hashes: HashSet<String>,
     pub(super) ep_by_id: HashMap<i64, &'a episodes::Model>,
+    pub(super) ep_runtime_by_id: HashMap<i64, i32>,
     pub(super) prefer_freeleech_map: HashMap<i64, FreeleechMode>,
     pub(super) bad_groups: Vec<String>,
     pub(super) seadex_entry: Option<marquee_integrations::quality_sync::SeaDexEntry>,
@@ -280,6 +281,11 @@ impl AcquisitionService {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .collect(),
             ep_by_id: ctx.item_episodes.iter().map(|e| (e.id, e)).collect(),
+            ep_runtime_by_id: ctx
+                .item_episodes
+                .iter()
+                .filter_map(|e| e.runtime_mins.filter(|&m| m > 0).map(|m| (e.id, m)))
+                .collect(),
             prefer_freeleech_map: prefer_freeleech_map.clone(),
             bad_groups: self.quality.active_bad_groups().await,
             seadex_entry,
@@ -342,9 +348,13 @@ impl AcquisitionService {
             }
         }
 
+        const INTERACTIVE_ALIAS_MIN_ACCEPTED: usize = 5;
         if custom_query.is_none()
-            && !evaluated.iter().any(|r| r.accepted)
             && !ctx.aliases.is_empty()
+            && (!evaluated.iter().any(|r| r.accepted)
+                || (interactive
+                    && evaluated.iter().filter(|r| r.accepted).count()
+                        < INTERACTIVE_ALIAS_MIN_ACCEPTED))
         {
             const MAX_ALIAS_FALLBACKS: usize = 2;
             let primary_clean = sanitize_indexer_search_query(&ctx.item.title).to_lowercase();
@@ -383,15 +393,24 @@ impl AcquisitionService {
                 {
                     query_used = alias_title;
                 }
-                if evaluated.iter().any(|r| r.accepted) {
+                let accepted_now = evaluated.iter().filter(|r| r.accepted).count();
+                if (!interactive && accepted_now > 0)
+                    || (interactive && accepted_now >= INTERACTIVE_ALIAS_MIN_ACCEPTED)
+                {
                     break;
                 }
             }
         }
 
+        let indexer_priority_map: HashMap<i64, i32> = ctx
+            .eligible_indexers
+            .iter()
+            .map(|i| (i.id, i.priority))
+            .collect();
         sort_evaluated_releases(
             &mut evaluated,
             &prefer_freeleech_map,
+            &indexer_priority_map,
             season,
             episode,
             protocol_ranking,

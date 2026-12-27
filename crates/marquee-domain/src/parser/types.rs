@@ -67,6 +67,9 @@ pub struct ParsedRelease {
     pub title: String,
     pub year: Option<i32>,
     pub season: Option<i32>,
+    /// Inclusive end season for multi-season packs (e.g., `S01-S05` -> `Some(5)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_end: Option<i32>,
     pub episode: Option<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<i32>,

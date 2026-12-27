@@ -21,9 +21,9 @@ use crate::http::{HttpClientFactory, redact_additional_params, redact_url_secret
 use crate::resilience::HttpResilience;
 
 pub use client::{
-    build_api_url_with_path, fetch_rss_feed, normalize_torznab_flag, parse_caps_xml,
-    parse_rss_xml, probe_capabilities, resolve_search_categories, sanitize_indexer_search_query,
-    search_indexer,
+    build_api_url_with_path, fetch_rss_feed, fetch_rss_feed_page, normalize_torznab_flag,
+    parse_caps_xml, parse_rss_xml, probe_capabilities, resolve_search_categories,
+    sanitize_indexer_search_query, search_indexer,
 };
 pub use prowlarr::{
     ProwlarrClient, ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag,
@@ -115,6 +115,8 @@ pub struct SearchQueryParams {
     pub tmdb_id: Option<i32>,
     pub tvdb_id: Option<i32>,
     pub imdb_id: Option<String>,
+    pub anidb_id: Option<i32>,
+    pub anilist_id: Option<i32>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
     /// Daily show air date (`YYYY-MM-DD`) for `SeriesType::Daily` episode searches.
@@ -123,6 +125,11 @@ pub struct SearchQueryParams {
     pub absolute_episode: Option<i32>,
     pub categories: Vec<i32>,
     pub limit: Option<usize>,
+    /// Zero-based pagination offset for Newznab/Torznab RSS/search paging.
+    pub offset: Option<usize>,
+    /// When `true`, omits server-side `maxage` and skips client-side retention filtering so
+    /// interactive searches can surface and manually override older Usenet releases.
+    pub interactive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -188,6 +195,17 @@ pub trait IndexerClient: Send + Sync {
     async fn capabilities(&self) -> Result<IndexerCapabilities>;
     async fn search(&self, query: &SearchQueryParams) -> Result<Vec<RawRelease>>;
     async fn rss(&self, categories: &[i32]) -> Result<Vec<RawRelease>>;
+    async fn rss_page(
+        &self,
+        categories: &[i32],
+        offset: usize,
+        _limit: usize,
+    ) -> Result<Vec<RawRelease>> {
+        if offset > 0 {
+            return Ok(Vec::new());
+        }
+        self.rss(categories).await
+    }
 }
 
 #[derive(Clone)]
@@ -237,5 +255,22 @@ impl IndexerClient for HttpIndexerClient {
 
     async fn rss(&self, categories: &[i32]) -> Result<Vec<RawRelease>> {
         fetch_rss_feed(&self.http, &self.resilience, &self.config, categories).await
+    }
+
+    async fn rss_page(
+        &self,
+        categories: &[i32],
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<RawRelease>> {
+        fetch_rss_feed_page(
+            &self.http,
+            &self.resilience,
+            &self.config,
+            categories,
+            offset,
+            limit,
+        )
+        .await
     }
 }

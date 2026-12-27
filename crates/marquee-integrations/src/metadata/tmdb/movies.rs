@@ -121,7 +121,7 @@ impl TmdbClient {
             vec![
                 (
                     "append_to_response",
-                    "alternative_titles,credits,external_ids,images,release_dates",
+                    "alternative_titles,credits,external_ids,images,release_dates,videos",
                 ),
                 ("include_image_language", img_lang.as_str()),
                 ("language", self.preferences.language.as_str()),
@@ -217,6 +217,45 @@ impl TmdbClient {
             &raw.title,
         );
 
+        let studio = raw
+            .production_companies
+            .iter()
+            .map(|c| c.name.trim())
+            .find(|s| !s.is_empty())
+            .map(str::to_string);
+        let popularity = raw.popularity.filter(|&p| p.is_finite() && p >= 0.0);
+        let youtube_trailer_id = raw.videos.as_ref().and_then(|w| {
+            let mut best: Option<(bool, &str)> = None;
+            for v in &w.results {
+                let is_yt = v
+                    .site
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("YouTube"));
+                let is_trailer = v
+                    .video_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Trailer"));
+                if !is_yt || !is_trailer {
+                    continue;
+                }
+                let Some(key) = v.key.as_deref().map(str::trim) else {
+                    continue;
+                };
+                if key.is_empty()
+                    || key.len() > 32
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    continue;
+                }
+                if best.is_none_or(|(prev_off, _)| v.official && !prev_off) {
+                    best = Some((v.official, key));
+                }
+            }
+            best.map(|(_, k)| k.to_string())
+        });
+
         let clearlogo_url = select_best_tmdb_logo(raw.images.as_ref(), &self.preferences.language);
         Ok(ConditionalFetch::Modified {
             value: TmdbMovieDetails {
@@ -242,6 +281,9 @@ impl TmdbClient {
                 in_cinemas_date,
                 digital_release_date,
                 physical_release_date,
+                studio,
+                popularity,
+                youtube_trailer_id,
                 collection_tmdb_id: raw.belongs_to_collection.as_ref().map(|c| c.id),
                 collection_name: raw.belongs_to_collection.map(|c| c.name),
                 alternative_titles,

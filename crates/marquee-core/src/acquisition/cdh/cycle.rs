@@ -261,7 +261,7 @@ impl AcquisitionService {
                         adapter_opt,
                     )
                     .await;
-                    self.try_trigger_fallback_search(&td, td_eps).await;
+                    self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                 }
                 continue;
             }
@@ -289,13 +289,13 @@ impl AcquisitionService {
                     EarlyHygieneResult::BlockedAndRemoved
                 )
             {
-                self.try_trigger_fallback_search(&td, td_eps).await;
+                self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                 continue;
             }
 
             // ImportedSeeding -> completed when seeding goal is met
             if cur_state == DownloadState::ImportedSeeding {
-                if is_seeding_finished(live, td_eps, &auto_cfg, indexer_opt) {
+                if is_seeding_finished(live, &td.release_title, td_eps, &auto_cfg, indexer_opt) {
                     if client_row.remove_completed && media_cfg.read_only_mode {
                         tracing::warn!(
                             tracked_download_id = td.id,
@@ -321,16 +321,32 @@ impl AcquisitionService {
                                 external_id = %ext_id,
                                 "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
                             );
-                        } else if let Some(adapter) = adapter_opt
-                            && let Err(err) = adapter.remove(&live.external_id, true).await
-                        {
-                            tracing::warn!(
-                                tracked_download_id = td.id,
-                                client_name = %client_row.name,
-                                error = %redact_secrets_in_text(&err.to_string()),
-                                "CDH failed to remove finished seeding torrent; will retry next cycle"
-                            );
-                            continue;
+                        } else if let Some(adapter) = adapter_opt {
+                            if let Err(err) = adapter.remove(&live.external_id, true).await {
+                                tracing::warn!(
+                                    tracked_download_id = td.id,
+                                    client_name = %client_row.name,
+                                    error = %redact_secrets_in_text(&err.to_string()),
+                                    "CDH failed to remove finished seeding torrent; will retry next cycle"
+                                );
+                                continue;
+                            }
+                            if client_type.is_some_and(|ct| {
+                                !marquee_integrations::downloads::client_capabilities(ct)
+                                    .remove_deletes_completed_files
+                            }) && let Some(out_raw) = live
+                                .mapped_output_path
+                                .as_deref()
+                                .or(live.remote_output_path.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                self.cleanup_completed_files_best_effort(
+                                    td.id,
+                                    std::path::Path::new(out_raw),
+                                )
+                                .await;
+                            }
                         }
                     }
                     if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
@@ -488,7 +504,7 @@ impl AcquisitionService {
                             Some(adapter),
                         )
                         .await;
-                        self.try_trigger_fallback_search(&td, td_eps).await;
+                        self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                     }
                     continue;
                 }
@@ -574,7 +590,7 @@ impl AcquisitionService {
                                         adapter_opt,
                                     )
                                     .await;
-                                    self.try_trigger_fallback_search(&td, td_eps).await;
+                                    self.queue_fallback_search_if_eligible(&td, td_eps, &mut summary).await;
                                 }
                             }
                         } else {

@@ -169,6 +169,7 @@ impl AcquisitionService {
         let mut episodes_by_item: HashMap<i64, HashMap<i64, episodes::Model>> = HashMap::new();
         let mut episode_lists_by_item: HashMap<i64, Vec<episodes::Model>> = HashMap::new();
         let mut ep_mon_by_target: HashMap<i64, HashMap<i64, bool>> = HashMap::new();
+        let mut ep_cutoff_by_target: HashMap<i64, HashMap<i64, bool>> = HashMap::new();
         let mut covered_eps_by_target: HashMap<i64, HashSet<i64>> = HashMap::new();
         let mut active_movie_targets: HashSet<i64> = HashSet::new();
         let mut active_ep_claims: HashMap<i64, HashSet<i64>> = HashMap::new();
@@ -261,6 +262,10 @@ impl AcquisitionService {
                         .entry(vte.version_target_id)
                         .or_default()
                         .insert(vte.episode_id, vte.monitored);
+                    ep_cutoff_by_target
+                        .entry(vte.version_target_id)
+                        .or_default()
+                        .insert(vte.episode_id, vte.cutoff_met);
                 }
                 for f in media_files::Entity::find()
                     .filter(media_files::Column::VersionTargetId.is_in(chunk.iter().copied()))
@@ -362,6 +367,7 @@ impl AcquisitionService {
                         .map(String::as_str),
                     item_eps,
                     ep_mon_by_target.get(&target.id),
+                    ep_cutoff_by_target.get(&target.id),
                     covered_eps_by_target.get(&target.id),
                     active_ep_claims.get(&target.id),
                     pre_air_eps_by_item.get(&target.media_item_id),
@@ -422,10 +428,15 @@ impl AcquisitionService {
                     if auto_cfg.broadcast_pre_air_guard_enabled
                         && !best.matched_episode_ids.is_empty()
                         && let Some(pre_set) = pre_air_eps
-                        && best
-                            .matched_episode_ids
-                            .iter()
-                            .all(|eid| pre_set.contains(&eid.as_i64()))
+                        && if best.is_season_pack {
+                            best.matched_episode_ids
+                                .iter()
+                                .any(|eid| pre_set.contains(&eid.as_i64()))
+                        } else {
+                            best.matched_episode_ids
+                                .iter()
+                                .all(|eid| pre_set.contains(&eid.as_i64()))
+                        }
                     {
                         continue;
                     }

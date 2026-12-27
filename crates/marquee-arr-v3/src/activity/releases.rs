@@ -21,8 +21,11 @@ use marquee_domain::{
 use marquee_domain::parser::parse_release_name;
 
 use super::scope_media_types;
-use crate::media::{arr_quality_payload, find_scoped_episode_target, load_scoped_target_and_item};
-use crate::quality::indexer_flag_name_to_id;
+use crate::media::{
+    arr_languages_from_parsed, arr_languages_from_release_title, arr_quality_payload,
+    find_scoped_episode_target, load_scoped_target_and_item,
+};
+use crate::quality::{format_matched_cfs_arr, indexer_flag_name_to_id};
 use crate::{ArrError, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScopeExt};
 
 fn evaluated_release_to_arr(r: &EvaluatedReleaseView, target_id: i64, is_movie: bool) -> Value {
@@ -36,8 +39,8 @@ fn evaluated_release_to_arr(r: &EvaluatedReleaseView, target_id: i64, is_movie: 
     json!({
         "guid": r.guid,
         "quality": arr_quality_payload(Some(&r.quality)),
-        "languages": [{ "id": 1, "name": "English" }],
-        "customFormats": r.matched_formats.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect::<Vec<_>>(),
+        "languages": arr_languages_from_parsed(&parsed),
+        "customFormats": format_matched_cfs_arr(&r.matched_formats),
         "customFormatScore": r.custom_format_score,
         "qualityWeight": r.quality_rank.unwrap_or(0),
         "age": (age_hours / 24.0).floor().max(0.0) as i64,
@@ -446,7 +449,8 @@ fn push_outcome_to_arr(o: &PushReleaseOutcome) -> Value {
     json!({
         "guid": o.guid,
         "quality": arr_quality_payload(Some(&o.quality)),
-        "customFormats": o.matched_formats.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect::<Vec<_>>(),
+        "languages": arr_languages_from_release_title(&o.title),
+        "customFormats": format_matched_cfs_arr(&o.matched_formats),
         "customFormatScore": o.custom_format_score,
         "qualityWeight": o.quality_rank.unwrap_or(0),
         "age": (age_hours / 24.0).floor().max(0.0) as i64,

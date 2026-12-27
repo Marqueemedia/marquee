@@ -164,6 +164,7 @@ vi.mock('@/api/settings', () => ({
     seadex_best_bonus: 2000,
     seadex_preferred_bonus: 1000,
     cross_seed_webhook_url: null,
+    cross_seed_allow_insecure_tls: false,
     has_cross_seed_api_key: false,
   }),
   putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),

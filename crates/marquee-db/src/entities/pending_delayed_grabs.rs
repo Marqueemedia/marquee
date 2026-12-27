@@ -10,6 +10,7 @@ pub struct Model {
     pub media_item_id: i64,
     pub version_target_id: i64,
     pub indexer_id: Option<i64>,
+    pub download_client_id: Option<i64>,
     pub indexer_name: Option<String>,
     pub protocol: String,
     pub release_title: String,

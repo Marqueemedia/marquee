@@ -18,6 +18,7 @@ import { listTags, type TagResponse } from '@/api/tags';
 import {
   listTargets,
   type MinimumAvailability,
+  type MonitorNewItems,
   type MonitorPreset,
   type RoutingMode,
   type VersionTargetSummaryResponse,
@@ -134,6 +135,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       preferredLanguage: '',
       monitored: true,
       monitorPreset: (lib.default_monitor_preset ?? 'all') as MonitorPreset,
+      monitorNewItems: 'all',
       minimumAvailability: (lib.default_minimum_availability ?? 'released') as MinimumAvailability,
       useSeasonFolders: lib.default_use_season_folders ?? opts.activeType.value !== 'movie',
       tagIds: defaultTagIdsFor(lib),
@@ -419,6 +421,12 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     draft.monitorPreset = preset;
   }
 
+  function updateDraftMonitorNewItems(draftKey: string, mode: MonitorNewItems): void {
+    const draft = drafts.value.find((d) => d.key === draftKey);
+    if (!draft || draft.created) return;
+    draft.monitorNewItems = mode;
+  }
+
   function toggleDraftTag(draftKey: string, tagId: string): void {
     const draft = drafts.value.find((d) => d.key === draftKey);
     if (!draft || draft.created) return;
@@ -595,6 +603,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     updateDraftPreferredLanguage,
     updateDraftMonitored,
     updateDraftMonitorPreset,
+    updateDraftMonitorNewItems,
     toggleDraftTag,
     updateDraftFolderPath,
     updateDraftRoutingMode,

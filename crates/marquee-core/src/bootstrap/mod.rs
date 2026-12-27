@@ -306,7 +306,8 @@ async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
             continue;
         };
         let task_key = spec.kind;
-        let stagger_secs = if interval_secs == 86_400 {
+        let is_fast_initial_anime_sync = task_key == "anime_mapping_sync";
+        let stagger_secs = if interval_secs == 86_400 && !is_fast_initial_anime_sync {
             daily_slot += 1;
             daily_slot * 1800
         } else {
@@ -315,8 +316,11 @@ async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
         if existing.contains(task_key) {
             continue;
         }
-        let next_run_at =
-            (now + Duration::seconds(i64::from(interval_secs) + stagger_secs)).fixed_offset();
+        let next_run_at = if is_fast_initial_anime_sync {
+            (now + Duration::seconds(30)).fixed_offset()
+        } else {
+            (now + Duration::seconds(i64::from(interval_secs) + stagger_secs)).fixed_offset()
+        };
         let model = job_schedules::ActiveModel {
             task_key: Set(task_key.to_string()),
             enabled: Set(true),

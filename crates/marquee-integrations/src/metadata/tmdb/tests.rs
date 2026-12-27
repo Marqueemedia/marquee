@@ -580,13 +580,20 @@
             .and(path("/movie/27205"))
             .and(query_param(
                 "append_to_response",
-                "alternative_titles,credits,external_ids,images,release_dates",
+                "alternative_titles,credits,external_ids,images,release_dates,videos",
             ))
             .and(query_param("include_image_language", "en,null"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": 27205,
                 "title": "Inception",
                 "status": "Released",
+                "popularity": 88.5,
+                "production_companies": [{ "name": "Syncopy" }],
+                "videos": {
+                    "results": [
+                        { "site": "YouTube", "type": "Trailer", "official": true, "key": "YoHD9XEInc0" }
+                    ]
+                },
                 "images": {
                     "logos": [
                         { "file_path": "/vector.svg", "iso_639_1": "en", "vote_average": 10.0, "vote_count": 99 },
@@ -612,4 +619,7 @@
             details.clearlogo_url.as_deref(),
             Some("https://image.tmdb.org/t/p/w500/best.png")
         );
+        assert_eq!(details.studio.as_deref(), Some("Syncopy"));
+        assert_eq!(details.popularity, Some(88.5));
+        assert_eq!(details.youtube_trailer_id.as_deref(), Some("YoHD9XEInc0"));
     }

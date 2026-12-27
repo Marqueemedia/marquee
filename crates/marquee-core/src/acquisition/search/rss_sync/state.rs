@@ -56,6 +56,7 @@ pub(super) struct RssSyncState {
 #[derive(Default)]
 pub(super) struct RssLazyCache {
     pub(super) episodes_by_item: HashMap<i64, Vec<episodes::Model>>,
+    pub(super) ep_runtime_by_item: HashMap<i64, HashMap<i64, i32>>,
     pub(super) existing_by_target: HashMap<i64, Vec<media_files::Model>>,
     pub(super) file_ep_by_target: HashMap<i64, HashMap<i64, Vec<i64>>>,
     pub(super) ep_mon_by_target: HashMap<i64, HashMap<i64, bool>>,
@@ -301,6 +302,11 @@ impl AcquisitionService {
                 .order_by_asc(episodes::Column::EpisodeNumber)
                 .all(conn)
                 .await?;
+            let runtimes: HashMap<i64, i32> = eps
+                .iter()
+                .filter_map(|e| e.runtime_mins.filter(|&m| m > 0).map(|m| (e.id, m)))
+                .collect();
+            lazy.ep_runtime_by_item.insert(item.id, runtimes);
             lazy.episodes_by_item.insert(item.id, eps);
         }
         if let std::collections::hash_map::Entry::Vacant(e) =

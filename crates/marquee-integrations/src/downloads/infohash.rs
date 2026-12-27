@@ -62,6 +62,44 @@ pub fn extract_torrent_infohash(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Extract the display/output `name` (`name.utf-8` preferred over `name`) from raw bencoded
+/// `.torrent` bytes. Rejects empty strings, control characters, path traversal (`..`), and
+/// strings composed solely of path separators.
+pub fn extract_torrent_name(bytes: &[u8]) -> Option<String> {
+    let info_slice = find_top_level_info_slice(bytes)?;
+    let raw_name = find_info_dict_byte_string(info_slice, b"name.utf-8")
+        .or_else(|| find_info_dict_byte_string(info_slice, b"name"))?;
+    let name = std::str::from_utf8(raw_name).ok()?.trim();
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn find_info_dict_byte_string<'a>(dict_bytes: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
+    if dict_bytes.first() != Some(&b'd') {
+        return None;
+    }
+    let mut pos = 1usize;
+    while pos < dict_bytes.len() {
+        if dict_bytes[pos] == b'e' {
+            return None;
+        }
+        let key = parse_bencode_byte_string(dict_bytes, &mut pos)?;
+        if key == target {
+            return parse_bencode_byte_string(dict_bytes, &mut pos);
+        }
+        skip_bencode_value(dict_bytes, &mut pos, 0)?;
+    }
+    None
+}
+
 fn find_top_level_info_slice(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.first() != Some(&b'd') || bytes.len() < 4 {
         return None;
@@ -336,5 +374,19 @@ mod tests {
 
         assert!(validate_torrent_hash("all", true, false).is_err());
         assert!(validate_torrent_hash("abc", true, false).is_err());
+    }
+
+    #[test]
+    fn extract_torrent_name_prefers_utf8_and_rejects_traversal() {
+        let standard =
+            b"d4:infod4:name10:Movie.20256:pieces20:01234567890123456789ee";
+        assert_eq!(extract_torrent_name(standard).as_deref(), Some("Movie.2025"));
+
+        let utf8 =
+            b"d4:infod4:name5:ascii10:name.utf-811:Movie.UTF-86:pieces20:01234567890123456789ee";
+        assert_eq!(extract_torrent_name(utf8).as_deref(), Some("Movie.UTF-8"));
+
+        let traversal = b"d4:infod4:name7:../evil6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_name(traversal).is_none());
     }
 }

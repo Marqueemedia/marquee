@@ -141,6 +141,7 @@ pub(crate) fn model_to_blocklist_view(r: download_blocklist::Model) -> Blocklist
     BlocklistEntryView {
         id: BlocklistId::new(r.id),
         media_item_id: r.media_item_id.map(MediaItemId::new),
+        episode_ids: Vec::new(),
         indexer_name: r.indexer_name,
         protocol,
         release_title: r.release_title,
@@ -166,6 +167,7 @@ pub(crate) fn model_to_history_view(r: activity_history::Model) -> ActivityHisto
         media_item_id: r.media_item_id.map(MediaItemId::new),
         version_target_id: r.version_target_id.map(VersionTargetId::new),
         episode_id: r.episode_id.map(EpisodeId::new),
+        episode_ids: r.episode_id.into_iter().map(EpisodeId::new).collect(),
         tracked_download_id: r.tracked_download_id.map(TrackedDownloadId::new),
         source_title: r.source_title,
         quality: r.quality,

@@ -152,8 +152,37 @@ pub async fn add_movie(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    // Validate scope and explicit root folder BEFORE mutating the catalog.
-    resolve_scoped_root_folder(&runtime, scope, MediaType::Movie, raw_req_root.as_deref()).await?;
+    let raw_path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
+        if raw_req_root.is_none() {
+            match derive_root_and_folder_from_path(&runtime, scope, MediaType::Movie, path_str)
+                .await?
+            {
+                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
+                None => (None, None),
+            }
+        } else {
+            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
+            let rel = path_str
+                .trim_end_matches('/')
+                .strip_prefix(root_norm)
+                .and_then(|s| s.strip_prefix('/'))
+                .map(|s| s.trim_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            (None, rel)
+        }
+    } else {
+        (None, None)
+    };
+    let effective_root = raw_req_root.or(derived_root);
+    let req_root = effective_root.as_deref();
+    // Validate scope and explicit/derived root folder BEFORE mutating the catalog.
+    let (pre_lib_id, _, _) =
+        resolve_scoped_root_folder(&runtime, scope, MediaType::Movie, req_root).await?;
 
     let mut tmdb_id = body
         .get("tmdbId")
@@ -200,6 +229,28 @@ pub async fn add_movie(
         {
             tmdb_id = Some(resolved);
         }
+    }
+
+    if matches!(scope, ArrScope::Library(_))
+        && let Some(tid) = tmdb_id
+        && let Ok(Some(existing_item)) = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::TmdbMovie, &tid.to_string())
+            .await
+        && list_targets_with_filter(
+            &runtime,
+            TargetListFilter {
+                library_id: Some(pre_lib_id),
+                media_item_id: Some(existing_item.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_ok_and(|rows| !rows.is_empty())
+    {
+        return Err(ArrError::bad_request(
+            "This movie has already been added to this library",
+        ));
     }
 
     let mut external_ids = Vec::new();
@@ -273,37 +324,6 @@ pub async fn add_movie(
         }
     }
 
-    let raw_path = body
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
-        if raw_req_root.is_none() {
-            match derive_root_and_folder_from_path(&runtime, scope, MediaType::Movie, path_str)
-                .await?
-            {
-                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
-                None => (None, None),
-            }
-        } else {
-            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
-            let rel = path_str
-                .trim_end_matches('/')
-                .strip_prefix(root_norm)
-                .and_then(|s| s.strip_prefix('/'))
-                .map(|s| s.trim_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            (None, rel)
-        }
-    } else {
-        (None, None)
-    };
-
-    let effective_root = raw_req_root.or(derived_root);
-    let req_root = effective_root.as_deref();
-
     let folder_name = body
         .get("folder")
         .and_then(Value::as_str)
@@ -311,9 +331,8 @@ pub async fn add_movie(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or(derived_folder)
-        .unwrap_or_else(|| match year {
-            Some(y) => format!("{title} ({y})"),
-            None => title.clone(),
+        .unwrap_or_else(|| {
+            marquee_core::sanitize_default_folder_name(&title, year, item.id.as_i64())
         });
 
     let quality_profile_id = body
@@ -321,10 +340,18 @@ pub async fn add_movie(
         .and_then(Value::as_i64)
         .filter(|id| *id > 0)
         .map(QualityProfileId::new);
-    let monitored = body
-        .get("monitored")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let monitor_opt = body
+        .get("addOptions")
+        .and_then(|o| o.get("monitor"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+    let monitored = if monitor_opt.as_deref() == Some("none") {
+        false
+    } else {
+        body.get("monitored")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    };
     let minimum_availability = match body
         .get("minimumAvailability")
         .and_then(Value::as_str)
@@ -359,6 +386,21 @@ pub async fn add_movie(
             &tag_ids,
         )
         .await?;
+    if !list_targets_with_filter(
+        &runtime,
+        TargetListFilter {
+            library_id: Some(lib_id),
+            media_item_id: Some(item.id),
+            ..Default::default()
+        },
+    )
+    .await?
+    .is_empty()
+    {
+        return Err(ArrError::bad_request(
+            "This movie has already been added to this library",
+        ));
+    }
 
     let detail = runtime
         .targets
@@ -380,13 +422,29 @@ pub async fn add_movie(
                 source_kind: SourceKind::ArrApi,
                 tag_ids,
                 inherit_library_defaults: quality_profile_id.is_none(),
+                inherit_library_default_tags: Some(true),
             },
             routing_mode,
             routed_by_rule_id,
         )
         .await?;
 
-    if search_for_movie {
+    if monitor_opt.as_deref() == Some("movieandcollection")
+        && let Some(cid) = item.collection_id
+    {
+        let _ = runtime
+            .catalog
+            .update_collection(
+                cid,
+                marquee_core::UpdateCollectionInput {
+                    monitored: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    if search_for_movie && detail.summary.monitored {
         let _ = runtime
             .jobs
             .enqueue(EnqueueJobRequest {

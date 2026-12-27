@@ -68,6 +68,16 @@ pub async fn list_calendar(
         entries.iter().map(|e| e.version_target_id),
     )
     .await?;
+    let episodic_tids: Vec<_> = entries
+        .iter()
+        .filter(|e| e.media_type != MediaType::Movie)
+        .map(|e| e.version_target_id)
+        .collect();
+    let grabbed_eps = runtime
+        .acquisition
+        .active_grabbed_episodes_for_targets(&episodic_tids)
+        .await
+        .ok();
     let tags_filter = q.get_i64_set("tags");
     let mut seen_movie_targets: HashSet<i64> = HashSet::new();
 
@@ -129,6 +139,9 @@ pub async fn list_calendar(
                 }
             } else {
                 let ep_id = e.episode_id.map(|id| id.as_i64()).unwrap_or(0);
+                let is_grabbed = grabbed_eps
+                    .as_ref()
+                    .is_some_and(|g| g.contains(&(tid, ep_id)));
                 let fallback_ep = || {
                     json!({
                         "id": ep_id,
@@ -141,6 +154,7 @@ pub async fn list_calendar(
                         "overview": "",
                         "airDate": e.date,
                         "airDateUtc": utc_date,
+                        "grabbed": is_grabbed,
                         "hasFile": e.has_file,
                         "monitored": e.monitored,
                     })
@@ -153,6 +167,8 @@ pub async fn list_calendar(
                             ep_id,
                             include_episode_file,
                             Some(&rf_map),
+                            grabbed_eps.as_ref(),
+                            cover_ctx.ruleset.as_deref(),
                         )
                         .unwrap_or_else(fallback_ep);
                         (ep, series_to_arr_json(detail, item, &rf_map, &cover_ctx))
@@ -198,6 +214,16 @@ async fn format_wanted_records(
         items.iter().map(|w| w.version_target_id),
     )
     .await?;
+    let episodic_tids: Vec<_> = items
+        .iter()
+        .filter(|w| w.media_type != MediaType::Movie)
+        .map(|w| w.version_target_id)
+        .collect();
+    let grabbed_eps = runtime
+        .acquisition
+        .active_grabbed_episodes_for_targets(&episodic_tids)
+        .await
+        .ok();
 
     Ok(items
         .into_iter()
@@ -224,6 +250,9 @@ async fn format_wanted_records(
                 }
             } else {
                 let ep_id = w.episode_id.map(|e| e.as_i64()).unwrap_or(0);
+                let is_grabbed = grabbed_eps
+                    .as_ref()
+                    .is_some_and(|g| g.contains(&(tid, ep_id)));
                 let air_date_utc = format_arr_utc_datetime(w.air_date.as_deref());
                 let fallback_ep = || {
                     json!({
@@ -235,6 +264,7 @@ async fn format_wanted_records(
                         "episodeNumber": w.episode_number.unwrap_or(0),
                         "title": w.episode_title.clone().unwrap_or_else(|| w.title.clone()),
                         "overview": "",
+                        "grabbed": is_grabbed,
                         "monitored": true,
                         "hasFile": has_file,
                     })
@@ -247,6 +277,8 @@ async fn format_wanted_records(
                             ep_id,
                             embed.include_episode_file,
                             Some(&rf_map),
+                            grabbed_eps.as_ref(),
+                            cover_ctx.ruleset.as_deref(),
                         )
                         .unwrap_or_else(fallback_ep);
                         (ep, Some(series_to_arr_json(detail, item, &rf_map, &cover_ctx)))

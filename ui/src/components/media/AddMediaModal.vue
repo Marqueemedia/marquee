@@ -13,8 +13,10 @@ import {
   refreshMediaMetadata,
   upsertMovie,
   upsertSeries,
+  type EpisodeOrdering,
   type MediaLookupResult,
   type MediaType,
+  type SeriesType,
 } from '@/api/media';
 import { getAutomationSettings } from '@/api/settings';
 import { createTag } from '@/api/tags';
@@ -27,6 +29,7 @@ import { sanitizeFolderName } from '@/lib/format';
 import { parseLookupInput } from '@/lib/formUtils';
 import { MINIMUM_AVAILABILITY_OPTIONS } from '@/lib/targets';
 import { useAuthStore } from '@/stores/auth';
+import { useToastStore } from '@/stores/toasts';
 import AddMediaSearchList from './add-media/AddMediaSearchList.vue';
 import AddMediaVersionList from './add-media/AddMediaVersionList.vue';
 import { saveLastProfileId, useAddMediaRouting } from './add-media/useAddMediaRouting';
@@ -64,6 +67,8 @@ const canGrab = computed(() => auth.hasPermission('queue.manage'));
 const folderName = ref('');
 const minimumAvailability = ref<MinimumAvailability>('released');
 const useSeasonFolders = ref(true);
+const seriesType = ref<SeriesType>('standard');
+const episodeOrdering = ref<'' | EpisodeOrdering>('');
 const searchOnAdd = ref(canGrab.value);
 const userToggledSearchOnAdd = ref(false);
 const submitting = ref(false);
@@ -94,6 +99,7 @@ const {
   updateDraftPreferredLanguage,
   updateDraftMonitored,
   updateDraftMonitorPreset,
+  updateDraftMonitorNewItems,
   toggleDraftTag,
   updateDraftFolderPath,
   updateDraftRoutingMode,
@@ -178,6 +184,8 @@ function selectCandidate(hit: MediaLookupResult): void {
   searching.value = false;
   selected.value = hit;
   folderName.value = sanitizeFolderName(hit.title, hit.year);
+  seriesType.value = activeType.value === 'anime' ? 'anime' : 'standard';
+  episodeOrdering.value = '';
   existingTargets.value = [];
   syncDraftsForCurrentType();
   if (hit.local_media_item_id) {
@@ -229,7 +237,8 @@ async function submitAdd(): Promise<void> {
           year: hit.year ?? undefined,
           overview: hit.overview ?? undefined,
           poster_url: hit.poster_url ?? undefined,
-          series_type: activeType.value === 'anime' ? 'anime' : 'standard',
+          series_type: seriesType.value,
+          episode_ordering: episodeOrdering.value || undefined,
           external_ids: externalIds,
           aliases: [],
           genres: [],
@@ -240,8 +249,16 @@ async function submitAdd(): Promise<void> {
       selected.value = { ...hit, local_media_item_id: mediaItemId };
     }
 
+    let metadataWarning = '';
     if (isNewCatalogItem && (hit.tmdb_id || hit.tvdb_id)) {
-      await refreshMediaMetadata(mediaItemId).catch(() => undefined);
+      try {
+        await refreshMediaMetadata(mediaItemId);
+      } catch (refreshErr) {
+        metadataWarning =
+          refreshErr instanceof ApiClientError
+            ? refreshErr.message
+            : 'Metadata refresh failed; continuing with basic info.';
+      }
     }
 
     const fallbackFolderPath = folderName.value.trim() || sanitizeFolderName(hit.title, hit.year);
@@ -251,6 +268,16 @@ async function submitAdd(): Promise<void> {
 
     for (const draft of drafts.value) {
       if (draft.created) continue;
+      // Re-evaluate routing after metadata refresh so metadata-conditioned rules apply on add.
+      if (
+        isNewCatalogItem &&
+        !metadataWarning &&
+        draft.routingMode === 'auto' &&
+        !draft.routingOverridden &&
+        !(Boolean(props.libraryId) && draft === drafts.value[0])
+      ) {
+        await runRoutingEvalForDraft(draft.key);
+      }
       const matchedRuleForDraft =
         !draft.routingOverridden &&
         draft.routingMode === 'auto' &&
@@ -265,13 +292,15 @@ async function submitAdd(): Promise<void> {
         quality_profile_id: draft.profileId || null,
         monitored: draft.monitored,
         monitor_preset: activeType.value === 'movie' ? 'all' : draft.monitorPreset,
+        monitor_new_items: activeType.value === 'movie' ? 'all' : draft.monitorNewItems,
         edition: draft.edition.trim() || null,
         preferred_language: draft.preferredLanguage.trim() || null,
         minimum_availability: draft.minimumAvailability,
         use_season_folders: activeType.value !== 'movie' ? draft.useSeasonFolders : false,
         source_kind: 'manual',
         tag_ids: draft.tagIds,
-        inherit_library_defaults: !draft.tagsTouched && !draft.profileId,
+        inherit_library_defaults: !draft.profileId,
+        inherit_library_default_tags: !draft.tagsTouched,
         search_on_add: canGrab.value && searchOnAdd.value && draft.monitored,
         routing_mode: draft.routingMode,
         routed_by_rule_id: matchedRuleForDraft
@@ -294,6 +323,9 @@ async function submitAdd(): Promise<void> {
       }
     }
 
+    if (metadataWarning) {
+      useToastStore().warn('Title added, but metadata sync failed', metadataWarning);
+    }
     emit('added', mediaItemId);
     emit('close');
   } catch (err) {
@@ -414,6 +446,7 @@ watch(activeType, (next, prev) => {
     (prev === 'series' || prev === 'anime') &&
     (next === 'series' || next === 'anime');
   if (switchingTvKind) {
+    seriesType.value = next === 'anime' ? 'anime' : 'standard';
     syncDraftsForCurrentType();
     if (drafts.value[0]) {
       void runRoutingEvalForDraft(drafts.value[0].key);
@@ -579,6 +612,7 @@ onBeforeUnmount(() => {
             @update-preferred-language="updateDraftPreferredLanguage"
             @update-monitored="updateDraftMonitored"
             @update-monitor-preset="updateDraftMonitorPreset"
+            @update-monitor-new-items="updateDraftMonitorNewItems"
             @toggle-tag="toggleDraftTag"
             @create-tag="handleCreateTag"
             @update-folder-path="updateDraftFolderPath"
@@ -623,6 +657,40 @@ onBeforeUnmount(() => {
                 Use Season Folders
               </label>
             </div>
+
+            <template v-if="activeType !== 'movie' && !selected.local_media_item_id">
+              <div class="space-y-1">
+                <label for="add-media-series-type" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                  Series Type
+                </label>
+                <select
+                  id="add-media-series-type"
+                  v-model="seriesType"
+                  data-testid="add-media-series-type"
+                  class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <option value="standard">Standard</option>
+                  <option value="daily">Daily</option>
+                  <option value="anime">Anime</option>
+                </select>
+              </div>
+              <div class="space-y-1">
+                <label for="add-media-ep-ordering" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                  Episode Ordering
+                </label>
+                <select
+                  id="add-media-ep-ordering"
+                  v-model="episodeOrdering"
+                  data-testid="add-media-episode-ordering"
+                  class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <option value="">Server Default</option>
+                  <option value="tvdb_aired">TVDB Aired</option>
+                  <option value="tmdb_aired">TMDB Aired</option>
+                  <option value="absolute">Absolute</option>
+                </select>
+              </div>
+            </template>
 
             <div class="space-y-1.5 sm:col-span-2">
               <label

@@ -48,7 +48,7 @@ pub use spec::{
     import_list_sync_dedup_key, is_library_job_kind, is_queue_job_kind, job_visibility,
     library_scan_dedup_key, organize_apply_bulk_dedup_key, organize_apply_dedup_key,
     routing_reconcile_dedup_key, schedule_priority, schedule_queue_class, target_move_dedup_key,
-    target_search_dedup_key,
+    target_search_dedup_key, target_search_scoped_dedup_key,
 };
 pub use types::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobHandler, JobScheduleView, JobView,

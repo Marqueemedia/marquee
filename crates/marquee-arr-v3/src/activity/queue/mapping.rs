@@ -16,9 +16,10 @@ use marquee_domain::{DownloadState, MediaType, VersionTargetId};
 
 use crate::ArrQuery;
 use crate::media::{
-    MediaCoverCtx, arr_quality_payload, format_single_episode_arr, movie_to_arr_json,
-    series_to_arr_json,
+    MediaCoverCtx, arr_languages_from_release_title, arr_quality_payload,
+    format_single_episode_arr, movie_to_arr_json, series_to_arr_json,
 };
+use crate::quality::arr_custom_formats_for_title;
 
 use super::super::EmbedOptions;
 use super::delayed::SYNTHETIC_QUEUE_ID_BASE;
@@ -186,9 +187,9 @@ pub(super) fn queue_entry_to_arr(
         "indexer": td.and_then(|t| t.indexer_name.clone()).unwrap_or_default(),
         "outputPath": entry.item.mapped_output_path.clone().or_else(|| entry.item.remote_output_path.clone()).unwrap_or_default(),
         "quality": arr_quality_payload(td.and_then(|t| t.quality.as_deref())),
-        "customFormats": [],
+        "customFormats": arr_custom_formats_for_title(&entry.item.title, cover_ctx.ruleset.as_deref()),
         "customFormatScore": td.and_then(|t| t.custom_format_score).unwrap_or(0),
-        "languages": [{ "id": 1, "name": "English" }],
+        "languages": arr_languages_from_release_title(&entry.item.title),
     });
     if let Some(map) = obj.as_object_mut() {
         if let Some(mid) = movie_id {
@@ -236,6 +237,8 @@ pub(super) fn queue_entry_to_arr(
                     eid,
                     embed.include_episode_file,
                     Some(rf_map),
+                    Some(&HashSet::from([(tid, eid)])),
+                    cover_ctx.ruleset.as_deref(),
                 )
             {
                 map.insert("episode".to_string(), ep);

@@ -1180,6 +1180,7 @@ async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -128,6 +128,7 @@ async fn ping_probes_signalr_404_and_subpath_url_base() {
             source_kind: SourceKind::ArrApi,
             tag_ids: vec![],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -206,6 +207,7 @@ async fn series_unaired_exclusion_series_type_episodes_and_calendar_dedup() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: Some(1),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -218,6 +220,7 @@ async fn series_unaired_exclusion_series_type_episodes_and_calendar_dedup() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: Some(2),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -230,6 +233,7 @@ async fn series_unaired_exclusion_series_type_episodes_and_calendar_dedup() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 3,
+                        tvdb_id: None,
                         absolute_number: Some(3),
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -267,6 +271,7 @@ async fn series_unaired_exclusion_series_type_episodes_and_calendar_dedup() {
             source_kind: SourceKind::ArrApi,
             tag_ids: vec![],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -416,6 +421,7 @@ async fn series_unaired_exclusion_series_type_episodes_and_calendar_dedup() {
             source_kind: SourceKind::ArrApi,
             tag_ids: vec![tag.id],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -521,6 +527,7 @@ async fn history_queue_commands_collections_and_system_ops_parity() {
             source_kind: SourceKind::ArrApi,
             tag_ids: vec![],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -786,4 +793,420 @@ async fn history_queue_commands_collections_and_system_ops_parity() {
         let (forbid, _) = arr_req(&app, Method::GET, path, Some(&view_key), None).await;
         assert_eq!(forbid, StatusCode::FORBIDDEN, "expected 403 on {path}");
     }
+}
+
+#[tokio::test]
+async fn m0032_arr_v3_metadata_grabbed_cfs_and_episode_joins() {
+    use marquee_core::SaveCustomFormatInput;
+    use marquee_db::entities::{
+        media_items, movie_details, series_details, tracked_download_episodes, tracked_downloads,
+    };
+    use marquee_db::migration::sea_orm::{EntityTrait, QueryFilter, ColumnTrait};
+    use marquee_domain::quality::FormatCondition;
+
+    let (dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("nzb360_m0032_parity.sqlite", ProxyConfig::default()).await;
+    let movie_lib = create_lib(&dir, &runtime, "Movies M32", "movies_m32", MediaType::Movie).await;
+    let series_lib = create_lib(&dir, &runtime, "Series M32", "series_m32", MediaType::Series).await;
+
+    // Custom format matching "DV"
+    let cf = runtime
+        .quality
+        .create_custom_format(SaveCustomFormatInput {
+            name: "Dolby Vision Test".to_string(),
+            description: None,
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "DV".to_string(),
+                condition_type: "release_title".to_string(),
+                pattern: r"\bDV\b".to_string(),
+                negate: false,
+                required: true,
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Seed movie + m0032 columns.
+    let movie_item = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Spirited Away".to_string(),
+            year: Some(2001),
+            overview: Some("Classic".to_string()),
+            status: Some("Released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(125),
+            content_rating: Some("PG".to_string()),
+            original_language: Some("ja".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "129".to_string())],
+            aliases: vec![],
+            genres: vec!["Animation".to_string()],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let movie_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_item.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Spirited Away (2001)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::ArrApi,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed series with scene numbering & TVDB episode IDs.
+    let series_item = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Test Show M32".to_string(),
+            year: Some(2025),
+            overview: Some("Show".to_string()),
+            status: Some("Continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: Some("TV-14".to_string()),
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: Some("HBO".to_string()),
+            episode_ordering: EpisodeOrdering::TvdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "99123".to_string())],
+            aliases: vec![],
+            genres: vec!["Drama".to_string()],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_item.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2025-01-01".to_string()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: Some(770011),
+                        absolute_number: Some(1),
+                        scene_season_number: Some(1),
+                        scene_episode_number: Some(101),
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some("2025-01-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        tvdb_id: Some(770022),
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 2".to_string()),
+                        overview: None,
+                        air_date: Some("2025-01-08".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                ],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let series_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: series_item.id,
+            library_id: series_lib.id,
+            root_folder_id: series_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Test Show M32".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::ArrApi,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let ep_ids: Vec<i64> = series_target
+        .episodes
+        .iter()
+        .map(|e| e.episode_id.as_i64())
+        .collect();
+    assert_eq!(ep_ids.len(), 2);
+
+    // Populate m0032 fields and a multi-ep actively downloading tracked_download.
+    let now = Utc::now().fixed_offset();
+    let td_id = runtime
+        .db
+        .write_tx(|tx| {
+            let mid = movie_item.id.as_i64();
+            let sid = series_item.id.as_i64();
+            let stid = series_target.summary.id.as_i64();
+            let ep_ids = ep_ids.clone();
+            Box::pin(async move {
+                let mut m: media_items::ActiveModel = media_items::Entity::find_by_id(mid)
+                    .one(tx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into();
+                m.original_title = Set(Some("千と千尋の神隠し".to_string()));
+                m.update(tx).await.unwrap();
+
+                let mut md: movie_details::ActiveModel = movie_details::Entity::find_by_id(mid)
+                    .one(tx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into();
+                md.studio = Set(Some("Studio Ghibli".to_string()));
+                md.popularity = Set(Some(88.5));
+                md.youtube_trailer_id = Set(Some("ByXuk9QqQkk".to_string()));
+                md.update(tx).await.unwrap();
+
+                let mut sd: series_details::ActiveModel = series_details::Entity::find_by_id(sid)
+                    .one(tx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into();
+                sd.air_time = Set(Some("21:00".to_string()));
+                sd.update(tx).await.unwrap();
+
+                let td = tracked_downloads::ActiveModel {
+                    client_id: Set(None),
+                    external_id: Set(Some("M32PACK01".to_string())),
+                    media_item_id: Set(Some(sid)),
+                    version_target_id: Set(Some(stid)),
+                    indexer_id: Set(None),
+                    indexer_name: Set(Some("PackIdx".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Test.Show.M32.S01.2160p.DV.GERMAN.WEB-DL-GRP".to_string()),
+                    category: Set(Some("tv".to_string())),
+                    quality: Set(Some("WEBDL-2160p".to_string())),
+                    custom_format_score: Set(Some(250)),
+                    size_bytes: Set(Some(4096)),
+                    state: Set("downloading".to_string()),
+                    status_message: Set(None),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .unwrap();
+                for eid in ep_ids {
+                    tracked_download_episodes::ActiveModel {
+                        tracked_download_id: Set(td.id),
+                        episode_id: Set(eid),
+                    }
+                    .insert(tx)
+                    .await
+                    .unwrap();
+                }
+                Ok::<i64, marquee_core::CoreError>(td.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. Movie m0032 fields.
+    let (st, movie_json) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/movie/{}", movie_target.summary.id.as_i64()),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(movie_json["originalTitle"], "千と千尋の神隠し");
+    assert_eq!(movie_json["studio"], "Studio Ghibli");
+    assert_eq!(movie_json["youTubeTrailerId"], "ByXuk9QqQkk");
+    assert_eq!(movie_json["popularity"], 88.5);
+
+    // 2. Series m0032 fields + episode tvdbId + live grabbed == true.
+    let (st, series_json) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/series/{}", series_target.summary.id.as_i64()),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(series_json["airTime"], "21:00");
+    assert_eq!(series_json["useSceneNumbering"], true);
+
+    let (st, eps_json) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/sonarr/api/v3/episode?seriesId={}",
+            series_target.summary.id.as_i64()
+        ),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let eps = eps_json.as_array().unwrap();
+    assert_eq!(eps[0]["tvdbId"], 770011);
+    assert_eq!(eps[1]["tvdbId"], 770022);
+    assert_eq!(eps[0]["grabbed"], true);
+    assert_eq!(eps[1]["grabbed"], true);
+
+    // Once transitioned to imported_seeding, grabbed becomes false.
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let mut td: tracked_downloads::ActiveModel =
+                    tracked_downloads::Entity::find_by_id(td_id)
+                        .one(tx)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into();
+                td.state = Set("imported_seeding".to_string());
+                td.update(tx).await.unwrap();
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    let (st, eps_after) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/sonarr/api/v3/episode?seriesId={}",
+            series_target.summary.id.as_i64()
+        ),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(eps_after[0]["grabbed"], false);
+
+    // 3. Mark failed -> populates download_blocklist_episodes & activity_history_episodes.
+    let _ = runtime
+        .acquisition
+        .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(td_id), true)
+        .await
+        .unwrap();
+    // Re-marking same blocklist entry must be idempotent (OnConflict do_nothing).
+    let _ = runtime
+        .acquisition
+        .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(td_id), true)
+        .await
+        .unwrap();
+
+    let (st, bl_json) = arr_req(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/blocklist",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bl0 = &bl_json["records"][0];
+    let mut bl_eps: Vec<i64> = bl0["episodeIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    bl_eps.sort_unstable();
+    let mut want_eps = ep_ids.clone();
+    want_eps.sort_unstable();
+    assert_eq!(bl_eps, want_eps);
+    assert_eq!(bl0["languages"][0]["name"], "German");
+    assert_eq!(bl0["customFormats"][0]["id"].as_i64(), Some(cf.id.as_i64()));
+
+    // /history?episodeId=<ep2> matches multi-episode history row via activity_history_episodes!
+    let (st, hist_ep2) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/history?episodeId={}", ep_ids[1]),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hist_ep2["records"].as_array().unwrap().len(), 1);
+    assert_eq!(hist_ep2["records"][0]["languages"][0]["name"], "German");
+    assert_eq!(
+        hist_ep2["records"][0]["customFormats"][0]["id"].as_i64(),
+        Some(cf.id.as_i64())
+    );
+
+    // /parse returns real languages[].
+    let (st, parsed_res) = arr_req(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/parse?title=Show.S01E01.1080p.GERMAN.WEB-DL-GRP",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        parsed_res["parsedEpisodeInfo"]["languages"][0]["name"],
+        "German"
+    );
+
+    // Ensure unused QueryFilter/ColumnTrait import doesn't warn (verify via direct row check).
+    let _ = runtime
+        .db
+        .read()
+        .conn()
+        .ping()
+        .await;
+    let _ = tracked_download_episodes::Entity::find()
+        .filter(tracked_download_episodes::Column::TrackedDownloadId.eq(td_id))
+        .all(runtime.db.read().conn())
+        .await
+        .unwrap();
 }

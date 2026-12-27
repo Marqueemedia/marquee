@@ -13,19 +13,19 @@ const MAX_EXPANDED_EPISODES: usize = 200;
 pub(in crate::parser) fn extract_season_episodes_with_pos(
     upper: &str,
     start_offset: usize,
-) -> Option<(usize, i32, Vec<i32>)> {
+) -> Option<(usize, i32, Option<i32>, Vec<i32>)> {
     let slice = upper.get(start_offset..)?;
     if let Some((rel, s, eps)) = find_sxxexx(slice) {
-        return Some((start_offset + rel, s, eps));
+        return Some((start_offset + rel, s, None, eps));
     }
     if let Some((rel, s, eps)) = find_season_word_episode(slice) {
-        return Some((start_offset + rel, s, eps));
+        return Some((start_offset + rel, s, None, eps));
     }
     if let Some((rel, s, eps)) = find_nxnn(slice) {
-        return Some((start_offset + rel, s, eps));
+        return Some((start_offset + rel, s, None, eps));
     }
-    if let Some((rel, s)) = find_season_pack_inner(slice, false, start_offset > 0) {
-        return Some((start_offset + rel, s, Vec::new()));
+    if let Some((rel, s, s_end)) = find_season_pack_inner(slice, false, start_offset > 0) {
+        return Some((start_offset + rel, s, s_end, Vec::new()));
     }
     None
 }
@@ -37,7 +37,7 @@ pub fn extract_season_from_folder(folder_name: &str) -> Option<i32> {
         return Some(0);
     }
     let upper = trimmed.to_ascii_uppercase();
-    find_season_pack_inner(&upper, true, false).map(|(_, s)| s)
+    find_season_pack_inner(&upper, true, false).map(|(_, s, _)| s)
 }
 
 fn immediately_followed_by_year(upper: &str, idx: usize) -> bool {
@@ -120,48 +120,27 @@ fn followed_by_anime_ep(upper: &str, idx: usize) -> bool {
         .is_some_and(|rest| parse_ep_or_range_prefix(rest).is_some())
 }
 
-fn is_season_range_after(upper: &str, idx: usize) -> bool {
+fn parse_season_range_after(upper: &str, idx: usize, start_season: i32) -> Option<i32> {
     let bytes = upper.as_bytes();
     let mut p = idx;
-    while p < bytes.len() && bytes[p] == b' ' {
-        p += 1;
-    }
-    if p >= bytes.len() || !matches!(bytes[p], b'-' | b'~') {
-        return false;
-    }
+    while p < bytes.len() && bytes[p] == b' ' { p += 1; }
+    if p >= bytes.len() || !matches!(bytes[p], b'-' | b'~') { return None; }
     p += 1;
-    while p < bytes.len() && bytes[p] == b' ' {
-        p += 1;
-    }
-    if p < bytes.len() && bytes[p] == b'S' {
-        p += 1;
-    }
+    while p < bytes.len() && bytes[p] == b' ' { p += 1; }
+    if p < bytes.len() && bytes[p] == b'S' { p += 1; }
     let start = p;
-    while p < bytes.len() && bytes[p].is_ascii_digit() {
-        p += 1;
-    }
+    while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
     let len = p - start;
-    (1..=2).contains(&len) && (p == bytes.len() || !bytes[p].is_ascii_alphanumeric())
+    if !(1..=2).contains(&len) || (p < bytes.len() && bytes[p].is_ascii_alphanumeric()) { return None; }
+    let end_season = upper[start..p].parse::<i32>().ok()?;
+    (end_season > start_season && end_season - start_season <= 50).then_some(end_season)
 }
 
 fn is_season_pack_keyword(tok: &str) -> bool {
     matches!(
         tok,
-        "COMPLETE"
-            | "PACK"
-            | "BATCH"
-            | "REPACK"
-            | "REPACK2"
-            | "REPACK3"
-            | "PROPER"
-            | "PROPER2"
-            | "PROPER3"
-            | "REAL"
-            | "RERIP"
-            | "PART"
-            | "VOL"
-            | "VOLUME"
-            | "DISC"
+        "COMPLETE" | "PACK" | "BATCH" | "REPACK" | "REPACK2" | "REPACK3"
+            | "PROPER" | "PROPER2" | "PROPER3" | "REAL" | "RERIP"
     )
 }
 
@@ -311,7 +290,7 @@ fn find_season_pack_inner(
     upper: &str,
     allow_at_start: bool,
     has_leading_group: bool,
-) -> Option<(usize, i32)> {
+) -> Option<(usize, i32, Option<i32>)> {
     let bytes = upper.as_bytes();
     for i in 0..bytes.len() {
         if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
@@ -329,8 +308,9 @@ fn find_season_pack_inner(
                 && !immediately_followed_by_year(upper, j)
                 && let Ok(s) = upper[i + 1..j].parse::<i32>()
             {
+                let season_end = parse_season_range_after(upper, j, s);
                 if allow_at_start {
-                    return Some((i, s));
+                    return Some((i, s, season_end));
                 }
                 if i == 0 {
                     continue;
@@ -339,10 +319,12 @@ fn find_season_pack_inner(
                 let is_end_of_stem = next_tok.is_none();
                 let prev_year = preceded_by_year(upper, i);
                 let anime_ep = followed_by_anime_ep(upper, j);
-                let multi_season = is_season_range_after(upper, j);
+                let is_partial_pack = matches!(next_tok, Some("PART" | "VOL" | "VOLUME" | "DISC"));
                 let model = is_model_prefix(prev_token_before(upper, i));
-                let valid_context = if multi_season {
+                let valid_context = if season_end.is_some() {
                     !model
+                } else if is_partial_pack {
+                    false
                 } else if len == 2 {
                     is_end_of_stem
                         || anime_ep
@@ -357,7 +339,7 @@ fn find_season_pack_inner(
                         || (is_end_of_stem && !model)
                 };
                 if valid_context {
-                    return Some((i, s));
+                    return Some((i, s, season_end));
                 }
             }
         }
@@ -378,7 +360,14 @@ fn find_season_pack_inner(
                     && (allow_at_start || !immediately_followed_by_year(upper, j))
                     && let Ok(s) = upper[start_digits..j].parse::<i32>()
                 {
-                    return Some((i, s));
+                    let season_end = parse_season_range_after(upper, j, s);
+                    let (next_tok, _) = next_token_after(upper, j);
+                    let is_partial_pack =
+                        matches!(next_tok, Some("PART" | "VOL" | "VOLUME" | "DISC"));
+                    if season_end.is_none() && is_partial_pack && !allow_at_start {
+                        continue;
+                    }
+                    return Some((i, s, season_end));
                 }
             }
         }
@@ -743,7 +732,7 @@ pub(in crate::parser) fn extract_air_date_with_pos(
             continue;
         }
         let sep = bytes[i + 4];
-        if matches!(sep, b'-' | b'.' | b'_')
+        if matches!(sep, b'-' | b'.' | b'_' | b' ')
             && bytes[i + 7] == sep
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && (i + 10 == bytes.len() || !bytes[i + 10].is_ascii_alphanumeric())
@@ -788,7 +777,7 @@ pub(in crate::parser) fn find_season_marker(upper: &str) -> Option<usize> {
     if let Some((idx, _, _)) = find_nxnn(upper) {
         return Some(idx);
     }
-    if let Some((idx, _)) = find_season_pack_inner(upper, false, false) {
+    if let Some((idx, _, _)) = find_season_pack_inner(upper, false, false) {
         return Some(idx);
     }
     None

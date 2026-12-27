@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::target_search_dedup_key;
+use marquee_core::jobs::target_search_scoped_dedup_key;
 use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
     EnqueueJobRequest, JOB_TARGET_SEARCH,
@@ -30,7 +30,7 @@ use marquee_domain::{
 };
 
 use super::queue::MarkFailedResponse;
-use super::{MAX_DOWNLOAD_ID_LEN, validate_page_bounds};
+use super::{MAX_DOWNLOAD_ID_LEN, MAX_EPISODE_IDS, validate_page_bounds, validate_vec_bound};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
 use crate::middleware::{RequireQueueManage, RequireQueueView, ServerState};
@@ -40,6 +40,8 @@ use crate::proxy::RequestContext;
 pub struct BlocklistEntryResponse {
     pub id: BlocklistId,
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -53,6 +55,7 @@ impl From<BlocklistEntryView> for BlocklistEntryResponse {
         Self {
             id: v.id,
             media_item_id: v.media_item_id,
+            episode_ids: v.episode_ids,
             indexer_name: v.indexer_name,
             protocol: v.protocol,
             release_title: v.release_title,
@@ -66,6 +69,8 @@ impl From<BlocklistEntryView> for BlocklistEntryResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AddBlocklistBody {
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default)]
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -100,6 +105,8 @@ pub struct ActivityHistoryResponse {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub episode_id: Option<EpisodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_ids: Vec<EpisodeId>,
     pub tracked_download_id: Option<TrackedDownloadId>,
     pub source_title: String,
     pub quality: Option<String>,
@@ -119,6 +126,7 @@ impl From<ActivityHistoryView> for ActivityHistoryResponse {
             media_item_id: v.media_item_id,
             version_target_id: v.version_target_id,
             episode_id: v.episode_id,
+            episode_ids: v.episode_ids,
             tracked_download_id: v.tracked_download_id,
             source_title: v.source_title,
             quality: v.quality,
@@ -267,11 +275,13 @@ async fn add_blocklist(
     state
         .check_interactive_rate_limit("downloads.blocklist.add", principal.user_id)
         .await?;
+    validate_vec_bound("episode_ids", body.episode_ids.len(), MAX_EPISODE_IDS)?;
     let saved = state
         .runtime
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: body.media_item_id,
+            episode_ids: body.episode_ids,
             indexer_name: body.indexer_name,
             protocol: body.protocol,
             release_title: body.release_title,
@@ -412,15 +422,28 @@ async fn mark_history_failed(
     if q.trigger_search
         && let Some(tid) = res.version_target_id
     {
+        let mut payload = json!({ "version_target_id": tid.as_i64() });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(s) = res.season_number {
+                obj.insert("season".to_string(), json!(s));
+            }
+            if let Some(e) = res.episode_number {
+                obj.insert("episode".to_string(), json!(e));
+            }
+        }
         match state
             .runtime
             .jobs
             .enqueue(EnqueueJobRequest {
                 kind: JOB_TARGET_SEARCH.to_string(),
                 queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                dedup_key: Some(target_search_scoped_dedup_key(
+                    tid.as_i64(),
+                    res.season_number,
+                    res.episode_number,
+                )),
                 priority: 10,
-                payload: json!({ "version_target_id": tid.as_i64() }),
+                payload,
                 max_attempts: 1,
                 created_by_user_id: Some(principal.user_id),
             })

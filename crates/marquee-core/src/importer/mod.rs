@@ -702,11 +702,20 @@ impl ImportService {
                 let client_name = client_name.clone();
                 let details_json = details_json.clone();
                 Box::pin(async move {
-                    activity_history::ActiveModel {
+                    let ep_ids = if let Some(td_id) = tracked_download_id {
+                        crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                            tx, td_id,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let hist = activity_history::ActiveModel {
                         event_type: Set(ActivityEventType::ImportFailed.as_str().to_string()),
                         media_item_id: Set(Some(media_item_id)),
                         version_target_id: Set(Some(target_id)),
-                        episode_id: Set(None),
+                        episode_id: Set(ep_ids.first().copied()),
                         tracked_download_id: Set(tracked_download_id),
                         source_title: Set(source_title),
                         quality: Set(None),
@@ -719,6 +728,10 @@ impl ImportService {
                         ..Default::default()
                     }
                     .insert(tx)
+                    .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx, hist.id, &ep_ids,
+                    )
                     .await?;
                     Ok::<_, CoreError>(())
                 })

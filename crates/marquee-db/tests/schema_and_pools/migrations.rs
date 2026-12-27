@@ -2308,5 +2308,313 @@ async fn migration_000028_sonarr_radarr_parity_track_a_roundtrip_and_constraints
     assert!(fk_rows.is_empty(), "zero FK violations after m0028 roundtrip");
 }
 
+#[tokio::test]
+async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::{
+        activity_history, activity_history_episodes, download_blocklist,
+        download_blocklist_episodes, download_clients, episodes, pending_delayed_grabs, seasons,
+        tracked_downloads,
+    };
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0032_parity.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    let (dc_id, hist_id, bl_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("M0032 Lib".to_string()),
+                    media_type: Set("series".to_string()),
+                    scan_quality_profile_mode: Set("best_match".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/m0032".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("M0032 Show".to_string()),
+                    original_title: Set(Some("M0032 Original".to_string())),
+                    sort_title: Set("m0032 show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("M0032 Show".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    monitor_new_items: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep = episodes::ActiveModel {
+                    media_item_id: Set(item.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    tvdb_id: Set(Some(991122)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let dc = download_clients::ActiveModel {
+                    name: Set("M0032 qBit".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pdg = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(item.id),
+                    version_target_id: Set(vt.id),
+                    download_client_id: Set(Some(dc.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.mkv".to_string()),
+                    download_url_enc: Set("enc:url".to_string()),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(now),
+                    grab_after_at: Set(now),
+                    state: Set("pending".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                marquee_db::entities::pending_delayed_grab_episodes::ActiveModel {
+                    pending_grab_id: Set(pdg.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                // Seed an imported_seeding row and confirm a new active row with same (client_id, external_id) succeeds.
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("hash-m0032".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.mkv".to_string()),
+                    state: Set("imported_seeding".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("hash-m0032".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.regrab.mkv".to_string()),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let hist = activity_history::ActiveModel {
+                    event_type: Set("grabbed".to_string()),
+                    media_item_id: Set(Some(item.id)),
+                    version_target_id: Set(Some(vt.id)),
+                    source_title: Set("M0032.S01E01.mkv".to_string()),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history_episodes::ActiveModel {
+                    activity_history_id: Set(hist.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                let bl = download_blocklist::ActiveModel {
+                    media_item_id: Set(Some(item.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.bad.mkv".to_string()),
+                    reason: Set("manual".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                download_blocklist_episodes::ActiveModel {
+                    blocklist_id: Set(bl.id),
+                    episode_id: Set(ep.id),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((dc.id, hist.id, bl.id))
+            })
+        })
+        .await
+        .expect("m0032 inserts including imported_seeding + active sibling must succeed");
+
+    // A second downloading row with the same (client_id, external_id) must still be rejected.
+    let dup_active = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some("hash-m0032".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.dup.mkv".to_string()),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(
+        dup_active.is_err(),
+        "uq_td_active_client_ext must reject two active downloading rows"
+    );
+
+    // Deleting history/blocklist rows cascades to episode join tables.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                activity_history::Entity::delete_by_id(hist_id).exec(tx).await?;
+                download_blocklist::Entity::delete_by_id(bl_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        activity_history_episodes::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        download_blocklist_episodes::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    // Pre-m0032 uq_td_active_client_ext included 'imported_seeding'; transition the sibling
+    // row to terminal before verifying down() restores the stricter legacy unique index.
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "UPDATE tracked_downloads SET state = 'removed' WHERE release_title = 'M0032.S01E01.regrab.mkv';"
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0032::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0032::up re-apply must succeed cleanly");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after m0032 roundtrip");
+
+    let pdge_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt FROM pending_delayed_grab_episodes;".to_string(),
+        ))
+        .await
+        .unwrap();
+    let pdge_cnt: i64 = pdge_rows[0].try_get("", "cnt").unwrap();
+    assert_eq!(
+        pdge_cnt, 1,
+        "m0032::down SQLite table rebuild must preserve pending_delayed_grab_episodes rows"
+    );
+}
+
 
 

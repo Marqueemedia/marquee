@@ -506,6 +506,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -526,6 +527,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
                     episodes: vec![
                         UpsertEpisodeInput {
                             episode_number: 1,
+                            tvdb_id: None,
                             absolute_number: Some(1),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -538,6 +540,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
                         },
                         UpsertEpisodeInput {
                             episode_number: 2,
+                            tvdb_id: None,
                             absolute_number: Some(2),
                             scene_season_number: None,
                             scene_episode_number: None,
@@ -993,6 +996,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: Some(m1_target.summary.media_item_id),
+            episode_ids: Vec::new(),
             indexer_name: Some("TestIdx".to_string()),
             protocol: DownloadProtocol::Torrent,
             release_title: "Inception.2010.BAD.mkv".to_string(),
@@ -1005,6 +1009,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: Some(s1_target.summary.media_item_id),
+            episode_ids: Vec::new(),
             indexer_name: Some("TestIdx".to_string()),
             protocol: DownloadProtocol::Usenet,
             release_title: "Andor.S01E01.BAD.nzb".to_string(),
@@ -1653,6 +1658,7 @@ async fn nzb360_dashboard_widgets_payload_contract() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1718,6 +1724,7 @@ async fn nzb360_dashboard_widgets_payload_contract() {
                 air_date: Some(release_day.clone()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1756,6 +1763,7 @@ async fn nzb360_dashboard_widgets_payload_contract() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -2015,6 +2023,7 @@ async fn local_artwork_cache_v1_and_mediacover_end_to_end() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

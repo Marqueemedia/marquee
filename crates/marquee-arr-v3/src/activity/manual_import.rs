@@ -4,7 +4,7 @@
 //! inspection DTOs. Does *not* perform filesystem transfers or DB imports directly (`marquee-core`).
 //! Invariant: pure DTO translation; zero direct SeaORM queries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -15,13 +15,15 @@ use serde_json::{Value, json};
 use marquee_core::{
     AppRuntime, AuditContext, AuthPrincipal, ImportFileRequest, ImportMode,
 };
-use marquee_domain::{EpisodeId, MediaType, VersionTargetId};
+use marquee_domain::quality::ScoreContext;
+use marquee_domain::{EpisodeId, MediaType, QualityProfileId, VersionTargetId};
 
 use crate::media::{
-    arr_quality_payload, format_target_episodes_arr, load_mediacover_ctx,
-    load_scoped_target_and_item, load_target_detail_and_item_map, movie_to_arr_json,
-    series_to_arr_json,
+    arr_languages_from_parsed, arr_quality_payload, format_target_episodes_arr,
+    load_mediacover_ctx, load_scoped_target_and_item, load_target_detail_and_item_map,
+    movie_to_arr_json, series_to_arr_json,
 };
+use crate::quality::arr_custom_formats_for_parsed;
 use crate::{
     ArrAuditContext, ArrError, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScope,
     ArrScopeExt,
@@ -168,6 +170,23 @@ pub async fn manual_import_scan(
     )
     .await?;
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+    let mut profile_scores_map: HashMap<QualityProfileId, HashMap<i64, i32>> = HashMap::new();
+    let distinct_pids: HashSet<QualityProfileId> = detail_map
+        .values()
+        .filter_map(|(detail, _)| detail.summary.quality_profile_id)
+        .collect();
+    for pid in distinct_pids {
+        if let Ok(profile) = runtime.quality.get_profile(pid).await
+            && !profile.simple_config.as_ref().is_some_and(|c| c.enabled)
+        {
+            let scores: HashMap<i64, i32> = profile
+                .format_scores
+                .into_iter()
+                .map(|(cf_id, score)| (cf_id.as_i64(), score))
+                .collect();
+            profile_scores_map.insert(pid, scores);
+        }
+    }
 
     let items: Vec<Value> = candidates
         .into_iter()
@@ -209,6 +228,8 @@ pub async fn manual_import_scan(
                     false,
                     None,
                     None,
+                    None,
+                    None,
                 );
                 if rich.is_empty() {
                     c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect()
@@ -219,6 +240,31 @@ pub async fn manual_import_scan(
                 c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect()
             };
 
+            let cf_ctx = ScoreContext {
+                size_bytes: Some(c.size_bytes),
+                original_language: tid_opt
+                    .and_then(|tid| detail_map.get(&tid))
+                    .and_then(|(_, item)| item.original_language.as_deref()),
+                ..Default::default()
+            };
+            let matched_cfs = arr_custom_formats_for_parsed(
+                &c.name,
+                &c.parsed,
+                &cf_ctx,
+                cover_ctx.ruleset.as_deref(),
+            );
+            let cf_score: i32 = tid_opt
+                .and_then(|tid| detail_map.get(&tid))
+                .and_then(|(detail, _)| detail.summary.quality_profile_id)
+                .and_then(|pid| profile_scores_map.get(&pid))
+                .map(|scores| {
+                    matched_cfs
+                        .iter()
+                        .filter_map(|cf| cf.get("id").and_then(Value::as_i64))
+                        .filter_map(|id| scores.get(&id).copied())
+                        .fold(0i32, i32::saturating_add)
+                })
+                .unwrap_or(0);
             let mut obj = json!({
                 "id": (idx as i64) + 1,
                 "path": c.path,
@@ -230,10 +276,10 @@ pub async fn manual_import_scan(
                 "seriesId": series_id,
                 "seasonNumber": c.parsed.season,
                 "episodes": episodes_json,
-                "languages": [{ "id": 1, "name": "English" }],
+                "languages": arr_languages_from_parsed(&c.parsed),
                 "quality": arr_quality_payload(Some(&c.quality)),
-                "customFormats": [],
-                "customFormatScore": 0,
+                "customFormats": matched_cfs,
+                "customFormatScore": cf_score,
                 "indexerFlags": 0,
                 "releaseGroup": c.parsed.release_group,
                 "rejections": rejections,

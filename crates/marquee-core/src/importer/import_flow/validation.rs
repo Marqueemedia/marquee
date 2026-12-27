@@ -268,15 +268,32 @@ pub(super) fn collect_superseded_entries(
             .collect();
     }
     let req_ep_set: HashSet<i64> = ep_ids_raw.iter().copied().collect();
-    ctx.existing_files
-        .iter()
-        .filter(|f| {
-            ctx.file_ep_map
-                .get(&f.id)
-                .is_some_and(|eps| !eps.is_empty() && eps.iter().all(|id| req_ep_set.contains(id)))
-        })
-        .map(|f| (f.id, f.relative_path.clone()))
-        .collect()
+    let mut superseded: Vec<(i64, String)> = Vec::new();
+    let mut superseded_ids: HashSet<i64> = HashSet::new();
+    for f in &ctx.existing_files {
+        let Some(eps) = ctx.file_ep_map.get(&f.id) else {
+            continue;
+        };
+        if eps.is_empty() || !eps.iter().any(|id| req_ep_set.contains(id)) {
+            continue;
+        }
+        // Exclude already-superseded files so two overlapping multi-ep files never mutually
+        // justify deleting each other and destroying an uncovered episode.
+        let other_covered: HashSet<i64> = ctx
+            .existing_files
+            .iter()
+            .filter(|other| other.id != f.id && !superseded_ids.contains(&other.id))
+            .flat_map(|other| ctx.file_ep_map.get(&other.id).into_iter().flatten().copied())
+            .collect();
+        if eps
+            .iter()
+            .all(|id| req_ep_set.contains(id) || other_covered.contains(id))
+        {
+            superseded_ids.insert(f.id);
+            superseded.push((f.id, f.relative_path.clone()));
+        }
+    }
+    superseded
 }
 
 pub(super) fn resolve_transfer_mode(mode: ImportMode, use_hardlinks: bool) -> TransferMode {
@@ -397,5 +414,141 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_ffprobe_verdict(Ok(valid)).unwrap().is_some());
+    }
+
+    #[test]
+    fn collect_superseded_entries_handles_multi_ep_covered_by_other_files() {
+        use chrono::Utc;
+        use marquee_db::entities::{media_files, media_items, root_folders, version_targets};
+
+        let now = Utc::now().fixed_offset();
+        let make_file = |id: i64, path: &str| media_files::Model {
+            id,
+            version_target_id: 1,
+            relative_path: path.to_string(),
+            size_bytes: 1000,
+            resolution: Some("1080p".into()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            indexer_flags_json: None,
+            revision: None,
+            part_number: None,
+            media_info_json: None,
+            discovered_at: now,
+        };
+        let base_ctx = |files: Vec<media_files::Model>, file_ep_map| TargetImportContext {
+            target: version_targets::Model {
+                id: 1,
+                media_item_id: 1,
+                library_id: 1,
+                root_folder_id: 1,
+                label: "Default".into(),
+                folder_path: "Show".into(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: "all".into(),
+                monitor_new_items: "all".into(),
+                edition: None,
+                preferred_language: None,
+                minimum_availability: "released".into(),
+                use_season_folders: true,
+                source_kind: "manual".into(),
+                file_count: files.len() as i32,
+                total_size_bytes: 0,
+                monitored_episode_count: 2,
+                available_episode_count: 2,
+                missing_monitored_count: 0,
+                best_resolution: None,
+                best_hdr: None,
+                cutoff_met: false,
+                last_searched_at: None,
+                routing_mode: "manual".into(),
+                routed_by_rule_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            root_folder: root_folders::Model {
+                id: 1,
+                library_id: 1,
+                path: "/tv".into(),
+                is_default: true,
+                created_at: now,
+            },
+            media_item: media_items::Model {
+                id: 1,
+                media_type: "series".into(),
+                title: "Show".into(),
+                original_title: None,
+                sort_title: "show".into(),
+                year: Some(2025),
+                overview: None,
+                status: "continuing".into(),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(45),
+                content_rating: None,
+                tmdb_rating: None,
+                tmdb_votes: None,
+                imdb_rating: None,
+                imdb_votes: None,
+                original_language: None,
+                collection_id: None,
+                last_metadata_sync_at: None,
+                metadata_refresh_failed_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+            series_detail: None,
+            collection_name: None,
+            original_title: None,
+            external_ids: vec![],
+            item_episodes: Vec::new(),
+            existing_files: files,
+            file_ep_map,
+            sibling_target_count: 1,
+        };
+
+        // Combined S01E01E02 (file 1 -> [10, 20]), importing E01 alone -> keep file 1.
+        let mut map1 = HashMap::new();
+        map1.insert(1, vec![10, 20]);
+        let ctx1 = base_ctx(vec![make_file(1, "S01E01E02.mkv")], map1);
+        assert!(collect_superseded_entries(&ctx1, &[10], true).is_empty());
+
+        // Combined S01E01E02 (file 1 -> [10, 20]) + E01 already covered by file 2 -> [10]; importing E02 supersedes file 1.
+        let mut map2 = HashMap::new();
+        map2.insert(1, vec![10, 20]);
+        map2.insert(2, vec![10]);
+        let ctx2 = base_ctx(
+            vec![make_file(1, "S01E01E02.mkv"), make_file(2, "S01E01.mkv")],
+            map2,
+        );
+        assert_eq!(
+            collect_superseded_entries(&ctx2, &[20], true),
+            vec![(1, "S01E01E02.mkv".to_string())]
+        );
+
+        // Two overlapping multi-ep files covering [10, 20]; importing [10] must only supersede ONE
+        // so episode 20 remains covered by the surviving file.
+        let mut map3 = HashMap::new();
+        map3.insert(1, vec![10, 20]);
+        map3.insert(2, vec![10, 20]);
+        let ctx3 = base_ctx(
+            vec![
+                make_file(1, "S01E01E02.a.mkv"),
+                make_file(2, "S01E01E02.b.mkv"),
+            ],
+            map3,
+        );
+        assert_eq!(collect_superseded_entries(&ctx3, &[10], true).len(), 1);
     }
 }

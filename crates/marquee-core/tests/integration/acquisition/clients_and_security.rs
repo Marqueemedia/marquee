@@ -188,6 +188,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
         .acquisition
         .add_blocklist_entry(AddBlocklistInput {
             media_item_id: None,
+            episode_ids: Vec::new(),
             indexer_name: Some("Main Torznab".to_string()),
             protocol: DownloadProtocol::Torrent,
             release_title: "Bad.Release.2024.1080p-FAKE".to_string(),
@@ -1207,6 +1208,7 @@ async fn prowlarr_origin_binding_history_media_types_and_idempotent_mark_failed(
     rt.acquisition
         .add_blocklist_entry(marquee_core::AddBlocklistInput {
             media_item_id: Some(item.id),
+            episode_ids: Vec::new(),
             indexer_name: Some("Idx".to_string()),
             protocol: DownloadProtocol::Torrent,
             release_title: "Dune.Part.Two.2024.1080p.BluRay-GRP".to_string(),
@@ -1343,8 +1345,17 @@ async fn cross_seed_outbox_handler_dispatches_normalized_info_hash_and_api_key()
         .and(path("/api/webhook"))
         .and(header("x-api-key", "cs-secret-key"))
         .and(body_json(json!({
-            "path": "/media/Movies/Dune (2024)/Dune.mkv",
             "infoHash": "abcdef0123456789abcdef0123456789abcdef01"
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&cs_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhook"))
+        .and(header("x-api-key", "cs-secret-key"))
+        .and(body_json(json!({
+            "path": "/media/Movies/Dune (2024)/Dune.mkv"
         })))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
@@ -1367,7 +1378,7 @@ async fn cross_seed_outbox_handler_dispatches_normalized_info_hash_and_api_key()
     );
     let cancel = CancellationToken::new();
 
-    // Invalid path rejected.
+    // Invalid path and invalid hash rejected.
     let bad = handler
         .dispatch_with_cancel(
             marquee_core::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
@@ -1377,13 +1388,26 @@ async fn cross_seed_outbox_handler_dispatches_normalized_info_hash_and_api_key()
         .await;
     assert!(bad.is_err());
 
-    // Valid payload delivers normalized lowercase infoHash and X-Api-Key.
+    // Valid info_hash delivers ONLY normalized lowercase infoHash and X-Api-Key (Cross-Seed v6).
     handler
         .dispatch_with_cancel(
             marquee_core::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
             &json!({
                 "path": "/media/Movies/Dune (2024)/Dune.mkv",
                 "info_hash": "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    // Missing/invalid info_hash falls back to path-only payload.
+    handler
+        .dispatch_with_cancel(
+            marquee_core::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
+            &json!({
+                "path": "/media/Movies/Dune (2024)/Dune.mkv",
+                "info_hash": "not-hex"
             }),
             &cancel,
         )

@@ -1,283 +1,42 @@
 //! Arr v3 `/history` and `/history/since` DTO bridge delegating to `AcquisitionService`.
 //!
 //! Owns translating Arr history query filters (`movieId`, `seriesId`, `episodeId`, `eventType`)
-//! and pagination into `marquee-core` history views. Does *not* query SeaORM directly.
+//! and pagination into `marquee-core` history views. Delegates record formatting and sorting to
+//! `history::mapping`. Does *not* query SeaORM directly.
 //! Invariant: short-circuits inapplicable episode queries on Radarr profiles before paginating.
 
-use std::collections::{HashMap, HashSet};
+mod mapping;
+
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::Json;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
-use serde_json::{Map, Value, json};
+use axum::extract::State;
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
 
-use marquee_core::jobs::target_search_dedup_key;
+use marquee_core::jobs::target_search_scoped_dedup_key;
 use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AppRuntime, EnqueueJobRequest, JOB_TARGET_SEARCH,
     PageRequest,
 };
-use marquee_domain::parser::parse_release_name;
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, MediaType, QueueClass, VersionTargetId,
 };
 
-use crate::media::{
-    arr_quality_payload, format_single_episode_arr, load_mediacover_ctx,
-    load_scoped_target_and_item, load_target_detail_and_item_map, movie_to_arr_json,
-    series_to_arr_json,
-};
+use crate::media::load_scoped_target_and_item;
 use crate::{
     ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
     ArrScopeExt,
 };
 
-use super::{
-    EmbedOptions, arr_page_response, load_target_scope_map_for_ids, scope_media_types,
+use super::{EmbedOptions, arr_page_response, load_target_scope_map_for_ids, scope_media_types};
+use mapping::{
+    flatten_arr_history_data, format_history_records, parse_event_type_filters,
+    parse_since_datetime, sort_history_records,
 };
 
 const MAX_HISTORY_FILTER_SCAN_PAGES: u64 = 20;
-
-fn flatten_arr_history_data(h: &ActivityHistoryView) -> (Value, String) {
-    let mut out = Map::new();
-    let mut external_download_id: Option<String> = None;
-    if let Value::Object(map) = &h.details {
-        for (k, v) in map {
-            let s = match v {
-                Value::Null => continue,
-                Value::String(s) => s.clone(),
-                Value::Bool(b) => b.to_string(),
-                Value::Number(n) => n.to_string(),
-                other => other.to_string(),
-            };
-            if k == "external_id" && !s.is_empty() {
-                external_download_id = Some(s.clone());
-            }
-            out.insert(k.clone(), Value::String(s));
-        }
-    }
-    if let Some(ref idx) = h.indexer_name
-        && !idx.is_empty()
-    {
-        out.entry("indexer".to_string())
-            .or_insert_with(|| Value::String(idx.clone()));
-    }
-    if let Some(ref dc) = h.download_client_name
-        && !dc.is_empty()
-    {
-        out.entry("downloadClient".to_string())
-            .or_insert_with(|| Value::String(dc.clone()));
-        out.entry("downloadClientName".to_string())
-            .or_insert_with(|| Value::String(dc.clone()));
-    }
-    if let Some(proto) = h.protocol {
-        out.entry("protocol".to_string())
-            .or_insert_with(|| Value::String(proto.as_str().to_string()));
-    }
-    if let Some(sz) = out.get("size_bytes").cloned() {
-        out.entry("size".to_string()).or_insert(sz);
-    }
-    if let Some(dest) = out.get("destination_path").or_else(|| out.get("imported_path")).cloned() {
-        out.entry("importedPath".to_string()).or_insert(dest);
-    }
-    if let Some(src) = out.get("source_path").or_else(|| out.get("dropped_path")).cloned() {
-        out.entry("droppedPath".to_string()).or_insert(src);
-    }
-    if let Some(err) = out.get("error").or_else(|| out.get("reason")).cloned() {
-        out.entry("message".to_string()).or_insert(err);
-    }
-    if !out.contains_key("releaseGroup")
-        && let Some(rg) = parse_release_name(&h.source_title).release_group
-    {
-        out.insert("releaseGroup".to_string(), Value::String(rg));
-    }
-    let download_id = external_download_id
-        .or_else(|| h.tracked_download_id.map(|t| t.to_string()))
-        .unwrap_or_default();
-    (Value::Object(out), download_id)
-}
-
-fn history_event_type_to_arr(event_type: ActivityEventType, is_movie: bool) -> &'static str {
-    match event_type {
-        ActivityEventType::Grabbed => "grabbed",
-        ActivityEventType::Imported | ActivityEventType::Upgraded => "downloadFolderImported",
-        ActivityEventType::Failed
-        | ActivityEventType::ImportFailed
-        | ActivityEventType::Blocklisted => "downloadFailed",
-        ActivityEventType::Deleted => {
-            if is_movie {
-                "movieFileDeleted"
-            } else {
-                "episodeFileDeleted"
-            }
-        }
-        ActivityEventType::Relocated => {
-            if is_movie {
-                "movieFileRenamed"
-            } else {
-                "episodeFileRenamed"
-            }
-        }
-    }
-}
-
-fn parse_event_type_filters(raw_values: &[String]) -> HashSet<ActivityEventType> {
-    let mut set = HashSet::new();
-    for raw in raw_values {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "grabbed" => {
-                set.insert(ActivityEventType::Grabbed);
-            }
-            "2"
-            | "3"
-            | "downloadfolderimported"
-            | "moviefolderimported"
-            | "seriesfolderimported"
-            | "imported"
-            | "upgraded" => {
-                set.insert(ActivityEventType::Imported);
-                set.insert(ActivityEventType::Upgraded);
-            }
-            "4" | "downloadfailed" | "failed" | "import_failed" | "blocklisted" => {
-                set.insert(ActivityEventType::Failed);
-                set.insert(ActivityEventType::ImportFailed);
-                set.insert(ActivityEventType::Blocklisted);
-            }
-            "5" | "moviefiledeleted" | "episodefiledeleted" | "deleted" => {
-                set.insert(ActivityEventType::Deleted);
-            }
-            "6" | "moviefilerenamed" | "episodefilerenamed" | "relocated" => {
-                set.insert(ActivityEventType::Relocated);
-            }
-            _ => {}
-        }
-    }
-    set
-}
-
-fn parse_since_datetime(raw: &str) -> Result<DateTime<Utc>, ArrError> {
-    let trimmed = raw.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(dt.with_timezone(&Utc));
-    }
-    if let Some(date_part) = trimmed.get(..10)
-        && let Ok(d) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
-        && let Some(dt) = d.and_hms_opt(0, 0, 0)
-    {
-        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
-    }
-    Err(ArrError::bad_request(format!(
-        "Invalid 'date' parameter '{raw}'"
-    )))
-}
-
-async fn format_history_records(
-    runtime: &AppRuntime,
-    scope: ArrScope,
-    items: Vec<ActivityHistoryView>,
-    embed: EmbedOptions,
-) -> Result<Vec<Value>, ArrError> {
-    let fixed_scope_is_movie: Option<bool> = match scope {
-        ArrScope::Radarr => Some(true),
-        ArrScope::Sonarr => Some(false),
-        ArrScope::Library(lib_id) => {
-            let lib = runtime.libraries.get(lib_id).await?;
-            Some(lib.media_type == MediaType::Movie)
-        }
-        ArrScope::Unified => None,
-    };
-    let unified_target_map = if fixed_scope_is_movie.is_none() {
-        let target_ids = items
-            .iter()
-            .filter(|h| h.episode_id.is_none())
-            .filter_map(|h| h.version_target_id);
-        load_target_scope_map_for_ids(runtime, target_ids).await?
-    } else {
-        HashMap::new()
-    };
-    let cover_ctx = load_mediacover_ctx(runtime, scope).await;
-    let (detail_map, rf_map) = if embed.any() {
-        let tids = items.iter().filter_map(|h| h.version_target_id);
-        load_target_detail_and_item_map(runtime, tids).await?
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
-
-    Ok(items
-        .into_iter()
-        .map(|h| {
-            let is_movie = match fixed_scope_is_movie {
-                Some(v) => v,
-                None => {
-                    if h.episode_id.is_some() {
-                        false
-                    } else if let Some(tid) = h.version_target_id
-                        && let Some((_, mt)) = unified_target_map.get(&tid.as_i64())
-                    {
-                        *mt == MediaType::Movie
-                    } else {
-                        true
-                    }
-                }
-            };
-            let event_type = history_event_type_to_arr(h.event_type, is_movie);
-            let tid_opt = h.version_target_id.map(|v| v.as_i64());
-            let eid_opt = h.episode_id.map(|e| e.as_i64());
-            let (data_obj, download_id) = flatten_arr_history_data(&h);
-            let mut obj = json!({
-                "id": h.id.as_i64(),
-                "sourceTitle": h.source_title,
-                "languages": [{ "id": 1, "name": "English" }],
-                "quality": arr_quality_payload(h.quality.as_deref()),
-                "customFormats": [],
-                "customFormatScore": h.custom_format_score.unwrap_or(0),
-                "qualityCutoffNotMet": false,
-                "date": h.created_at,
-                "eventType": event_type,
-                "downloadId": download_id,
-                "data": data_obj,
-            });
-            if let Some(map) = obj.as_object_mut() {
-                if is_movie {
-                    map.insert("movieId".to_string(), json!(tid_opt.unwrap_or(0)));
-                } else {
-                    map.insert("seriesId".to_string(), json!(tid_opt.unwrap_or(0)));
-                    map.insert("episodeId".to_string(), json!(eid_opt.unwrap_or(0)));
-                }
-                if let Some(tid) = tid_opt
-                    && let Some((detail, item)) = detail_map.get(&tid)
-                {
-                    if is_movie && embed.include_movie {
-                        map.insert(
-                            "movie".to_string(),
-                            movie_to_arr_json(detail, item, &rf_map, &cover_ctx),
-                        );
-                    }
-                    if !is_movie && embed.include_series {
-                        map.insert(
-                            "series".to_string(),
-                            series_to_arr_json(detail, item, &rf_map, &cover_ctx),
-                        );
-                    }
-                    if !is_movie
-                        && embed.include_episode
-                        && let Some(eid) = eid_opt
-                        && let Some(ep) = format_single_episode_arr(
-                            detail,
-                            item,
-                            eid,
-                            embed.include_episode_file,
-                            Some(&rf_map),
-                        )
-                    {
-                        map.insert("episode".to_string(), ep);
-                    }
-                }
-            }
-            obj
-        })
-        .collect())
-}
 
 async fn fetch_filtered_history(
     runtime: &AppRuntime,
@@ -308,9 +67,9 @@ async fn fetch_filtered_history(
                 break;
             }
             if let Some(allow_eps) = episode_ids
-                && !h
-                    .episode_id
-                    .is_some_and(|e| allow_eps.contains(&e.as_i64()))
+                && !(h.episode_ids.iter().any(|e| allow_eps.contains(&e.as_i64()))
+                    || h.episode_id
+                        .is_some_and(|e| allow_eps.contains(&e.as_i64())))
             {
                 continue;
             }
@@ -331,54 +90,7 @@ async fn fetch_filtered_history(
     Ok(out)
 }
 
-fn sort_history_records(records: &mut [Value], q: &ArrQuery) {
-    let key = q
-        .sort_key()
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if key.is_empty() {
-        return;
-    }
-    let asc = matches!(
-        q.sort_direction()
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("ascending" | "asc")
-    );
-    records.sort_by(|a, b| {
-        let ord = match key.as_str() {
-            "date" => a
-                .get("date")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(b.get("date").and_then(Value::as_str).unwrap_or("")),
-            "sourcetitle" => a
-                .get("sourceTitle")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(
-                    &b.get("sourceTitle")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                ),
-            "eventtype" => a
-                .get("eventType")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(b.get("eventType").and_then(Value::as_str).unwrap_or("")),
-            "downloadid" => a
-                .get("downloadId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(b.get("downloadId").and_then(Value::as_str).unwrap_or("")),
-            _ => std::cmp::Ordering::Equal,
-        };
-        if asc { ord } else { ord.reverse() }
-    });
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn paginate_filtered_history_response(
     runtime: &AppRuntime,
     scope: ArrScope,
@@ -387,6 +99,7 @@ async fn paginate_filtered_history_response(
     page_size: u64,
     filtered: Vec<ActivityHistoryView>,
     embed: EmbedOptions,
+    queried_episode_ids: Option<&HashSet<i64>>,
 ) -> Result<Json<Value>, ArrError> {
     let total = filtered.len() as u64;
     let offset = usize::try_from((page_num - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
@@ -395,7 +108,8 @@ async fn paginate_filtered_history_response(
         .skip(offset)
         .take(page_size as usize)
         .collect();
-    let mut records = format_history_records(runtime, scope, slice, embed).await?;
+    let mut records =
+        format_history_records(runtime, scope, slice, embed, queried_episode_ids).await?;
     sort_history_records(&mut records, q);
     Ok(Json(arr_page_response(
         q,
@@ -501,11 +215,25 @@ pub async fn list_history(
             )
             .await?;
             return paginate_filtered_history_response(
-                &runtime, scope, &q, page_num, page_size, filtered, embed,
+                &runtime,
+                scope,
+                &q,
+                page_num,
+                page_size,
+                filtered,
+                embed,
+                episode_ids.as_ref(),
             )
             .await;
         }
-        let mut records = format_history_records(&runtime, scope, page.items, embed).await?;
+        let mut records = format_history_records(
+            &runtime,
+            scope,
+            page.items,
+            embed,
+            episode_ids.as_ref(),
+        )
+        .await?;
         sort_history_records(&mut records, &q);
         return Ok(Json(arr_page_response(
             &q,
@@ -535,8 +263,17 @@ pub async fn list_history(
         None,
     )
     .await?;
-    paginate_filtered_history_response(&runtime, scope, &q, page_num, page_size, filtered, embed)
-        .await
+    paginate_filtered_history_response(
+        &runtime,
+        scope,
+        &q,
+        page_num,
+        page_size,
+        filtered,
+        embed,
+        episode_ids.as_ref(),
+    )
+    .await
 }
 
 pub async fn list_history_since(
@@ -570,7 +307,8 @@ pub async fn list_history_since(
     )
     .await?;
     let records =
-        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q)).await?;
+        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q), None)
+            .await?;
     Ok(Json(Value::Array(records)))
 }
 
@@ -613,7 +351,8 @@ pub async fn list_history_movie(
     )
     .await?;
     let records =
-        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q)).await?;
+        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q), None)
+            .await?;
     Ok(Json(Value::Array(records)))
 }
 
@@ -663,8 +402,14 @@ pub async fn list_history_series(
         None,
     )
     .await?;
-    let records =
-        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q)).await?;
+    let records = format_history_records(
+        &runtime,
+        scope,
+        filtered,
+        EmbedOptions::from_query(&q),
+        season_ep_filter.as_ref(),
+    )
+    .await?;
     Ok(Json(Value::Array(records)))
 }
 
@@ -706,17 +451,27 @@ pub async fn mark_history_failed(
             "version_target_id": tid.as_i64(),
             "arr_scope": scope.scope_tag(),
         });
-        if let Some(lib_id) = scope.library_id()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("library_id".to_string(), json!(lib_id.as_i64()));
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(s) = res.season_number {
+                obj.insert("season".to_string(), json!(s));
+            }
+            if let Some(e) = res.episode_number {
+                obj.insert("episode".to_string(), json!(e));
+            }
+            if let Some(lib_id) = scope.library_id() {
+                obj.insert("library_id".to_string(), json!(lib_id.as_i64()));
+            }
         }
         match runtime
             .jobs
             .enqueue(EnqueueJobRequest {
                 kind: JOB_TARGET_SEARCH.to_string(),
                 queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                dedup_key: Some(target_search_scoped_dedup_key(
+                    tid.as_i64(),
+                    res.season_number,
+                    res.episode_number,
+                )),
                 priority: 10,
                 payload,
                 max_attempts: 1,
@@ -755,18 +510,43 @@ pub async fn mark_history_failed(
 
 #[cfg(test)]
 mod tests {
+    use super::mapping::history_event_type_to_arr;
     use super::*;
 
     #[test]
     fn history_event_types_emit_exact_arr_camel_case() {
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Grabbed, true), "grabbed");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Imported, true), "downloadFolderImported");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Upgraded, false), "downloadFolderImported");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Failed, true), "downloadFailed");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Deleted, true), "movieFileDeleted");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Deleted, false), "episodeFileDeleted");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Relocated, true), "movieFileRenamed");
-        assert_eq!(history_event_type_to_arr(ActivityEventType::Relocated, false), "episodeFileRenamed");
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Grabbed, true),
+            "grabbed"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Imported, true),
+            "downloadFolderImported"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Upgraded, false),
+            "downloadFolderImported"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Failed, true),
+            "downloadFailed"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Deleted, true),
+            "movieFileDeleted"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Deleted, false),
+            "episodeFileDeleted"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Relocated, true),
+            "movieFileRenamed"
+        );
+        assert_eq!(
+            history_event_type_to_arr(ActivityEventType::Relocated, false),
+            "episodeFileRenamed"
+        );
     }
 
     #[test]

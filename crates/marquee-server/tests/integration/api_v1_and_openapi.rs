@@ -1564,3 +1564,198 @@ async fn schemathesis_regression_guards() {
         assert_eq!(st, StatusCode::FORBIDDEN, "Viewer must get 403 before JSON parsing: {body}");
     }
 }
+
+#[tokio::test]
+async fn creating_anime_library_enqueues_anime_mapping_sync() {
+    let (_dir, _rt, app) = test_env().await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cookie = admin_cookie.expect("session cookie");
+    let hdrs = [("Cookie", cookie.as_str()), ("X-Requested-With", "Marquee")];
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &hdrs,
+        Some(json!({
+            "name": "Anime",
+            "media_type": "anime",
+            "root_folders": ["/tmp/anime-lib"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body={body}");
+
+    let (st, _, _, jobs) = send(&app, Method::GET, "/api/v1/jobs", &hdrs, None).await;
+    assert_eq!(st, StatusCode::OK, "body={jobs}");
+    let items = jobs["items"].as_array().cloned().unwrap_or_default();
+    assert!(
+        items.iter().any(|j| j["kind"] == "anime_mapping_sync"),
+        "expected anime_mapping_sync job to be enqueued after Anime library creation, got: {items:?}"
+    );
+}
+
+#[tokio::test]
+async fn blocklist_add_validates_episode_ids_and_media_ownership() {
+    use marquee_core::{UpsertEpisodeInput, UpsertSeasonInput, UpsertSeriesInput};
+    use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaType, SeriesType};
+
+    let (_dir, rt, app) = test_env().await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cookie = admin_cookie.expect("session cookie");
+    let hdrs = [("Cookie", cookie.as_str()), ("X-Requested-With", "Marquee")];
+
+    let show_a = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Show A".into(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "90101".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let show_b = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Show B".into(),
+            year: Some(2025),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "90102".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show_b.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("S1".into()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    tvdb_id: None,
+                    absolute_number: None,
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("B Ep 1".into()),
+                    overview: None,
+                    air_date: None,
+                    air_timestamp: None,
+                    runtime_mins: None,
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let ep_b_id = rt.catalog.get_item(show_b.id).await.unwrap().seasons[0].episodes[0].id;
+
+    // <= 0 episode_id -> 400
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "torrent",
+            "release_title": "Bad.Ep.ID",
+            "reason": "test",
+            "episode_ids": ["0"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+
+    // nonexistent episode_id -> 404
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "torrent",
+            "release_title": "Missing.Ep",
+            "reason": "test",
+            "episode_ids": ["99999999"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+
+    // episode belonging to show_b paired with media_item_id = show_a -> 400
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "media_item_id": show_a.id.as_i64().to_string(),
+            "protocol": "torrent",
+            "release_title": "Wrong.Show.Ep",
+            "reason": "test",
+            "episode_ids": [ep_b_id.as_i64().to_string()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+}

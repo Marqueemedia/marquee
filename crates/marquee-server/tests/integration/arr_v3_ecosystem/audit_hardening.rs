@@ -416,6 +416,7 @@ async fn arr_v3_audit_h8_h9_h10_m5_m6_m8_m9() {
                 air_date: Some("2024-01-01".into()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -450,6 +451,7 @@ async fn arr_v3_audit_h8_h9_h10_m5_m6_m8_m9() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -505,6 +507,7 @@ async fn arr_v3_audit_h8_h9_h10_m5_m6_m8_m9() {
                 air_date: Some("2024-01-01".into()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -584,6 +587,7 @@ async fn arr_v3_audit_h8_h9_h10_m5_m6_m8_m9() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![tag_a.id],
             inherit_library_defaults: true,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

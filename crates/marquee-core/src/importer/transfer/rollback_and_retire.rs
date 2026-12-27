@@ -6,11 +6,14 @@
 //! Invariants: uses `is_case_only_same_file` so distinct hardlinks are retired cleanly while
 //! case-only SMB/APFS aliases of `dest_abs` or `same_path_backup` remain protected.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::parser::is_video_file;
 
 use super::DiskTransferResult;
+use super::sidecars::sidecar_belongs_to_sibling_video;
 use crate::error::CoreError;
 use crate::media_fs::{
     TransferMode, TransferOutcome, atomic_transfer_file, ensure_within_root,
@@ -277,9 +280,13 @@ pub(in crate::importer) async fn retire_import_files(input: RetireFilesInput) ->
             if is_case_only_same_file(&safe_old, &input.dest_abs) {
                 continue;
             }
+            let mut old_removed = false;
             if let Some(ref bin) = recycle_bin {
                 match move_to_recycle_bin(&safe_old, &old_root, bin) {
-                    Ok(rec_path) => recycled.push(rec_path),
+                    Ok(rec_path) => {
+                        recycled.push(rec_path);
+                        old_removed = true;
+                    }
                     Err(e) => tracing::warn!(
                         error = %e,
                         old_path = %safe_old.display(),
@@ -287,12 +294,25 @@ pub(in crate::importer) async fn retire_import_files(input: RetireFilesInput) ->
                         "Failed moving retired file to recycle bin"
                     ),
                 }
-            } else if let Err(e) = std::fs::remove_file(&safe_old) {
-                tracing::warn!(
-                    error = %e,
-                    old_path = %safe_old.display(),
-                    kind = label,
-                    "Failed deleting retired file"
+            } else {
+                match std::fs::remove_file(&safe_old) {
+                    Ok(()) => old_removed = true,
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        old_path = %safe_old.display(),
+                        kind = label,
+                        "Failed deleting retired file"
+                    ),
+                }
+            }
+            if old_removed {
+                retire_orphan_sidecars_for_old_video(
+                    &safe_old,
+                    &old_root,
+                    &input.dest_abs,
+                    &input.cfg,
+                    recycle_bin.as_deref(),
+                    &mut recycled,
                 );
             }
             if input.cfg.delete_empty_folders
@@ -306,6 +326,116 @@ pub(in crate::importer) async fn retire_import_files(input: RetireFilesInput) ->
     })
     .await
     .unwrap_or_default()
+}
+
+fn retire_orphan_sidecars_for_old_video(
+    safe_old: &Path,
+    old_root: &Path,
+    dest_abs: &Path,
+    cfg: &MediaManagementConfig,
+    recycle_bin: Option<&Path>,
+    recycled: &mut Vec<PathBuf>,
+) {
+    if cfg.extra_file_extensions.is_empty() {
+        return;
+    }
+    let (Some(parent), Some(old_stem)) = (
+        safe_old.parent(),
+        safe_old.file_stem().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+    let old_stem_lower = old_stem.to_ascii_lowercase();
+    let dest_stem_lower = dest_abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let same_parent = dest_abs.parent() == Some(parent);
+    if same_parent && dest_stem_lower.as_deref() == Some(old_stem_lower.as_str()) {
+        return;
+    }
+    let allowed_exts: HashSet<String> = cfg
+        .extra_file_extensions
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    if allowed_exts.is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let sibling_files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_file()))
+        .map(|e| e.path())
+        .collect();
+    let mut remaining_video_stems_lower = Vec::new();
+    for p in &sibling_files {
+        if is_case_only_same_file(p, safe_old) || !is_video_file(p) {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            let sl = stem.to_ascii_lowercase();
+            if sl == old_stem_lower {
+                // Another video file still shares this stem; preserve its sidecars.
+                return;
+            }
+            remaining_video_stems_lower.push(sl);
+        }
+    }
+    if same_parent
+        && let Some(ref dsl) = dest_stem_lower
+        && !remaining_video_stems_lower.contains(dsl)
+    {
+        remaining_video_stems_lower.push(dsl.clone());
+    }
+    let old_prefix = format!("{old_stem_lower}.");
+    for cand in sibling_files {
+        if is_case_only_same_file(&cand, dest_abs) {
+            continue;
+        }
+        let Some(name) = cand.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name_lower = name.to_ascii_lowercase();
+        if !name_lower.starts_with(&old_prefix) {
+            continue;
+        }
+        let Some(ext) = cand.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
+            continue;
+        }
+        if sidecar_belongs_to_sibling_video(
+            &name_lower,
+            &old_stem_lower,
+            &remaining_video_stems_lower,
+        ) {
+            continue;
+        }
+        let Ok(safe_sidecar) = ensure_within_root(old_root, &cand) else {
+            continue;
+        };
+        if let Some(bin) = recycle_bin {
+            match move_to_recycle_bin(&safe_sidecar, old_root, bin) {
+                Ok(rec_path) => recycled.push(rec_path),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    sidecar_path = %safe_sidecar.display(),
+                    "Failed moving orphaned sidecar file to recycle bin"
+                ),
+            }
+        } else if let Err(e) = std::fs::remove_file(&safe_sidecar) {
+            tracing::warn!(
+                error = %e,
+                sidecar_path = %safe_sidecar.display(),
+                "Failed deleting orphaned sidecar file"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -397,5 +527,54 @@ mod tests {
 
         let err = append_rollback_warning(CoreError::Conflict("DB commit failed".into()), &failures);
         assert!(err.to_string().contains("partial disk rollback failed"));
+    }
+
+    #[tokio::test]
+    async fn retire_import_files_removes_orphan_sidecars_and_preserves_new_and_sibling_sidecars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("root");
+        let target_dir = root.join("Show");
+        let recycle_dir = tmp.path().join("recycle");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&recycle_dir).unwrap();
+
+        let old_video = target_dir.join("Show.S01E01.720p.mkv");
+        let old_srt = target_dir.join("Show.S01E01.720p.en.srt");
+        let dest_abs = target_dir.join("Show.S01E01.1080p.mkv");
+        let new_srt = target_dir.join("Show.S01E01.1080p.en.srt");
+        let sib_video = target_dir.join("Show.S01E01.720p.EXT.mkv");
+        let sib_srt = target_dir.join("Show.S01E01.720p.EXT.en.srt");
+        std::fs::write(&old_video, b"old").unwrap();
+        std::fs::write(&old_srt, b"old-sub").unwrap();
+        std::fs::write(&dest_abs, b"new").unwrap();
+        std::fs::write(&new_srt, b"new-sub").unwrap();
+        std::fs::write(&sib_video, b"sib").unwrap();
+        std::fs::write(&sib_srt, b"sib-sub").unwrap();
+
+        let cfg = MediaManagementConfig {
+            recycle_bin_path: Some(recycle_dir.to_string_lossy().to_string()),
+            extra_file_extensions: vec!["srt".to_string()],
+            delete_empty_folders: false,
+            ..Default::default()
+        };
+
+        let recycled = retire_import_files(RetireFilesInput {
+            cfg,
+            root_path: root.clone(),
+            old_root_path: root,
+            dest_abs,
+            same_path_backup: None,
+            extra_backups: Vec::new(),
+            replaced_abs_paths: vec![old_video.clone()],
+            reloc_replace_files: Vec::new(),
+        })
+        .await;
+
+        assert!(!old_video.exists());
+        assert!(!old_srt.exists());
+        assert!(new_srt.exists());
+        assert!(sib_video.exists());
+        assert!(sib_srt.exists());
+        assert_eq!(recycled.len(), 2);
     }
 }

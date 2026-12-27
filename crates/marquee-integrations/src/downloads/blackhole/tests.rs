@@ -48,6 +48,71 @@ async fn fetch_queue_skips_symlinks_and_in_progress_markers() {
     let items = fetch_queue(&conn, "1", "bh").await.unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title, "Real.Movie.2026.mkv");
+    // Freshly written (<30s) entries report downloading until writes settle.
+    assert_eq!(items[0].status, "downloading");
+
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&real_file)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let settled = fetch_queue(&conn, "1", "bh").await.unwrap();
+    assert_eq!(settled[0].status, "completed");
+}
+
+#[tokio::test]
+async fn fetch_queue_scans_category_subdirs_and_add_download_returns_torrent_info_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let watch = tmp.path().join("watch");
+    let completed = tmp.path().join("completed");
+    let movies_dir = completed.join("movies");
+    std::fs::create_dir_all(&watch).unwrap();
+    std::fs::create_dir_all(&movies_dir).unwrap();
+
+    let file = movies_dir.join("Nested.Film.2026.mkv");
+    std::fs::write(&file, b"video").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::TorrentBlackhole,
+        base_url: watch.to_string_lossy().to_string(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: Some(completed.to_string_lossy().to_string()),
+    };
+
+    let items = fetch_queue_with_categories(&conn, "1", "bh", &["movies".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Nested.Film.2026.mkv");
+    assert_eq!(items[0].category.as_deref(), Some("movies"));
+    assert_eq!(items[0].status, "completed");
+
+    let torrent_bytes =
+        b"d4:infod4:name16:Actual.Info.Name6:pieces20:01234567890123456789ee".to_vec();
+    let http_factory = HttpClientFactory::new_default();
+    let ext_id = add_download(
+        &http_factory,
+        &conn,
+        &AddDownloadRequest {
+            title: "Release.Title.From.Indexer".to_string(),
+            torrent_bytes: Some(torrent_bytes),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ext_id.as_deref(), Some("Actual.Info.Name"));
 }
 
 #[test]
@@ -277,4 +342,53 @@ async fn rejects_traversal_and_relative_paths_in_blackhole_dirs() {
             "remove_download must reject {bad}"
         );
     }
+}
+
+#[tokio::test]
+async fn completed_dir_with_dotfiles_or_torrent_metadata_still_completes_and_category_remove_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let watch = tmp.path().join("watch");
+    let completed = tmp.path().join("completed");
+    let movies_dir = completed.join("movies");
+    let release_dir = movies_dir.join("Done.Movie.2026");
+    std::fs::create_dir_all(&watch).unwrap();
+    std::fs::create_dir_all(&release_dir).unwrap();
+
+    let video = release_dir.join("Done.Movie.2026.mkv");
+    std::fs::write(&video, b"video").unwrap();
+    std::fs::write(release_dir.join(".DS_Store"), b"mac").unwrap();
+    std::fs::write(release_dir.join("Done.Movie.2026.torrent"), b"meta").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for p in [
+        &video,
+        &release_dir.join(".DS_Store"),
+        &release_dir.join("Done.Movie.2026.torrent"),
+    ] {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+
+    let conn = ClientConnection {
+        client_type: DownloadClientType::TorrentBlackhole,
+        base_url: watch.to_string_lossy().to_string(),
+        username: None,
+        secret: None,
+        ignore_tls_errors: false,
+        completed_path: Some(completed.to_string_lossy().to_string()),
+    };
+    let cats = vec!["movies".to_string()];
+    let items = fetch_queue_with_categories(&conn, "1", "bh", &cats)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, "completed");
+
+    remove_download_with_categories(&conn, "Done.Movie.2026", true, &cats)
+        .await
+        .unwrap();
+    assert!(!release_dir.exists());
 }

@@ -116,6 +116,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -159,6 +160,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -171,6 +173,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -183,6 +186,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
                     },
                     UpsertEpisodeInput {
                         episode_number: 3,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -226,6 +230,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -394,6 +399,7 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -554,6 +560,7 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -570,13 +577,14 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             monitored: true,
             monitor_preset: MonitorPreset::All,
             monitor_new_items: marquee_domain::MonitorNewItems::All,
-            edition: None,
+            edition: Some("HDR".to_string()),
             preferred_language: None,
             minimum_availability: MinimumAvailability::Released,
             use_season_folders: false,
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1011,6 +1019,7 @@ async fn rescan_media_item_job_only_scans_that_items_targets_without_duplicating
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1254,6 +1263,7 @@ async fn scanner_protects_library_from_unmounted_nas_sentinels_io_errors_and_mas
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -1433,6 +1443,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1452,6 +1463,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
                     air_date: None,
                     episodes: vec![UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -1488,6 +1500,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();

@@ -73,6 +73,30 @@ pub(in crate::metadata::tmdb) struct TmdbGenre {
     pub(in crate::metadata::tmdb) name: String,
 }
 
+#[derive(Deserialize)]
+pub(in crate::metadata::tmdb) struct TmdbNamedEntity {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(in crate::metadata::tmdb) name: String,
+}
+
+#[derive(Default, Deserialize)]
+pub(in crate::metadata::tmdb) struct TmdbVideosWrapper {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(in crate::metadata::tmdb) results: Vec<TmdbVideoRaw>,
+}
+
+#[derive(Deserialize)]
+pub(in crate::metadata::tmdb) struct TmdbVideoRaw {
+    #[serde(default)]
+    pub(in crate::metadata::tmdb) site: Option<String>,
+    #[serde(default, rename = "type")]
+    pub(in crate::metadata::tmdb) video_type: Option<String>,
+    #[serde(default)]
+    pub(in crate::metadata::tmdb) key: Option<String>,
+    #[serde(default)]
+    pub(in crate::metadata::tmdb) official: bool,
+}
+
 #[derive(Default, Deserialize)]
 pub(in crate::metadata::tmdb) struct TmdbExternalIds {
     pub(in crate::metadata::tmdb) imdb_id: Option<String>,
@@ -338,6 +362,12 @@ pub(in crate::metadata::tmdb) struct TmdbMovieDetailRaw {
     pub(in crate::metadata::tmdb) imdb_id: Option<String>,
     pub(in crate::metadata::tmdb) vote_average: Option<f64>,
     pub(in crate::metadata::tmdb) vote_count: Option<i32>,
+    #[serde(default)]
+    pub(in crate::metadata::tmdb) popularity: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(in crate::metadata::tmdb) production_companies: Vec<TmdbNamedEntity>,
+    #[serde(default)]
+    pub(in crate::metadata::tmdb) videos: Option<TmdbVideosWrapper>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(in crate::metadata::tmdb) genres: Vec<TmdbGenre>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

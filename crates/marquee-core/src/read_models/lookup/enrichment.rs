@@ -40,6 +40,13 @@ impl ReadModelService {
                 runtime_mins: ext.runtime_mins,
                 genres: ext.genres,
                 season_numbers: ext.season_numbers,
+                original_title: ext.original_name,
+                backdrop_url: ext.backdrop_url,
+                content_rating: ext.content_rating,
+                original_language: ext.original_language,
+                air_time: ext.airs_time,
+                tmdb_rating: None,
+                tmdb_votes: None,
             }));
         }
         let Some(tmdb_val) = tmdb_id.filter(|&v| v > 0) else {
@@ -60,6 +67,13 @@ impl ReadModelService {
             runtime_mins: details.runtime_mins,
             genres: details.genres,
             season_numbers: details.seasons.into_iter().map(|s| s.season_number).collect(),
+            original_title: details.original_name,
+            backdrop_url: details.backdrop_url,
+            content_rating: details.content_rating,
+            original_language: details.original_language,
+            air_time: None,
+            tmdb_rating: details.vote_average,
+            tmdb_votes: details.vote_count,
         }))
     }
 }

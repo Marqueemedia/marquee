@@ -19,10 +19,12 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::{DEDUP_LIBRARY_SCAN_ALL, library_scan_dedup_key};
+use marquee_core::jobs::{
+    DEDUP_ANIME_MAPPING_SYNC, DEDUP_LIBRARY_SCAN_ALL, library_scan_dedup_key,
+};
 use marquee_core::{
-    CreateLibraryInput, EnqueueJobRequest, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryTagRef,
-    LibraryView, RootFolderView, UpdateLibraryInput,
+    CreateLibraryInput, EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, JOB_LIBRARY_SCAN,
+    JOB_LIBRARY_SCAN_ALL, LibraryTagRef, LibraryView, RootFolderView, UpdateLibraryInput,
 };
 use marquee_domain::{
     LibraryId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, QueueClass,
@@ -272,17 +274,44 @@ async fn create_library(
             default_tag_ids: body.default_tag_ids,
         })
         .await?;
+    let mut anime_mapping_sync_job_id: Option<i64> = None;
+    if created.media_type == MediaType::Anime
+        && principal.has_permission("system.settings")
+        && let Ok(meta) = state.runtime.settings.get_metadata().await
+        && meta.settings.anime_mapping_sync_enabled
+        && let Ok(enqueued) = state
+            .runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_ANIME_MAPPING_SYNC.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(DEDUP_ANIME_MAPPING_SYNC.to_string()),
+                priority: 0,
+                payload: json!({ "trigger": "anime_library_created" }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await
+    {
+        anime_mapping_sync_job_id = Some(enqueued.job_id.as_i64());
+    }
+    let mut audit_details = json!({
+        "library_id": created.id.as_i64(),
+        "name": created.name,
+        "media_type": created.media_type,
+    });
+    if let Some(job_id) = anime_mapping_sync_job_id
+        && let Some(obj) = audit_details.as_object_mut()
+    {
+        obj.insert("anime_mapping_sync_job_id".to_string(), json!(job_id));
+    }
     state
         .record_audit(
             Some(principal.user_id),
             "library.created",
             None,
             &ctx,
-            json!({
-                "library_id": created.id.as_i64(),
-                "name": created.name,
-                "media_type": created.media_type,
-            }),
+            audit_details,
         )
         .await;
     Ok((StatusCode::CREATED, Json(created.into())))

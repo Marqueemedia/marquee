@@ -40,6 +40,7 @@ pub(super) struct ImportCommitInput {
     pub(super) ep_ids_raw: Vec<i64>,
     pub(super) primary_episode_id: Option<i64>,
     pub(super) superseded_ids: Vec<i64>,
+    pub(super) replace_existing: bool,
     pub(super) replaced_rel_paths: Vec<String>,
     pub(super) extra_rel_paths: Vec<String>,
     pub(super) meta: ExtractedFileMetadata,
@@ -118,6 +119,32 @@ impl ImportService {
                         }
                         .insert(tx)
                         .await?;
+                    }
+
+                    if input.replace_existing && !input.ep_ids_raw.is_empty() {
+                        let other_file_ids: Vec<i64> = media_files::Entity::find()
+                            .filter(media_files::Column::VersionTargetId.eq(input.target_id))
+                            .filter(media_files::Column::Id.ne(saved.id))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|f| f.id)
+                            .collect();
+                        for f_chunk in other_file_ids.chunks(500) {
+                            for ep_chunk in input.ep_ids_raw.chunks(500) {
+                                media_file_episodes::Entity::delete_many()
+                                    .filter(
+                                        media_file_episodes::Column::MediaFileId
+                                            .is_in(f_chunk.to_vec()),
+                                    )
+                                    .filter(
+                                        media_file_episodes::Column::EpisodeId
+                                            .is_in(ep_chunk.to_vec()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                            }
+                        }
                     }
 
                     let delete_ids: Vec<i64> = input
@@ -249,6 +276,12 @@ impl ImportService {
                         ..Default::default()
                     }
                     .insert(tx)
+                    .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx,
+                        history_row.id,
+                        &input.ep_ids_raw,
+                    )
                     .await?;
 
                     if let Some(ref old_path_str) = input.old_refresh_path_str {

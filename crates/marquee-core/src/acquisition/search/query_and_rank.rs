@@ -71,6 +71,7 @@ pub(super) fn build_search_query_params(
     let mut query_params = SearchQueryParams {
         query: Some(item.title.clone()),
         supplement_low_yield: interactive,
+        interactive,
         media_type: item.media_type.parse::<MediaType>().ok(),
         year: item.year,
         season: eff_season,
@@ -94,6 +95,16 @@ pub(super) fn build_search_query_params(
             "imdb" => {
                 query_params.imdb_id = Some(ext.external_id.clone());
             }
+            "anidb" => {
+                if let Ok(v) = ext.external_id.parse::<i32>() {
+                    query_params.anidb_id = Some(v);
+                }
+            }
+            "anilist" => {
+                if let Ok(v) = ext.external_id.parse::<i32>() {
+                    query_params.anilist_id = Some(v);
+                }
+            }
             _ => {}
         }
     }
@@ -114,6 +125,7 @@ pub(super) enum ProtocolRanking {
 pub(super) fn sort_evaluated_releases(
     evaluated: &mut [EvaluatedReleaseView],
     prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
+    indexer_priority_map: &HashMap<i64, i32>,
     _season: Option<i32>,
     episode: Option<i32>,
     protocol_ranking: ProtocolRanking,
@@ -170,6 +182,17 @@ pub(super) fn sort_evaluated_releases(
                     && b.is_freeleech;
                 b_fl.cmp(&a_fl)
             })
+            .then_with(|| {
+                let a_prio = indexer_priority_map
+                    .get(&a.indexer_id.as_i64())
+                    .copied()
+                    .unwrap_or(i32::MAX);
+                let b_prio = indexer_priority_map
+                    .get(&b.indexer_id.as_i64())
+                    .copied()
+                    .unwrap_or(i32::MAX);
+                a_prio.cmp(&b_prio)
+            })
             .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
     });
 }
@@ -222,6 +245,7 @@ mod tests {
     #[test]
     fn sort_evaluated_releases_honors_protocol_override_and_tiebreaker() {
         let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
 
         // Tiebreaker (Score Only -> Delay Profile preference): wins on equal score
         let mut usenet_tie = vec![
@@ -231,6 +255,7 @@ mod tests {
         sort_evaluated_releases(
             &mut usenet_tie,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet),
@@ -244,6 +269,7 @@ mod tests {
         sort_evaluated_releases(
             &mut torrent_tie,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent),
@@ -260,6 +286,7 @@ mod tests {
         sort_evaluated_releases(
             &mut quality_wins,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet),
@@ -278,6 +305,7 @@ mod tests {
         sort_evaluated_releases(
             &mut override_usenet,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Override(DownloadProtocol::Usenet),
@@ -293,6 +321,7 @@ mod tests {
         sort_evaluated_releases(
             &mut fallback_to_torrent,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::Override(DownloadProtocol::Usenet),
@@ -307,6 +336,7 @@ mod tests {
             id: 1,
             media_type: media_type.to_string(),
             title: title.to_string(),
+            original_title: None,
             sort_title: title.to_string(),
             year: Some(2024),
             overview: None,
@@ -336,6 +366,7 @@ mod tests {
             scene_season_number: Some(2),
             scene_episode_number: Some(1),
             scene_absolute_number: Some(14),
+            tvdb_id: None,
             title: None,
             overview: None,
             air_date: Some("2026-03-15".to_string()),
@@ -376,6 +407,7 @@ mod tests {
     #[test]
     fn sort_evaluated_releases_prefers_season_packs_for_full_series_and_full_season_only() {
         let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
         let make_pair = || {
             let mut single =
                 sample_release("Show.S01E01.1080p", DownloadProtocol::Torrent, Some(200));
@@ -393,6 +425,7 @@ mod tests {
         sort_evaluated_releases(
             &mut series_search,
             &fl_map,
+            &prio_map,
             None,
             None,
             ProtocolRanking::None,
@@ -404,6 +437,7 @@ mod tests {
         sort_evaluated_releases(
             &mut season_search,
             &fl_map,
+            &prio_map,
             Some(1),
             None,
             ProtocolRanking::None,
@@ -415,6 +449,7 @@ mod tests {
         sort_evaluated_releases(
             &mut episode_search,
             &fl_map,
+            &prio_map,
             Some(1),
             Some(1),
             ProtocolRanking::None,
@@ -425,13 +460,44 @@ mod tests {
     #[test]
     fn sort_evaluated_releases_breaks_ties_using_preferred_size_delta() {
         let fl_map = HashMap::new();
+        let prio_map = HashMap::new();
         let mut far = sample_release("Movie.Far.1080p", DownloadProtocol::Torrent, Some(100));
         far.preferred_size_delta_tenths = Some(80);
         let mut close = sample_release("Movie.Close.1080p", DownloadProtocol::Torrent, Some(1));
         close.preferred_size_delta_tenths = Some(5);
 
         let mut list = vec![far, close];
-        sort_evaluated_releases(&mut list, &fl_map, None, None, ProtocolRanking::None);
+        sort_evaluated_releases(
+            &mut list,
+            &fl_map,
+            &prio_map,
+            None,
+            None,
+            ProtocolRanking::None,
+        );
         assert_eq!(list[0].title, "Movie.Close.1080p");
+    }
+
+    #[test]
+    fn sort_evaluated_releases_breaks_ties_using_indexer_priority() {
+        let fl_map = HashMap::new();
+        let prio_map = HashMap::from([(1i64, 5i32), (2i64, 25i32)]);
+        let mut low_prio =
+            sample_release("Movie.LowPrio.1080p", DownloadProtocol::Torrent, Some(500));
+        low_prio.indexer_id = IndexerId::new(2);
+        let mut high_prio =
+            sample_release("Movie.HighPrio.1080p", DownloadProtocol::Torrent, Some(10));
+        high_prio.indexer_id = IndexerId::new(1);
+
+        let mut list = vec![low_prio, high_prio];
+        sort_evaluated_releases(
+            &mut list,
+            &fl_map,
+            &prio_map,
+            None,
+            None,
+            ProtocolRanking::None,
+        );
+        assert_eq!(list[0].title, "Movie.HighPrio.1080p");
     }
 }

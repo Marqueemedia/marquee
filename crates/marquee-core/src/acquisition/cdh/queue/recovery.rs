@@ -339,11 +339,16 @@ impl AcquisitionService {
                                 )
                                 .exec(tx)
                                 .await?;
-                            activity_history::ActiveModel {
+                            let ep_ids =
+                                crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                                    tx, td_id,
+                                )
+                                .await?;
+                            let hist = activity_history::ActiveModel {
                                 event_type: Set(ActivityEventType::Failed.as_str().to_string()),
                                 media_item_id: Set(td.media_item_id),
                                 version_target_id: Set(td.version_target_id),
-                                episode_id: Set(None),
+                                episode_id: Set(ep_ids.first().copied()),
                                 tracked_download_id: Set(Some(td_id)),
                                 source_title: Set(release_title.clone()),
                                 quality: Set(quality.clone()),
@@ -356,6 +361,10 @@ impl AcquisitionService {
                                 ..Default::default()
                             }
                             .insert(tx)
+                            .await?;
+                            crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                                tx, hist.id, &ep_ids,
+                            )
                             .await?;
                             OutboxDispatcher::enqueue_in_tx(
                                 tx,

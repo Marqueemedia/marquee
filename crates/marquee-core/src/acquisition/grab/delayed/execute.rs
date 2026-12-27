@@ -16,8 +16,8 @@ use marquee_db::entities::{
 };
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::{
-    DelayedGrabState, DownloadProtocol, EpisodeId, IndexerId, PendingDelayedGrabId,
-    QualityProfileId, VersionTargetId,
+    DelayedGrabState, DownloadClientId, DownloadProtocol, EpisodeId, IndexerId,
+    PendingDelayedGrabId, QualityProfileId, VersionTargetId,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{
@@ -219,7 +219,7 @@ impl AcquisitionService {
                 protocol,
                 indexer_id: row.indexer_id.map(IndexerId::new),
                 indexer_name: row.indexer_name,
-                download_client_id: None,
+                download_client_id: row.download_client_id.map(DownloadClientId::new),
                 quality: row.quality,
                 custom_format_score: row.custom_format_score,
                 size_bytes: row.size_bytes,
@@ -485,6 +485,17 @@ impl AcquisitionService {
         if files.is_empty() {
             return Ok(true);
         }
+        let ep_runtime_by_id: HashMap<i64, i32> = if ep_ids.is_empty() {
+            HashMap::new()
+        } else {
+            marquee_db::entities::episodes::Entity::find()
+                .filter(marquee_db::entities::episodes::Column::MediaItemId.eq(item.id))
+                .all(self.db.read().conn())
+                .await?
+                .into_iter()
+                .filter_map(|e| e.runtime_mins.filter(|&m| m > 0).map(|m| (e.id, m)))
+                .collect()
+        };
         Ok(crate::acquisition::search::is_candidate_upgrade_over_target(
             &cand_eval,
             &crate::acquisition::search::UpgradeTargetContext {
@@ -493,6 +504,7 @@ impl AcquisitionService {
                 file_ep_map: &file_ep_map,
                 target_ep_mon: &target_ep_mon,
                 runtime_mins: item.runtime_mins,
+                ep_runtime_by_id: &ep_runtime_by_id,
                 original_language: item.original_language.as_deref(),
                 release_year: item.year,
                 community_bad_groups: &bad_groups,

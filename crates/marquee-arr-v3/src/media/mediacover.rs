@@ -439,9 +439,11 @@ pub(crate) async fn load_mediacover_ctx(
     runtime: &AppRuntime,
     scope: ArrScope,
 ) -> super::MediaCoverCtx {
+    let ruleset = runtime.quality.compiled_ruleset().await.ok();
     super::MediaCoverCtx {
         scope,
         base_path: mediacover_base_path(runtime).await,
         cache_enabled: mediacover_cache_enabled(runtime).await,
+        ruleset,
     }
 }

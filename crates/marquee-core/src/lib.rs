@@ -50,6 +50,7 @@ pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
     AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, CachedSearchRelease, CdhCycleSummary,
+    CdhFallbackSearchSpec,
     DelayedProcessSummary, DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView,
     GrabOutcome, GrabReleaseRequest,
     IndexerSearchTelemetry, IndexerView,
@@ -220,7 +221,7 @@ pub use targets::{
     JOB_TARGET_MOVE, MediaFileListFilter, MediaFileView, MoveCollisionAction, MoveTargetRequest,
     MoveTargetResult, QuickAddMediaInput, QuickAddMediaResult, TargetEpisodeView, TargetListFilter,
     TargetMoveJobHandler, TargetService, UpdateMediaFileInput, UpdateVersionTargetInput,
-    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
+    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary, sanitize_default_folder_name,
 };
 pub use watchlist::{
     AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,

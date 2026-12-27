@@ -378,6 +378,13 @@ impl CatalogService {
             MAX_NETWORK_NAME_CHARS,
         )
         .or(tvmaze.network_name);
+        let original_title = clean_opt_len(
+            ext.original_name
+                .clone()
+                .or_else(|| tmdb_details.as_ref().and_then(|d| d.original_name.clone())),
+            crate::catalog::validation::MAX_TITLE_CHARS,
+        );
+        let air_time = clean_opt_len(ext.airs_time.clone(), 64);
 
         let genres = if !ext.genres.is_empty() {
             normalize_genres(&ext.genres)
@@ -468,6 +475,7 @@ impl CatalogService {
             rematch_merge_keys,
             fields: RefreshedMediaFields {
                 title,
+                original_title,
                 sort_title,
                 year,
                 overview,
@@ -490,6 +498,7 @@ impl CatalogService {
             xem_mappings,
             cour_contexts,
             cleaned_network,
+            air_time,
             tvmaze_broadcast_type,
             auto_daily,
             always_upsert_series_details: true,

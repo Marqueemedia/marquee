@@ -1,5 +1,24 @@
 [
   {
+    "version": "2.0.0-rc.29",
+    "date": "2026-12-27",
+    "title": "Full Acquisition Pipeline Hardening, Metadata Parity & Schema m0032",
+    "new": [
+      "Added migration m0032 with dual SQLite + PostgreSQL parity: activity_history_episodes and download_blocklist_episodes multi-episode join tables, pending_delayed_grabs.download_client_id client pinning (with ON DELETE SET NULL), and TV/movie metadata parity columns",
+      "Added interactive search download-client selector (protocol-filtered and permission-gated) with instant bypass_delay: true manual grabs and multi-file folder scan batch import in ManualImportModal"
+    ],
+    "improved": [
+      "Hardened the end-to-end acquisition pipeline across add-title options, whole-series auto-search (including Season 0 and cross-season coverage tracking), monotonic RSS watermarking, delayed-grab client preservation, blackhole category-folder scanning/removal, and rolling CDH fallback search retry caps",
+      "Improved Arr v3 compatibility and parity: post-routing duplicate-library checks, secondary episode attribution on /history?episodeId=, original_language propagation into file/manual-import custom-format scoring, and live grabbed flags on episode updates",
+      "Strengthened importer, target, and RBAC invariants: iterative multi-episode supersede protection, bidirectional protected-root cleanup validation, sidecar move/season-pack guards, cross-type series/anime exclusion clearing, blocklist episode ownership checks, and system.settings gating on anime mapping sync triggers"
+    ],
+    "fixed": [
+      "Fixed persisted quality_tier overrides leaving stale 'is not allowed in profile' rejections on clean filenames during upgrade evaluation",
+      "Fixed MonitorPreset::None with monitor_new_items: all not monitoring newly synced non-special episodes on monitored series, and relative vs. root-prefixed folder-path collision detection",
+      "Fixed blackhole completed directories stalling on dotfiles/.torrent/.nzb metadata files, permanent HTTP 404/410 download URLs falling back instead of failing fast, and stale folder-scan race conditions in ManualImportModal"
+    ]
+  },
+  {
     "version": "2.0.0-rc.28",
     "date": "2026-12-27",
     "title": "Settings IA Revamp & nzb360 Arr v3 Compatibility",

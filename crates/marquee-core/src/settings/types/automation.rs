@@ -71,6 +71,8 @@ pub struct AutomationSettings {
     pub warn_on_copy_fallback: bool,
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
+    #[serde(default)]
+    pub cross_seed_allow_insecure_tls: bool,
 }
 
 fn default_rss_mins() -> i32 {
@@ -142,6 +144,7 @@ impl Default for AutomationSettings {
             broadcast_pre_air_guard_enabled: true,
             warn_on_copy_fallback: true,
             cross_seed_webhook_url: None,
+            cross_seed_allow_insecure_tls: false,
         }
     }
 }

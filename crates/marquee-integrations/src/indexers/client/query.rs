@@ -64,12 +64,18 @@ pub fn resolve_search_categories(
         .iter()
         .copied()
         .filter(|&cat| match search_type {
-            "movie" => (2000..3000).contains(&cat),
-            "tvsearch" => (5000..6000).contains(&cat),
-            _ => (2000..3000).contains(&cat) || (5000..6000).contains(&cat),
+            "movie" => (2000..3000).contains(&cat) || cat >= 100_000,
+            "tvsearch" => (5000..6000).contains(&cat) || cat >= 100_000,
+            _ => {
+                (2000..3000).contains(&cat) || (5000..6000).contains(&cat) || cat >= 100_000
+            }
         })
         .collect();
-    if filtered.is_empty() {
+    if matches!(search_type, "movie" | "tvsearch") {
+        // Never fall back to the opposite media type's category band (e.g. 5000 on movie search
+        // or 2000 on tvsearch); returning empty omits `cat=` so the indexer can apply its default.
+        filtered
+    } else if filtered.is_empty() {
         configured.to_vec()
     } else {
         filtered
@@ -287,6 +293,8 @@ pub(super) fn select_media_ids(
                 || params.iter().any(|p| p.eq_ignore_ascii_case("tmdbid"));
             let allow_imdb = params.is_empty()
                 || params.iter().any(|p| p.eq_ignore_ascii_case("imdbid"));
+            let allow_anidb = params.iter().any(|p| p.eq_ignore_ascii_case("anidbid"));
+            let allow_anilist = params.iter().any(|p| p.eq_ignore_ascii_case("anilistid"));
             if allow_tvdb && let Some(tvdb) = query.tvdb_id.filter(|&id| id > 0) {
                 out.push(("tvdbid", tvdb.to_string()));
             }
@@ -298,6 +306,12 @@ pub(super) fn select_media_ids(
                 && let Some(digits) = normalize_imdb_digits(imdb)
             {
                 out.push(("imdbid", digits.to_string()));
+            }
+            if allow_anidb && let Some(anidb) = query.anidb_id.filter(|&id| id > 0) {
+                out.push(("anidbid", anidb.to_string()));
+            }
+            if allow_anilist && let Some(anilist) = query.anilist_id.filter(|&id| id > 0) {
+                out.push(("anilistid", anilist.to_string()));
             }
         }
         _ => {}

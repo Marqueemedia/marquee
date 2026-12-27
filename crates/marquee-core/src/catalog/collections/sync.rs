@@ -448,6 +448,7 @@ impl CatalogService {
                                 digital_release_date: Set(None),
                                 physical_release_date: Set(None),
                                 collection_checked_at: Set(Some(now)),
+                                ..Default::default()
                             })
                             .collect();
                         movie_details::Entity::insert_many(models)

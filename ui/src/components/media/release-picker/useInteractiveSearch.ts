@@ -2,6 +2,8 @@ import { computed, onUnmounted, ref, watch, type Ref } from 'vue';
 import {
   grabRelease,
   interactiveSearch,
+  listDownloadClients,
+  type DownloadClientResponse,
   type EvaluatedReleaseResponse,
   type TargetSearchResponse,
 } from '@/api/acquisition';
@@ -76,6 +78,7 @@ export interface UseInteractiveSearchOptions {
   scopeEpisodeIds: Ref<string[]>;
   availableEpisodes: Ref<EpisodeResponse[]>;
   canGrab: Ref<boolean>;
+  canListClients?: Ref<boolean>;
   onGrabbed: () => void;
 }
 
@@ -94,8 +97,43 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
   const grabStatus = ref<Record<string, GrabStatusEntry>>({});
   const overridePrompt = ref<OverridePromptState | null>(null);
   const confirmRejectedOverride = ref<EvaluatedReleaseResponse | null>(null);
+  const downloadClients = ref<DownloadClientResponse[]>([]);
+  const selectedClientId = ref('');
+
+  const visibleDownloadClients = computed(() =>
+    protocolFilter.value === 'all'
+      ? downloadClients.value
+      : downloadClients.value.filter((c) => c.protocol === protocolFilter.value),
+  );
+
+  watch(visibleDownloadClients, (clients) => {
+    if (
+      selectedClientId.value &&
+      !clients.some((c) => String(c.id) === selectedClientId.value)
+    ) {
+      selectedClientId.value = '';
+    }
+  });
 
   let abortController: AbortController | null = null;
+  let clientsSeq = 0;
+
+  async function loadDownloadClients(): Promise<void> {
+    const seq = ++clientsSeq;
+    selectedClientId.value = '';
+    if (!opts.canGrab.value || !opts.canListClients?.value) {
+      downloadClients.value = [];
+      return;
+    }
+    try {
+      const list = await listDownloadClients();
+      if (seq !== clientsSeq || !opts.open.value) return;
+      downloadClients.value = list.filter((c) => c.enabled);
+    } catch {
+      if (seq !== clientsSeq) return;
+      downloadClients.value = [];
+    }
+  }
 
   async function runSearch(): Promise<void> {
     if (!opts.targetId.value || !opts.open.value) return;
@@ -132,6 +170,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
   }
 
   onUnmounted(() => {
+    clientsSeq += 1;
     if (abortController) {
       abortController.abort();
       abortController = null;
@@ -149,8 +188,12 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
         sortBy.value = 'recommended';
         overridePrompt.value = null;
         confirmRejectedOverride.value = null;
+        void loadDownloadClients();
         void runSearch();
       } else {
+        clientsSeq += 1;
+        selectedClientId.value = '';
+        downloadClients.value = [];
         if (abortController) {
           abortController.abort();
           abortController = null;
@@ -243,6 +286,19 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
     if (!opts.targetId.value || !opts.canGrab.value || grabbingKey.value) return;
     const capturedTargetId = opts.targetId.value;
     const key = releaseKey(rel);
+    if (selectedClientId.value) {
+      const chosen = downloadClients.value.find(
+        (c) => String(c.id) === selectedClientId.value,
+      );
+      if (chosen && chosen.protocol !== rel.protocol) {
+        grabStatus.value[key] = {
+          outcome: 'error',
+          message: `Selected client "${chosen.name}" (${chosen.protocol}) does not support ${rel.protocol} releases.`,
+        };
+        overridePrompt.value = null;
+        return;
+      }
+    }
     grabbingKey.value = key;
     try {
       const res = await grabRelease({
@@ -252,6 +308,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
         protocol: rel.protocol,
         indexer_id: rel.indexer_id,
         indexer_name: rel.indexer_name,
+        download_client_id: selectedClientId.value || null,
         info_hash: rel.info_hash ?? null,
         size_bytes: rel.size_bytes ?? null,
         quality: rel.quality,
@@ -281,7 +338,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
 
   async function handleGrab(
     rel: EvaluatedReleaseResponse,
-    bypassDelay = false,
+    bypassDelay = true,
     confirmed = false,
   ): Promise<void> {
     if (!opts.targetId.value || !opts.canGrab.value || grabbingKey.value) return;
@@ -290,13 +347,31 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
       return;
     }
     confirmRejectedOverride.value = null;
+    if (opts.mediaType.value === 'movie') {
+      await submitGrab(rel, bypassDelay, []);
+      return;
+    }
     const matched = (rel.matched_episode_ids ?? []).map(String);
-    if (matched.length > 0 || opts.mediaType.value === 'movie') {
+    const scopeIds = opts.scopeEpisodeIds.value;
+    const wrongMatchedOnOverride =
+      !rel.accepted &&
+      scopeIds.length > 0 &&
+      matched.length > 0 &&
+      !matched.some((id) => scopeIds.includes(id));
+    if (matched.length > 0 && !wrongMatchedOnOverride) {
       await submitGrab(rel, bypassDelay, matched);
       return;
     }
-    if (opts.scopeEpisodeIds.value.length > 0) {
-      await submitGrab(rel, bypassDelay, opts.scopeEpisodeIds.value);
+    if (wrongMatchedOnOverride) {
+      if (opts.availableEpisodes.value.length > 0) {
+        overridePrompt.value = { rel, bypassDelay, selectedIds: [...scopeIds] };
+        return;
+      }
+      await submitGrab(rel, bypassDelay, scopeIds);
+      return;
+    }
+    if (scopeIds.length > 0) {
+      await submitGrab(rel, bypassDelay, scopeIds);
       return;
     }
     if (opts.availableEpisodes.value.length > 0) {
@@ -323,6 +398,9 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
     grabStatus,
     overridePrompt,
     confirmRejectedOverride,
+    downloadClients,
+    visibleDownloadClients,
+    selectedClientId,
     allReleases,
     hasQualityProfile,
     acceptedCount,

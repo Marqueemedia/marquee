@@ -406,7 +406,7 @@ async fn rebuild_media_files(
     .await
 }
 
-async fn rebuild_pending_delayed_grabs(
+pub(super) async fn rebuild_pending_delayed_grabs(
     manager: &SchemaManager<'_>,
     with_parity_checks: bool,
 ) -> Result<(), DbErr> {

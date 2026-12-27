@@ -3,10 +3,11 @@
  * Manual import modal for assigning downloaded files to media targets and episodes.
  */
 import { computed, ref, watch } from 'vue';
-import { ArrowUp, FileVideo, Folder, FolderOpen, Loader2 } from 'lucide-vue-next';
+import { ArrowUp, FileVideo, Folder, FolderOpen, Loader2, ScanSearch } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { manualImportTrackedDownload, type QueueEntryResponse } from '@/api/acquisition';
 import { getMedia, type MediaItemDetailResponse } from '@/api/media';
+import { scanManualImport, type ManualImportCandidateResponse } from '@/api/mediaManagement';
 import { browseFilesystem, type FsEntryResponse } from '@/api/system';
 import { listTargets, type VersionTargetSummaryResponse } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
@@ -35,6 +36,10 @@ const parentDirPath = ref<string | null>(null);
 const fsEntries = ref<FsEntryResponse[]>([]);
 const loadingFs = ref(false);
 const saving = ref(false);
+const scanning = ref(false);
+const scanCandidates = ref<ManualImportCandidateResponse[]>([]);
+const selectedCandidatePaths = ref<string[]>([]);
+const batchProgress = ref('');
 const error = ref('');
 
 const auth = useAuthStore();
@@ -50,6 +55,7 @@ const canManualImport = computed(
 let loadSeq = 0;
 let fsSeq = 0;
 let episodeSeq = 0;
+let scanSeq = 0;
 
 const sortedFsEntries = computed(() => {
   return [...fsEntries.value].sort((a, b) => {
@@ -155,6 +161,8 @@ async function loadMediaForTargetId(tid: string): Promise<void> {
 async function loadInitial(): Promise<void> {
   if (!props.open || !props.entry) return;
   const seq = ++loadSeq;
+  scanSeq += 1;
+  scanning.value = false;
   error.value = '';
   const initialPath = props.entry.item.mapped_output_path ?? props.entry.item.remote_output_path ?? '';
   filePath.value = initialPath;
@@ -164,6 +172,9 @@ async function loadInitial(): Promise<void> {
   currentDirPath.value = '';
   parentDirPath.value = null;
   mediaDetail.value = null;
+  scanCandidates.value = [];
+  selectedCandidatePaths.value = [];
+  batchProgress.value = '';
 
   try {
     const mediaItemIdNum = tracked.value?.media_item_id ? Number(tracked.value.media_item_id) : NaN;
@@ -236,7 +247,12 @@ function handleEntryClick(entry: FsEntryResponse): void {
 watch(
   () => [props.open, props.entry],
   ([isOpen]) => {
-    if (isOpen) void loadInitial();
+    if (isOpen) {
+      void loadInitial();
+    } else {
+      scanSeq += 1;
+      scanning.value = false;
+    }
   },
   { immediate: true },
 );
@@ -255,6 +271,94 @@ function toggleEpisode(id: string): void {
   const idx = selectedEpisodeIds.value.indexOf(id);
   if (idx >= 0) selectedEpisodeIds.value.splice(idx, 1);
   else selectedEpisodeIds.value.push(id);
+}
+
+const selectedCandidates = computed(() =>
+  scanCandidates.value.filter((c) => selectedCandidatePaths.value.includes(c.path)),
+);
+
+function toggleCandidate(path: string): void {
+  const idx = selectedCandidatePaths.value.indexOf(path);
+  if (idx >= 0) selectedCandidatePaths.value.splice(idx, 1);
+  else selectedCandidatePaths.value.push(path);
+}
+
+async function runFolderScan(): Promise<void> {
+  const folder = (currentDirPath.value || filePath.value).trim();
+  if (!folder) return;
+  const seq = ++scanSeq;
+  scanning.value = true;
+  error.value = '';
+  try {
+    const candidates = await scanManualImport({
+      folder,
+      version_target_id: targetId.value || null,
+      filter_existing_files: false,
+    });
+    if (seq !== scanSeq || !props.open) return;
+    scanCandidates.value = candidates;
+    selectedCandidatePaths.value = candidates
+      .filter(
+        (c) =>
+          c.rejections.length === 0 &&
+          (c.version_target_id != null || Boolean(targetId.value)) &&
+          (mediaDetail.value?.media_type === 'movie' || c.episode_ids.length > 0),
+      )
+      .map((c) => c.path);
+  } catch (err) {
+    if (seq !== scanSeq || !props.open) return;
+    scanCandidates.value = [];
+    selectedCandidatePaths.value = [];
+    error.value = err instanceof ApiClientError ? err.message : 'Folder scan failed.';
+  } finally {
+    if (seq === scanSeq) {
+      scanning.value = false;
+    }
+  }
+}
+
+async function submitBatchImport(): Promise<void> {
+  if (!canManualImport.value || !tracked.value) return;
+  const trackedId = String(tracked.value.id);
+  const queue = selectedCandidates.value;
+  if (queue.length === 0) return;
+  saving.value = true;
+  error.value = '';
+  const failures: string[] = [];
+  try {
+    for (let idx = 0; idx < queue.length; idx++) {
+      const cand = queue[idx]!;
+      const resolvedTargetId = cand.version_target_id ? String(cand.version_target_id) : targetId.value;
+      if (!resolvedTargetId) {
+        failures.push(`${cand.name}: missing version target`);
+        continue;
+      }
+      batchProgress.value = `Importing ${idx + 1} of ${queue.length}…`;
+      try {
+        await manualImportTrackedDownload(trackedId, {
+          file_path: cand.path,
+          version_target_id: resolvedTargetId,
+          episode_ids: cand.episode_ids.length > 0 ? cand.episode_ids.map(String) : undefined,
+          keep_open: idx < queue.length - 1,
+        });
+        scanCandidates.value = scanCandidates.value.filter((c) => c.path !== cand.path);
+        selectedCandidatePaths.value = selectedCandidatePaths.value.filter((p) => p !== cand.path);
+      } catch (err) {
+        failures.push(
+          `${cand.name}: ${err instanceof ApiClientError ? err.message : 'Import failed'}`,
+        );
+      }
+    }
+    emit('imported');
+    if (failures.length > 0) {
+      error.value = `Imported with ${failures.length} error(s): ${failures.join('; ')}`;
+    } else {
+      emit('close');
+    }
+  } finally {
+    saving.value = false;
+    batchProgress.value = '';
+  }
 }
 
 async function submitImport(): Promise<void> {
@@ -310,15 +414,28 @@ async function submitImport(): Promise<void> {
       <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
           <span class="micro-label">Source File Path</span>
-          <button
-            v-if="filePath"
-            type="button"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline cursor-pointer"
-            @click="inspectDirectory(filePath)"
-          >
-            <FolderOpen class="h-3 w-3" />
-            <span>List folder</span>
-          </button>
+          <div class="flex items-center gap-3">
+            <button
+              v-if="canManualImport && (currentDirPath || filePath)"
+              type="button"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline cursor-pointer disabled:opacity-50"
+              :disabled="scanning || saving"
+              @click="runFolderScan"
+            >
+              <Loader2 v-if="scanning" class="h-3 w-3 animate-spin" />
+              <ScanSearch v-else class="h-3 w-3" />
+              <span>Scan Folder</span>
+            </button>
+            <button
+              v-if="filePath"
+              type="button"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline cursor-pointer"
+              @click="inspectDirectory(filePath)"
+            >
+              <FolderOpen class="h-3 w-3" />
+              <span>List folder</span>
+            </button>
+          </div>
         </div>
         <input
           v-model="filePath"
@@ -413,12 +530,66 @@ async function submitImport(): Promise<void> {
         </div>
       </div>
 
+      <div v-if="scanCandidates.length > 0" class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="micro-label">
+            Scanned Candidates ({{ selectedCandidates.length }}/{{ scanCandidates.length }} selected)
+          </span>
+          <button
+            type="button"
+            class="font-mono text-[11px] text-muted hover:text-fg cursor-pointer"
+            @click="scanCandidates = []; selectedCandidatePaths = []"
+          >
+            Clear scan
+          </button>
+        </div>
+        <div class="border border-border rounded-ui max-h-48 overflow-y-auto divide-y divide-border bg-bg">
+          <label
+            v-for="cand in scanCandidates"
+            :key="cand.path"
+            class="flex items-start gap-2.5 px-3 py-2 text-xs hover:bg-obi cursor-pointer"
+          >
+            <input
+              type="checkbox"
+              class="mt-0.5 accent-[var(--accent)]"
+              :checked="selectedCandidatePaths.includes(cand.path)"
+              @change="toggleCandidate(cand.path)"
+            />
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-fg truncate">{{ cand.name }}</span>
+                <span class="font-mono text-[11px] text-subtle shrink-0 tabular-nums">{{ formatBytes(cand.size_bytes) }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted">
+                <span>{{ cand.quality }}</span>
+                <span v-if="cand.parsed_season != null && cand.parsed_episodes.length > 0">
+                  S{{ String(cand.parsed_season).padStart(2, '0') }}E{{ cand.parsed_episodes.map((e) => String(e).padStart(2, '0')).join('E') }}
+                </span>
+                <span v-if="cand.episode_ids.length > 0" class="text-ok">{{ cand.episode_ids.length }} ep matched</span>
+                <span v-if="cand.rejections.length > 0" class="text-warn">{{ cand.rejections.join(', ') }}</span>
+              </div>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <p v-if="batchProgress" class="text-xs font-mono text-accent">{{ batchProgress }}</p>
       <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
     </div>
 
     <template #footer>
       <button type="button" class="btn" :disabled="saving" @click="emit('close')">Cancel</button>
-      <button type="button" class="btn btn-primary" :disabled="saving || !canManualImport" @click="submitImport">
+      <button
+        v-if="scanCandidates.length > 0"
+        type="button"
+        class="btn btn-primary"
+        :disabled="saving || !canManualImport || selectedCandidates.length === 0"
+        @click="submitBatchImport"
+      >
+        <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
+        <span>Import Selected ({{ selectedCandidates.length }})</span>
+      </button>
+      <button v-else type="button" class="btn btn-primary" :disabled="saving || !canManualImport" @click="submitImport">
         <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
         <span>Import File</span>
       </button>

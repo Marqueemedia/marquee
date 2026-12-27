@@ -105,6 +105,12 @@ pub struct TmdbMovieDetails {
     pub in_cinemas_date: Option<String>,
     pub digital_release_date: Option<String>,
     pub physical_release_date: Option<String>,
+    #[serde(default)]
+    pub studio: Option<String>,
+    #[serde(default)]
+    pub popularity: Option<f64>,
+    #[serde(default)]
+    pub youtube_trailer_id: Option<String>,
     pub collection_tmdb_id: Option<i32>,
     pub collection_name: Option<String>,
     #[serde(default)]

@@ -636,11 +636,22 @@ impl AcquisitionService {
             ignore_tls_errors: row.ignore_tls_errors,
             completed_path: row.seed_relocate_path.clone(),
         };
-        Ok(build_download_client(
-            self.http_factory.clone(),
-            row.id.to_string(),
-            row.name.clone(),
-            conn,
+        let mut categories = vec![
+            row.category_movies.trim().to_string(),
+            row.category_tv.trim().to_string(),
+            row.category_anime.trim().to_string(),
+        ];
+        categories.retain(|c| !c.is_empty());
+        categories.sort();
+        categories.dedup();
+        Ok(Box::new(
+            marquee_integrations::downloads::HttpDownloadClient::new(
+                self.http_factory.clone(),
+                row.id.to_string(),
+                row.name.clone(),
+                conn,
+            )
+            .with_categories(categories),
         ))
     }
 }

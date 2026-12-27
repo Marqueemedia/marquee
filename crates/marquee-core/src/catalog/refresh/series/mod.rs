@@ -44,6 +44,7 @@ pub(super) struct SeriesRefreshPersistInput {
     pub(super) xem_mappings: Vec<marquee_integrations::metadata::XemEpisodeMapping>,
     pub(super) cour_contexts: Vec<marquee_integrations::metadata::AnimeCourContext>,
     pub(super) cleaned_network: Option<String>,
+    pub(super) air_time: Option<String>,
     pub(super) tvmaze_broadcast_type: Option<String>,
     pub(super) auto_daily: bool,
     pub(super) always_upsert_series_details: bool,

@@ -19,6 +19,7 @@ use marquee_integrations::quality_sync::{SeaDexEntry, SeaDexRelease};
 use super::{
     UpgradeTargetContext, candidate_eval_for_upgrade, evaluate_upgrade_over_target,
     match_release_to_item_episodes, normalize_candidate_size_bytes,
+    resolve_episodes_runtime_mins,
 };
 
 fn make_media_file(id: i64, original_filename: &str, size_bytes: i64) -> media_files::Model {
@@ -68,6 +69,7 @@ fn make_episode(
         scene_season_number: scene_s,
         scene_episode_number: scene_e,
         scene_absolute_number: scene_abs,
+        tvdb_id: None,
         title: None,
         overview: None,
         air_date: None,
@@ -145,6 +147,7 @@ fn multi_episode_on_disk_file_size_is_normalized_before_tier_bounds() {
             file_ep_map: &ep_map,
             target_ep_mon: &HashMap::new(),
             runtime_mins: Some(45),
+            ep_runtime_by_id: &HashMap::new(),
             original_language: Some("en"),
             release_year: Some(2025),
             community_bad_groups: &[],
@@ -241,6 +244,7 @@ fn indexer_flag_points_do_not_cause_infinite_upgrade_loop_against_on_disk_file()
             file_ep_map: &HashMap::new(),
             target_ep_mon: &HashMap::new(),
             runtime_mins: Some(120),
+            ep_runtime_by_id: &HashMap::new(),
             original_language: Some("en"),
             release_year: Some(2024),
             community_bad_groups: &[],
@@ -296,6 +300,7 @@ fn bad_group_existing_file_is_upgraded_symmetrically_in_simple_mode() {
             file_ep_map: &HashMap::new(),
             target_ep_mon: &HashMap::new(),
             runtime_mins: Some(120),
+            ep_runtime_by_id: &HashMap::new(),
             original_language: Some("en"),
             release_year: Some(2024),
             community_bad_groups: &bad_groups,
@@ -371,6 +376,7 @@ fn seadex_best_on_disk_does_not_loop_and_year_cf_and_proper_downgrade_are_symmet
             file_ep_map: &ep_map,
             target_ep_mon: &HashMap::new(),
             runtime_mins: Some(24),
+            ep_runtime_by_id: &HashMap::new(),
             original_language: Some("ja"),
             release_year: Some(2024),
             community_bad_groups: &[],
@@ -407,6 +413,7 @@ fn seadex_best_on_disk_does_not_loop_and_year_cf_and_proper_downgrade_are_symmet
             file_ep_map: &ep_map_proper,
             target_ep_mon: &HashMap::new(),
             runtime_mins: Some(45),
+            ep_runtime_by_id: &HashMap::new(),
             original_language: Some("en"),
             release_year: Some(2024),
             community_bad_groups: &[],
@@ -473,4 +480,78 @@ fn anime_absolute_range_allows_up_to_150_and_skips_oversized_ranges() {
         "ambiguous range > 150 must be skipped instead of collapsing to ep 1"
     );
     assert!(!is_pack_180);
+}
+
+#[test]
+fn resolve_episodes_runtime_mins_handles_double_length_and_fallbacks() {
+    let runtimes = HashMap::from([(1i64, 90i32), (2i64, 42i32)]);
+    assert_eq!(resolve_episodes_runtime_mins(&[1], &runtimes, Some(45)), Some(90));
+    assert_eq!(resolve_episodes_runtime_mins(&[1, 2], &runtimes, Some(45)), Some(66));
+    assert_eq!(resolve_episodes_runtime_mins(&[1, 3], &runtimes, Some(45)), Some(68));
+    assert_eq!(resolve_episodes_runtime_mins(&[], &runtimes, Some(45)), Some(45));
+    assert_eq!(resolve_episodes_runtime_mins(&[99], &runtimes, None), None);
+}
+
+#[test]
+fn score_media_file_updates_quality_allowed_when_persisted_tier_overrides_clean_filename() {
+    let mut qualities = default_all_tiers(false);
+    for t in &mut qualities {
+        if t.name == "Bluray-1080p" {
+            t.allowed = true;
+        }
+    }
+    let profile = QualityProfile {
+        id: QualityProfileId::new(12),
+        name: "Bluray Only".to_string(),
+        media_type: "movie".to_string(),
+        language: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "Bluray-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities,
+        format_scores: BTreeMap::new(),
+        source: "custom".to_string(),
+        external_id: None,
+        simple_config: None,
+    };
+    let ruleset = CompiledRuleset::default();
+    let mut on_disk = make_media_file(1, "Movie (2024).mkv", 6_000_000_000);
+    on_disk.quality_source = None;
+    on_disk.quality_tier = Some("Bluray-1080p".to_string());
+    let cand = score_release_with_context(
+        "Movie.2024.1080p.BluRay.x264-GRP",
+        &profile,
+        &ruleset,
+        &ScoreContext {
+            size_bytes: Some(6_000_000_000),
+            runtime_mins: Some(120),
+            ..Default::default()
+        },
+    );
+    let (ok, is_upg, _) = evaluate_upgrade_over_target(
+        &cand,
+        &UpgradeTargetContext {
+            matched_ep_ids: &[],
+            existing_files: &[on_disk],
+            file_ep_map: &HashMap::new(),
+            target_ep_mon: &HashMap::new(),
+            runtime_mins: Some(120),
+            ep_runtime_by_id: &HashMap::new(),
+            original_language: Some("en"),
+            release_year: Some(2024),
+            community_bad_groups: &[],
+            seadex_entry: None,
+            seadex_best_bonus: None,
+            seadex_preferred_bonus: None,
+            profile: &profile,
+            ruleset: &ruleset,
+            propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
+        },
+    );
+    assert!(
+        !ok && !is_upg,
+        "persisted Bluray-1080p clean filename must not loop as disallowed HDTV-1080p"
+    );
 }

@@ -183,6 +183,7 @@ async fn native_v1_full_feature_api_endpoints_work_end_to_end() {
                 air_date: Some("2022-02-18".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: Some(1),
                     scene_season_number: None,
                     scene_episode_number: None,

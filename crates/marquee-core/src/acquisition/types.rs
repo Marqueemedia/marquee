@@ -225,6 +225,7 @@ pub struct IndexerView {
 pub struct BlocklistEntryView {
     pub id: BlocklistId,
     pub media_item_id: Option<MediaItemId>,
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -244,6 +245,7 @@ pub struct BlocklistFilter {
 #[derive(Debug, Clone)]
 pub struct AddBlocklistInput {
     pub media_item_id: Option<MediaItemId>,
+    pub episode_ids: Vec<EpisodeId>,
     pub indexer_name: Option<String>,
     pub protocol: DownloadProtocol,
     pub release_title: String,
@@ -284,6 +286,12 @@ pub struct MarkFailedResult {
     pub version_target_id: Option<VersionTargetId>,
     pub media_item_id: Option<MediaItemId>,
     pub release_title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episode_ids: Vec<EpisodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,6 +301,7 @@ pub struct ActivityHistoryView {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub episode_id: Option<EpisodeId>,
+    pub episode_ids: Vec<EpisodeId>,
     pub tracked_download_id: Option<TrackedDownloadId>,
     pub source_title: String,
     pub quality: Option<String>,

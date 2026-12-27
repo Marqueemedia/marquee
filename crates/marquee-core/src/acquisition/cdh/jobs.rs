@@ -9,13 +9,13 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use marquee_domain::{LibraryId, MediaType, VersionTargetId};
+use marquee_domain::{LibraryId, MediaType, QueueClass, VersionTargetId};
 use marquee_integrations::http::redact_urls_in_text;
 use serde_json::{Value, json};
 
 use crate::acquisition::{DownloadedPathScanRequest, SweepMode, SweepScope};
 use crate::importer::ImportMode;
-use crate::jobs::{JobContext, JobHandler};
+use crate::jobs::{EnqueueJobRequest, JobContext, JobHandler, target_search_scoped_dedup_key};
 
 pub struct RssSyncJobHandler;
 #[async_trait]
@@ -142,20 +142,23 @@ async fn run_single_target_search(
         anyhow::bail!("Target search cancelled");
     }
 
-    // Populate TMDB metadata (imdb_id, runtime, collection, TV seasons/episodes) if not synced yet.
-    if item.last_metadata_sync_at.is_none()
-        && let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await
-    {
+    // Populate full metadata (TMDB/TVDB/TVMaze/TheXEM/AniList) if not synced yet so TVDB-only
+    // installs, TVDB-aired ordering, and anime scene/absolute mapping work on initial search-on-add.
+    if item.last_metadata_sync_at.is_none() {
         let _ = ctx
             .report_progress(
                 step_base,
                 total_steps,
-                Some(format!("Syncing TMDB metadata for {}", item.title)),
+                Some(format!("Syncing metadata for {}", item.title)),
             )
             .await;
         let meta_res = tokio::select! {
             _ = ctx.cancel.cancelled() => anyhow::bail!("Target search cancelled"),
-            r = ctx.runtime.catalog.refresh_metadata_with_tmdb(item.id, &tmdb, None) => r,
+            r = ctx.runtime.catalog.refresh_media_metadata(
+                item.id,
+                Some(&ctx.runtime.quality),
+                &ctx.runtime.settings,
+            ) => r,
         };
         if let Err(err) = meta_res {
             tracing::warn!(
@@ -509,12 +512,48 @@ impl JobHandler for CdhJobHandler {
             .acquisition
             .process_completed_downloads(ctx.cancel.clone())
             .await?;
+        for spec in &summary.fallback_searches {
+            let mut payload = json!({ "version_target_id": spec.version_target_id.as_i64() });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(s) = spec.season {
+                    obj.insert("season".to_string(), json!(s));
+                }
+                if let Some(e) = spec.episode {
+                    obj.insert("episode".to_string(), json!(e));
+                }
+            }
+            if let Err(err) = ctx
+                .runtime
+                .jobs
+                .enqueue(EnqueueJobRequest {
+                    kind: super::JOB_TARGET_SEARCH.to_string(),
+                    queue_class: QueueClass::ExternalApi,
+                    dedup_key: Some(target_search_scoped_dedup_key(
+                        spec.version_target_id.as_i64(),
+                        spec.season,
+                        spec.episode,
+                    )),
+                    priority: 10,
+                    payload,
+                    max_attempts: 1,
+                    created_by_user_id: None,
+                })
+                .await
+            {
+                tracing::warn!(
+                    version_target_id = spec.version_target_id.as_i64(),
+                    error = %err,
+                    "CDH failed to enqueue automatic fallback search job"
+                );
+            }
+        }
         let summary_msg = format!(
-            "CDH checked {} tracked, imported {}, needs_manual {}, failed {}, errors {}",
+            "CDH checked {} tracked, imported {}, needs_manual {}, failed {}, fallback_queued {}, errors {}",
             summary.tracked_checked,
             summary.imported,
             summary.needs_manual,
             summary.failed,
+            summary.fallback_searches.len(),
             summary.errors.len()
         );
         ctx.report_progress(1, 1, Some(summary_msg.clone())).await?;

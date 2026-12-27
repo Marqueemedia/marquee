@@ -227,3 +227,168 @@ async fn circuit_breaker_is_isolated_per_indexer_on_shared_prowlarr_origin() {
     // Healthy indexer on same origin must NOT be tripped.
     assert!(search_indexer(&http, &resilience, &good, &q).await.is_ok());
 }
+
+#[test]
+fn resolve_search_categories_never_falls_back_to_opposite_media_type() {
+    assert_eq!(
+        resolve_search_categories(&[], &[5000, 5040], "movie"),
+        Vec::<i32>::new()
+    );
+    assert_eq!(
+        resolve_search_categories(&[], &[2000, 2040], "tvsearch"),
+        Vec::<i32>::new()
+    );
+    assert_eq!(
+        resolve_search_categories(&[], &[5000, 100_042], "movie"),
+        vec![100_042]
+    );
+    assert_eq!(
+        resolve_search_categories(&[], &[2000, 100_042], "tvsearch"),
+        vec![100_042]
+    );
+    assert_eq!(
+        resolve_search_categories(&[], &[2000, 5000], "movie"),
+        vec![2000]
+    );
+    assert_eq!(
+        resolve_search_categories(&[2045], &[5000], "movie"),
+        vec![2045]
+    );
+    assert_eq!(
+        resolve_search_categories(&[], &[8000], "search"),
+        vec![8000]
+    );
+}
+
+#[tokio::test]
+async fn newznab_maxage_and_retention_filter_apply_only_to_non_interactive_searches() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    let old_pub = (chrono::Utc::now() - chrono::Duration::days(400)).to_rfc2822();
+    let fresh_pub = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc2822();
+    let rss = format!(
+        r#"<rss version="2.0"><channel>
+        <item><title>Old.Release.2020.1080p</title><guid>old-1</guid><pubDate>{old_pub}</pubDate><enclosure url="https://nzb.example/old.nzb" length="1000"/></item>
+        <item><title>Fresh.Release.2026.1080p</title><guid>fresh-1</guid><pubDate>{fresh_pub}</pubDate><enclosure url="https://nzb.example/fresh.nzb" length="1000"/></item>
+        </channel></rss>"#
+    );
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss))
+        .mount(&srv)
+        .await;
+
+    let http = HttpClientFactory::new_default();
+    let resilience = HttpResilience::default();
+    let cfg = IndexerConfig {
+        id: "nzb-ret".into(),
+        name: "NZB Ret".into(),
+        protocol: IndexerProtocol::Newznab,
+        base_url: srv.uri(),
+        api_path: Some("/api".into()),
+        api_key: Some(SecretString::from("k".to_string())),
+        categories: vec![2000],
+        rate_limit_per_min: None,
+        additional_params: None,
+        retention_days: Some(365),
+        allow_insecure_tls: false,
+        proxy_url: None,
+    };
+
+    let auto_hits = search_indexer(
+        &http,
+        &resilience,
+        &cfg,
+        &SearchQueryParams {
+            query: Some("Release".into()),
+            media_type: Some(MediaType::Movie),
+            interactive: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(auto_hits.len(), 1);
+    assert_eq!(auto_hits[0].guid, "fresh-1");
+
+    let interactive_hits = search_indexer(
+        &http,
+        &resilience,
+        &cfg,
+        &SearchQueryParams {
+            query: Some("Release".into()),
+            media_type: Some(MediaType::Movie),
+            interactive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(interactive_hits.len(), 2);
+
+    let reqs = srv.received_requests().await.unwrap();
+    let auto_query = reqs[0].url.query().unwrap_or("");
+    assert!(auto_query.contains("maxage=365"), "auto query missing maxage: {auto_query}");
+    let interactive_query = reqs
+        .iter()
+        .find(|r| r.url.query().unwrap_or("").contains("maxage="))
+        .map(|_| reqs.last().unwrap().url.query().unwrap_or(""))
+        .unwrap_or("");
+    assert!(
+        !interactive_query.contains("maxage="),
+        "interactive query must omit maxage: {interactive_query}"
+    );
+}
+
+#[tokio::test]
+async fn stage3_generic_search_respects_media_type_category_band_guard() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"<rss><channel></channel></rss>"#),
+        )
+        .mount(&srv)
+        .await;
+
+    let http = HttpClientFactory::new_default();
+    let resilience = HttpResilience::default();
+    let tv_only_cfg = IndexerConfig {
+        id: "tv-only".into(),
+        name: "TV Only".into(),
+        protocol: IndexerProtocol::Torznab,
+        base_url: srv.uri(),
+        api_path: Some("/api".into()),
+        api_key: None,
+        categories: vec![5000, 5040],
+        rate_limit_per_min: None,
+        additional_params: None,
+        retention_days: None,
+        allow_insecure_tls: false,
+        proxy_url: None,
+    };
+    let _ = search_indexer(
+        &http,
+        &resilience,
+        &tv_only_cfg,
+        &SearchQueryParams {
+            query: Some("Dune".into()),
+            media_type: Some(MediaType::Movie),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for req in srv.received_requests().await.unwrap() {
+        let q = req.url.query().unwrap_or("");
+        assert!(
+            !q.contains("cat=5000") && !q.contains("cat=5040"),
+            "movie search (including Stage 3 t=search) must never send TV cat band: {q}"
+        );
+    }
+}

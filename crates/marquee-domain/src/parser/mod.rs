@@ -41,6 +41,7 @@ use types::{TokenSpan, tokenize_alnum, tokens_has};
 struct StructuralLayout {
     first_tech_idx: Option<usize>,
     season: Option<i32>,
+    season_end: Option<i32>,
     episodes: Vec<i32>,
     season_idx: Option<usize>,
     air_date: Option<String>,
@@ -67,9 +68,9 @@ fn analyze_structure(stem: &str, upper: &str) -> StructuralLayout {
 
     let first_tech_idx = find_first_technical_token(upper);
     let season_marker = extract_season_episodes_with_pos(upper, post_group_start);
-    let (season, episodes, season_idx) = match season_marker {
-        Some((idx, s, eps)) => (Some(s), eps, Some(idx)),
-        None => (None, Vec::new(), None),
+    let (season, season_end, episodes, season_idx) = match season_marker {
+        Some((idx, s, s_end, eps)) => (Some(s), s_end, eps, Some(idx)),
+        None => (None, None, Vec::new(), None),
     };
     let air_date_scan_end = first_tech_idx.unwrap_or(stem.len());
     let air_date_match = if season.is_none() {
@@ -119,6 +120,7 @@ fn analyze_structure(stem: &str, upper: &str) -> StructuralLayout {
     StructuralLayout {
         first_tech_idx,
         season,
+        season_end,
         episodes,
         season_idx,
         air_date,
@@ -317,6 +319,7 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
     let StructuralLayout {
         first_tech_idx,
         season,
+        season_end,
         mut episodes,
         season_idx,
         air_date,
@@ -406,6 +409,7 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         title,
         year,
         season,
+        season_end,
         episode,
         episodes,
         absolute_episode,
@@ -618,5 +622,30 @@ mod wave3c_tests {
 
         let no_meta = "The.Chi.mkv";
         assert_eq!(metadata_start_offset(no_meta), no_meta.len());
+    }
+
+    #[test]
+    fn parser_handles_space_daily_dates_rejects_partial_packs_and_parses_season_ranges() {
+        let daily = parse_release_name("The Late Show 2024 03 15 1080p WEB-DL x264-GRP");
+        assert_eq!(daily.air_date.as_deref(), Some("2024-03-15"));
+        assert!(!daily.is_batch);
+
+        for partial in [
+            "Show.S01.Part.1.1080p.WEB-DL-GRP",
+            "Show.S01.Vol.2.1080p.BluRay-GRP",
+            "Show.S01.Volume.1.1080p.BluRay-GRP",
+            "Show.S01.Disc.2.1080p.BluRay-GRP",
+        ] {
+            let p = parse_release_name(partial);
+            assert!(
+                !p.is_batch,
+                "partial pack '{partial}' must not be classified as full season batch"
+            );
+        }
+
+        let range = parse_release_name("Show.S01-S05.1080p.BluRay.x265-GRP");
+        assert_eq!(range.season, Some(1));
+        assert_eq!(range.season_end, Some(5));
+        assert!(range.is_batch);
     }
 }

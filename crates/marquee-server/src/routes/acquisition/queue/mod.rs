@@ -211,6 +211,8 @@ pub struct ManualImportBody {
     pub version_target_id: VersionTargetId,
     #[serde(default)]
     pub episode_ids: Vec<EpisodeId>,
+    #[serde(default)]
+    pub keep_open: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

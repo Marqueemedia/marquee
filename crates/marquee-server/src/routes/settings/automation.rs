@@ -95,6 +95,8 @@ pub struct AutomationSettingsDto {
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
     #[serde(default)]
+    pub cross_seed_allow_insecure_tls: bool,
+    #[serde(default)]
     pub has_cross_seed_api_key: bool,
 }
 
@@ -142,6 +144,8 @@ pub struct UpdateAutomationSettingsBody {
     pub warn_on_copy_fallback: bool,
     #[serde(default)]
     pub cross_seed_webhook_url: Option<String>,
+    #[serde(default)]
+    pub cross_seed_allow_insecure_tls: bool,
     /// Optional secret update on PUT (`None` preserves existing, `Some("")` clears).
     #[serde(default)]
     #[schema(value_type = Option<String>)]
@@ -192,6 +196,7 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
             warn_on_copy_fallback: s.warn_on_copy_fallback,
             cross_seed_webhook_url: s.cross_seed_webhook_url,
+            cross_seed_allow_insecure_tls: s.cross_seed_allow_insecure_tls,
             has_cross_seed_api_key: v.has_cross_seed_api_key,
         }
     }
@@ -227,6 +232,7 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
                 broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
                 warn_on_copy_fallback: s.warn_on_copy_fallback,
                 cross_seed_webhook_url: s.cross_seed_webhook_url,
+                cross_seed_allow_insecure_tls: s.cross_seed_allow_insecure_tls,
             },
             cross_seed_api_key: s.cross_seed_api_key,
         }
@@ -276,6 +282,7 @@ async fn update_automation(
             &ctx,
             json!({
                 "cross_seed_webhook_url": updated.settings.cross_seed_webhook_url,
+                "cross_seed_allow_insecure_tls": updated.settings.cross_seed_allow_insecure_tls,
                 "cross_seed_api_key_updated": cross_seed_key_updated,
                 "auto_search_on_add": updated.settings.auto_search_on_add,
                 "auto_blocklist_on_failure": updated.settings.auto_blocklist_on_failure,

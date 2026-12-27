@@ -229,6 +229,7 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
             let ep_key = (season_in.season_number, ep_in.episode_number);
             incoming_ep_keys.insert(ep_key);
             if let Some(ep) = episode_by_key.remove(&ep_key) {
+                let next_tvdb_id = ep_in.tvdb_id.or(ep.tvdb_id);
                 let next_abs = ep_in.absolute_number.or(ep.absolute_number);
                 let next_scene_s = ep_in.scene_season_number.or(ep.scene_season_number);
                 let next_scene_e = ep_in.scene_episode_number.or(ep.scene_episode_number);
@@ -242,6 +243,7 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
                 };
 
                 let changed = ep.season_id != season_row.id
+                    || ep.tvdb_id != next_tvdb_id
                     || ep.absolute_number != next_abs
                     || ep.scene_season_number != next_scene_s
                     || ep.scene_episode_number != next_scene_e
@@ -261,6 +263,7 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
                     }
                     let mut active: episodes::ActiveModel = ep.into();
                     active.season_id = Set(season_row.id);
+                    active.tvdb_id = Set(next_tvdb_id);
                     active.absolute_number = Set(next_abs);
                     active.scene_season_number = Set(next_scene_s);
                     active.scene_episode_number = Set(next_scene_e);
@@ -283,6 +286,7 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
                     season_id: Set(season_row.id),
                     season_number: Set(season_in.season_number),
                     episode_number: Set(ep_in.episode_number),
+                    tvdb_id: Set(ep_in.tvdb_id),
                     absolute_number: Set(ep_in.absolute_number),
                     scene_season_number: Set(ep_in.scene_season_number),
                     scene_episode_number: Set(ep_in.scene_episode_number),
@@ -300,8 +304,8 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
     }
 
     if !new_episodes.is_empty() {
-        // 13 columns per row => 65 rows keeps SQLite bind params <= 845 (< 999 limit).
-        for chunk in new_episodes.chunks(65) {
+        // 14 columns per row => 60 rows keeps SQLite bind params <= 840 (< 999 limit).
+        for chunk in new_episodes.chunks(60) {
             episodes::Entity::insert_many(chunk.to_vec())
                 .exec(tx)
                 .await?;
@@ -494,8 +498,21 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
                 continue;
             }
             let has_file = linked_eps.is_some_and(|set| set.contains(&ep.id));
-            let monitored = if monitor_new_items_none {
+            let monitored = if monitor_new_items_none || (is_subsequent_sync && !target.monitored) {
                 false
+            } else if is_subsequent_sync
+                && matches!(
+                    preset,
+                    MonitorPreset::FirstSeason
+                        | MonitorPreset::Pilot
+                        | MonitorPreset::Existing
+                        | MonitorPreset::None
+                )
+            {
+                // When `monitor_new_items == "all"` on a monitored, already-seeded series,
+                // newly synced non-special episodes should be monitored even if the initial
+                // preset only covered season 1, the pilot, existing files, or none.
+                ep.season_number > 0
             } else {
                 evaluate_monitor_preset(
                     preset,

@@ -84,6 +84,7 @@ async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -157,8 +158,18 @@ async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
     ));
     assert!(res2.destination_path.exists());
     assert_eq!(res2.replaced_files, vec![res1.relative_path.clone()]);
-    assert_eq!(res2.recycled_paths.len(), 1);
-    assert!(res2.recycled_paths[0].exists());
+    assert_eq!(res2.recycled_paths.len(), 2);
+    assert!(res2.recycled_paths.iter().all(|p| p.exists()));
+    assert!(
+        res2.recycled_paths
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".mkv"))
+    );
+    assert!(
+        res2.recycled_paths
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".en.srt"))
+    );
     assert!(!res1.destination_path.exists());
 
     let after2 = rt.targets.get_target(vt.summary.id).await.unwrap();
@@ -263,6 +274,7 @@ async fn importer_series_multi_episode_and_organize_preview_apply() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -275,6 +287,7 @@ async fn importer_series_multi_episode_and_organize_preview_apply() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -318,6 +331,7 @@ async fn importer_series_multi_episode_and_organize_preview_apply() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -479,6 +493,7 @@ async fn importer_enforces_read_only_mode_hygiene_and_path_confinement() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -692,6 +707,7 @@ async fn fs_scanner_importer_hardening() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -804,6 +820,7 @@ async fn fs_scanner_importer_hardening() {
                 episodes: vec![
                     UpsertEpisodeInput {
                         episode_number: 1,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: None,
                         scene_episode_number: None,
@@ -816,6 +833,7 @@ async fn fs_scanner_importer_hardening() {
                     },
                     UpsertEpisodeInput {
                         episode_number: 2,
+                        tvdb_id: None,
                         absolute_number: None,
                         scene_season_number: Some(1),
                         scene_episode_number: Some(1),
@@ -854,6 +872,7 @@ async fn fs_scanner_importer_hardening() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1157,6 +1176,7 @@ async fn organize_skips_unmatched_tv_files_and_relocates_matching_sidecars() {
                 air_date: Some("2022-02-18".to_string()),
                 episodes: vec![UpsertEpisodeInput {
                     episode_number: 1,
+                    tvdb_id: None,
                     absolute_number: None,
                     scene_season_number: None,
                     scene_episode_number: None,
@@ -1192,6 +1212,7 @@ async fn organize_skips_unmatched_tv_files_and_relocates_matching_sidecars() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1363,6 +1384,7 @@ async fn bulk_organize_preview_paginates_and_apply_coalesces_refreshes() {
                 source_kind: SourceKind::Manual,
                 tag_ids: vec![],
                 inherit_library_defaults: false,
+                inherit_library_default_tags: None,
             })
             .await
             .unwrap();
@@ -1542,6 +1564,7 @@ async fn importer_blocks_symlinks_data_dir_system_paths_and_non_video_files() {
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1742,6 +1765,7 @@ async fn organize_preview_uses_tmdb_original_title_alias_and_falls_back_to_title
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1793,6 +1817,7 @@ async fn organize_preview_uses_tmdb_original_title_alias_and_falls_back_to_title
             source_kind: SourceKind::Manual,
             tag_ids: vec![],
             inherit_library_defaults: false,
+            inherit_library_default_tags: None,
         })
         .await
         .unwrap();
@@ -1844,4 +1869,218 @@ async fn organize_preview_uses_tmdb_original_title_alias_and_falls_back_to_title
         preview_arrival[0].proposed_relative_path,
         "Arrival (2016).mkv"
     );
+}
+
+#[tokio::test]
+async fn importing_single_episodes_over_combined_multi_ep_unlinks_then_retires_file() {
+    let (_dir, rt) = test_runtime().await;
+    let lib_root = _dir.path().join("tv_multi");
+    let dl_dir = _dir.path().join("dl_multi");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.use_ffprobe = false;
+    cfg.use_hardlinks = false;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Multi TV".into(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![lib_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "MultiShow".into(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".into()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".into()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2025-01-01".into()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep One".into()),
+                        overview: None,
+                        air_date: Some("2025-01-01".into()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        tvdb_id: None,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep Two".into()),
+                        overview: None,
+                        air_date: Some("2025-01-08".into()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                ],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let detail = rt.catalog.get_item(show.id).await.unwrap();
+    let ep1 = detail.seasons[0].episodes[0].id;
+    let ep2 = detail.seasons[0].episodes[1].id;
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".into(),
+            folder_path: "MultiShow (2025)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Import combined S01E01E02 first.
+    let combined_src = dl_dir.join("MultiShow.S01E01E02.720p.WEB-DL.mkv");
+    std::fs::write(&combined_src, b"combined-720p").unwrap();
+    let combined_res = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: combined_src,
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep1, ep2],
+            mode: ImportMode::Move,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("MultiShow.S01E01E02.720p.WEB-DL".into()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+    assert!(combined_res.destination_path.exists());
+
+    // Replace E01 individually: combined file stays alive (still owns E02), E01 is unlinked from it.
+    let e1_src = dl_dir.join("MultiShow.S01E01.1080p.WEB-DL.mkv");
+    std::fs::write(&e1_src, b"ep1-1080p").unwrap();
+    let e1_res = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: e1_src,
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep1],
+            mode: ImportMode::Move,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("MultiShow.S01E01.1080p.WEB-DL".into()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+    assert!(e1_res.is_upgrade);
+    assert!(combined_res.destination_path.exists());
+    let combined_links = marquee_db::entities::media_file_episodes::Entity::find()
+        .filter(
+            marquee_db::entities::media_file_episodes::Column::MediaFileId
+                .eq(combined_res.media_file.id.as_i64()),
+        )
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(combined_links.len(), 1);
+    assert_eq!(combined_links[0].episode_id, ep2.as_i64());
+
+    // Replace E02 individually: combined file now only owns E02, so it is superseded and deleted.
+    let e2_src = dl_dir.join("MultiShow.S01E02.1080p.WEB-DL.mkv");
+    std::fs::write(&e2_src, b"ep2-1080p").unwrap();
+    let e2_res = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: e2_src,
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep2],
+            mode: ImportMode::Move,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("MultiShow.S01E02.1080p.WEB-DL".into()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+    assert!(e2_res.is_upgrade);
+    assert!(!combined_res.destination_path.exists());
+    assert!(
+        marquee_db::entities::media_files::Entity::find_by_id(combined_res.media_file.id.as_i64())
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(e1_res.destination_path.exists());
+    assert!(e2_res.destination_path.exists());
 }

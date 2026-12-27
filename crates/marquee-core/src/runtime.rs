@@ -521,7 +521,37 @@ impl AppRuntime {
             .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
             .collect();
         let mappings = self.acquisition.list_remote_path_mappings().await?;
+        let rpm_rules: Vec<marquee_integrations::downloads::RemotePathMappingRule> = mappings
+            .iter()
+            .map(|m| marquee_integrations::downloads::RemotePathMappingRule {
+                host: m.host.clone(),
+                remote_path: m.remote_path.clone(),
+                local_path: m.local_path.clone(),
+            })
+            .collect();
         allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
+        for dc in self.acquisition.list_download_clients().await? {
+            if let Some(raw_seed) = dc
+                .seed_relocate_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let base = raw_seed.split("{category}").next().unwrap_or(raw_seed).trim();
+                if !base.is_empty() {
+                    let cid_str = dc.id.to_string();
+                    let mapped = marquee_integrations::downloads::apply_remote_path_mappings(
+                        &dc.base_url,
+                        &cid_str,
+                        base,
+                        &rpm_rules,
+                    );
+                    if !mapped.trim().is_empty() {
+                        allowed_roots.push(PathBuf::from(mapped));
+                    }
+                }
+            }
+        }
         let check_path = target_path.to_path_buf();
         let within_allowed = tokio::task::spawn_blocking(move || {
             if crate::media_fs::reject_ancestor_symlinks(&check_path).is_err() {

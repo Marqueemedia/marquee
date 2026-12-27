@@ -20,9 +20,10 @@ use marquee_core::{AppRuntime, PageRequest, PendingDelayedGrabView};
 use marquee_domain::{DelayedGrabState, LibraryId, MediaType, PendingDelayedGrabId};
 
 use crate::media::{
-    MediaCoverCtx, arr_quality_payload, format_single_episode_arr, movie_to_arr_json,
-    series_to_arr_json,
+    MediaCoverCtx, arr_languages_from_release_title, arr_quality_payload,
+    format_single_episode_arr, movie_to_arr_json, series_to_arr_json,
 };
+use crate::quality::arr_custom_formats_for_title;
 use crate::{ArrAuditContext, ArrError, ArrId, ArrRequireQueueManage, ArrScope, ArrScopeExt};
 
 use super::super::{EmbedOptions, load_target_scope_map_for_ids};
@@ -126,9 +127,9 @@ pub(super) fn delayed_grab_to_arr(
         "indexer": d.indexer_name.clone().unwrap_or_default(),
         "outputPath": "",
         "quality": arr_quality_payload(d.quality.as_deref()),
-        "customFormats": [],
+        "customFormats": arr_custom_formats_for_title(&d.release_title, cover_ctx.ruleset.as_deref()),
         "customFormatScore": d.custom_format_score.unwrap_or(0),
-        "languages": [{ "id": 1, "name": "English" }],
+        "languages": arr_languages_from_release_title(&d.release_title),
     });
     if let Some(map) = obj.as_object_mut() {
         if is_movie {
@@ -167,6 +168,8 @@ pub(super) fn delayed_grab_to_arr(
                     eid,
                     embed.include_episode_file,
                     Some(rf_map),
+                    None,
+                    cover_ctx.ruleset.as_deref(),
                 )
             {
                 map.insert("episode".to_string(), ep);

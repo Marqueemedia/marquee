@@ -116,13 +116,21 @@ pub fn effective_profile_for_target_language<'a>(
     let Some(lang) = preferred_language.map(str::trim).filter(|s| !s.is_empty()) else {
         return std::borrow::Cow::Borrowed(profile);
     };
-    if lang.eq_ignore_ascii_case("English") {
-        return std::borrow::Cow::Borrowed(profile);
-    }
-    let Some(ref cfg) = profile.simple_config else {
+    let active_simple = profile.simple_config.as_ref().filter(|c| c.enabled);
+    let Some(cfg) = active_simple else {
+        // Advanced (custom format) profile: honor target `preferred_language` when it conflicts
+        // with a restrictive profile-level language filter (leaving `any`/`original` untouched).
+        if !profile.language.eq_ignore_ascii_case("any")
+            && !profile.language.eq_ignore_ascii_case("original")
+            && !profile.language.eq_ignore_ascii_case(lang)
+        {
+            let mut cloned = profile.clone();
+            cloned.language = lang.to_string();
+            return std::borrow::Cow::Owned(cloned);
+        }
         return std::borrow::Cow::Borrowed(profile);
     };
-    if !cfg.enabled {
+    if lang.eq_ignore_ascii_case("English") {
         return std::borrow::Cow::Borrowed(profile);
     }
     if matches!(
@@ -538,5 +546,48 @@ mod tests {
                 strat.key
             );
         }
+    }
+
+    #[test]
+    fn effective_profile_for_target_language_overrides_advanced_profile_language() {
+        let mk = |lang: &str| QualityProfile {
+            id: crate::QualityProfileId::new(1),
+            name: "Adv".to_string(),
+            media_type: "movie".to_string(),
+            language: lang.to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: Vec::new(),
+            format_scores: std::collections::BTreeMap::new(),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let jp = mk("Japanese");
+        assert_eq!(
+            effective_profile_for_target_language(&jp, Some("French")).language,
+            "French"
+        );
+        assert_eq!(
+            effective_profile_for_target_language(&jp, Some("English")).language,
+            "English"
+        );
+        assert_eq!(
+            effective_profile_for_target_language(&jp, None).language,
+            "Japanese"
+        );
+        let any_p = mk("any");
+        assert_eq!(
+            effective_profile_for_target_language(&any_p, Some("French")).language,
+            "any"
+        );
+        let orig_p = mk("original");
+        assert_eq!(
+            effective_profile_for_target_language(&orig_p, Some("French")).language,
+            "original"
+        );
     }
 }

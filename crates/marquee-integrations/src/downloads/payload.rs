@@ -93,6 +93,8 @@ pub fn is_permanent_download_url_error(msg: &str) -> bool {
         || lower.contains("exceeded maximum")
         || lower.contains("embedded credentials")
         || lower.contains("redirect")
+        || lower.contains("http 404")
+        || lower.contains("http 410")
 }
 
 /// Sanitizes an arbitrary release title into a safe `<stem>.torrent` multipart filename.
@@ -263,6 +265,16 @@ async fn prefetch_payload_bytes(
         }
 
         if !res.status().is_success() {
+            if res.status().is_server_error()
+                || matches!(
+                    res.status(),
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::GONE
+                )
+            {
+                bail!("{kind_label} download URL returned HTTP {}", res.status());
+            }
             tracing::warn!(
                 url = %redact_url_secrets(&current_url),
                 status = %res.status(),

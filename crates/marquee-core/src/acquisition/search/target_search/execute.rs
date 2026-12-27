@@ -238,6 +238,7 @@ impl AcquisitionService {
             tag_ids: &env.ctx.tag_ids,
             target_media_type: env.target_media_type,
             matched_ep_ids: &matched_eps,
+            ep_runtime_by_id: &env.ep_runtime_by_id,
             existing_files: &env.ctx.existing_files,
             file_ep_map: &env.ctx.file_ep_map,
             target_ep_mon: &env.ctx.target_ep_mon,
@@ -276,6 +277,14 @@ impl AcquisitionService {
         }
 
         reasons.append(&mut ep_reasons);
+
+        if env.interactive
+            && idx_row.protocol == "newznab"
+            && let Some(max_days) = idx_row.retention_days.filter(|&d| d > 0)
+            && rel.age_hours.is_some_and(|h| h > f64::from(max_days) * 24.0)
+        {
+            reasons.push(format!("Exceeds indexer retention limit ({max_days} days)"));
+        }
 
         let accepted = reasons.is_empty();
         let download_url_redacted = redact_url_secrets(&rel.download_url);

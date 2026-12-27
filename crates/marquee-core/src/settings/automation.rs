@@ -176,7 +176,15 @@ pub(crate) fn check_automation_secret_origin_binding(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     match (prev_url, next_url) {
-        (Some(p), Some(n)) if same_url_origin(p, n) => Ok(false),
+        (Some(p), Some(n)) if same_url_origin(p, n) => {
+            if !prev.cross_seed_allow_insecure_tls && next.cross_seed_allow_insecure_tls {
+                return Err(CoreError::validation(
+                    "Enabling cross_seed_allow_insecure_tls requires providing a new cross_seed_api_key or clearing it explicitly",
+                    Some("cross_seed_api_key"),
+                ));
+            }
+            Ok(false)
+        }
         (None, None) => Ok(false),
         (Some(_), None) => Ok(true),
         (None, Some(_)) | (Some(_), Some(_)) => Err(CoreError::validation(
@@ -397,6 +405,25 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_and_normalize_automation(&mut bad_webhook).is_err());
+    }
+
+    #[test]
+    fn enabling_cross_seed_insecure_tls_requires_explicit_key_confirmation() {
+        let prev = AutomationSettings {
+            cross_seed_webhook_url: Some("https://cross-seed.local/api/webhook".into()),
+            cross_seed_allow_insecure_tls: false,
+            ..Default::default()
+        };
+        let next = AutomationSettings {
+            cross_seed_webhook_url: Some("https://cross-seed.local/api/webhook".into()),
+            cross_seed_allow_insecure_tls: true,
+            ..Default::default()
+        };
+        let secrets = AutomationSecrets {
+            cross_seed_api_key: Some("existing-secret".into()),
+        };
+        assert!(check_automation_secret_origin_binding(&prev, &next, &secrets, false).is_err());
+        assert!(check_automation_secret_origin_binding(&prev, &next, &secrets, true).is_ok());
     }
 
     #[tokio::test]
