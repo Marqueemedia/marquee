@@ -345,6 +345,38 @@ define_perm_extractor!(
     pub struct RequireLibraryView(AuthUser, ["library.view"]);
 );
 define_perm_extractor!(
+    /// Authenticated principal with `library.delete`, enforced before Path/Query/JSON extraction.
+    pub struct RequireLibraryDelete(AuthUser, ["library.delete"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `calendar.view`, enforced before Path/Query/JSON extraction.
+    pub struct RequireCalendarView(AuthUser, ["calendar.view"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `calendar.view`, enforced before Path/Query/JSON extraction.
+    pub struct SessionCalendarView(SessionUser, ["calendar.view"]);
+);
+
+/// Authenticated principal with `library.view` OR `requests.create`, enforced before Path/Query extraction.
+pub struct RequireDiscoverView(pub AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireDiscoverView {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.view")
+            && !principal.has_permission("requests.create")
+        {
+            principal.require_permission("library.view")?;
+        }
+        Ok(Self(principal))
+    }
+}
+define_perm_extractor!(
     /// Authenticated principal with `library.manage` + `system.settings`, enforced before JSON body extraction.
     pub struct RequireLibraryManageAndSystemSettings(AuthUser, ["library.manage", "system.settings"]);
 );

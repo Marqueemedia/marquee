@@ -166,6 +166,8 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/system/outbox/dead"),
     ("POST", "/api/v1/system/outbox/dead/{id}/replay"),
     ("DELETE", "/api/v1/system/outbox/dead/{id}"),
+    ("PUT", "/api/v1/media-management/config"),
+    ("POST", "/api/v1/media-management/recycle-bin/cleanup"),
 ];
 
 fn materialize_path(template: &str) -> String {
@@ -199,7 +201,6 @@ fn materialize_path(template: &str) -> String {
         "unhandled OpenAPI path template parameter in '{template}' -> '{out}'"
     );
     match template {
-        "/api/v1/people/search" => format!("{out}?q=test"),
         "/api/v1/requests/options" => format!("{out}?media_type=movie&tmdb_id=550"),
         _ => out,
     }
@@ -2144,4 +2145,186 @@ async fn requests_and_invites_audit_hardening_json_objects_and_session_guard() {
         StatusCode::FORBIDDEN,
         "PUT /api/v1/account/request-preferences must reject API keys with 403"
     );
+}
+
+#[tokio::test]
+async fn libraries_routing_media_management_audit_hardening() {
+    let (_tmp, runtime, app, _admin, _admin_key) =
+        boot_admin_env("lib_routing_mm_hardening.sqlite", ProxyConfig::default()).await;
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+
+    // Helper: create a user with an exact permission set and return a session cookie.
+    let make_user_cookie = |username: &'static str, perms: Vec<String>| {
+        let rt = runtime.clone();
+        async move {
+            let role = rt
+                .iam
+                .create_role(
+                    SaveRoleInput {
+                        name: format!("role_{username}"),
+                        description: None,
+                        permissions: perms,
+                    },
+                    None,
+                    AuditContext::default(),
+                )
+                .await
+                .unwrap();
+            rt.iam
+                .create_user(
+                    CreateUserInput {
+                        username: username.to_string(),
+                        email: None,
+                        password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                        role_ids: vec![role.id],
+                        disabled: false,
+                    },
+                    None,
+                    AuditContext::default(),
+                )
+                .await
+                .unwrap();
+            let (_, tok) = rt
+                .auth
+                .login_local(username, "StrongPassword123!", None, None)
+                .await
+                .unwrap();
+            format!("marquee_v2_session={tok}")
+        }
+    };
+
+    let empty_cookie = make_user_cookie("zero_perm_mm", vec![]).await;
+    let viewer_cookie = make_user_cookie(
+        "viewer_mm",
+        vec!["library.view".to_string(), "calendar.view".to_string()],
+    )
+    .await;
+    let manage_only_cookie = make_user_cookie(
+        "manage_only_mm",
+        vec!["library.view".to_string(), "library.manage".to_string()],
+    )
+    .await;
+
+    // 1. Auth/RBAC must fire before Path/Query deserialization (403, not 400).
+    for (method, path) in [
+        (Method::GET, "/api/v1/people/search"),
+        (Method::GET, "/api/v1/targets/notanid"),
+        (Method::DELETE, "/api/v1/libraries/notanid"),
+        (Method::GET, "/api/v1/media/notanid"),
+        (Method::GET, "/api/v1/calendar?days=notanint"),
+    ] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &empty_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path} must reject zero-perm user with 403 before Path/Query parsing"
+        );
+    }
+
+    // 2. JsonObject must reject top-level JSON array `[]` with 400 Bad Request.
+    for (method, path) in [
+        (Method::PUT, "/api/v1/media-management/config"),
+        (Method::POST, "/api/v1/media-management/organize/apply-bulk"),
+        (Method::PATCH, "/api/v1/libraries/999999"),
+        (Method::PATCH, "/api/v1/routing/rules/999999"),
+        (Method::PATCH, "/api/v1/files/999999"),
+    ] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &admin_cookie)
+            .header("x-requested-with", "Marquee")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{method} {path} must reject JSON array `[]` with 400 Bad Request"
+        );
+    }
+
+    // 3. Viewer gets 403 on mutations and dashboard clears recent_activity without queue.view.
+    for (method, path, body) in [
+        (Method::POST, "/api/v1/libraries", r#"{"name":"X","media_type":"movie"}"#),
+        (Method::POST, "/api/v1/tags", r#"{"name":"x"}"#),
+        (Method::POST, "/api/v1/media/movies", r#"{"title":"X"}"#),
+        (Method::PATCH, "/api/v1/targets/999999", r#"{"monitored":false}"#),
+    ] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &viewer_cookie)
+            .header("x-requested-with", "Marquee")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Viewer must get 403 on {method} {path}"
+        );
+    }
+
+    let dash_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/dashboard")
+        .header(header::COOKIE, &viewer_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let dash_resp = app.clone().oneshot(dash_req).await.unwrap();
+    assert_eq!(dash_resp.status(), StatusCode::OK);
+    let dash_bytes = dash_resp.into_body().collect().await.unwrap().to_bytes();
+    let dash_json: Value = serde_json::from_slice(&dash_bytes).unwrap();
+    assert_eq!(
+        dash_json["recent_activity"].as_array().map(Vec::len),
+        Some(0),
+        "dashboard recent_activity must be cleared without queue.view"
+    );
+
+    // 4. library.manage-only user cannot merge-rematch, delete media, or create_target with search_on_add.
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/v1/media/999999/rematch",
+            r#"{"tmdb_id":550,"merge_if_exists":true}"#,
+        ),
+        (Method::DELETE, "/api/v1/media/999999", ""),
+        (
+            Method::POST,
+            "/api/v1/media/999999/targets",
+            r#"{"library_id":1,"root_folder_id":1,"folder_path":"Test","monitored":true,"search_on_add":true}"#,
+        ),
+    ] {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &manage_only_cookie)
+            .header("x-requested-with", "Marquee");
+        let body_val = if body.is_empty() {
+            Body::empty()
+        } else {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body)
+        };
+        let resp = app.clone().oneshot(builder.body(body_val).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "library.manage-only user must get 403 on {method} {path}"
+        );
+    }
 }

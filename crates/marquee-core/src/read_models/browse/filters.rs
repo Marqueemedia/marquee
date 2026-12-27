@@ -1,17 +1,20 @@
-//! SQL filter resolution and portable LIKE/title-matching predicates for library browse.
+//! SQL filter resolution and `SelectStatement` builder for library browse.
 //!
-//! Owns `BrowseFilterScope`, `BrowseSqlFilters`, `resolve_browse_filters`, and dialect-safe
-//! `SUBSTR`/`LIKE` helpers shared by totals, page, facet, and scrubber queries. Does *not*
+//! Owns `BrowseFilterScope`, `BrowseSqlFilters`, `resolve_browse_filters`, and
+//! `BrowseSqlFilters::base_select`. Does *not* own text/LIKE helpers (`browse::text_match`) or
 //! execute queries (`browse::mod`, `browse::facets`).
-//! Invariant: SQL expressions (including `SUBSTR(..., 1, 1)`) maintain SQLite + PostgreSQL parity.
+//! Invariant: virtual library constraints always apply even during disjunctive facet queries.
 
 use marquee_db::entities::{
     media_item_credits, media_item_genres, media_items, version_target_episodes,
     version_target_tags, version_targets,
 };
 use marquee_domain::{MediaType, VirtualMediaType};
-use sea_orm::sea_query::{Alias, Expr, Func, LikeExpr, Query, SelectStatement, SimpleExpr};
+use sea_orm::sea_query::{Alias, Expr, Func, Query, SelectStatement};
 
+use super::text_match::{
+    sql_flexible_text_match, sql_is_missing_expr, sql_sort_title_initial_expr,
+};
 use crate::read_models::types::{LibraryBrowseQuery, VirtualLibraryView};
 
 const ASCII_LETTERS: [&str; 26] = [
@@ -27,6 +30,7 @@ pub(super) struct BrowseFilterScope {
     pub(super) include_hdr: bool,
     pub(super) include_content_rating: bool,
     pub(super) include_label: bool,
+    pub(super) include_monitored: bool,
     pub(super) include_starts_with: bool,
 }
 
@@ -38,6 +42,7 @@ impl BrowseFilterScope {
         include_hdr: true,
         include_content_rating: true,
         include_label: true,
+        include_monitored: true,
         include_starts_with: true,
     };
 
@@ -48,6 +53,7 @@ impl BrowseFilterScope {
         include_hdr: true,
         include_content_rating: true,
         include_label: true,
+        include_monitored: true,
         include_starts_with: false,
     };
 }
@@ -55,6 +61,7 @@ impl BrowseFilterScope {
 pub(super) struct BrowseSqlFilters {
     pub(super) library_ids: Option<Vec<i64>>,
     pub(super) quality_profile_ids: Option<Vec<i64>>,
+    pub(super) vl_monitored: Option<bool>,
     pub(super) monitored: Option<bool>,
     pub(super) cutoff_met: Option<bool>,
     pub(super) has_file: Option<bool>,
@@ -90,8 +97,6 @@ fn clean_lower(raw: Option<&str>) -> Option<String> {
         .map(str::to_lowercase)
 }
 
-/// Strict AND intersection of two optional equal-comparable filter values.
-/// Returns `Err(())` if both are `Some` and unequal (unsatisfiable intersection).
 fn intersect_opt<T: PartialEq>(a: Option<T>, b: Option<T>) -> Result<Option<T>, ()> {
     match (a, b) {
         (Some(x), Some(y)) if x != y => Err(()),
@@ -122,8 +127,8 @@ pub(super) fn resolve_browse_filters(
         None
     };
 
-    let effective_monitored =
-        intersect_opt(query.monitored, vl.and_then(|v| v.rules.monitored)).ok()?;
+    let vl_monitored = vl.and_then(|v| v.rules.monitored);
+    let effective_monitored = intersect_opt(query.monitored, vl_monitored).ok()?;
     let effective_cutoff =
         intersect_opt(query.cutoff_met, vl.and_then(|v| v.rules.cutoff_met)).ok()?;
     let effective_has_file =
@@ -240,6 +245,7 @@ pub(super) fn resolve_browse_filters(
     Some(BrowseSqlFilters {
         library_ids,
         quality_profile_ids,
+        vl_monitored,
         monitored: effective_monitored,
         cutoff_met: effective_cutoff,
         has_file: effective_has_file,
@@ -272,138 +278,6 @@ pub(super) fn resolve_browse_filters(
         year_max,
         starts_with,
     })
-}
-
-pub(in crate::read_models) fn escape_like_contains(needle: &str) -> String {
-    let mut out = String::with_capacity(needle.len() + 4);
-    out.push('%');
-    for ch in needle.chars() {
-        match ch {
-            '\0' => {}
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('%');
-    out
-}
-
-/// Builds a token-wildcard LIKE pattern where runs of whitespace or common title separators
-/// (`-`, `:`, `.`, `'`, `_`) become `%`, so e.g. `"super kitties"` matches `"SuperKitties"`
-/// and `"spider man"` matches `"Spider-Man"`.
-pub(in crate::read_models) fn flexible_like_pattern(needle: &str) -> String {
-    let mut out = String::with_capacity(needle.len() + 4);
-    out.push('%');
-    let mut last_was_sep = true;
-    for ch in needle.chars() {
-        match ch {
-            '\0' => {}
-            '\\' | '%' => {
-                out.push('\\');
-                out.push(ch);
-                last_was_sep = false;
-            }
-            c if c.is_whitespace() || matches!(c, '-' | ':' | '.' | '\'' | '’' | '_') => {
-                if !last_was_sep {
-                    out.push('%');
-                    last_was_sep = true;
-                }
-            }
-            c => {
-                for lc in c.to_lowercase() {
-                    out.push(lc);
-                }
-                last_was_sep = false;
-            }
-        }
-    }
-    if !out.ends_with('%') {
-        out.push('%');
-    }
-    out
-}
-
-/// Strips whitespace and common separators so `"super kitties"` and `"superkitties"` both
-/// normalize to `"superkitties"`.
-pub(in crate::read_models) fn compact_search_needle(needle: &str) -> String {
-    needle
-        .chars()
-        .filter(|c| {
-            *c != '\0' && !c.is_whitespace() && !matches!(c, '-' | ':' | '.' | '\'' | '’' | '_')
-        })
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// Dual SQLite + PostgreSQL flexible LIKE match on a text column:
-/// matches either the token-wildcard pattern (`%super%kitties%`) OR the space/hyphen-stripped
-/// column against the compact needle (`%superkitties%`).
-pub(in crate::read_models) fn sql_flexible_text_match(
-    col_expr: SimpleExpr,
-    needle: &str,
-) -> SimpleExpr {
-    use sea_orm::sea_query::ExprTrait as _;
-    let token_pattern = flexible_like_pattern(needle);
-    let compact = compact_search_needle(needle);
-
-    let token_match = Expr::expr(Func::lower(col_expr.clone()))
-        .like(LikeExpr::new(token_pattern).escape('\\'));
-
-    if compact.is_empty() {
-        return token_match;
-    }
-
-    let compact_pattern = escape_like_contains(&compact);
-    let no_spaces = Func::cust(Alias::new("REPLACE"))
-        .arg(Func::lower(col_expr))
-        .arg(" ")
-        .arg("");
-    let no_hyphens = Func::cust(Alias::new("REPLACE"))
-        .arg(no_spaces)
-        .arg("-")
-        .arg("");
-    let compact_match = Expr::expr(no_hyphens).like(LikeExpr::new(compact_pattern).escape('\\'));
-
-    token_match.or(compact_match)
-}
-
-pub(super) fn sql_is_missing_expr() -> SimpleExpr {
-    use sea_orm::sea_query::ExprTrait as _;
-    Expr::col((version_targets::Entity, version_targets::Column::Monitored))
-        .eq(true)
-        .and(
-            Expr::col((
-                version_targets::Entity,
-                version_targets::Column::MissingMonitoredCount,
-            ))
-            .gt(0)
-            .or(
-                Expr::col((version_targets::Entity, version_targets::Column::FileCount))
-                    .eq(0)
-                    .and(
-                        Expr::col((
-                            version_targets::Entity,
-                            version_targets::Column::MonitoredEpisodeCount,
-                        ))
-                        .eq(0),
-                    ),
-            ),
-        )
-}
-
-pub(super) fn sql_sort_title_initial_expr() -> SimpleExpr {
-    // Use SQL integer literals (`Expr::cust("1")`) rather than bind parameters (`Expr::val(1)`)
-    // so PostgreSQL sees identical ASTs in `SELECT` and `GROUP BY` instead of `$1, $2` vs `$3, $4`.
-    let trimmed = Func::cust(Alias::new("TRIM"))
-        .arg(Expr::col((media_items::Entity, media_items::Column::SortTitle)));
-    let first = Func::cust(Alias::new("SUBSTR"))
-        .arg(trimmed)
-        .arg(Expr::cust("1"))
-        .arg(Expr::cust("1"));
-    Func::upper(first).into()
 }
 
 impl BrowseSqlFilters {
@@ -448,7 +322,14 @@ impl BrowseSqlFilters {
                 );
             }
         }
-        if let Some(m) = self.monitored {
+        if let Some(vm) = self.vl_monitored {
+            stmt.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::Monitored)).eq(vm),
+            );
+        }
+        if scope.include_monitored
+            && let Some(m) = self.monitored
+        {
             stmt.and_where(
                 Expr::col((version_targets::Entity, version_targets::Column::Monitored)).eq(m),
             );
@@ -492,6 +373,8 @@ impl BrowseSqlFilters {
             stmt.and_where(sql_is_missing_expr());
         }
         if self.wanted_cutoff {
+            // Aligned with dashboard.rs and wanted.rs: include Series/Anime targets with any
+            // on-disk monitored episode below cutoff even if other episodes are still missing.
             let mut ep_sub = Query::select();
             ep_sub
                 .expr(Expr::val(1))
@@ -534,13 +417,6 @@ impl BrowseSqlFilters {
                     .and(
                         Expr::col((version_targets::Entity, version_targets::Column::CutoffMet))
                             .eq(false),
-                    )
-                    .and(
-                        Expr::col((
-                            version_targets::Entity,
-                            version_targets::Column::MissingMonitoredCount,
-                        ))
-                        .eq(0),
                     )
                     .and(
                         Expr::col((media_items::Entity, media_items::Column::MediaType))
@@ -651,7 +527,6 @@ impl BrowseSqlFilters {
             stmt.and_where(Expr::exists(sub));
         }
 
-        // Virtual library rules always apply (even for disjunctive facets).
         if let Some(vmt) = self.vl_media_type {
             stmt.and_where(
                 Expr::col((media_items::Entity, media_items::Column::MediaType)).eq(vmt),
@@ -711,7 +586,6 @@ impl BrowseSqlFilters {
             stmt.and_where(Expr::col((media_items::Entity, media_items::Column::Year)).lte(ymax));
         }
 
-        // Disjunctive query filters.
         if scope.include_media_type
             && let Some(mt) = self.effective_media_type
         {
@@ -782,67 +656,10 @@ impl BrowseSqlFilters {
             } else if sw.len() == 1 && sw.as_bytes()[0].is_ascii_uppercase() {
                 stmt.and_where(Expr::expr(initial).eq(sw.clone()));
             } else {
-                // Non-scrubber value cannot match any scrubber_letter().
                 stmt.and_where(Expr::val(1).eq(0));
             }
         }
 
         stmt
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sea_orm::sea_query::PostgresQueryBuilder;
-
-    #[test]
-    fn scrubber_group_by_matches_select_expression_on_postgres() {
-        let initial_expr = sql_sort_title_initial_expr();
-        let mut stmt = Query::select();
-        {
-            use sea_orm::sea_query::ExprTrait as _;
-            stmt.from(version_targets::Entity)
-                .inner_join(
-                    media_items::Entity,
-                    Expr::col((media_items::Entity, media_items::Column::Id))
-                        .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
-                )
-                .expr_as(initial_expr.clone(), Alias::new("initial"))
-                .expr_as(
-                    Expr::col((version_targets::Entity, version_targets::Column::Id))
-                        .count()
-                        .cast_as(Alias::new("BIGINT")),
-                    Alias::new("cnt"),
-                )
-                .add_group_by([initial_expr]);
-        }
-        let (sql, values) = stmt.build(PostgresQueryBuilder);
-        assert!(
-            values.0.is_empty(),
-            "scrubber SELECT/GROUP BY must not introduce positional bind params: {sql}"
-        );
-        let expected = r#"UPPER(SUBSTR(TRIM("media_items"."sort_title"), 1, 1))"#;
-        assert!(
-            sql.contains(&format!(r#"SELECT {expected} AS "initial""#)),
-            "unexpected SELECT SQL: {sql}"
-        );
-        assert!(
-            sql.ends_with(&format!("GROUP BY {expected}")),
-            "GROUP BY must match SELECT expression identically for PostgreSQL: {sql}"
-        );
-    }
-
-    #[test]
-    fn escape_like_contains_strips_nul_and_escapes_wildcards() {
-        assert_eq!(escape_like_contains("100%_\\x\0"), "%100\\%\\_\\\\x%");
-    }
-
-    #[test]
-    fn flexible_like_pattern_and_compact_needle_handle_compound_and_hyphenated_titles() {
-        assert_eq!(flexible_like_pattern("super kitties"), "%super%kitties%");
-        assert_eq!(flexible_like_pattern("Spider-Man: Home"), "%spider%man%home%");
-        assert_eq!(compact_search_needle("super kitties"), "superkitties");
-        assert_eq!(compact_search_needle("Spider-Man: Home"), "spidermanhome");
     }
 }

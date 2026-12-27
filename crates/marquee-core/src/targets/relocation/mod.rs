@@ -41,7 +41,7 @@ use crate::targets::TargetService;
 pub(super) const MOVE_BLOCKING_DOWNLOAD_STATES: [&str; 2] = ["relocating", "importing"];
 
 
-pub(super) fn remap_folder_path_for_dest_root(
+pub(crate) fn remap_folder_path_for_dest_root(
     old_folder_path: &str,
     old_root_path: &str,
     dest_root_path: &str,

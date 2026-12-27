@@ -435,7 +435,8 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
         .await
         .unwrap();
 
-    let tv_root = dir.path().join("tv_root");
+    let _tv_dir = tempfile::tempdir().unwrap();
+    let tv_root = _tv_dir.path().join("tv_root");
     std::fs::create_dir_all(&tv_root).unwrap();
     let tv_lib = rt
         .libraries
@@ -1399,7 +1400,8 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
         })
         .await
         .unwrap();
-    let tv_root = dir.path().join("tv_overlap_root");
+    let _tv_dir = tempfile::tempdir().unwrap();
+    let tv_root = _tv_dir.path().join("tv_overlap_root");
     std::fs::create_dir_all(&tv_root).unwrap();
     let tv_lib = rt
         .libraries

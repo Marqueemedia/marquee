@@ -50,4 +50,5 @@ pub use routing::{
     RoutingConditions, RoutingEvalContext, RoutingEvaluationResult, RoutingRuleSpec,
     RuleEvaluationTrace, SiblingTargetInfo, assess_target_collision, compile_edition_regex,
     evaluate_routing_rules, normalize_resolution_token, profile_strict_resolutions,
+    resolve_proposed_label, sanitize_folder_segment,
 };

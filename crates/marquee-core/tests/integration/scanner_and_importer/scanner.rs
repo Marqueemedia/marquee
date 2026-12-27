@@ -1106,8 +1106,31 @@ async fn scan_library_does_not_duplicate_targets_owned_by_another_library_with_n
             monitor_on_scan: false,
             enabled: true,
             is_default: false,
-            root_folders: vec![parent_root.to_string_lossy().to_string()],
+            // Seed legacy nested root directly below so scanner defense-in-depth stays covered
+            // even though LibraryService blocks creating overlapping root folders.
+            root_folders: vec![],
             default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let lib_b_id = lib_b.id.as_i64();
+    let parent_root_str = parent_root.to_string_lossy().to_string();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                use marquee_db::entities::root_folders;
+                use sea_orm::{ActiveModelTrait, Set};
+                let model = root_folders::ActiveModel {
+                    library_id: Set(lib_b_id),
+                    path: Set(parent_root_str),
+                    is_default: Set(true),
+                    created_at: Set(chrono::Utc::now().fixed_offset()),
+                    ..Default::default()
+                };
+                model.insert(tx).await?;
+                Ok::<_, marquee_core::CoreError>(())
+            })
         })
         .await
         .unwrap();

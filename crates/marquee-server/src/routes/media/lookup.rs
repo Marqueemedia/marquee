@@ -19,8 +19,8 @@ use marquee_core::{AnimeMappingQuery, AnimeMappingView, LookupResultView};
 use marquee_domain::{AnimeMappingId, MediaItemId, MediaType};
 
 use super::{MAX_QUERY_TEXT_CHARS, validate_positive_id_opt, validate_query_text_opt};
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{RequireDiscoverView, ServerState};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct AnimeMappingQueryParams {
@@ -116,19 +116,21 @@ impl From<LookupResultView> for MediaLookupResult {
     params(MediaLookupParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Local catalog + TMDB lookup results", body = [MediaLookupResult])
+        (status = 200, description = "Local catalog + TMDB lookup results", body = [MediaLookupResult]),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn lookup_media(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireDiscoverView(principal): RequireDiscoverView,
     Query(q): Query<MediaLookupParams>,
 ) -> Result<Json<Vec<MediaLookupResult>>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
-        return Err(ApiError::Forbidden(
-            "Missing required permission: library.view or requests.create".to_string(),
-        ));
-    }
+    state
+        .check_interactive_rate_limit("media.lookup", principal.user_id)
+        .await?;
     validate_query_text_opt("term", q.term.as_deref(), MAX_QUERY_TEXT_CHARS)?;
     validate_query_text_opt("imdb_id", q.imdb_id.as_deref(), 64)?;
     validate_positive_id_opt("tmdb_id", q.tmdb_id)?;
@@ -168,19 +170,21 @@ async fn lookup_media(
     params(AnimeMappingQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Lookup Fribb anime ID cross-mappings", body = [AnimeMappingResponse])
+        (status = 200, description = "Lookup Fribb anime ID cross-mappings", body = [AnimeMappingResponse]),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn lookup_anime_mappings(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireDiscoverView(principal): RequireDiscoverView,
     Query(q): Query<AnimeMappingQueryParams>,
 ) -> Result<Json<Vec<AnimeMappingResponse>>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
-        return Err(ApiError::Forbidden(
-            "Missing required permission: library.view or requests.create".to_string(),
-        ));
-    }
+    state
+        .check_interactive_rate_limit("media.anime_mappings", principal.user_id)
+        .await?;
     validate_positive_id_opt("anilist_id", q.anilist_id)?;
     validate_positive_id_opt("anidb_id", q.anidb_id)?;
     validate_positive_id_opt("mal_id", q.mal_id)?;

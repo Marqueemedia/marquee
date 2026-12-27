@@ -20,6 +20,7 @@ mod validation;
 
 pub use quick_add::{QuickAddMediaInput, QuickAddMediaResult};
 pub use relocation::TargetMoveJobHandler;
+pub(crate) use relocation::remap_folder_path_for_dest_root;
 pub use types::*;
 
 use std::collections::HashMap;

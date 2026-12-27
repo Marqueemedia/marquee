@@ -10,14 +10,14 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, Set,
     sea_query::{Expr, Func},
 };
 use serde::Serialize;
 
 use marquee_db::{
-    DbPools,
+    DbPools, PgLockExt, acquire_tx_advisory_locks,
     entities::{
         delay_profile_tags, download_client_tags, import_list_tags, indexer_tags,
         library_default_tags, library_routing_rule_tags, media_server_tags,
@@ -29,6 +29,8 @@ use marquee_domain::TagId;
 
 use crate::error::{CoreError, is_unique_violation};
 use crate::quality::QualityService;
+
+const TAG_IN_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TagSummary {
@@ -64,13 +66,13 @@ impl TagSummary {
 }
 
 pub fn normalize_tag_name(raw: &str) -> Result<String, CoreError> {
-    let trimmed = raw.trim();
-    if trimmed.chars().any(|c| c.is_control()) {
+    if raw.chars().any(char::is_control) {
         return Err(CoreError::validation(
             "Tag name must be 1..64 characters using only a-z, 0-9, spaces, '-', '_', or '.'",
             Some("name"),
         ));
     }
+    let trimmed = raw.trim();
     let clean: String = trimmed
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -154,38 +156,32 @@ impl TagService {
             .order_by_asc(tags::Column::Name)
             .all(conn)
             .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let lib_counts = group_counts(
+        let (lib_r, vt_r, idx_r, dc_r, dp_r) = tokio::try_join!(
             library_default_tags::Entity::find()
                 .select_only()
                 .column(library_default_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(library_default_tags::Column::LibraryId)), "cnt")
                 .group_by(library_default_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let vt_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             version_target_tags::Entity::find()
                 .select_only()
                 .column(version_target_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(version_target_tags::Column::VersionTargetId)), "cnt")
                 .group_by(version_target_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let idx_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             indexer_tags::Entity::find()
                 .select_only()
                 .column(indexer_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(indexer_tags::Column::IndexerId)), "cnt")
                 .group_by(indexer_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let dc_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             download_client_tags::Entity::find()
                 .select_only()
                 .column(download_client_tags::Column::TagId)
@@ -194,51 +190,38 @@ impl TagService {
                     "cnt",
                 )
                 .group_by(download_client_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let dp_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             delay_profile_tags::Entity::find()
                 .select_only()
                 .column(delay_profile_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(delay_profile_tags::Column::DelayProfileId)), "cnt")
                 .group_by(delay_profile_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let rp_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
+        )?;
+        let (rp_r, rr_r, il_r, notif_r, ms_r) = tokio::try_join!(
             release_profile_tags::Entity::find()
                 .select_only()
                 .column(release_profile_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(release_profile_tags::Column::ReleaseProfileId)), "cnt")
                 .group_by(release_profile_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let rr_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             library_routing_rule_tags::Entity::find()
                 .select_only()
                 .column(library_routing_rule_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(library_routing_rule_tags::Column::RuleId)), "cnt")
                 .group_by(library_routing_rule_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let il_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             import_list_tags::Entity::find()
                 .select_only()
                 .column(import_list_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(import_list_tags::Column::ImportListId)), "cnt")
                 .group_by(import_list_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let notif_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             notification_channel_tags::Entity::find()
                 .select_only()
                 .column(notification_channel_tags::Column::TagId)
@@ -247,20 +230,26 @@ impl TagService {
                     "cnt",
                 )
                 .group_by(notification_channel_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
-        let ms_counts = group_counts(
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
             media_server_tags::Entity::find()
                 .select_only()
                 .column(media_server_tags::Column::TagId)
                 .expr_as(Func::count(Expr::col(media_server_tags::Column::MediaServerId)), "cnt")
                 .group_by(media_server_tags::Column::TagId)
-                .into_tuple()
-                .all(conn)
-                .await?,
-        );
+                .into_tuple::<(i64, i64)>()
+                .all(conn),
+        )?;
+        let lib_counts = group_counts(lib_r);
+        let vt_counts = group_counts(vt_r);
+        let idx_counts = group_counts(idx_r);
+        let dc_counts = group_counts(dc_r);
+        let dp_counts = group_counts(dp_r);
+        let rp_counts = group_counts(rp_r);
+        let rr_counts = group_counts(rr_r);
+        let il_counts = group_counts(il_r);
+        let notif_counts = group_counts(notif_r);
+        let ms_counts = group_counts(ms_r);
 
         Ok(rows
             .into_iter()
@@ -365,18 +354,24 @@ impl TagService {
     ) -> Result<TagSummary, CoreError> {
         let clean = normalize_tag_name(raw_name)?;
 
+        let tag_lock_key = format!("tag:{}", id.as_i64());
         let updated = self
             .db
             .write_tx(|tx| {
                 let name = clean.clone();
+                let tag_lock_key = tag_lock_key.clone();
                 Box::pin(async move {
-                    let Some(existing) = tags::Entity::find_by_id(id.as_i64()).one(tx).await?
+                    acquire_tx_advisory_locks(tx, &[tag_lock_key.as_str()]).await?;
+                    let Some(existing) = tags::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
                     else {
                         return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
                     };
                     if !can_manage_system && tag_has_admin_usages_conn(tx, id.as_i64()).await? {
                         return Err(CoreError::Forbidden(
-                            "Renaming a tag attached to indexers, download clients, delay/release profiles, routing rules, or import lists requires 'system.settings' permission"
+                            "Renaming a tag attached to indexers, download clients, delay/release profiles, routing rules, import lists, notification channels, or media servers requires 'system.settings' permission"
                                 .to_string(),
                         ));
                     }
@@ -411,12 +406,23 @@ impl TagService {
         id: TagId,
         can_manage_system: bool,
     ) -> Result<(), CoreError> {
+        let tag_lock_key = format!("tag:{}", id.as_i64());
         self.db
             .write_tx(|tx| {
+                let tag_lock_key = tag_lock_key.clone();
                 Box::pin(async move {
+                    acquire_tx_advisory_locks(tx, &[tag_lock_key.as_str()]).await?;
+                    if tags::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
+                    }
                     if !can_manage_system && tag_has_admin_usages_conn(tx, id.as_i64()).await? {
                         return Err(CoreError::Forbidden(
-                            "Deleting a tag attached to indexers, download clients, delay/release profiles, routing rules, or import lists requires 'system.settings' permission"
+                            "Deleting a tag attached to indexers, download clients, delay/release profiles, routing rules, import lists, notification channels, or media servers requires 'system.settings' permission"
                                 .to_string(),
                         ));
                     }
@@ -427,22 +433,42 @@ impl TagService {
                     if !rp_links.is_empty() {
                         let rp_ids: Vec<i64> =
                             rp_links.into_iter().map(|r| r.release_profile_id).collect();
-                        let enabled_rps = release_profiles::Entity::find()
-                            .filter(release_profiles::Column::Id.is_in(rp_ids))
-                            .filter(release_profiles::Column::Enabled.eq(true))
-                            .all(tx)
-                            .await?;
-                        for rp in enabled_rps {
-                            let tag_count = release_profile_tags::Entity::find()
-                                .filter(release_profile_tags::Column::ReleaseProfileId.eq(rp.id))
-                                .count(tx)
+                        for chunk in rp_ids.chunks(TAG_IN_CHUNK_SIZE) {
+                            let enabled_rps = release_profiles::Entity::find()
+                                .filter(release_profiles::Column::Id.is_in(chunk.to_vec()))
+                                .filter(release_profiles::Column::Enabled.eq(true))
+                                .all(tx)
                                 .await?;
-                            if tag_count <= 1 {
-                                return Err(CoreError::Conflict(format!(
-                                    "Cannot delete tag {}: it is the sole tag on enabled release profile '{}'",
-                                    id.as_i64(),
-                                    rp.name
-                                )));
+                            if enabled_rps.is_empty() {
+                                continue;
+                            }
+                            let enabled_ids: Vec<i64> = enabled_rps.iter().map(|rp| rp.id).collect();
+                            let counts: HashMap<i64, i64> = release_profile_tags::Entity::find()
+                                .select_only()
+                                .column(release_profile_tags::Column::ReleaseProfileId)
+                                .expr_as(
+                                    Func::count(Expr::col(release_profile_tags::Column::TagId)),
+                                    "cnt",
+                                )
+                                .filter(
+                                    release_profile_tags::Column::ReleaseProfileId
+                                        .is_in(enabled_ids),
+                                )
+                                .group_by(release_profile_tags::Column::ReleaseProfileId)
+                                .into_tuple::<(i64, i64)>()
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .collect();
+                            for rp in enabled_rps {
+                                let tag_count = counts.get(&rp.id).copied().unwrap_or(0);
+                                if tag_count <= 1 {
+                                    return Err(CoreError::Conflict(format!(
+                                        "Cannot delete tag {}: it is the sole tag on enabled release profile '{}'",
+                                        id.as_i64(),
+                                        rp.name
+                                    )));
+                                }
                             }
                         }
                     }

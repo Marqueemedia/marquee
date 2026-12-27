@@ -16,7 +16,7 @@ const FORBIDDEN_SYSTEM_PREFIXES: &[&str] = &[
     "/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/boot", "/root",
 ];
 
-pub(super) fn lexical_normalize_abs(path: &Path) -> PathBuf {
+pub fn lexical_normalize_abs(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

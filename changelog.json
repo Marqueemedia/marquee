@@ -1,5 +1,22 @@
 [
   {
+    "version": "2.0.0-rc.23",
+    "date": "2026-12-27",
+    "title": "Libraries, Routing, Tags, Read Models & Dashboard Hardening",
+    "new": [],
+    "improved": [
+      "Hardened Libraries, Routing, Tags, Read Models, Dashboard, Media, and Media Management with 8 cohesive module splits (marquee-domain/routing/, marquee-core/{libraries,routing,read_models/{browse/text_match,lookup,people}}, marquee-server/routes/{routing,media/targets}) so every non-test source file stays at or below 800 lines",
+      "Moved wanted_missing and wanted_cutoff filtering, sorting, counting, and pagination into dual SQLite/PostgreSQL UNION ALL SQL pushdown queries, added 500-item SQL IN chunking and 2-wave concurrent facet/tag hydration, and added bounded concurrent TVDB lookups with timeout and URL redaction",
+      "Enforced interactive session checks on PUT /api/v1/media-management/config and POST /api/v1/media-management/recycle-bin/cleanup, typed RBAC extractors before Path/Query/JsonObject parsing across all audited routes, library.delete on rematch merge_if_exists, queue.manage on create_target search_on_add, and JsonObject strict validation",
+      "Added PostgreSQL advisory and row locking across library defaults, root-folder overlap checks, routing rule order/updates, and tag mutations, deterministic sorted-target-ID SHA-256 job dedup keys for bulk routing reconcile and organize, per-user rate limits, and enriched audit logs"
+    ],
+    "fixed": [
+      "Fixed standalone video file suffix placement in routing collision assessment, HDR token matching parity, edition regex control-character rejection, and intra-batch routing collision projection",
+      "Fixed LibraryService::delete to block active importing/relocating downloads, fire TargetLifecycleHook callbacks for targets and orphaned media items, and promote fallback default libraries and root folders",
+      "Fixed cross-media_type quality profile assignment checks (allowing 'any' profiles), empty-condition routing rule re-enablement, unscoped Discover shelf access to user/list shelves, non-library-viewer person detail redaction, browse scrubber offset drift for non-ASCII titles, and RFC 5545 75-octet iCalendar line folding"
+    ]
+  },
+  {
     "version": "2.0.0-rc.22",
     "date": "2026-12-26",
     "title": "Import Lists, Personal Lists & List Providers Hardening",

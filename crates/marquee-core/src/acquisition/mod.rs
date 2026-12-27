@@ -140,6 +140,17 @@ impl AcquisitionService {
         self
     }
 
+    /// Checks whether a tracked download row exists (read-only helper for HTTP handlers).
+    pub async fn tracked_download_exists(
+        &self,
+        id: marquee_domain::TrackedDownloadId,
+    ) -> Result<bool, crate::error::CoreError> {
+        let found = marquee_db::entities::tracked_downloads::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?;
+        Ok(found.is_some())
+    }
+
     /// Best-effort SeaDex lookup for an anime `media_items` row using its AniList external ID
     /// (falling back to `anime_id_mappings` by TMDB/TVDB ID). Never fails searches or grabs if
     /// SeaDex is unreachable.

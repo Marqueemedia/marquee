@@ -1376,3 +1376,388 @@ async fn default_library_per_media_type_lifecycle() {
     runtime.libraries.delete(movies.id).await.expect("delete Movies");
     assert!(runtime.libraries.get(movies_4k.id).await.unwrap().is_default);
 }
+
+#[tokio::test]
+async fn audit_regression_root_folders_hooks_routing_wanted_and_discover() {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use marquee_core::events::DomainEvent;
+    use marquee_core::hooks::TargetLifecycleHook;
+    use marquee_core::{
+        CoreError, CreateRoutingRuleInput, LibraryService, UpdateRoutingRuleInput, WantedFilter,
+    };
+    use marquee_domain::{
+        ImportConflictPolicy, MediaItemId, RoutingConditions, VersionTargetId,
+    };
+    use sea_orm::DatabaseTransaction;
+
+    let (runtime, dir) = boot_runtime().await;
+    let base = dir.path().join("lib_root");
+    let nested = base.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    // 1. Root folder normalization & overlap / traversal rejection
+    let traversal_path = format!("{}/../lib_root", nested.display());
+    let movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Norm".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![base.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create movie lib");
+
+    let overlap_child = runtime
+        .libraries
+        .add_root_folder(movie_lib.id, &nested.to_string_lossy(), false)
+        .await;
+    assert!(
+        matches!(overlap_child, Err(CoreError::Validation { .. } | CoreError::Conflict(_))),
+        "nested child root folder must be rejected: {overlap_child:?}"
+    );
+
+    let traversal_res = runtime
+        .libraries
+        .add_root_folder(movie_lib.id, &traversal_path, false)
+        .await;
+    assert!(
+        traversal_res.is_err(),
+        "overlapping lexical '..' root folder must be rejected: {traversal_res:?}"
+    );
+
+    // 2. Cross-media_type quality profile rejection on library & routing creation, and empty-rule re-enable rejection
+    let series_profile = runtime
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
+            name: "Series Only".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                preferred_mb_per_min: None,
+                name: "WEBDL-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .expect("create series profile");
+
+    let bad_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Bad Profile Movie Lib".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(series_profile.id),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(bad_lib, Err(CoreError::Validation { .. })),
+        "cross-media_type profile on movie library must fail validation: {bad_lib:?}"
+    );
+
+    let bad_rule = runtime
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Bad Profile Rule".to_string(),
+            priority: None,
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: movie_lib.id,
+            target_root_folder_id: movie_lib.root_folders[0].id,
+            default_label: None,
+            conditions: RoutingConditions {
+                quality_profile_ids: vec![series_profile.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await;
+    assert!(
+        matches!(bad_rule, Err(CoreError::Validation { .. })),
+        "cross-media_type profile on movie routing rule must fail validation: {bad_rule:?}"
+    );
+
+    let disabled_empty_rule = runtime
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Disabled Empty".to_string(),
+            priority: None,
+            enabled: false,
+            media_type: MediaType::Movie,
+            target_library_id: movie_lib.id,
+            target_root_folder_id: movie_lib.root_folders[0].id,
+            default_label: None,
+            conditions: RoutingConditions::default(),
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await;
+    let reenable_err = match disabled_empty_rule {
+        Ok(rule) => {
+            runtime
+                .routing
+                .update_rule(
+                    rule.id,
+                    UpdateRoutingRuleInput {
+                        enabled: Some(true),
+                        name: None,
+                        priority: None,
+                        media_type: None,
+                        target_library_id: None,
+                        target_root_folder_id: None,
+                        default_label: None,
+                        conditions: None,
+                        relocate_on_import: None,
+                        auto_move_on_retag: None,
+                        import_conflict_policy: None,
+                        apply_to_unified_arr: None,
+                    },
+                )
+                .await
+                .unwrap_err()
+        }
+        Err(e) => e,
+    };
+    assert!(
+        matches!(reenable_err, CoreError::Validation { .. }),
+        "enabling a routing rule with empty conditions must fail validation: {reenable_err:?}"
+    );
+
+    // 3. Unscoped discover_shelf rejects user-scoped / import-list shelves
+    let err_list = runtime.read_models.discover_shelf("list:1", 1).await;
+    assert!(
+        matches!(err_list, Err(CoreError::Forbidden(_))),
+        "unscoped discover_shelf('list:1') must return Forbidden: {err_list:?}"
+    );
+    let err_wl = runtime.read_models.discover_shelf("watchlist", 1).await;
+    assert!(
+        matches!(err_wl, Err(CoreError::Forbidden(_))),
+        "unscoped discover_shelf('watchlist') must return Forbidden: {err_wl:?}"
+    );
+
+    // 4. wanted_missing & wanted_cutoff SQL pagination across multiple targets
+    let movie_profile = runtime
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
+            name: "Movie 4K".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    preferred_mb_per_min: None,
+                    name: "Bluray-2160p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    preferred_mb_per_min: None,
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .expect("create movie profile");
+
+    let mut created_items = Vec::new();
+    let mut created_targets = Vec::new();
+    for idx in 1..=3 {
+        let item = runtime
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title: format!("Missing Movie {idx}"),
+                year: Some(2020 + idx),
+                overview: None,
+                status: Some("Released".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(100),
+                content_rating: Some("PG-13".to_string()),
+                original_language: Some("en".to_string()),
+                collection_id: None,
+                in_cinemas_date: Some("2020-01-01".to_string()),
+                digital_release_date: Some("2020-03-01".to_string()),
+                physical_release_date: Some("2020-04-01".to_string()),
+                external_ids: vec![(ExternalIdProvider::TmdbMovie, format!("{}", 9000 + idx))],
+                aliases: vec![],
+                genres: vec![],
+                synced_now: true,
+            })
+            .await
+            .expect("upsert missing movie");
+        let target = runtime
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: movie_lib.id,
+                root_folder_id: movie_lib.root_folders[0].id,
+                label: "Default".to_string(),
+                folder_path: format!("Missing Movie {idx}"),
+                quality_profile_id: Some(movie_profile.id),
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
+                edition: None,
+                preferred_language: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: true,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+            })
+            .await
+            .expect("create target");
+        created_items.push(item.id);
+        created_targets.push(target.summary.id);
+    }
+
+    let page1 = runtime
+        .read_models
+        .wanted_missing(WantedFilter {
+            library_id: Some(movie_lib.id),
+            media_type: Some(MediaType::Movie),
+            media_types: None,
+            include_unreleased: false,
+            page: Some(1),
+            page_size: Some(2),
+        })
+        .await
+        .expect("wanted_missing page 1");
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.items.len(), 2);
+    assert!(page1.has_more);
+
+    let page2 = runtime
+        .read_models
+        .wanted_missing(WantedFilter {
+            library_id: Some(movie_lib.id),
+            media_type: Some(MediaType::Movie),
+            media_types: None,
+            include_unreleased: false,
+            page: Some(2),
+            page_size: Some(2),
+        })
+        .await
+        .expect("wanted_missing page 2");
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.items.len(), 1);
+    assert!(!page2.has_more);
+
+    let cutoff_empty = runtime
+        .read_models
+        .wanted_cutoff(WantedFilter {
+            library_id: Some(movie_lib.id),
+            media_type: Some(MediaType::Movie),
+            media_types: None,
+            include_unreleased: false,
+            page: Some(1),
+            page_size: Some(2),
+        })
+        .await
+        .expect("wanted_cutoff empty");
+    assert_eq!(cutoff_empty.total, 0);
+    assert!(cutoff_empty.items.is_empty());
+
+    // 5. LibraryService::delete fires TargetLifecycleHook for targets and orphaned media items
+    #[derive(Default)]
+    struct SpyTargetHook {
+        deleted_targets: Mutex<Vec<VersionTargetId>>,
+        deleted_media: Mutex<Vec<MediaItemId>>,
+    }
+
+    #[async_trait]
+    impl TargetLifecycleHook for SpyTargetHook {
+        async fn before_target_deleted_tx(
+            &self,
+            _tx: &DatabaseTransaction,
+            version_target_id: VersionTargetId,
+        ) -> Result<Vec<DomainEvent>, CoreError> {
+            self.deleted_targets.lock().unwrap().push(version_target_id);
+            Ok(Vec::new())
+        }
+
+        async fn before_media_deleted_tx(
+            &self,
+            _tx: &DatabaseTransaction,
+            media_item_id: MediaItemId,
+        ) -> Result<Vec<DomainEvent>, CoreError> {
+            self.deleted_media.lock().unwrap().push(media_item_id);
+            Ok(Vec::new())
+        }
+    }
+
+    let spy = Arc::new(SpyTargetHook::default());
+    let hooked_libs = LibraryService::new(runtime.db.clone())
+        .with_config_store(runtime.config_store.clone())
+        .with_target_hook(spy.clone());
+    hooked_libs
+        .delete(movie_lib.id)
+        .await
+        .expect("delete movie_lib with spy hook");
+
+    let mut got_targets = spy.deleted_targets.lock().unwrap().clone();
+    got_targets.sort_by_key(|id| id.as_i64());
+    let mut expected_targets = created_targets;
+    expected_targets.sort_by_key(|id| id.as_i64());
+    assert_eq!(got_targets, expected_targets);
+
+    let mut got_media = spy.deleted_media.lock().unwrap().clone();
+    got_media.sort_by_key(|id| id.as_i64());
+    let mut expected_media = created_items;
+    expected_media.sort_by_key(|id| id.as_i64());
+    assert_eq!(got_media, expected_media);
+}

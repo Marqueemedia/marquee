@@ -14,8 +14,8 @@ pub use filters::{
 };
 pub use validation::{
     ensure_recycle_bin_disjoint_from_root, ensure_recycle_bin_disjoint_from_root_async,
-    is_forbidden_system_path, is_within_data_dir, overlaps_data_dir, reject_ancestor_symlinks,
-    reject_ancestor_symlinks_for_field, validate_non_root_non_system_path,
+    is_forbidden_system_path, is_within_data_dir, lexical_normalize_abs, overlaps_data_dir,
+    reject_ancestor_symlinks, reject_ancestor_symlinks_for_field, validate_non_root_non_system_path,
     validate_recycle_bin_path, validate_recycle_bin_path_async,
     validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
@@ -420,7 +420,7 @@ pub fn check_minimum_free_space(
 /// Canonicalizes `path` using `symlink_metadata` so dangling symlinks are never popped as
 /// non-existent ancestors (instead resolving chained symlink targets up to 40 hops relative to
 /// their canonical parent, returning `None` on symlink cycles).
-pub(super) fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+pub fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     const MAX_SYMLINK_HOPS: usize = 40;
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);

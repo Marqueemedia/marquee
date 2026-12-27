@@ -2,16 +2,18 @@
 //!
 //! Delegates unmatched item/file queries, TMDB metadata refreshes, rematch/merge flows, and manual
 //! episode assignments to `marquee-core::catalog`.
-//! Invariants: read endpoints require `library.view`; refresh, rematch, and assign endpoints require `library.manage`.
+//! Invariants: read endpoints require `library.view`; refresh, rematch, and assign endpoints require
+//! `library.manage`; `rematch` with `merge_if_exists: true` additionally requires `library.delete`.
 
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -22,9 +24,10 @@ use marquee_domain::{EpisodeId, LibraryId, MediaFileId, MediaItemId, MediaType, 
 
 use super::catalog::MediaItemDetailResponse;
 use super::{MAX_EPISODE_IDS, validate_vec_bound};
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireLibraryManage};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireLibraryManage, RequireLibraryView, ServerState};
+use crate::proxy::RequestContext;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct UnmatchedQuery {
@@ -158,14 +161,18 @@ impl From<UnmatchedCountView> for UnmatchedCountResponse {
     tag = "Media",
     params(UnmatchedQuery),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Unmatched titles and unlinked episode files", body = UnmatchedSummaryResponse))
+    responses(
+        (status = 200, description = "Unmatched titles and unlinked episode files", body = UnmatchedSummaryResponse),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn list_unmatched(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Query(q): Query<UnmatchedQuery>,
 ) -> Result<Json<UnmatchedSummaryResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let res = state
         .runtime
         .catalog
@@ -180,14 +187,18 @@ async fn list_unmatched(
     tag = "Media",
     params(UnmatchedQuery),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Lightweight count of unmatched titles and unlinked episode files", body = UnmatchedCountResponse))
+    responses(
+        (status = 200, description = "Lightweight count of unmatched titles and unlinked episode files", body = UnmatchedCountResponse),
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn count_unmatched(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Query(q): Query<UnmatchedQuery>,
 ) -> Result<Json<UnmatchedCountResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let res = state
         .runtime
         .catalog
@@ -204,16 +215,22 @@ async fn count_unmatched(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Metadata refreshed from upstream provider (TMDB for movies, TheTVDB/TMDB for series)", body = MediaItemDetailResponse),
-        (status = 404, description = "Media item not found", body = crate::error::ErrorEnvelope),
-        (status = 503, description = "Upstream metadata provider unavailable", body = crate::error::ErrorEnvelope)
+        (status = 400, description = "Invalid ID", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Media item not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream metadata provider unavailable", body = ErrorEnvelope)
     )
 )]
 async fn refresh_media_metadata(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("media.refresh_metadata", principal.user_id)
+        .await?;
     let updated = state
         .runtime
         .catalog
@@ -233,15 +250,30 @@ async fn refresh_media_metadata(
     params(("id" = MediaItemId, Path, description = "Media item ID")),
     request_body = RematchMediaBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Media item re-matched to TMDB ID and refreshed", body = MediaItemDetailResponse))
+    responses(
+        (status = 200, description = "Media item re-matched to TMDB ID and refreshed", body = MediaItemDetailResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Media item not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream metadata provider unavailable", body = ErrorEnvelope)
+    )
 )]
 async fn rematch_media_item(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<RematchMediaBody>,
+    JsonObject(body): JsonObject<RematchMediaBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    if body.merge_if_exists {
+        principal.require_permission("library.delete")?;
+    }
+    state
+        .check_ops_rate_limit("media.rematch", principal.user_id)
+        .await?;
     if let Some(tid) = body.tmdb_id
         && tid <= 0
     {
@@ -278,6 +310,21 @@ async fn rematch_media_item(
             Some(principal.user_id),
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.item_rematched",
+            None,
+            &ctx,
+            json!({
+                "source_media_item_id": id,
+                "result_media_item_id": updated.id.as_i64(),
+                "tmdb_id": body.tmdb_id,
+                "tvdb_id": body.tvdb_id,
+                "merge_if_exists": body.merge_if_exists,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -288,21 +335,44 @@ async fn rematch_media_item(
     params(("id" = MediaFileId, Path, description = "Media file ID")),
     request_body = AssignFileEpisodesBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Media file assigned to episodes"))
+    responses(
+        (status = 204, description = "Media file assigned to episodes"),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Media file not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 async fn assign_file_episodes(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<AssignFileEpisodesBody>,
+    JsonObject(body): JsonObject<AssignFileEpisodesBody>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("media.assign_episodes", principal.user_id)
+        .await?;
     validate_vec_bound("episode_ids", body.episode_ids.len(), MAX_EPISODE_IDS)?;
+    let episode_count = body.episode_ids.len();
     state
         .runtime
         .catalog
         .assign_file_episodes(MediaFileId::new(id), body.episode_ids)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.file_episodes_assigned",
+            None,
+            &ctx,
+            json!({
+                "media_file_id": id,
+                "episode_count": episode_count,
+            }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

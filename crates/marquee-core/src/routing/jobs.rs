@@ -3,19 +3,26 @@
 //! Owns `RoutingReconcileApplyJobHandler`, sequentially applying approved target relocations with
 //! progress updates and cancellation checks. Does *not* own reconcile diffing (`routing::evaluate`)
 //! or atomic target/file moves (`targets::relocation`).
-//! Invariants: respects `ctx.cancel`, delegates every move to `TargetService::move_target`, and
-//! records per-target errors without aborting remaining items.
+//! Invariants: returns cancelled error on shutdown/user abort so incomplete work is never marked
+//! `Succeeded`; verifies `routed_by_rule_id` before moving files to avoid post-transfer FK rollback.
 
 use async_trait::async_trait;
-use marquee_domain::RoutingMode;
 use serde_json::{Value, json};
 
 use super::types::{ReconcileApplyItem, ReconcileApplyReport, ReconcileItemError};
+use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
 use crate::targets::{MoveCollisionAction, MoveTargetRequest};
 
 /// Async job handler for `routing_reconcile_apply` (`QueueClass::DiskIo`).
 pub struct RoutingReconcileApplyJobHandler;
+
+fn sanitize_reconcile_error(err: &CoreError) -> String {
+    match err {
+        CoreError::Internal(_) => "Internal error while relocating target".to_string(),
+        other => other.to_string(),
+    }
+}
 
 #[async_trait]
 impl JobHandler for RoutingReconcileApplyJobHandler {
@@ -35,9 +42,11 @@ impl JobHandler for RoutingReconcileApplyJobHandler {
             .await;
 
         let mut report = ReconcileApplyReport::default();
+        let mut cancelled = false;
         for (idx, item) in items.into_iter().enumerate() {
             if ctx.cancel.is_cancelled() {
                 report.skipped += total_usize.saturating_sub(idx);
+                cancelled = true;
                 break;
             }
             let cur = i32::try_from(idx).unwrap_or(i32::MAX);
@@ -54,6 +63,23 @@ impl JobHandler for RoutingReconcileApplyJobHandler {
                 )
                 .await;
 
+            // Avoid transferring files on disk only to hit a FK violation if the rule was deleted
+            // between preview_reconcile and job execution.
+            let routed_by_rule_id = match item.routed_by_rule_id {
+                Some(rid) => match ctx.runtime.routing.get_rule(rid).await {
+                    Ok(_) => Some(rid),
+                    Err(CoreError::NotFound(_)) => None,
+                    Err(err) => {
+                        report.errors.push(ReconcileItemError {
+                            version_target_id: item.version_target_id,
+                            error: sanitize_reconcile_error(&err),
+                        });
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
             let is_replace = matches!(
                 item.collision_action,
                 MoveCollisionAction::ReplaceExisting { .. }
@@ -66,8 +92,8 @@ impl JobHandler for RoutingReconcileApplyJobHandler {
                 new_label: item.new_label,
                 new_edition: item.new_edition,
                 new_tag_ids: item.new_tag_ids,
-                routing_mode: Some(RoutingMode::Auto),
-                routed_by_rule_id: Some(item.routed_by_rule_id),
+                routing_mode: None,
+                routed_by_rule_id: Some(routed_by_rule_id),
                 collision_action: item.collision_action,
                 move_files: item.move_files,
             };
@@ -84,13 +110,39 @@ impl JobHandler for RoutingReconcileApplyJobHandler {
                         report.replaced += 1;
                     }
                 }
+                Err(_) if ctx.cancel.is_cancelled() => {
+                    report.skipped += total_usize.saturating_sub(idx);
+                    cancelled = true;
+                    break;
+                }
                 Err(err) => {
                     report.errors.push(ReconcileItemError {
                         version_target_id: item.version_target_id,
-                        error: err.to_string(),
+                        error: sanitize_reconcile_error(&err),
                     });
                 }
             }
+        }
+
+        if cancelled {
+            let _ = ctx
+                .report_progress(
+                    i32::try_from(report.moved).unwrap_or(i32::MAX),
+                    total,
+                    Some(format!(
+                        "Reconcile cancelled: {} moved, {} skipped, {} errors",
+                        report.moved,
+                        report.skipped,
+                        report.errors.len()
+                    )),
+                )
+                .await;
+            return Err(anyhow::anyhow!(
+                "Routing reconciliation cancelled ({} moved, {} skipped, {} errors)",
+                report.moved,
+                report.skipped,
+                report.errors.len()
+            ));
         }
 
         let _ = ctx
@@ -98,8 +150,9 @@ impl JobHandler for RoutingReconcileApplyJobHandler {
                 total,
                 total,
                 Some(format!(
-                    "Reconcile complete: {} moved, {} errors",
+                    "Reconcile complete: {} moved, {} skipped, {} errors",
                     report.moved,
+                    report.skipped,
                     report.errors.len()
                 )),
             )

@@ -2,8 +2,9 @@
 //!
 //! Delegates library/root-folder CRUD and asynchronous library scan enqueuing to
 //! `marquee-core::libraries` and `marquee-core::jobs`.
-//! Invariants: reads require `library.view`; creates/root-folder additions require `library.manage` +
-//! `system.settings`; updates/scans require `library.manage`; deletes require `library.delete`.
+//! Invariants: reads require `library.view`; creating with `root_folders` or adding a root folder
+//! requires `library.manage` + `system.settings`; updates/scans require `library.manage`; deletes
+//! require `library.delete` (`DELETE /libraries/root-folders/{id}` stays `library.delete` on v1).
 
 use std::sync::Arc;
 
@@ -29,8 +30,11 @@ use marquee_domain::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireLibraryManage, RequireLibraryManageAndSystemSettings};
+use crate::extractors::JsonObject;
+use crate::middleware::{
+    RequireLibraryDelete, RequireLibraryManage, RequireLibraryManageAndSystemSettings,
+    RequireLibraryView, ServerState,
+};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -194,14 +198,14 @@ pub struct AddRootFolderBody {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "List libraries", body = [LibraryResponse]),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 async fn list_libraries(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<Vec<LibraryResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let libs = state.runtime.libraries.list().await?;
     Ok(Json(libs.into_iter().map(Into::into).collect()))
 }
@@ -215,16 +219,21 @@ async fn list_libraries(
     responses(
         (status = 201, description = "Library created", body = LibraryResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
-        (status = 409, description = "Conflict", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn create_library(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
-    Json(body): Json<CreateLibraryBody>,
+    JsonObject(body): JsonObject<CreateLibraryBody>,
 ) -> Result<(StatusCode, Json<LibraryResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("libraries.create", principal.user_id)
+        .await?;
     if !body.root_folders.is_empty() {
         principal.require_permission("system.settings")?;
     }
@@ -287,15 +296,16 @@ async fn create_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Library details", body = LibraryResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 async fn get_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
 ) -> Result<Json<LibraryResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let lib = state.runtime.libraries.get(LibraryId::new(id)).await?;
     Ok(Json(lib.into()))
 }
@@ -309,16 +319,24 @@ async fn get_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Library updated", body = LibraryResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn update_library(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
-    Json(body): Json<UpdateLibraryBody>,
+    JsonObject(body): JsonObject<UpdateLibraryBody>,
 ) -> Result<Json<LibraryResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_interactive_rate_limit("libraries.update", principal.user_id)
+        .await?;
     if body
         .default_tag_ids
         .as_ref()
@@ -350,6 +368,20 @@ async fn update_library(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.updated",
+            None,
+            &ctx,
+            json!({
+                "library_id": updated.id.as_i64(),
+                "name": updated.name,
+                "enabled": updated.enabled,
+                "is_default": updated.is_default,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -361,16 +393,22 @@ async fn update_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Library deleted"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Active download or move in progress", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn delete_library(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryDelete(principal): RequireLibraryDelete,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.delete")?;
+    state
+        .check_interactive_rate_limit("libraries.delete", principal.user_id)
+        .await?;
     state.runtime.libraries.delete(LibraryId::new(id)).await?;
     state
         .record_audit(
@@ -393,8 +431,12 @@ async fn delete_library(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Root folder added", body = RootFolderResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Library not found", body = ErrorEnvelope),
-        (status = 409, description = "Duplicate path", body = ErrorEnvelope)
+        (status = 409, description = "Duplicate path", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn add_root_folder(
@@ -402,10 +444,11 @@ async fn add_root_folder(
     Extension(ctx): Extension<RequestContext>,
     RequireLibraryManageAndSystemSettings(principal): RequireLibraryManageAndSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<AddRootFolderBody>,
+    JsonObject(body): JsonObject<AddRootFolderBody>,
 ) -> Result<(StatusCode, Json<RootFolderResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("libraries.add_root_folder", principal.user_id)
+        .await?;
     let rf = state
         .runtime
         .libraries
@@ -435,16 +478,22 @@ async fn add_root_folder(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Root folder deleted"),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Root folder still referenced", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn delete_root_folder(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryDelete(principal): RequireLibraryDelete,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.delete")?;
+    state
+        .check_interactive_rate_limit("libraries.delete_root_folder", principal.user_id)
+        .await?;
     state
         .runtime
         .libraries
@@ -470,15 +519,21 @@ async fn delete_root_folder(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Library scan job queued", body = AsyncJobAcceptedResponse),
-        (status = 404, description = "Library not found", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Library not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn scan_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("libraries.scan", principal.user_id)
+        .await?;
     let lib_id = LibraryId::new(id);
     let _ = state.runtime.libraries.get(lib_id).await?;
     let enqueued = state
@@ -494,6 +549,15 @@ async fn scan_library(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.scan_queued",
+            None,
+            &ctx,
+            json!({ "library_id": id, "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
@@ -503,14 +567,20 @@ async fn scan_library(
     tag = "Libraries",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 202, description = "All-libraries scan job queued", body = AsyncJobAcceptedResponse)
+        (status = 202, description = "All-libraries scan job queued", body = AsyncJobAcceptedResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn scan_all_libraries(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireLibraryManage(principal): RequireLibraryManage,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    state
+        .check_ops_rate_limit("libraries.scan_all", principal.user_id)
+        .await?;
     let enqueued = state
         .runtime
         .jobs
@@ -524,6 +594,15 @@ async fn scan_all_libraries(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.scan_queued",
+            None,
+            &ctx,
+            json!({ "scope": "all", "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 

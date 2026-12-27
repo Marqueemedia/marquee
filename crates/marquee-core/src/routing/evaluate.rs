@@ -15,7 +15,7 @@ use marquee_domain::{
     CompiledRoutingRuleset, GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId,
     RootFolderId, RoutingEvalContext, RoutingMode, RoutingRuleId, RoutingRuleSpec, RoutingStage,
     SiblingTargetInfo, TagId, VersionTargetId, assess_target_collision, evaluate_routing_rules,
-    profile_strict_resolutions,
+    profile_strict_resolutions, resolve_proposed_label, sanitize_folder_segment,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -26,6 +26,7 @@ use super::types::{
 };
 use super::{ROUTING_BATCH_CHUNK_SIZE, RoutingService};
 use crate::error::CoreError;
+use crate::targets::remap_folder_path_for_dest_root;
 
 impl RoutingService {
     /// Pure read-only evaluation (`ReadDb`) used by Add modal, Version modal, Live Simulator,
@@ -41,7 +42,8 @@ impl RoutingService {
         let profile_strict_res = match input.quality_profile_id {
             Some(pid) => match self.quality.get_domain_profile(pid).await {
                 Ok(prof) => profile_strict_resolutions(&prof),
-                Err(_) => Vec::new(),
+                Err(CoreError::NotFound(_)) => Vec::new(),
+                Err(err) => return Err(err),
             },
             None => Vec::new(),
         };
@@ -63,9 +65,10 @@ impl RoutingService {
                 if original_language.is_none() {
                     original_language = item.original_language.clone();
                 }
+                let safe_title = sanitize_folder_segment(&item.title);
                 default_folder_from_item = Some(match item.year {
-                    Some(y) => format!("{} ({})", item.title, y),
-                    None => item.title.clone(),
+                    Some(y) => format!("{safe_title} ({y})"),
+                    None => safe_title,
                 });
             }
             if genre_ids.is_empty() {
@@ -115,22 +118,35 @@ impl RoutingService {
                 evaluation.target_root_folder_id,
             ) {
                 let siblings = load_library_siblings(conn, mid, dest_lib_id).await?;
-                let folder_path = input
+                let raw_folder_path = input
                     .proposed_folder_path
                     .as_deref()
                     .or(default_folder_from_item.as_deref())
                     .unwrap_or("");
-                let label = input
-                    .proposed_label
-                    .as_deref()
-                    .or(resolved_label.as_deref())
-                    .unwrap_or("Default");
+                let dest_root_str = target_root_folder_path.as_deref().unwrap_or("");
+                let folder_path = if !dest_root_str.is_empty()
+                    && std::path::Path::new(raw_folder_path).is_absolute()
+                {
+                    let src_root = std::path::Path::new(raw_folder_path)
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or(dest_root_str);
+                    remap_folder_path_for_dest_root(raw_folder_path, src_root, dest_root_str)
+                } else {
+                    raw_folder_path.to_string()
+                };
+                let label = resolve_proposed_label(
+                    evaluation.default_label.as_deref(),
+                    target_library_name.as_deref().filter(|_| settings.default_label_from_library),
+                    input.proposed_label.as_deref(),
+                    true,
+                );
                 let assessment = assess_target_collision(
                     &siblings,
                     input.moving_target_id,
                     dest_rf_id,
-                    folder_path,
-                    label,
+                    &folder_path,
+                    &label,
                     input.edition.as_deref(),
                     settings.folder_layout,
                 );
@@ -275,12 +291,16 @@ impl RoutingService {
             .filter_map(|t| t.quality_profile_id)
             .collect::<BTreeSet<_>>()
         {
-            if let Ok(prof) = self
+            match self
                 .quality
                 .get_domain_profile(QualityProfileId::new(pid))
                 .await
             {
-                prof_res_cache.insert(pid, profile_strict_resolutions(&prof));
+                Ok(prof) => {
+                    prof_res_cache.insert(pid, profile_strict_resolutions(&prof));
+                }
+                Err(CoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -352,25 +372,30 @@ impl RoutingService {
                 .cloned()
                 .unwrap_or_default();
 
-            let proposed_label = eval
-                .default_label
-                .clone()
-                .or_else(|| {
-                    if settings.default_label_from_library
-                        && target.label.eq_ignore_ascii_case("default")
-                    {
-                        Some(rule_view.target_library_name.clone())
-                    } else {
-                        Some(target.label.clone())
-                    }
-                })
-                .unwrap_or_else(|| target.label.clone());
+            let proposed_label = resolve_proposed_label(
+                eval.default_label.as_deref(),
+                settings
+                    .default_label_from_library
+                    .then_some(rule_view.target_library_name.as_str()),
+                Some(target.label.as_str()),
+                true,
+            );
+
+            let current_root_path = rfs_map
+                .get(&target.root_folder_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let remapped_folder_path = remap_folder_path_for_dest_root(
+                &target.folder_path,
+                current_root_path,
+                &rule_view.target_root_folder_path,
+            );
 
             let collision = assess_target_collision(
                 &existing_siblings,
                 Some(VersionTargetId::new(target.id)),
                 dest_rf_id,
-                &target.folder_path,
+                &remapped_folder_path,
                 &proposed_label,
                 target.edition.as_deref(),
                 settings.folder_layout,
@@ -378,12 +403,33 @@ impl RoutingService {
 
             let suggested_label = collision.suggested_label.clone().or_else(|| {
                 if proposed_label != target.label {
-                    Some(proposed_label)
+                    Some(proposed_label.clone())
                 } else {
                     None
                 }
             });
-            let suggested_folder_path = collision.suggested_folder_path.clone();
+            let suggested_folder_path = collision.suggested_folder_path.clone().or_else(|| {
+                if remapped_folder_path != target.folder_path {
+                    Some(remapped_folder_path.clone())
+                } else {
+                    None
+                }
+            });
+
+            // Project this planned move into the batch sibling map so subsequent targets
+            // moving into the same (media_item_id, dest_library_id) detect intra-batch collisions.
+            all_siblings_by_item_lib
+                .entry((target.media_item_id, dest_lib_id.as_i64()))
+                .or_default()
+                .push(SiblingTargetInfo {
+                    version_target_id: VersionTargetId::new(target.id),
+                    root_folder_id: dest_rf_id,
+                    folder_path: suggested_folder_path
+                        .clone()
+                        .unwrap_or(remapped_folder_path),
+                    label: suggested_label.clone().unwrap_or(proposed_label),
+                    edition: target.edition.clone(),
+                });
 
             let routing_mode = target
                 .routing_mode

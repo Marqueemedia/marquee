@@ -43,6 +43,16 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
 
     let profiles = runtime.quality.list_profiles().await.unwrap();
     let default_profile_id = profiles[0].id;
+    let default_tv_profile_id = profiles
+        .iter()
+        .find(|p| {
+            matches!(
+                p.media_type,
+                marquee_domain::VirtualMediaType::Series | marquee_domain::VirtualMediaType::Any
+            )
+        })
+        .unwrap()
+        .id;
 
     let _movie_lib_a = runtime
         .libraries
@@ -93,7 +103,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
         .create(CreateLibraryInput {
             name: "TV".to_string(),
             media_type: MediaType::Series,
-            default_quality_profile_id: Some(default_profile_id),
+            default_quality_profile_id: Some(default_tv_profile_id),
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
@@ -650,6 +660,16 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
 
     let profiles = runtime.quality.list_profiles().await.unwrap();
     let default_profile_id = profiles[0].id;
+    let default_tv_profile_id = profiles
+        .iter()
+        .find(|p| {
+            matches!(
+                p.media_type,
+                marquee_domain::VirtualMediaType::Series | marquee_domain::VirtualMediaType::Any
+            )
+        })
+        .unwrap()
+        .id;
 
     let _movie_lib = runtime
         .libraries
@@ -678,7 +698,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
         .create(CreateLibraryInput {
             name: "TV Unpackerr".to_string(),
             media_type: MediaType::Series,
-            default_quality_profile_id: Some(default_profile_id),
+            default_quality_profile_id: Some(default_tv_profile_id),
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,

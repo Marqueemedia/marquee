@@ -366,6 +366,36 @@ pub fn organize_apply_dedup_key(target_id: impl std::fmt::Display) -> String {
     format!("organize_apply:{target_id}")
 }
 
+fn sorted_target_ids_digest_hex(target_ids: &[marquee_domain::VersionTargetId]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut ids: Vec<i64> = target_ids.iter().map(|id| id.as_i64()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut hasher = Sha256::new();
+    for id in ids {
+        hasher.update(id.to_le_bytes());
+    }
+    let digest = hex::encode(hasher.finalize());
+    digest[..16].to_string()
+}
+
+/// Deterministic, sorted-ID SHA-256 deduplication key for bulk routing reconciliation jobs.
+pub fn routing_reconcile_dedup_key(target_ids: &[marquee_domain::VersionTargetId]) -> String {
+    format!(
+        "routing_reconcile_apply:{}",
+        sorted_target_ids_digest_hex(target_ids)
+    )
+}
+
+/// Deterministic, sorted-ID SHA-256 deduplication key for explicit-target bulk organize jobs.
+pub fn organize_apply_bulk_dedup_key(target_ids: &[marquee_domain::VersionTargetId]) -> String {
+    format!(
+        "organize_apply_bulk:targets:{}",
+        sorted_target_ids_digest_hex(target_ids)
+    )
+}
+
 pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
     format!("import_list_sync:{list_id}")
 }

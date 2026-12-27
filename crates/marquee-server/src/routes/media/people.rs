@@ -21,7 +21,7 @@ use marquee_domain::{LibraryId, MediaItemId, MediaType, PersonId};
 
 use super::{MAX_QUERY_TEXT_CHARS, validate_positive_id_opt, validate_query_text_opt};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireDiscoverView, RequireLibraryView, ServerState};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -192,15 +192,20 @@ impl From<PersonDetailView> for PersonDetailResponse {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Matching people across local libraries and TMDB", body = [PersonSearchResultResponse]),
-        (status = 400, description = "Invalid query", body = ErrorEnvelope)
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn search_people(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Query(params): Query<PersonSearchParams>,
 ) -> Result<Json<Vec<PersonSearchResultResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("people.search", principal.user_id)
+        .await?;
     validate_query_text_opt("q", Some(&params.q), MAX_QUERY_TEXT_CHARS)?;
     let rows = state
         .runtime
@@ -218,15 +223,20 @@ async fn search_people(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "People credited in local libraries", body = [LocalPersonSummaryResponse]),
-        (status = 400, description = "Invalid query", body = ErrorEnvelope)
+        (status = 400, description = "Invalid query", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn list_library_people(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Query(params): Query<LibraryPeopleParams>,
 ) -> Result<Json<Vec<LocalPersonSummaryResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("people.library", principal.user_id)
+        .await?;
     validate_query_text_opt("search", params.search.as_deref(), MAX_QUERY_TEXT_CHARS)?;
     if let Some(lib_id) = params.library_id
         && lib_id <= 0
@@ -257,22 +267,26 @@ async fn list_library_people(
     responses(
         (status = 200, description = "Person biography and filmography cross-referenced with local libraries", body = PersonDetailResponse),
         (status = 400, description = "Invalid TMDB person ID", body = ErrorEnvelope),
-        (status = 404, description = "Person not found", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Person not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn get_person_detail(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireDiscoverView(principal): RequireDiscoverView,
     Path(tmdb_id): Path<i32>,
 ) -> Result<Json<PersonDetailResponse>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
-        principal.require_permission("library.view")?;
-    }
+    state
+        .check_interactive_rate_limit("people.detail", principal.user_id)
+        .await?;
     validate_positive_id_opt("tmdb_id", Some(tmdb_id))?;
+    let can_view_library = principal.has_permission("library.view");
     let detail = state
         .runtime
         .read_models
-        .get_person_detail(tmdb_id)
+        .get_person_detail_for_actor(tmdb_id, can_view_library)
         .await?;
     Ok(Json(detail.into()))
 }

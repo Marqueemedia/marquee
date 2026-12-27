@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Days, NaiveDate, Utc};
 use marquee_db::entities::{episodes, movie_details, version_target_episodes, version_targets};
 use marquee_domain::{EpisodeId, LibraryId, MediaItemId, MediaType, VersionTargetId};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
@@ -16,6 +16,8 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use super::types::CalendarEntryView;
 use super::{IN_CHUNK_SIZE, ReadModelService, fetch_media_items_by_ids};
 use crate::error::CoreError;
+
+const MAX_CALENDAR_SPAN_DAYS: i64 = 366;
 
 impl ReadModelService {
     pub async fn calendar(
@@ -26,6 +28,12 @@ impl ReadModelService {
     ) -> Result<Vec<CalendarEntryView>, CoreError> {
         if start > end {
             return Ok(Vec::new());
+        }
+        if (end - start).num_days() > MAX_CALENDAR_SPAN_DAYS {
+            return Err(CoreError::validation(
+                format!("Calendar range cannot exceed {MAX_CALENDAR_SPAN_DAYS} days"),
+                Some("end"),
+            ));
         }
 
         let conn = self.db.read().conn();
@@ -207,15 +215,18 @@ impl ReadModelService {
             }
         }
 
-        entries.sort_by(|a, b| {
-            a.date
-                .cmp(&b.date)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                .then_with(|| a.season_number.cmp(&b.season_number))
-                .then_with(|| a.episode_number.cmp(&b.episode_number))
+        entries.sort_by_cached_key(|e| {
+            (
+                e.date.clone(),
+                e.title.to_lowercase(),
+                e.season_number,
+                e.episode_number,
+            )
         });
 
-        let media_ids: Vec<i64> = entries.iter().map(|e| e.media_item_id.as_i64()).collect();
+        let mut media_ids: Vec<i64> = entries.iter().map(|e| e.media_item_id.as_i64()).collect();
+        media_ids.sort_unstable();
+        media_ids.dedup();
         if let Ok(revs) = crate::artwork::load_media_artwork_revs_conn(conn, &media_ids).await {
             for entry in &mut entries {
                 entry.poster_rev = revs
@@ -246,7 +257,10 @@ impl ReadModelService {
                 continue;
             };
             let dtstart = date.format("%Y%m%d").to_string();
-            let dtend = (date + Duration::days(1)).format("%Y%m%d").to_string();
+            let Some(next_day) = date.checked_add_days(Days::new(1)) else {
+                continue;
+            };
+            let dtend = next_day.format("%Y%m%d").to_string();
             let uid = match entry.episode_id {
                 Some(ep_id) => format!(
                     "marquee-ep-{}-target-{}@marquee",
@@ -276,7 +290,9 @@ impl ReadModelService {
             out.push_str(&format!("DTSTAMP:{dtstamp}\r\n"));
             out.push_str(&format!("DTSTART;VALUE=DATE:{dtstart}\r\n"));
             out.push_str(&format!("DTEND;VALUE=DATE:{dtend}\r\n"));
-            out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&summary)));
+            out.push_str(&format!("SUMMARY:{}\r\n", ics_fold_line(&format!("SUMMARY:{}", ics_escape(&summary)))
+                .strip_prefix("SUMMARY:")
+                .unwrap_or_default()));
             out.push_str("END:VEVENT\r\n");
         }
 
@@ -301,6 +317,31 @@ fn ics_escape(input: &str) -> String {
     out
 }
 
+/// Folds an iCalendar content line at 75 UTF-8 octets per RFC 5545 §3.1.
+fn ics_fold_line(line: &str) -> String {
+    const MAX_OCTETS: usize = 75;
+    if line.len() <= MAX_OCTETS {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + (line.len() / MAX_OCTETS) * 3);
+    let mut line_bytes = 0usize;
+    for ch in line.chars() {
+        let ch_len = ch.len_utf8();
+        let limit = if out.is_empty() || line_bytes > 0 {
+            MAX_OCTETS
+        } else {
+            MAX_OCTETS - 1
+        };
+        if line_bytes + ch_len > limit && !out.is_empty() {
+            out.push_str("\r\n ");
+            line_bytes = 1;
+        }
+        out.push(ch);
+        line_bytes += ch_len;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +352,15 @@ mod tests {
             ics_escape("Show; Name, Vol\\2\r\nLine2\0"),
             "Show\\; Name\\, Vol\\\\2\\nLine2"
         );
+    }
+
+    #[test]
+    fn ics_fold_line_respects_75_octet_limit_on_utf8_boundaries() {
+        let long = format!("SUMMARY:{}", "é".repeat(60));
+        let folded = ics_fold_line(&long);
+        for segment in folded.split("\r\n") {
+            assert!(segment.len() <= 75, "segment exceeded 75 octets: {}", segment.len());
+        }
+        assert!(folded.contains("\r\n "));
     }
 }

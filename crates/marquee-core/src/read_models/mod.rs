@@ -1,19 +1,22 @@
 //! Strictly read-only (`ReadDb`) query and aggregation projections for dashboards,
 //! library browse, wanted lists, calendar feeds, people credits, discover, and lookup.
 //!
+//! Owns `ReadModelService`, instance-owned Moka metadata caches, and shared query helpers.
 //! Does *not* perform database writes (virtual library CRUD lives in
 //! [`crate::libraries::LibraryService`]).
+//! Invariants: all queries target `DbPools::read()`; zero `OnceLock` global mutable caches.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use marquee_db::DbPools;
-use marquee_db::entities::{episodes, media_items, movie_details, version_target_episodes};
+use marquee_db::entities::media_items;
 use marquee_integrations::metadata::{
     TmdbDiscoverEntry, TmdbPersonDetails, TmdbPersonSearchResult,
 };
 use moka::future::Cache;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
 use crate::settings::SettingsService;
@@ -80,6 +83,24 @@ impl ReadModelService {
     }
 }
 
+pub(super) fn tmdb_cache_key_prefix(mode: &str, base_url: Option<&str>) -> String {
+    let url_hash = match base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => {
+            let mut hasher = Sha256::new();
+            hasher.update(u.as_bytes());
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(12);
+            for b in &digest[..6] {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        }
+        None => "default".to_string(),
+    };
+    format!("{mode}:{url_hash}")
+}
+
 pub(super) async fn fetch_media_items_by_ids(
     conn: &sea_orm::DatabaseConnection,
     ids: &[i64],
@@ -95,59 +116,4 @@ pub(super) async fn fetch_media_items_by_ids(
         }
     }
     Ok(map)
-}
-
-pub(super) async fn fetch_episodes_by_ids(
-    conn: &sea_orm::DatabaseConnection,
-    ids: &[i64],
-) -> Result<HashMap<i64, episodes::Model>, CoreError> {
-    let mut map = HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(IN_CHUNK_SIZE) {
-        let rows = episodes::Entity::find()
-            .filter(episodes::Column::Id.is_in(chunk.to_vec()))
-            .all(conn)
-            .await?;
-        for e in rows {
-            map.insert(e.id, e);
-        }
-    }
-    Ok(map)
-}
-
-pub(super) async fn fetch_movie_details_by_item_ids(
-    conn: &sea_orm::DatabaseConnection,
-    ids: &[i64],
-) -> Result<HashMap<i64, movie_details::Model>, CoreError> {
-    let mut map = HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(IN_CHUNK_SIZE) {
-        let rows = movie_details::Entity::find()
-            .filter(movie_details::Column::MediaItemId.is_in(chunk.to_vec()))
-            .all(conn)
-            .await?;
-        for m in rows {
-            map.insert(m.media_item_id, m);
-        }
-    }
-    Ok(map)
-}
-
-pub(super) async fn fetch_vte_by_targets(
-    conn: &sea_orm::DatabaseConnection,
-    target_ids: &[i64],
-    has_file: bool,
-    cutoff_met: Option<bool>,
-) -> Result<Vec<version_target_episodes::Model>, CoreError> {
-    let mut out = Vec::new();
-    for chunk in target_ids.chunks(IN_CHUNK_SIZE) {
-        let mut q = version_target_episodes::Entity::find()
-            .filter(version_target_episodes::Column::VersionTargetId.is_in(chunk.to_vec()))
-            .filter(version_target_episodes::Column::Monitored.eq(true))
-            .filter(version_target_episodes::Column::HasFile.eq(has_file));
-        if let Some(cm) = cutoff_met {
-            q = q.filter(version_target_episodes::Column::CutoffMet.eq(cm));
-        }
-        let mut batch = q.all(conn).await?;
-        out.append(&mut batch);
-    }
-    Ok(out)
 }

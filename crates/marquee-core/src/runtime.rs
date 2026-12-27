@@ -207,8 +207,13 @@ impl AppRuntime {
             .with_jobs(jobs.clone())
             .with_config_store(config_store.clone())
             .with_http(http_factory.clone(), http_resilience.clone());
+        let request_target_hook = Arc::new(RequestTargetLifecycleHook);
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
-        let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
+        let libraries = LibraryService::new(db.clone())
+            .with_data_dir(data_dir.clone())
+            .with_config_store(config_store.clone())
+            .with_events(events.clone())
+            .with_target_hook(request_target_hook.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
             .with_http_resilience(http_resilience.clone())
@@ -223,7 +228,6 @@ impl AppRuntime {
             http_resilience.clone(),
             data_dir.clone(),
         );
-        let request_target_hook = Arc::new(RequestTargetLifecycleHook);
         let catalog = CatalogService::new(db.clone(), events.clone())
             .with_jobs(jobs.clone())
             .with_artwork(artwork.clone())

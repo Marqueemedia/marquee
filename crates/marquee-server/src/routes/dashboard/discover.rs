@@ -1,4 +1,9 @@
-//! Discover shelf catalog, shelf items, and Discover detail HTTP handlers and DTOs.
+//! Discover shelf catalog, shelf items, and title detail HTTP endpoints (`/discover/*`).
+//!
+//! Delegates multi-user Import List visibility, watchlist/request cross-referencing, and TMDB
+//! detail fetching to `marquee-core::read_models`. Does *not* own request submission or list CRUD.
+//! Invariants: requires `RequireDiscoverView` (`library.view || requests.create`) before
+//! `Path`/`Query` extraction; rate-limited per user; strictly `ReadDb`.
 
 use super::*;
 
@@ -186,16 +191,15 @@ impl From<marquee_core::DiscoverShelfCatalogEntry> for DiscoverShelfCatalogEntry
     tag = "Discover",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Available built-in and custom Discover shelves", body = [DiscoverShelfCatalogEntryResponse])
+        (status = 200, description = "Available built-in and custom Discover shelves", body = [DiscoverShelfCatalogEntryResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_discover_shelves_catalog(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireDiscoverView(principal): RequireDiscoverView,
 ) -> Result<Json<Vec<DiscoverShelfCatalogEntryResponse>>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
-        principal.require_permission("library.view")?;
-    }
     let items = state
         .runtime
         .read_models
@@ -212,18 +216,23 @@ pub(super) async fn get_discover_shelves_catalog(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "TMDB discover shelf cross-referenced against local library", body = [DiscoverEntryResponse]),
-        (status = 400, description = "TMDB API key not configured", body = ErrorEnvelope),
+        (status = 400, description = "Invalid shelf name or TMDB API key not configured", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Discover shelf not found or hidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
         (status = 503, description = "Upstream TMDB service unavailable", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_discover_shelf(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireDiscoverView(principal): RequireDiscoverView,
     Query(params): Query<DiscoverQueryParams>,
 ) -> Result<Json<Vec<DiscoverEntryResponse>>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
-        principal.require_permission("library.view")?;
-    }
+    state
+        .check_interactive_rate_limit("discover.shelf", principal.user_id)
+        .await?;
+    validate_opt_filter_text("shelf", params.shelf.as_deref())?;
     let shelf = params.shelf.as_deref().unwrap_or("trending");
     let page = params.page.unwrap_or(1);
     let entries = state
@@ -245,17 +254,21 @@ pub(super) async fn get_discover_shelf(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Rich TMDB title details cross-referenced against local library, watchlist, and user requests", body = DiscoverDetailResponse),
-        (status = 400, description = "Invalid media type, TMDB ID, or TMDB API key not configured", body = ErrorEnvelope)
+        (status = 400, description = "Invalid media type, TMDB ID, or TMDB API key not configured", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Upstream TMDB service unavailable", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_discover_detail(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireDiscoverView(principal): RequireDiscoverView,
     Path((media_type, tmdb_id)): Path<(String, i32)>,
 ) -> Result<Json<DiscoverDetailResponse>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
-        principal.require_permission("library.view")?;
-    }
+    state
+        .check_interactive_rate_limit("discover.detail", principal.user_id)
+        .await?;
     let detail = state
         .runtime
         .read_models

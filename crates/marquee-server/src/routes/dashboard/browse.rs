@@ -1,4 +1,8 @@
-//! Library browse query, facet, and scrubber HTTP handler and DTOs.
+//! Library browse HTTP endpoint (`GET /libraries/browse`) and response DTOs.
+//!
+//! Owns query-param validation and projection from `ReadModelService::browse`. Does *not* own
+//! filter SQL compilation (`marquee-core::read_models::browse`) or virtual library CRUD.
+//! Invariants: requires `library.view` before `Query` parsing; read-only (`ReadDb`) and rate-limited.
 
 use super::*;
 
@@ -203,15 +207,21 @@ impl From<LibraryBrowseResponse> for LibraryBrowsePageResponse {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Paginated library browse cards with optional facets and scrubber", body = LibraryBrowsePageResponse),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 400, description = "Invalid filter or pagination parameter", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Virtual library not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn browse_libraries(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Query(params): Query<BrowseQueryParams>,
 ) -> Result<Json<LibraryBrowsePageResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("libraries.browse", principal.user_id)
+        .await?;
     validate_opt_filter_text("search", params.search.as_deref())?;
     validate_opt_filter_text("status", params.status.as_deref())?;
     validate_opt_filter_text("resolution", params.resolution.as_deref())?;

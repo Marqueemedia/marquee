@@ -23,10 +23,11 @@ use crate::proxy::{ProxyConfigHandle, RequestContext};
 pub use self::csrf::csrf_guard_middleware;
 pub(crate) use self::csrf::extract_forward_auth_headers;
 pub use self::extractors::{
-    AdminSessionSystemSettingsAndUsers, AdminSessionUser, AuthUser, RequireLibraryManage,
+    AdminSessionSystemSettingsAndUsers, AdminSessionUser, AuthUser, RequireCalendarView,
+    RequireDiscoverView, RequireLibraryDelete, RequireLibraryManage,
     RequireLibraryManageAndSystemSettings, RequireLibraryManageOrSystemSettings,
     RequireLibraryView, RequireManualImportPerms, RequireQueueManage, RequireRequestsManage,
-    RequireSystemSettings, SessionPersonalLists, SessionSystemSettings,
+    RequireSystemSettings, SessionCalendarView, SessionPersonalLists, SessionSystemSettings,
     SessionSystemSettingsAndUsers, SessionSystemUsers, SessionUser,
     check_failed_credential_rate_limit,
 };

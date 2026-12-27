@@ -1,4 +1,10 @@
-//! Wanted missing/cutoff and calendar / ICS feed token HTTP handlers and DTOs.
+//! Wanted (missing/cutoff) and calendar / RFC 5545 iCalendar feed HTTP endpoints.
+//!
+//! Owns `GET /wanted/*`, `GET /calendar`, `GET/POST /calendar/feed-token*`, and
+//! `GET /calendar/feed.ics`. Does *not* own token persistence (`marquee-core::auth`) or SQL
+//! projection (`marquee-core::read_models`).
+//! Invariants: `feed-token` routes require interactive `SessionCalendarView`; `GET` handlers are
+//! strictly read-only; ICS feed caps range at 366 days and rate-limits by verified `UserId`.
 
 use super::*;
 
@@ -178,10 +184,10 @@ impl std::fmt::Debug for CalendarFeedTokenResponse {
 }
 
 /// Authorizes `GET /api/v1/calendar/feed.ics` via either:
-/// 1. `?token=<per_user_feed_token>` verified in constant time against `user_calendar_tokens`
-///    and live user enabled + `calendar.view` status (F-09), OR
+/// 1. `?token=<per_user_feed_token>` matched by indexed SHA-256 `token_hash` lookup against
+///    `user_calendar_tokens` plus live user enabled + `calendar.view` status (F-09), OR
 /// 2. Standard `AuthUser` (cookie / Bearer / X-Api-Key) with `calendar.view` permission.
-pub(super) struct CalendarFeedAccess;
+pub(super) struct CalendarFeedAccess(pub UserId);
 
 impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
     type Rejection = ApiError;
@@ -198,17 +204,21 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
         if let Some(raw_token) = query_token {
             let trimmed = raw_token.trim();
             if !trimmed.is_empty()
-                && state
+                && let Some(user_id) = state
                     .runtime
                     .auth
                     .verify_user_calendar_feed_token(trimmed)
                     .await?
-                    .is_some()
             {
-                return Ok(Self);
+                tracing::Span::current().record("user_id", tracing::field::display(&user_id));
+                return Ok(Self(user_id));
             }
             let req_ctx = parts.extensions.get::<RequestContext>().cloned();
-            let req_path = parts.uri.path().to_string();
+            let req_path = parts
+                .extensions
+                .get::<OriginalUri>()
+                .map(|u| u.0.path().to_string())
+                .unwrap_or_else(|| parts.uri.path().to_string());
             tracing::warn!(
                 auth_source = "calendar_token",
                 path = %req_path,
@@ -226,7 +236,7 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
 
         let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
         principal.require_permission("calendar.view")?;
-        Ok(Self)
+        Ok(Self(principal.user_id))
     }
 }
 
@@ -262,15 +272,21 @@ fn parse_calendar_range(params: &CalendarQueryParams) -> Result<(NaiveDate, Naiv
     params(WantedQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Paginated missing monitored movies and episodes", body = WantedListResponse)
+        (status = 200, description = "Paginated missing monitored movies and episodes", body = WantedListResponse),
+        (status = 400, description = "Invalid pagination parameter", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn wanted_missing(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Query(params): Query<WantedQueryParams>,
 ) -> Result<Json<WantedListResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("wanted.missing", principal.user_id)
+        .await?;
     if params.page.is_some_and(|v| v > i64::MAX as u64) {
         return Err(ApiError::validation("page", "page exceeds maximum allowed int64 value"));
     }
@@ -303,15 +319,20 @@ pub(super) async fn wanted_missing(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Paginated cutoff-unmet movies and episodes", body = WantedListResponse),
-        (status = 400, description = "Invalid pagination parameter", body = ErrorEnvelope)
+        (status = 400, description = "Invalid pagination parameter", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn wanted_cutoff(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Query(params): Query<WantedQueryParams>,
 ) -> Result<Json<WantedListResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("wanted.cutoff", principal.user_id)
+        .await?;
     if params.page.is_some_and(|v| v > i64::MAX as u64) {
         return Err(ApiError::validation("page", "page exceeds maximum allowed int64 value"));
     }
@@ -343,15 +364,21 @@ pub(super) async fn wanted_cutoff(
     params(CalendarQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Calendar events in date range", body = [CalendarEntryResponse])
+        (status = 200, description = "Calendar events in date range", body = [CalendarEntryResponse]),
+        (status = 400, description = "Invalid date range", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_calendar(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireCalendarView(principal): RequireCalendarView,
     Query(params): Query<CalendarQueryParams>,
 ) -> Result<Json<Vec<CalendarEntryResponse>>, ApiError> {
-    principal.require_permission("calendar.view")?;
+    state
+        .check_interactive_rate_limit("calendar.list", principal.user_id)
+        .await?;
     let (start, end) = parse_calendar_range(&params)?;
     let entries = state
         .runtime
@@ -374,9 +401,8 @@ pub(super) async fn get_calendar(
 )]
 pub(super) async fn get_calendar_feed_token(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionCalendarView(principal): SessionCalendarView,
 ) -> Result<Json<CalendarFeedTokenStatusResponse>, ApiError> {
-    principal.require_permission("calendar.view")?;
     let token = state
         .runtime
         .auth
@@ -393,15 +419,18 @@ pub(super) async fn get_calendar_feed_token(
     responses(
         (status = 200, description = "Minted or rotated personal calendar iCal feed token", body = CalendarFeedTokenResponse),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session with calendar.view permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session with calendar.view permission", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn rotate_calendar_feed_token(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionCalendarView(principal): SessionCalendarView,
 ) -> Result<Json<CalendarFeedTokenResponse>, ApiError> {
-    principal.require_permission("calendar.view")?;
+    state
+        .check_ops_rate_limit("calendar.rotate_token", principal.user_id)
+        .await?;
     let token = state
         .runtime
         .auth
@@ -418,14 +447,20 @@ pub(super) async fn rotate_calendar_feed_token(
     security((), ("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "RFC 5545 iCalendar feed", content_type = "text/calendar", body = String),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 400, description = "Invalid date range", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_calendar_ics(
     State(state): State<Arc<ServerState>>,
-    _auth: CalendarFeedAccess,
+    CalendarFeedAccess(user_id): CalendarFeedAccess,
     Query(params): Query<CalendarIcsQueryParams>,
 ) -> Result<impl IntoResponse, ApiError> {
+    state
+        .check_interactive_rate_limit("calendar.ics", user_id)
+        .await?;
     let (start, end) = parse_calendar_range(&CalendarQueryParams {
         start: params.start,
         end: params.end,
@@ -437,7 +472,13 @@ pub(super) async fn get_calendar_ics(
         .calendar_ics(start, end, params.include_unmonitored)
         .await?;
     Ok((
-        [(header::CONTENT_TYPE, "text/calendar; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "inline; filename=\"marquee-calendar.ics\"",
+            ),
+        ],
         ics,
     ))
 }

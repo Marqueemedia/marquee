@@ -2,6 +2,8 @@
 //!
 //! Submodules own bulk/single organize endpoints (`organize`) and manual/automated import,
 //! recycle-bin cleanup, import exclusions, and release parsing (`import_exclusions`).
+//! Invariants: `PUT /media-management/config` requires interactive `SessionSystemSettings`;
+//! `naming_preview` shares `validate_media_management_config` with `update_config`.
 
 mod import_exclusions;
 mod organize;
@@ -47,10 +49,12 @@ pub(super) use marquee_domain::{
     MediaItemId, MediaType, QueueClass, TrackedDownloadId, VersionTargetId,
 };
 
-pub(super) use crate::error::ApiError;
+pub(super) use crate::error::{ApiError, ErrorEnvelope};
 use crate::extractors::JsonObject;
-pub(super) use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::middleware::{
+    RequireLibraryView, RequireSystemSettings, SessionSystemSettings,
+};
+pub(super) use crate::middleware::ServerState;
 pub(super) use crate::proxy::RequestContext;
 pub(super) use crate::routes::jobs::AsyncJobAcceptedResponse;
 pub(super) use crate::routes::media::MediaFileResponse;
@@ -58,6 +62,11 @@ pub(super) use crate::routes::media::MediaFileResponse;
 const MAX_EXTENSIONS: usize = 100;
 const MAX_EXTENSION_LEN: usize = 32;
 const MAX_TEMPLATE_LEN: usize = 512;
+const MAX_HYGIENE_PATTERNS: usize = 200;
+const MAX_HYGIENE_PATTERN_LEN: usize = 256;
+const MAX_CUSTOM_COLON_LEN: usize = 32;
+const MIN_AVAILABILITY_DELAY_DAYS: i32 = -365;
+const MAX_AVAILABILITY_DELAY_DAYS: i32 = 3650;
 const MAX_RECYCLE_BIN_CLEANUP_DAYS: u32 = 3650;
 
 pub(super) fn default_true() -> bool {
@@ -110,6 +119,73 @@ fn validate_extension_list(field: &str, exts: &[String]) -> Result<(), ApiError>
 }
 
 
+fn validate_hygiene_pattern_list(field: &str, patterns: &[String]) -> Result<(), ApiError> {
+    if patterns.len() > MAX_HYGIENE_PATTERNS {
+        return Err(ApiError::validation(
+            field,
+            format!("{field} must contain at most {MAX_HYGIENE_PATTERNS} entries"),
+        ));
+    }
+    for pattern in patterns {
+        if pattern.chars().any(char::is_control)
+            || pattern.chars().count() > MAX_HYGIENE_PATTERN_LEN
+        {
+            return Err(ApiError::validation(
+                field,
+                format!(
+                    "each entry in {field} must be at most {MAX_HYGIENE_PATTERN_LEN} characters with no control characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_media_management_config(cfg: &MediaManagementConfig) -> Result<(), ApiError> {
+    if cfg.minimum_free_space_mb > i64::MAX as u64 {
+        return Err(ApiError::validation(
+            "minimum_free_space_mb",
+            "minimum_free_space_mb exceeds maximum allowed int64 value",
+        ));
+    }
+    validate_extension_list("extra_file_extensions", &cfg.extra_file_extensions)?;
+    if cfg.recycle_bin_cleanup_days > MAX_RECYCLE_BIN_CLEANUP_DAYS {
+        return Err(ApiError::validation(
+            "recycle_bin_cleanup_days",
+            format!("recycle_bin_cleanup_days cannot exceed {MAX_RECYCLE_BIN_CLEANUP_DAYS}"),
+        ));
+    }
+    if cfg.custom_colon_replacement.chars().any(char::is_control)
+        || cfg.custom_colon_replacement.chars().count() > MAX_CUSTOM_COLON_LEN
+    {
+        return Err(ApiError::validation(
+            "custom_colon_replacement",
+            format!(
+                "custom_colon_replacement must be at most {MAX_CUSTOM_COLON_LEN} characters with no control characters"
+            ),
+        ));
+    }
+    if !(MIN_AVAILABILITY_DELAY_DAYS..=MAX_AVAILABILITY_DELAY_DAYS)
+        .contains(&cfg.availability_delay_days)
+    {
+        return Err(ApiError::validation(
+            "availability_delay_days",
+            format!(
+                "availability_delay_days must be between {MIN_AVAILABILITY_DELAY_DAYS} and {MAX_AVAILABILITY_DELAY_DAYS}"
+            ),
+        ));
+    }
+    validate_template("movie_folder_format", &cfg.movie_folder_format)?;
+    validate_template("movie_file_format", &cfg.movie_file_format)?;
+    validate_template("series_folder_format", &cfg.series_folder_format)?;
+    validate_template("season_folder_format", &cfg.season_folder_format)?;
+    validate_template("specials_folder_format", &cfg.specials_folder_format)?;
+    validate_template("standard_episode_format", &cfg.standard_episode_format)?;
+    validate_template("daily_episode_format", &cfg.daily_episode_format)?;
+    validate_template("anime_episode_format", &cfg.anime_episode_format)?;
+    Ok(())
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MediaManagementRuntimeResponse {
     pub read_only_mode: bool,
@@ -123,13 +199,16 @@ pub struct MediaManagementRuntimeResponse {
     path = "/media-management/runtime",
     tag = "MediaManagement",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Read-only safe mode and recycle bin runtime flags", body = MediaManagementRuntimeResponse))
+    responses(
+        (status = 200, description = "Read-only safe mode and recycle bin runtime flags", body = MediaManagementRuntimeResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn get_runtime_flags(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
 ) -> Result<Json<MediaManagementRuntimeResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let cfg = state.runtime.importer.get_media_management_config().await?;
     let read_only_env_locked = marquee_core::is_read_only_env_locked();
     let rb = cfg
@@ -153,13 +232,16 @@ async fn get_runtime_flags(
     path = "/media-management/config",
     tag = "MediaManagement",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Media management and naming config", body = MediaManagementConfig))
+    responses(
+        (status = 200, description = "Media management and naming config", body = MediaManagementConfig),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn get_config(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<MediaManagementConfig>, ApiError> {
-    principal.require_permission("system.settings")?;
     let cfg = state.runtime.importer.get_media_management_config().await?;
     Ok(Json(cfg))
 }
@@ -170,36 +252,24 @@ async fn get_config(
     tag = "MediaManagement",
     request_body = MediaManagementConfig,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Media management config updated", body = MediaManagementConfig))
+    responses(
+        (status = 200, description = "Media management config updated", body = MediaManagementConfig),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
+    )
 )]
 async fn update_config(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    RequireSystemSettings(principal): RequireSystemSettings,
-    Json(cfg): Json<MediaManagementConfig>,
+    SessionSystemSettings(principal): SessionSystemSettings,
+    JsonObject(cfg): JsonObject<MediaManagementConfig>,
 ) -> Result<Json<MediaManagementConfig>, ApiError> {
-    principal.require_permission("system.settings")?;
-    if cfg.minimum_free_space_mb > i64::MAX as u64 {
-        return Err(ApiError::validation(
-            "minimum_free_space_mb",
-            "minimum_free_space_mb exceeds maximum allowed int64 value",
-        ));
-    }
-    validate_extension_list("extra_file_extensions", &cfg.extra_file_extensions)?;
-    if cfg.recycle_bin_cleanup_days > MAX_RECYCLE_BIN_CLEANUP_DAYS {
-        return Err(ApiError::validation(
-            "recycle_bin_cleanup_days",
-            format!("recycle_bin_cleanup_days cannot exceed {MAX_RECYCLE_BIN_CLEANUP_DAYS}"),
-        ));
-    }
-    validate_template("movie_folder_format", &cfg.movie_folder_format)?;
-    validate_template("movie_file_format", &cfg.movie_file_format)?;
-    validate_template("series_folder_format", &cfg.series_folder_format)?;
-    validate_template("season_folder_format", &cfg.season_folder_format)?;
-    validate_template("specials_folder_format", &cfg.specials_folder_format)?;
-    validate_template("standard_episode_format", &cfg.standard_episode_format)?;
-    validate_template("daily_episode_format", &cfg.daily_episode_format)?;
-    validate_template("anime_episode_format", &cfg.anime_episode_format)?;
+    state
+        .check_interactive_rate_limit("media_management.config_update", principal.user_id)
+        .await?;
+    validate_media_management_config(&cfg)?;
     let saved = state
         .runtime
         .importer
@@ -228,13 +298,16 @@ async fn update_config(
     path = "/media-management/hygiene",
     tag = "MediaManagement",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Download hygiene policy", body = HygienePolicy))
+    responses(
+        (status = 200, description = "Download hygiene policy", body = HygienePolicy),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn get_hygiene(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<HygienePolicy>, ApiError> {
-    principal.require_permission("system.settings")?;
     let pol = state.runtime.importer.get_hygiene_policy().await?;
     Ok(Json(pol))
 }
@@ -247,7 +320,10 @@ async fn get_hygiene(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Download hygiene policy updated", body = HygienePolicy),
-        (status = 400, description = "Invalid hygiene policy payload", body = crate::error::ErrorEnvelope)
+        (status = 400, description = "Invalid hygiene policy payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn update_hygiene(
@@ -256,8 +332,12 @@ async fn update_hygiene(
     RequireSystemSettings(principal): RequireSystemSettings,
     JsonObject(pol): JsonObject<HygienePolicy>,
 ) -> Result<Json<HygienePolicy>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("media_management.hygiene_update", principal.user_id)
+        .await?;
     validate_extension_list("blocked_extensions", &pol.blocked_extensions)?;
+    validate_hygiene_pattern_list("blocked_filename_patterns", &pol.blocked_filename_patterns)?;
+    validate_hygiene_pattern_list("allowed_patterns", &pol.allowed_patterns)?;
     let saved = state
         .runtime
         .importer
@@ -298,13 +378,16 @@ pub struct NamingReferenceResponse {
     path = "/media-management/naming/reference",
     tag = "MediaManagement",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Available naming template tokens, recommended presets, and media handling runtime flags", body = NamingReferenceResponse))
+    responses(
+        (status = 200, description = "Available naming template tokens, recommended presets, and media handling runtime flags", body = NamingReferenceResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn naming_reference(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<NamingReferenceResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let ffprobe_available = state.runtime.system.is_ffprobe_available().await;
     Ok(Json(NamingReferenceResponse {
         tokens: token_reference(),
@@ -326,20 +409,21 @@ async fn naming_reference(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Sample rendered movie, series, and anime file paths", body = NamingPreviewSet),
-        (status = 400, description = "Invalid media management config", body = crate::error::ErrorEnvelope)
+        (status = 400, description = "Invalid media management config", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
 async fn naming_preview(
+    State(state): State<Arc<ServerState>>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(cfg): Json<MediaManagementConfig>,
+    JsonObject(cfg): JsonObject<MediaManagementConfig>,
 ) -> Result<Json<NamingPreviewSet>, ApiError> {
-    principal.require_permission("system.settings")?;
-    if cfg.minimum_free_space_mb > i64::MAX as u64 {
-        return Err(ApiError::validation(
-            "minimum_free_space_mb",
-            "minimum_free_space_mb exceeds maximum allowed int64 value",
-        ));
-    }
+    state
+        .check_interactive_rate_limit("media_management.naming_preview", principal.user_id)
+        .await?;
+    validate_media_management_config(&cfg)?;
     Ok(Json(generate_previews(&cfg)))
 }
 
