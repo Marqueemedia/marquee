@@ -103,7 +103,7 @@ pub async fn list_releases(
 
     let result = runtime
         .acquisition
-        .search_target(target_id, season, episode, true)
+        .search_target_read_only(target_id, season, episode, true)
         .await?;
     let out: Vec<Value> = result
         .releases
@@ -207,15 +207,24 @@ pub async fn grab_release(
             .map(str::trim)
             .filter(|s| !s.is_empty()),
     ) {
-        let protocol = match body
-            .get("protocol")
-            .and_then(Value::as_str)
-            .unwrap_or("torrent")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "usenet" => DownloadProtocol::Usenet,
-            _ => DownloadProtocol::Torrent,
+        let protocol = match body.get("protocol") {
+            None | Some(Value::Null) => DownloadProtocol::Torrent,
+            Some(v) => {
+                let raw = v.as_str().map(str::trim).ok_or_else(|| {
+                    ArrError::bad_request(
+                        "Invalid protocol; expected 'torrent' or 'usenet'",
+                    )
+                })?;
+                if raw.is_empty() || raw.eq_ignore_ascii_case("torrent") {
+                    DownloadProtocol::Torrent
+                } else if raw.eq_ignore_ascii_case("usenet") {
+                    DownloadProtocol::Usenet
+                } else {
+                    return Err(ArrError::bad_request(format!(
+                        "Invalid protocol '{raw}'; expected 'torrent' or 'usenet'"
+                    )));
+                }
+            }
         };
         GrabReleaseRequest {
             version_target_id: target_id,

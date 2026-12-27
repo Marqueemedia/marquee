@@ -629,7 +629,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             name: "MockTorznab".to_string(),
             protocol: IndexerProtocol::Torznab,
             base_url: mock.uri(),
-            api_key: Some("k".to_string()),
+            api_key: Some(secrecy::SecretString::from("k".to_string())),
             api_path: Some("/api".to_string()),
             additional_params: None,
             categories: vec![2000],

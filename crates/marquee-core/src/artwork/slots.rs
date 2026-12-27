@@ -1,0 +1,563 @@
+//! In-transaction `media_artwork` slot synchronization and keyset-paginated catalog backfill.
+//!
+//! Owns `sync_media_item_artwork_in_tx`, `sync_media_item_extra_artwork_in_tx`,
+//! `sync_season_artwork_in_tx`, `sync_collection_artwork_in_tx`, `sync_single_artwork_slot_in_tx`,
+//! `sha256_hex`, `normalize_source_url`, and `ArtworkService::backfill_missing_rows`.
+//! Does *not* own read-only revision batch loaders (`artwork::revisions`) or HTTP fetching
+//! (`artwork::sync`).
+//! Invariant: acquires deterministic per-owner PostgreSQL advisory locks before `SELECT`/`INSERT`
+//! so concurrent catalog/prefetch/backfill writes never collide with `23505 unique_violation`.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use marquee_db::acquire_tx_advisory_locks;
+use marquee_db::entities::{collections, media_artwork, media_items, seasons};
+use marquee_domain::ArtworkKind;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
+};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CoreError;
+
+use super::{ArtworkOwnerKey, ArtworkService};
+
+const BACKFILL_PAGE_SIZE: u64 = 500;
+
+pub(super) fn sha256_hex(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub(super) fn normalize_source_url(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn owner_lock_key(
+    media_item_id: Option<i64>,
+    season_id: Option<i64>,
+    collection_id: Option<i64>,
+) -> String {
+    if let Some(mid) = media_item_id {
+        format!("media_artwork:media:{mid}")
+    } else if let Some(sid) = season_id {
+        format!("media_artwork:season:{sid}")
+    } else if let Some(cid) = collection_id {
+        format!("media_artwork:collection:{cid}")
+    } else {
+        "media_artwork:unknown".to_string()
+    }
+}
+
+/// Synchronizes `media_artwork` rows for a `media_items` owner's `poster` and `fanart` URLs
+/// inside the caller's write transaction. Returns `true` if any row became `pending`.
+pub(crate) async fn sync_media_item_artwork_in_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let lock_key = owner_lock_key(Some(media_item_id), None, None);
+    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+    let mut pending_changed = false;
+    for (kind, url_opt) in [
+        (ArtworkKind::Poster, poster_url),
+        (ArtworkKind::Fanart, backdrop_url),
+    ] {
+        let existing = media_artwork::Entity::find()
+            .filter(media_artwork::Column::MediaItemId.eq(media_item_id))
+            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+            .one(tx)
+            .await?;
+        pending_changed |= upsert_or_delete_slot_in_tx(
+            tx,
+            existing,
+            Some(media_item_id),
+            None,
+            None,
+            kind,
+            url_opt,
+            now,
+        )
+        .await?;
+    }
+    Ok(pending_changed)
+}
+
+/// Synchronizes optional `banner` and `clearlogo` `media_artwork` rows for a `media_items` owner.
+/// When `clear_missing` is `false` (normal refresh), `None` leaves the existing slot intact so a
+/// partial provider response never wipes a previously discovered banner or clearlogo.
+pub(crate) async fn sync_media_item_extra_artwork_in_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    banner_url: Option<&str>,
+    clearlogo_url: Option<&str>,
+    clear_missing: bool,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let lock_key = owner_lock_key(Some(media_item_id), None, None);
+    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+    let mut pending_changed = false;
+    for (kind, url_opt) in [
+        (ArtworkKind::Banner, banner_url),
+        (ArtworkKind::Clearlogo, clearlogo_url),
+    ] {
+        if normalize_source_url(url_opt).is_none() && !clear_missing {
+            continue;
+        }
+        let existing = media_artwork::Entity::find()
+            .filter(media_artwork::Column::MediaItemId.eq(media_item_id))
+            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+            .one(tx)
+            .await?;
+        pending_changed |= upsert_or_delete_slot_in_tx(
+            tx,
+            existing,
+            Some(media_item_id),
+            None,
+            None,
+            kind,
+            url_opt,
+            now,
+        )
+        .await?;
+    }
+    Ok(pending_changed)
+}
+
+/// Synchronizes `media_artwork` for a `seasons` row's `poster` URL inside the caller's write TX.
+pub(crate) async fn sync_season_artwork_in_tx(
+    tx: &DatabaseTransaction,
+    season_id: i64,
+    poster_url: Option<&str>,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let lock_key = owner_lock_key(None, Some(season_id), None);
+    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+    let existing = media_artwork::Entity::find()
+        .filter(media_artwork::Column::SeasonId.eq(season_id))
+        .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
+        .one(tx)
+        .await?;
+    upsert_or_delete_slot_in_tx(
+        tx,
+        existing,
+        None,
+        Some(season_id),
+        None,
+        ArtworkKind::Poster,
+        poster_url,
+        now,
+    )
+    .await
+}
+
+/// Synchronizes `media_artwork` for a single `(owner, kind)` slot inside the caller's write TX
+/// without touching sibling artwork slots (used by single-flight miss prefetch).
+pub(super) async fn sync_single_artwork_slot_in_tx(
+    tx: &DatabaseTransaction,
+    owner: ArtworkOwnerKey,
+    kind: ArtworkKind,
+    url: &str,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let (media_item_id, season_id, collection_id) = match owner {
+        ArtworkOwnerKey::Media(mid) => (Some(mid), None, None),
+        ArtworkOwnerKey::Season { season_id: sid, .. } => (None, Some(sid), None),
+        ArtworkOwnerKey::Collection(cid) => (None, None, Some(cid)),
+    };
+    let lock_key = owner_lock_key(media_item_id, season_id, collection_id);
+    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+    let existing = match owner {
+        ArtworkOwnerKey::Media(mid) => {
+            media_artwork::Entity::find()
+                .filter(media_artwork::Column::MediaItemId.eq(mid))
+                .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+                .one(tx)
+                .await?
+        }
+        ArtworkOwnerKey::Season { season_id: sid, .. } => {
+            media_artwork::Entity::find()
+                .filter(media_artwork::Column::SeasonId.eq(sid))
+                .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
+                .one(tx)
+                .await?
+        }
+        ArtworkOwnerKey::Collection(cid) => {
+            media_artwork::Entity::find()
+                .filter(media_artwork::Column::CollectionId.eq(cid))
+                .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+                .one(tx)
+                .await?
+        }
+    };
+    let effective_kind = if season_id.is_some() {
+        ArtworkKind::Poster
+    } else {
+        kind
+    };
+    upsert_or_delete_slot_in_tx(
+        tx,
+        existing,
+        media_item_id,
+        season_id,
+        collection_id,
+        effective_kind,
+        Some(url),
+        now,
+    )
+    .await
+}
+
+/// Synchronizes `media_artwork` rows for a `collections` owner's `poster` and `fanart` URLs.
+pub(crate) async fn sync_collection_artwork_in_tx(
+    tx: &DatabaseTransaction,
+    collection_id: i64,
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let lock_key = owner_lock_key(None, None, Some(collection_id));
+    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
+    let mut pending_changed = false;
+    for (kind, url_opt) in [
+        (ArtworkKind::Poster, poster_url),
+        (ArtworkKind::Fanart, backdrop_url),
+    ] {
+        let existing = media_artwork::Entity::find()
+            .filter(media_artwork::Column::CollectionId.eq(collection_id))
+            .filter(media_artwork::Column::Kind.eq(kind.as_str()))
+            .one(tx)
+            .await?;
+        pending_changed |= upsert_or_delete_slot_in_tx(
+            tx,
+            existing,
+            None,
+            None,
+            Some(collection_id),
+            kind,
+            url_opt,
+            now,
+        )
+        .await?;
+    }
+    Ok(pending_changed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_or_delete_slot_in_tx(
+    tx: &DatabaseTransaction,
+    existing: Option<media_artwork::Model>,
+    media_item_id: Option<i64>,
+    season_id: Option<i64>,
+    collection_id: Option<i64>,
+    kind: ArtworkKind,
+    raw_url: Option<&str>,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
+    let Some(url) = normalize_source_url(raw_url) else {
+        if let Some(row) = existing {
+            media_artwork::Entity::delete_by_id(row.id).exec(tx).await?;
+        }
+        return Ok(false);
+    };
+    let hash = sha256_hex(url);
+    if let Some(row) = existing {
+        if row.source_url_hash == hash {
+            return Ok(row.state == "pending");
+        }
+        let mut active: media_artwork::ActiveModel = row.into();
+        active.source_url = Set(url.to_string());
+        active.source_url_hash = Set(hash);
+        active.content_hash = Set(None);
+        active.format = Set(None);
+        active.width = Set(None);
+        active.height = Set(None);
+        active.byte_size = Set(0);
+        active.variants_mask = Set(0);
+        active.state = Set("pending".to_string());
+        active.failure_count = Set(0);
+        active.last_error = Set(None);
+        active.next_retry_at = Set(None);
+        active.cached_at = Set(None);
+        active.updated_at = Set(now);
+        active.update(tx).await?;
+        return Ok(true);
+    }
+    media_artwork::ActiveModel {
+        media_item_id: Set(media_item_id),
+        season_id: Set(season_id),
+        collection_id: Set(collection_id),
+        kind: Set(kind.as_str().to_string()),
+        source_url: Set(url.to_string()),
+        source_url_hash: Set(hash),
+        content_hash: Set(None),
+        format: Set(None),
+        width: Set(None),
+        height: Set(None),
+        byte_size: Set(0),
+        variants_mask: Set(0),
+        state: Set("pending".to_string()),
+        failure_count: Set(0),
+        last_error: Set(None),
+        next_retry_at: Set(None),
+        cached_at: Set(None),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(tx)
+    .await?;
+    Ok(true)
+}
+
+impl ArtworkService {
+    /// Keyset-paginated, `select_only()` backfill of missing/changed `media_artwork` rows for
+    /// existing catalog items, seasons, and collections. Skips already-current slots on `ReadDb`
+    /// so repeated runs open zero unnecessary write transactions.
+    pub(super) async fn backfill_missing_rows(
+        &self,
+        include_seasons: bool,
+        cancel: &CancellationToken,
+    ) -> Result<u64, CoreError> {
+        let now = Utc::now().fixed_offset();
+        let conn = self.inner.db.read().conn();
+        let mut created = 0u64;
+
+        // 1. Media items
+        let mut last_id = 0i64;
+        while !cancel.is_cancelled() {
+            let page: Vec<(i64, Option<String>, Option<String>)> = media_items::Entity::find()
+                .select_only()
+                .column(media_items::Column::Id)
+                .column(media_items::Column::PosterUrl)
+                .column(media_items::Column::BackdropUrl)
+                .filter(media_items::Column::Id.gt(last_id))
+                .order_by_asc(media_items::Column::Id)
+                .limit(BACKFILL_PAGE_SIZE)
+                .into_tuple()
+                .all(conn)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            last_id = page.last().map(|r| r.0).unwrap_or(last_id);
+            let ids: Vec<i64> = page.iter().map(|r| r.0).collect();
+            let existing: HashMap<(i64, String), String> = media_artwork::Entity::find()
+                .select_only()
+                .column(media_artwork::Column::MediaItemId)
+                .column(media_artwork::Column::Kind)
+                .column(media_artwork::Column::SourceUrlHash)
+                .filter(media_artwork::Column::MediaItemId.is_in(ids))
+                .into_tuple::<(Option<i64>, String, String)>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .filter_map(|(mid, kind, hash)| mid.map(|m| ((m, kind), hash)))
+                .collect();
+
+            let diffs: Vec<(i64, Option<String>, Option<String>)> = page
+                .into_iter()
+                .filter(|(id, poster, backdrop)| {
+                    let poster_diff = match normalize_source_url(poster.as_deref()) {
+                        Some(u) => existing.get(&(*id, "poster".into())) != Some(&sha256_hex(u)),
+                        None => existing.contains_key(&(*id, "poster".into())),
+                    };
+                    let fanart_diff = match normalize_source_url(backdrop.as_deref()) {
+                        Some(u) => existing.get(&(*id, "fanart".into())) != Some(&sha256_hex(u)),
+                        None => existing.contains_key(&(*id, "fanart".into())),
+                    };
+                    poster_diff || fanart_diff
+                })
+                .collect();
+
+            for chunk in diffs.chunks(100) {
+                if cancel.is_cancelled() {
+                    return Ok(created);
+                }
+                let chunk_vec = chunk.to_vec();
+                created += self
+                    .inner
+                    .db
+                    .write_tx_retry(|tx| {
+                        let chunk_vec = chunk_vec.clone();
+                        Box::pin(async move {
+                            let mut c = 0u64;
+                            for (id, poster, backdrop) in chunk_vec {
+                                if sync_media_item_artwork_in_tx(
+                                    tx,
+                                    id,
+                                    poster.as_deref(),
+                                    backdrop.as_deref(),
+                                    now,
+                                )
+                                .await?
+                                {
+                                    c += 1;
+                                }
+                            }
+                            Ok::<u64, CoreError>(c)
+                        })
+                    })
+                    .await?;
+            }
+        }
+
+        // 2. Seasons
+        if include_seasons {
+            let mut last_id = 0i64;
+            while !cancel.is_cancelled() {
+                let page: Vec<(i64, Option<String>)> = seasons::Entity::find()
+                    .select_only()
+                    .column(seasons::Column::Id)
+                    .column(seasons::Column::PosterUrl)
+                    .filter(seasons::Column::Id.gt(last_id))
+                    .order_by_asc(seasons::Column::Id)
+                    .limit(BACKFILL_PAGE_SIZE)
+                    .into_tuple()
+                    .all(conn)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                last_id = page.last().map(|r| r.0).unwrap_or(last_id);
+                let ids: Vec<i64> = page.iter().map(|r| r.0).collect();
+                let existing: HashMap<i64, String> = media_artwork::Entity::find()
+                    .select_only()
+                    .column(media_artwork::Column::SeasonId)
+                    .column(media_artwork::Column::SourceUrlHash)
+                    .filter(media_artwork::Column::SeasonId.is_in(ids))
+                    .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
+                    .into_tuple::<(Option<i64>, String)>()
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(sid, hash)| sid.map(|s| (s, hash)))
+                    .collect();
+
+                let diffs: Vec<(i64, Option<String>)> = page
+                    .into_iter()
+                    .filter(|(sid, poster)| match normalize_source_url(poster.as_deref()) {
+                        Some(u) => existing.get(sid) != Some(&sha256_hex(u)),
+                        None => existing.contains_key(sid),
+                    })
+                    .collect();
+
+                for chunk in diffs.chunks(100) {
+                    if cancel.is_cancelled() {
+                        return Ok(created);
+                    }
+                    let chunk_vec = chunk.to_vec();
+                    created += self
+                        .inner
+                        .db
+                        .write_tx_retry(|tx| {
+                            let chunk_vec = chunk_vec.clone();
+                            Box::pin(async move {
+                                let mut c = 0u64;
+                                for (sid, poster) in chunk_vec {
+                                    if sync_season_artwork_in_tx(tx, sid, poster.as_deref(), now)
+                                        .await?
+                                    {
+                                        c += 1;
+                                    }
+                                }
+                                Ok::<u64, CoreError>(c)
+                            })
+                        })
+                        .await?;
+                }
+            }
+        }
+
+        // 3. Collections
+        let mut last_id = 0i64;
+        while !cancel.is_cancelled() {
+            let page: Vec<(i64, Option<String>, Option<String>)> = collections::Entity::find()
+                .select_only()
+                .column(collections::Column::Id)
+                .column(collections::Column::PosterUrl)
+                .column(collections::Column::BackdropUrl)
+                .filter(collections::Column::Id.gt(last_id))
+                .order_by_asc(collections::Column::Id)
+                .limit(BACKFILL_PAGE_SIZE)
+                .into_tuple()
+                .all(conn)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            last_id = page.last().map(|r| r.0).unwrap_or(last_id);
+            let ids: Vec<i64> = page.iter().map(|r| r.0).collect();
+            let existing: HashMap<(i64, String), String> = media_artwork::Entity::find()
+                .select_only()
+                .column(media_artwork::Column::CollectionId)
+                .column(media_artwork::Column::Kind)
+                .column(media_artwork::Column::SourceUrlHash)
+                .filter(media_artwork::Column::CollectionId.is_in(ids))
+                .into_tuple::<(Option<i64>, String, String)>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .filter_map(|(cid, kind, hash)| cid.map(|c| ((c, kind), hash)))
+                .collect();
+
+            let diffs: Vec<(i64, Option<String>, Option<String>)> = page
+                .into_iter()
+                .filter(|(id, poster, backdrop)| {
+                    let poster_diff = match normalize_source_url(poster.as_deref()) {
+                        Some(u) => existing.get(&(*id, "poster".into())) != Some(&sha256_hex(u)),
+                        None => existing.contains_key(&(*id, "poster".into())),
+                    };
+                    let fanart_diff = match normalize_source_url(backdrop.as_deref()) {
+                        Some(u) => existing.get(&(*id, "fanart".into())) != Some(&sha256_hex(u)),
+                        None => existing.contains_key(&(*id, "fanart".into())),
+                    };
+                    poster_diff || fanart_diff
+                })
+                .collect();
+
+            for chunk in diffs.chunks(100) {
+                if cancel.is_cancelled() {
+                    return Ok(created);
+                }
+                let chunk_vec = chunk.to_vec();
+                created += self
+                    .inner
+                    .db
+                    .write_tx_retry(|tx| {
+                        let chunk_vec = chunk_vec.clone();
+                        Box::pin(async move {
+                            let mut c = 0u64;
+                            for (cid, poster, backdrop) in chunk_vec {
+                                if sync_collection_artwork_in_tx(
+                                    tx,
+                                    cid,
+                                    poster.as_deref(),
+                                    backdrop.as_deref(),
+                                    now,
+                                )
+                                .await?
+                                {
+                                    c += 1;
+                                }
+                            }
+                            Ok::<u64, CoreError>(c)
+                        })
+                    })
+                    .await?;
+            }
+        }
+
+        Ok(created)
+    }
+}

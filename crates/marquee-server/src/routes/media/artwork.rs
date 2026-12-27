@@ -1,9 +1,9 @@
 //! Native cached artwork HTTP routes (`/artwork/media/*`, `/artwork/collections/*`).
 //!
-//! Serves locally cached JPEG artwork with `ETag`/`304`, `Cache-Control`, and `nosniff` headers.
+//! Serves locally cached JPEG/PNG artwork with `ETag`/`304`, `Cache-Control`, and `nosniff` headers.
 //! Does *not* own image fetching or disk storage (`marquee-core::artwork`).
 //! Invariants: strictly `ReadDb`-only on HTTP `GET` (cache misses hand off to the background
-//! worker); requires `AuthUser` with `Permission::LibraryView`.
+//! worker); enforces `RequireLibraryView` before `Path`/`Query` extraction.
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use marquee_core::ServedArtwork;
 use marquee_domain::{ArtworkKind, ArtworkVariant};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryView, ServerState};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ArtworkQueryParams {
@@ -89,17 +89,18 @@ fn into_artwork_response(art: ServedArtwork, headers: &HeaderMap, rev_param: Opt
         (status = 200, description = "Cached artwork image (JPEG or PNG)", content_type = "image/jpeg"),
         (status = 304, description = "Not modified"),
         (status = 400, description = "Invalid kind or size", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Artwork not available", body = ErrorEnvelope)
     )
 )]
 async fn get_media_artwork(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path((id, kind_raw)): Path<(i64, String)>,
     headers: HeaderMap,
     Query(q): Query<ArtworkQueryParams>,
 ) -> Result<Response, ApiError> {
-    principal.require_permission("library.view")?;
     if id <= 0 {
         return Err(ApiError::NotFound);
     }
@@ -140,17 +141,18 @@ async fn get_media_artwork(
         (status = 200, description = "Cached JPEG season poster", content_type = "image/jpeg"),
         (status = 304, description = "Not modified"),
         (status = 400, description = "Invalid size or season number", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Artwork not available", body = ErrorEnvelope)
     )
 )]
 async fn get_season_poster(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path((id, season_number)): Path<(i64, i32)>,
     headers: HeaderMap,
     Query(q): Query<ArtworkQueryParams>,
 ) -> Result<Response, ApiError> {
-    principal.require_permission("library.view")?;
     if id <= 0 || season_number < 0 {
         return Err(ApiError::NotFound);
     }
@@ -183,17 +185,18 @@ async fn get_season_poster(
         (status = 200, description = "Cached JPEG collection artwork", content_type = "image/jpeg"),
         (status = 304, description = "Not modified"),
         (status = 400, description = "Invalid kind or size", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Artwork not available", body = ErrorEnvelope)
     )
 )]
 async fn get_collection_artwork(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path((id, kind_raw)): Path<(i64, String)>,
     headers: HeaderMap,
     Query(q): Query<ArtworkQueryParams>,
 ) -> Result<Response, ApiError> {
-    principal.require_permission("library.view")?;
     if id <= 0 {
         return Err(ApiError::NotFound);
     }

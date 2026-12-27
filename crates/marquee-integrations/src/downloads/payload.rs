@@ -183,19 +183,24 @@ async fn prefetch_payload_bytes(
     }
 
     let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-    let client = http_factory
-        .get_or_build_no_redirects(allow_insecure_tls, clean_proxy)
-        .await?;
-
     let initial_parsed =
         Url::parse(trimmed).map_err(|_| anyhow::anyhow!("Invalid {kind_label} download URL"))?;
-    let started_public = is_public_origin_url(&initial_parsed);
+    let mut entered_public = is_public_origin_url(&initial_parsed);
     let mut current_url = trimmed.to_string();
     for _ in 0..=MAX_REDIRECT_HOPS {
         validate_download_url(&current_url, false)?;
         if clean_proxy.is_some() {
             check_proxy_target_ssrf(&current_url).await?;
         }
+        let client = if entered_public {
+            http_factory
+                .get_or_build_public_only_no_redirects(allow_insecure_tls, clean_proxy)
+                .await?
+        } else {
+            http_factory
+                .get_or_build_no_redirects(allow_insecure_tls, clean_proxy)
+                .await?
+        };
         let mut res = match client
             .get(&current_url)
             .header(
@@ -245,11 +250,12 @@ async fn prefetch_payload_bytes(
             }
             let base = Url::parse(&current_url)
                 .map_err(|_| anyhow::anyhow!("Invalid {kind_label} base URL during redirect"))?;
-            let next_parsed = validate_redirect_target(&base, loc, started_public)
+            let next_parsed = validate_redirect_target(&base, loc, entered_public)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Blocked {kind_label} redirect: {e}")
                 })?;
+            entered_public |= is_public_origin_url(&next_parsed);
             let next_url = next_parsed.to_string();
             validate_download_url(&next_url, false)?;
             current_url = next_url;

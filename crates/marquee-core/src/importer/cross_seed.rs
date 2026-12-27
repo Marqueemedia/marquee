@@ -6,7 +6,9 @@
 //! persistence (`crate::settings`) or HTTP wire transport (`marquee-integrations`).
 
 use async_trait::async_trait;
-use marquee_integrations::http::{HttpClientFactory, validate_base_url};
+use marquee_integrations::downloads::normalize_infohash;
+use marquee_integrations::http::HttpClientFactory;
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -29,22 +31,27 @@ impl CrossSeedOutboxHandler {
     }
 }
 
-fn build_cross_seed_payload(payload: &Value) -> Value {
-    let path = payload
+fn build_cross_seed_payload(payload: &Value) -> Result<(String, Value), OutboxDispatchError> {
+    let raw_path = payload
         .get("path")
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or_default();
+    if raw_path.is_empty() || raw_path.chars().any(char::is_control) {
+        return Err(OutboxDispatchError::permanent(
+            "Cross-Seed outbox event is missing a valid non-empty path",
+        ));
+    }
     let mut body = serde_json::Map::new();
-    body.insert("path".to_string(), json!(path));
+    body.insert("path".to_string(), json!(raw_path));
     if let Some(info_hash) = payload
         .get("info_hash")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(normalize_infohash)
     {
         body.insert("infoHash".to_string(), json!(info_hash));
     }
-    Value::Object(body)
+    Ok((raw_path.to_string(), Value::Object(body)))
 }
 
 #[async_trait]
@@ -75,27 +82,19 @@ impl OutboxHandler for CrossSeedOutboxHandler {
         else {
             return Ok(());
         };
-        let validated_url = validate_base_url(webhook_url, "").map_err(|e| {
-            anyhow::Error::new(OutboxDispatchError::permanent(format!(
-                "Cross-Seed webhook URL blocked by SSRF policy: {e}"
-            )))
-        })?;
+        let (path, body) = build_cross_seed_payload(payload).map_err(anyhow::Error::new)?;
         let secrets = self.settings.get_automation_secrets().await?;
-        let path = payload
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let body = build_cross_seed_payload(payload);
         let api_key = secrets
             .cross_seed_api_key
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(|s| SecretString::from(s.to_string()));
 
         marquee_integrations::send_cross_seed_webhook(
             &self.http,
-            &validated_url,
-            api_key,
+            webhook_url,
+            api_key.as_ref(),
             false,
             &body,
             cancel,
@@ -118,32 +117,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cross_seed_payload_omits_empty_info_hash() {
+    fn cross_seed_payload_validates_path_and_normalizes_info_hash() {
+        assert!(build_cross_seed_payload(&json!({ "path": "" })).is_err());
+        assert!(build_cross_seed_payload(&json!({ "path": "/media/bad\npath" })).is_err());
+
         let without_hash = build_cross_seed_payload(&json!({
             "path": "/media/Movies/Dune (2024)/Dune.mkv",
             "info_hash": "",
-        }));
+        }))
+        .unwrap()
+        .1;
         assert_eq!(
             without_hash,
             json!({ "path": "/media/Movies/Dune (2024)/Dune.mkv" })
         );
         assert!(without_hash.get("infoHash").is_none());
 
-        let with_whitespace_hash = build_cross_seed_payload(&json!({
+        // Non-hex / invalid-length info_hash is omitted rather than failing the path webhook.
+        let invalid_hash = build_cross_seed_payload(&json!({
             "path": "/media/Movies/Dune (2024)/Dune.mkv",
-            "info_hash": "   ",
-        }));
-        assert!(with_whitespace_hash.get("infoHash").is_none());
+            "info_hash": "not-a-valid-infohash",
+        }))
+        .unwrap()
+        .1;
+        assert!(invalid_hash.get("infoHash").is_none());
 
+        let valid_v1 = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
         let with_hash = build_cross_seed_payload(&json!({
             "path": "/media/Movies/Dune (2024)/Dune.mkv",
-            "info_hash": "abcdef123456",
-        }));
+            "info_hash": valid_v1,
+        }))
+        .unwrap()
+        .1;
         assert_eq!(
             with_hash,
             json!({
                 "path": "/media/Movies/Dune (2024)/Dune.mkv",
-                "infoHash": "abcdef123456",
+                "infoHash": valid_v1.to_ascii_lowercase(),
             })
         );
     }

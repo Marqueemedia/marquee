@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use marquee_domain::naming::MediaManagementConfig;
@@ -20,27 +20,22 @@ pub(super) const MAX_EXTENSION_LEN: usize = 32;
 const MAX_TEMPLATE_LEN: usize = 512;
 const MAX_RECYCLE_BIN_CLEANUP_DAYS: u32 = 3650;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ProwlarrConfigBackup {
     #[serde(default)]
     pub(super) base_url: String,
     #[serde(default)]
-    #[allow(dead_code)]
     sync_indexers: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     sync_download_clients: bool,
     #[serde(default)]
     pub(super) tag_filter: String,
     #[serde(default)]
-    #[allow(dead_code)]
     last_synced_at: Option<DateTime<Utc>>,
     #[serde(default)]
-    #[allow(dead_code)]
-    synced_indexer_ids: Vec<i64>,
+    pub(super) synced_indexer_ids: Vec<i64>,
     #[serde(default)]
-    #[allow(dead_code)]
-    synced_download_client_ids: Vec<i64>,
+    pub(super) synced_download_client_ids: Vec<i64>,
 }
 
 pub(super) fn validate_backup_clean_url(raw: &str, field: &str) -> Result<(), CoreError> {

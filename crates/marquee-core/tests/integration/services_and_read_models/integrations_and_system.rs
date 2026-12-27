@@ -1342,7 +1342,9 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
         .expect("watchlist settings");
     runtime
         .quality
-        .set_quality_github_token(Some("ghp_backup_rotation_token"))
+        .set_quality_github_token(Some(&secrecy::SecretString::from(
+            "ghp_backup_rotation_token".to_string(),
+        )))
         .await
         .expect("quality github token");
 

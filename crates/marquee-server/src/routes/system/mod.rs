@@ -1,8 +1,8 @@
 //! System status, health, diskspace, diagnostics, filesystem browser, and dead-outbox HTTP routes (`/system/*`).
 //!
 //! Coordinates `router()` and owns core system telemetry/outbox/browse handlers. Delegates
-//! backup/restore routes to `system::backups`, log routes to `system::logs`, and changelog/update
-//! routes to `system::updates`.
+//! artwork cache routes to `system::artwork`, backup/restore routes to `system::backups`,
+//! log routes to `system::logs`, and changelog/update routes to `system::updates`.
 //! Invariants: `/system/status` requires `library.view`; dead-outbox endpoints require an
 //! interactive `SessionSystemSettings` session (plus `system.users` for email/invite topics);
 //! other operational endpoints require `system.settings`.

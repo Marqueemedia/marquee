@@ -1,20 +1,24 @@
 //! Download blocklist, activity history queries, queue status aggregation, and mark-failed mutations.
 //!
-//! Owns `download_blocklist` CRUD, paginated `activity_history` filtering, and failure marking on
-//! `AcquisitionService`. Does *not* own live download-client queue removal (`acquisition::cdh::queue`)
-//! or release grabbing (`acquisition::grab`).
-//! Invariants: read queries use `ReadDb`; case-insensitive download ID matching stays SQLite/PostgreSQL portable.
+//! Owns `download_blocklist` CRUD (including bulk/scoped delete & filter), paginated
+//! `activity_history` filtering, and failure marking on `AcquisitionService`.
+//! Does *not* own live download-client queue removal (`acquisition::cdh::queue`) or release grabbing
+//! (`acquisition::grab`).
+//! Invariants: read queries use `ReadDb`; case-insensitive download ID matching stays
+//! SQLite/PostgreSQL portable; `mark_tracked_download_failed` locks rows and rejects imported rows.
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    active_download_claims, activity_history, download_blocklist, media_items, tracked_downloads,
-    version_targets,
+    active_download_claims, activity_history, download_blocklist, download_clients, media_items,
+    tracked_downloads, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, MediaItemId, MediaType,
     TrackedDownloadId, VersionTargetId,
 };
+use sea_orm::sea_query::{Expr, ExprTrait, Func, JoinType, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -26,11 +30,90 @@ use crate::error::CoreError;
 use super::AcquisitionService;
 use super::types::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
-    MarkFailedResult, QueueStatusView,
+    BlocklistFilter, MarkFailedResult, QueueStatusView,
 };
 use super::validation::{
-    clean_opt, model_to_blocklist_view, model_to_history_view, validate_required_name,
+    SQL_IN_CHUNK_SIZE, clean_opt, model_to_blocklist_view, model_to_history_view,
+    validate_required_name,
 };
+
+fn build_blocklist_condition(filter: &BlocklistFilter) -> Condition {
+    let mut cond = Condition::all();
+    if let Some(mid) = filter.media_item_id {
+        cond = cond.add(download_blocklist::Column::MediaItemId.eq(mid.as_i64()));
+    }
+    if let Some(ref protos) = filter.protocols
+        && !protos.is_empty()
+    {
+        let strs: Vec<&str> = protos.iter().copied().map(DownloadProtocol::as_str).collect();
+        cond = cond.add(download_blocklist::Column::Protocol.is_in(strs));
+    }
+    if filter.library_id.is_some()
+        || filter
+            .media_types
+            .as_ref()
+            .is_some_and(|mts| !mts.is_empty())
+    {
+        let mut media_sub = Query::select();
+        media_sub
+            .column((media_items::Entity, media_items::Column::Id))
+            .from(media_items::Entity);
+        if let Some(lib_id) = filter.library_id {
+            media_sub.join(
+                JoinType::InnerJoin,
+                version_targets::Entity,
+                Expr::col((version_targets::Entity, version_targets::Column::MediaItemId))
+                    .equals((media_items::Entity, media_items::Column::Id)),
+            );
+            media_sub.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                    .eq(lib_id.as_i64()),
+            );
+        }
+        if let Some(ref mts) = filter.media_types
+            && !mts.is_empty()
+        {
+            let mt_strs: Vec<&str> = mts.iter().copied().map(MediaType::as_str).collect();
+            media_sub.and_where(
+                Expr::col((media_items::Entity, media_items::Column::MediaType)).is_in(mt_strs),
+            );
+        }
+        cond = cond.add(download_blocklist::Column::MediaItemId.in_subquery(media_sub));
+    }
+    cond
+}
+
+async fn find_existing_blocklist_id_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    media_item_id: Option<i64>,
+    release_title: &str,
+    download_id: Option<&str>,
+) -> Result<Option<BlocklistId>, sea_orm::DbErr> {
+    let mut cond = Condition::all()
+        .add(Expr::expr(Func::lower(Expr::col(download_blocklist::Column::ReleaseTitle))).eq(release_title.trim().to_ascii_lowercase()));
+    match media_item_id {
+        Some(mid) => cond = cond.add(download_blocklist::Column::MediaItemId.eq(mid)),
+        None => cond = cond.add(download_blocklist::Column::MediaItemId.is_null()),
+    }
+    match download_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(did) => {
+            cond = cond.add(
+                Expr::expr(Func::lower(Expr::col(download_blocklist::Column::DownloadId)))
+                    .eq(did.to_ascii_lowercase()),
+            );
+        }
+        None => cond = cond.add(download_blocklist::Column::DownloadId.is_null()),
+    }
+    let found = download_blocklist::Entity::find()
+        .select_only()
+        .column(download_blocklist::Column::Id)
+        .filter(cond)
+        .limit(1)
+        .into_tuple::<i64>()
+        .one(tx)
+        .await?;
+    Ok(found.map(BlocklistId::new))
+}
 
 impl AcquisitionService {
     pub async fn get_blocklist_entry(
@@ -58,12 +141,24 @@ impl AcquisitionService {
         media_item_id: Option<MediaItemId>,
         page: PageRequest,
     ) -> Result<Paginated<BlocklistEntryView>, CoreError> {
+        self.list_blocklist_filtered(
+            BlocklistFilter {
+                media_item_id,
+                ..Default::default()
+            },
+            page,
+        )
+        .await
+    }
+
+    pub async fn list_blocklist_filtered(
+        &self,
+        filter: BlocklistFilter,
+        page: PageRequest,
+    ) -> Result<Paginated<BlocklistEntryView>, CoreError> {
         let conn = self.db.read().conn();
         let norm = page.normalized();
-        let mut cond = Condition::all();
-        if let Some(mid) = media_item_id {
-            cond = cond.add(download_blocklist::Column::MediaItemId.eq(mid.as_i64()));
-        }
+        let cond = build_blocklist_condition(&filter);
         let total = download_blocklist::Entity::find()
             .filter(cond.clone())
             .count(conn)
@@ -146,11 +241,45 @@ impl AcquisitionService {
             .await
     }
 
-    pub async fn clear_blocklist(&self) -> Result<u64, CoreError> {
+    /// Delete multiple blocklist entries atomically in a single chunked write transaction.
+    pub async fn delete_blocklist_entries(&self, ids: &[BlocklistId]) -> Result<u64, CoreError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let raw_ids: Vec<i64> = ids.iter().map(|id| id.as_i64()).collect();
         self.db
             .write_tx(|tx| {
+                let raw_ids = raw_ids.clone();
                 Box::pin(async move {
-                    let res = download_blocklist::Entity::delete_many().exec(tx).await?;
+                    let mut deleted = 0u64;
+                    for chunk in raw_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                        let res = download_blocklist::Entity::delete_many()
+                            .filter(download_blocklist::Column::Id.is_in(chunk.iter().copied()))
+                            .exec(tx)
+                            .await?;
+                        deleted = deleted.saturating_add(res.rows_affected);
+                    }
+                    Ok::<_, CoreError>(deleted)
+                })
+            })
+            .await
+    }
+
+    pub async fn clear_blocklist(&self) -> Result<u64, CoreError> {
+        self.clear_blocklist_filtered(BlocklistFilter::default())
+            .await
+    }
+
+    pub async fn clear_blocklist_filtered(&self, filter: BlocklistFilter) -> Result<u64, CoreError> {
+        let cond = build_blocklist_condition(&filter);
+        self.db
+            .write_tx(|tx| {
+                let cond = cond.clone();
+                Box::pin(async move {
+                    let res = download_blocklist::Entity::delete_many()
+                        .filter(cond)
+                        .exec(tx)
+                        .await?;
                     Ok::<_, CoreError>(res.rows_affected)
                 })
             })
@@ -169,16 +298,26 @@ impl AcquisitionService {
         }
         let mut cond = Condition::any();
         if !title.is_empty() {
-            cond = cond.add(download_blocklist::Column::ReleaseTitle.eq(title));
+            cond = cond.add(
+                Expr::expr(Func::lower(Expr::col(download_blocklist::Column::ReleaseTitle)))
+                    .eq(title.to_ascii_lowercase()),
+            );
         }
         if let Some(did) = did {
-            cond = cond.add(download_blocklist::Column::DownloadId.eq(did));
+            cond = cond.add(
+                Expr::expr(Func::lower(Expr::col(download_blocklist::Column::DownloadId)))
+                    .eq(did.to_ascii_lowercase()),
+            );
         }
-        let count = download_blocklist::Entity::find()
+        let found = download_blocklist::Entity::find()
+            .select_only()
+            .column(download_blocklist::Column::Id)
             .filter(cond)
-            .count(self.db.read().conn())
+            .limit(1)
+            .into_tuple::<i64>()
+            .one(self.db.read().conn())
             .await?;
-        Ok(count > 0)
+        Ok(found.is_some())
     }
 
     pub async fn list_activity_history(
@@ -213,7 +352,6 @@ impl AcquisitionService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            use sea_orm::sea_query::{Expr, ExprTrait, Func, Query};
             let td_sub = Query::select()
                 .column(tracked_downloads::Column::Id)
                 .from(tracked_downloads::Entity)
@@ -224,22 +362,14 @@ impl AcquisitionService {
                 .to_owned();
             cond = cond.add(activity_history::Column::TrackedDownloadId.in_subquery(td_sub));
         }
-        if filter.library_id.is_some()
-            || filter
-                .media_types
-                .as_ref()
-                .is_some_and(|mts| !mts.is_empty())
-        {
-            use sea_orm::sea_query::{Expr, ExprTrait, JoinType, Query};
+        if let Some(lib_id) = filter.library_id {
             let mut sub = Query::select();
             sub.column((version_targets::Entity, version_targets::Column::Id))
-                .from(version_targets::Entity);
-            if let Some(lib_id) = filter.library_id {
-                sub.and_where(
+                .from(version_targets::Entity)
+                .and_where(
                     Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
                         .eq(lib_id.as_i64()),
                 );
-            }
             if let Some(ref mts) = filter.media_types
                 && !mts.is_empty()
             {
@@ -256,6 +386,18 @@ impl AcquisitionService {
                 );
             }
             cond = cond.add(activity_history::Column::VersionTargetId.in_subquery(sub));
+        } else if let Some(ref mts) = filter.media_types
+            && !mts.is_empty()
+        {
+            // Filter via media_item_id when library_id is unset so rows whose version_target_id
+            // became NULL (ON DELETE SET NULL) are still returned.
+            let mt_strs: Vec<&str> = mts.iter().copied().map(MediaType::as_str).collect();
+            let mi_sub = Query::select()
+                .column(media_items::Column::Id)
+                .from(media_items::Entity)
+                .and_where(Expr::col(media_items::Column::MediaType).is_in(mt_strs))
+                .to_owned();
+            cond = cond.add(activity_history::Column::MediaItemId.in_subquery(mi_sub));
         }
 
         let total = activity_history::Entity::find()
@@ -327,6 +469,7 @@ impl AcquisitionService {
             .write_tx(|tx| {
                 Box::pin(async move {
                     let Some(td) = tracked_downloads::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -336,6 +479,13 @@ impl AcquisitionService {
                         )));
                     };
 
+                    if td.state == "imported" {
+                        return Err(CoreError::Conflict(
+                            "Cannot mark an already imported download as failed".into(),
+                        ));
+                    }
+
+                    let was_already_failed = td.state == "failed";
                     let release_title = td.release_title.clone();
                     let media_item_id = td.media_item_id.map(MediaItemId::new);
                     let version_target_id = td.version_target_id.map(VersionTargetId::new);
@@ -345,12 +495,24 @@ impl AcquisitionService {
                         .unwrap_or(DownloadProtocol::Torrent);
                     let indexer_name = td.indexer_name.clone();
                     let external_id = td.external_id.clone();
+                    let download_client_name = if let Some(cid) = td.client_id {
+                        download_clients::Entity::find_by_id(cid)
+                            .select_only()
+                            .column(download_clients::Column::Name)
+                            .into_tuple::<String>()
+                            .one(tx)
+                            .await?
+                    } else {
+                        None
+                    };
 
-                    let mut active: tracked_downloads::ActiveModel = td.into();
-                    active.state = Set("failed".to_string());
-                    active.status_message = Set(Some("Marked as failed via API".to_string()));
-                    active.updated_at = Set(now);
-                    active.update(tx).await?;
+                    if !was_already_failed {
+                        let mut active: tracked_downloads::ActiveModel = td.into();
+                        active.state = Set("failed".to_string());
+                        active.status_message = Set(Some("Marked as failed via API".to_string()));
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+                    }
 
                     active_download_claims::Entity::delete_many()
                         .filter(active_download_claims::Column::TrackedDownloadId.eq(id.as_i64()))
@@ -358,45 +520,58 @@ impl AcquisitionService {
                         .await?;
 
                     let blocklist_entry_id = if blocklist {
-                        let inserted = download_blocklist::ActiveModel {
+                        if let Some(existing_id) = find_existing_blocklist_id_tx(
+                            tx,
+                            media_item_id.map(MediaItemId::as_i64),
+                            &release_title,
+                            external_id.as_deref(),
+                        )
+                        .await?
+                        {
+                            Some(existing_id)
+                        } else {
+                            let inserted = download_blocklist::ActiveModel {
+                                media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
+                                indexer_name: Set(indexer_name.clone()),
+                                protocol: Set(protocol.as_str().to_string()),
+                                release_title: Set(release_title.clone()),
+                                download_id: Set(external_id.clone()),
+                                reason: Set("Marked as failed via API".to_string()),
+                                created_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
+                            Some(BlocklistId::new(inserted.id))
+                        }
+                    } else {
+                        None
+                    };
+
+                    if !was_already_failed {
+                        activity_history::ActiveModel {
+                            event_type: Set(ActivityEventType::Failed.as_str().to_string()),
                             media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
-                            indexer_name: Set(indexer_name.clone()),
-                            protocol: Set(protocol.as_str().to_string()),
-                            release_title: Set(release_title.clone()),
-                            download_id: Set(external_id.clone()),
-                            reason: Set("Marked as failed via API".to_string()),
+                            version_target_id: Set(version_target_id.map(VersionTargetId::as_i64)),
+                            episode_id: Set(None),
+                            tracked_download_id: Set(Some(id.as_i64())),
+                            source_title: Set(release_title.clone()),
+                            quality: Set(None),
+                            custom_format_score: Set(None),
+                            protocol: Set(Some(protocol.as_str().to_string())),
+                            indexer_name: Set(indexer_name),
+                            download_client_name: Set(download_client_name),
+                            details_json: Set(json!({
+                                "reason": "Marked as failed via API",
+                                "blocklisted": blocklist,
+                            })
+                            .to_string()),
                             created_at: Set(now),
                             ..Default::default()
                         }
                         .insert(tx)
                         .await?;
-                        Some(BlocklistId::new(inserted.id))
-                    } else {
-                        None
-                    };
-
-                    activity_history::ActiveModel {
-                        event_type: Set(ActivityEventType::Failed.as_str().to_string()),
-                        media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
-                        version_target_id: Set(version_target_id.map(VersionTargetId::as_i64)),
-                        episode_id: Set(None),
-                        tracked_download_id: Set(Some(id.as_i64())),
-                        source_title: Set(release_title.clone()),
-                        quality: Set(None),
-                        custom_format_score: Set(None),
-                        protocol: Set(Some(protocol.as_str().to_string())),
-                        indexer_name: Set(indexer_name),
-                        download_client_name: Set(None),
-                        details_json: Set(json!({
-                            "reason": "Marked as failed via API",
-                            "blocklisted": blocklist,
-                        })
-                        .to_string()),
-                        created_at: Set(now),
-                        ..Default::default()
                     }
-                    .insert(tx)
-                    .await?;
 
                     Ok::<_, CoreError>(MarkFailedResult {
                         blocklisted: blocklist,
@@ -417,87 +592,110 @@ impl AcquisitionService {
         &self,
         history_id: ActivityHistoryId,
     ) -> Result<MarkFailedResult, CoreError> {
-        let conn = self.db.read().conn();
-        let Some(row) = activity_history::Entity::find_by_id(history_id.as_i64())
-            .one(conn)
-            .await?
-        else {
-            return Err(CoreError::NotFound(format!(
-                "History entry {} not found",
-                history_id.as_i64()
-            )));
-        };
-
-        if let Some(td_id) = row.tracked_download_id {
-            return self
-                .mark_tracked_download_failed(TrackedDownloadId::new(td_id), true)
-                .await;
+        let now = Utc::now().fixed_offset();
+        enum Outcome {
+            Delegated(TrackedDownloadId),
+            Done(MarkFailedResult),
         }
 
-        let now = Utc::now().fixed_offset();
-        let protocol = row
-            .protocol
-            .as_deref()
-            .and_then(|s| s.parse::<DownloadProtocol>().ok())
-            .unwrap_or(DownloadProtocol::Torrent);
-        let release_title = row.source_title.clone();
-        let media_item_id = row.media_item_id.map(MediaItemId::new);
-        let version_target_id = row.version_target_id.map(VersionTargetId::new);
-        let indexer_name = row.indexer_name.clone();
-
-        let res = self
+        let outcome = self
             .db
             .write_tx(|tx| {
-                let release_title = release_title.clone();
-                let indexer_name = indexer_name.clone();
                 Box::pin(async move {
-                    let inserted = download_blocklist::ActiveModel {
-                        media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
-                        indexer_name: Set(indexer_name.clone()),
-                        protocol: Set(protocol.as_str().to_string()),
-                        release_title: Set(release_title.clone()),
-                        download_id: Set(None),
-                        reason: Set("Marked as failed from history".to_string()),
-                        created_at: Set(now),
-                        ..Default::default()
+                    let Some(row) = activity_history::Entity::find_by_id(history_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "History entry {} not found",
+                            history_id.as_i64()
+                        )));
+                    };
+                    if let Some(td_id) = row.tracked_download_id {
+                        return Ok::<_, CoreError>(Outcome::Delegated(TrackedDownloadId::new(
+                            td_id,
+                        )));
                     }
-                    .insert(tx)
-                    .await?;
 
-                    activity_history::ActiveModel {
-                        event_type: Set(ActivityEventType::Failed.as_str().to_string()),
-                        media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
-                        version_target_id: Set(version_target_id.map(VersionTargetId::as_i64)),
-                        episode_id: Set(row.episode_id),
-                        tracked_download_id: Set(None),
-                        source_title: Set(release_title.clone()),
-                        quality: Set(row.quality.clone()),
-                        custom_format_score: Set(row.custom_format_score),
-                        protocol: Set(Some(protocol.as_str().to_string())),
-                        indexer_name: Set(indexer_name),
-                        download_client_name: Set(row.download_client_name.clone()),
-                        details_json: Set(json!({
-                            "reason": "Marked as failed from history",
-                            "source_history_id": history_id.as_i64(),
-                        })
-                        .to_string()),
-                        created_at: Set(now),
-                        ..Default::default()
+                    let protocol = row
+                        .protocol
+                        .as_deref()
+                        .and_then(|s| s.parse::<DownloadProtocol>().ok())
+                        .unwrap_or(DownloadProtocol::Torrent);
+                    let release_title = row.source_title.clone();
+                    let media_item_id = row.media_item_id.map(MediaItemId::new);
+                    let version_target_id = row.version_target_id.map(VersionTargetId::new);
+                    let indexer_name = row.indexer_name.clone();
+
+                    let already_failed = matches!(
+                        row.event_type.as_str(),
+                        "failed" | "deleted" | "download_failed"
+                    );
+
+                    let bl_id = if let Some(existing_id) = find_existing_blocklist_id_tx(
+                        tx,
+                        media_item_id.map(MediaItemId::as_i64),
+                        &release_title,
+                        None,
+                    )
+                    .await?
+                    {
+                        existing_id
+                    } else {
+                        let inserted = download_blocklist::ActiveModel {
+                            media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
+                            indexer_name: Set(indexer_name.clone()),
+                            protocol: Set(protocol.as_str().to_string()),
+                            release_title: Set(release_title.clone()),
+                            download_id: Set(None),
+                            reason: Set("Marked as failed from history".to_string()),
+                            created_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                        BlocklistId::new(inserted.id)
+                    };
+
+                    if !already_failed {
+                        activity_history::ActiveModel {
+                            event_type: Set(ActivityEventType::Failed.as_str().to_string()),
+                            media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
+                            version_target_id: Set(version_target_id.map(VersionTargetId::as_i64)),
+                            episode_id: Set(row.episode_id),
+                            tracked_download_id: Set(None),
+                            source_title: Set(release_title.clone()),
+                            quality: Set(row.quality.clone()),
+                            custom_format_score: Set(row.custom_format_score),
+                            protocol: Set(Some(protocol.as_str().to_string())),
+                            indexer_name: Set(indexer_name),
+                            download_client_name: Set(row.download_client_name.clone()),
+                            details_json: Set(json!({
+                                "reason": "Marked as failed from history",
+                                "source_history_id": history_id.as_i64(),
+                            })
+                            .to_string()),
+                            created_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
                     }
-                    .insert(tx)
-                    .await?;
 
-                    Ok::<_, CoreError>(MarkFailedResult {
+                    Ok::<_, CoreError>(Outcome::Done(MarkFailedResult {
                         blocklisted: true,
-                        blocklist_entry_id: Some(BlocklistId::new(inserted.id)),
+                        blocklist_entry_id: Some(bl_id),
                         version_target_id,
                         media_item_id,
                         release_title,
-                    })
+                    }))
                 })
             })
             .await?;
 
-        Ok(res)
+        match outcome {
+            Outcome::Delegated(td_id) => self.mark_tracked_download_failed(td_id, true).await,
+            Outcome::Done(res) => Ok(res),
+        }
     }
 }

@@ -28,7 +28,7 @@ use marquee_core::{
 use marquee_domain::{JobId, JobState, LibraryId, QueueClass};
 
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrRequireAnyCommandPermission, ArrScope, ArrScopeExt,
+    ArrError, ArrId, ArrRequireAnyCommandPermission, ArrRequireCommandRead, ArrScope, ArrScopeExt,
     resolve_scope_media_types,
 };
 
@@ -59,19 +59,6 @@ const ALLOWED_ARR_COMMAND_FIELDS: &[&str] = &[
 ];
 
 const DOWNLOADED_SCAN_ONLY_FIELDS: &[&str] = &["path", "downloadClientId", "importMode"];
-
-fn require_command_read_permission(principal: &AuthPrincipal) -> Result<(), ArrError> {
-    if principal.has_permission("library.view")
-        || principal.has_permission("queue.view")
-        || principal.has_permission("system.settings")
-    {
-        Ok(())
-    } else {
-        Err(ArrError::forbidden(
-            "Missing required permission (library.view, queue.view, or system.settings)",
-        ))
-    }
-}
 
 fn job_visible_to_principal(job: &JobView, principal: &AuthPrincipal) -> bool {
     if principal.has_permission("system.settings") {
@@ -493,9 +480,8 @@ pub async fn run_command(
 pub async fn list_commands(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireCommandRead(principal): ArrRequireCommandRead,
 ) -> Result<Json<Value>, ArrError> {
-    require_command_read_permission(&principal)?;
     let mut out = Vec::new();
     for page_num in 1..=MAX_COMMAND_SCAN_PAGES {
         let page = runtime
@@ -527,10 +513,9 @@ pub async fn list_commands(
 pub async fn get_command(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireCommandRead(principal): ArrRequireCommandRead,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    require_command_read_permission(&principal)?;
     let job = runtime.jobs.get(JobId::new(id)).await?;
     if !job_visible_in_scope(&job, scope) || !job_visible_to_principal(&job, &principal) {
         return Err(ArrError::not_found(format!("Command {id} not found")));

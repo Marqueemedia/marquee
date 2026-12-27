@@ -5,12 +5,14 @@
 //! and housekeeping orphan pruning. Re-exports `JOB_ARTWORK_SYNC`, `ArtworkSyncJobHandler`, and
 //! in-TX catalog sync/revision helpers.
 //! Does *not* own HTTP routes (`marquee-server`) or upstream image decoding (`marquee-integrations`).
-//! Invariants: zero `OnceLock` globals; `serve_*` methods touch `ReadDb` only and never execute
-//! DB writes inside an HTTP `GET` handler.
+//! Invariants: zero `OnceLock` globals; `serve_*` methods touch `ReadDb` only, enforce `failed`
+//! backoff, re-hydrate `'evicted'` rows on demand, and never write DB rows inside HTTP `GET`s.
 
 mod jobs;
 mod proxy;
+mod revisions;
 mod sidecar;
+mod slots;
 mod storage;
 mod sync;
 
@@ -19,9 +21,9 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use marquee_db::DbPools;
@@ -29,6 +31,7 @@ use marquee_db::entities::{collections, media_artwork, media_items, seasons};
 use marquee_domain::{ArtworkFormat, ArtworkKind, ArtworkVariant, short_revision_from_hash};
 use marquee_integrations::{HttpClientFactory, HttpResilience};
 use moka::future::Cache;
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde::Serialize;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
@@ -40,9 +43,11 @@ use crate::error::CoreError;
 use crate::settings::SettingsService;
 
 pub use self::jobs::{ArtworkSyncJobHandler, JOB_ARTWORK_SYNC};
-pub use self::sidecar::SidecarExportSummary;
-pub(crate) use self::sync::{
+pub(crate) use self::revisions::{
     load_collection_artwork_revs_conn, load_media_artwork_revs_conn, load_season_poster_revs_conn,
+};
+pub use self::sidecar::SidecarExportSummary;
+pub(crate) use self::slots::{
     sync_collection_artwork_in_tx, sync_media_item_artwork_in_tx,
     sync_media_item_extra_artwork_in_tx, sync_season_artwork_in_tx,
 };
@@ -50,7 +55,7 @@ pub(crate) use self::sync::{
 const PREFETCH_QUEUE_CAPACITY: usize = 256;
 const PREFETCH_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 const DECODE_CONCURRENCY: usize = 2;
-const PROXY_CACHE_MAX_ENTRIES: u64 = 256;
+const PROXY_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const PROXY_CACHE_TTL: Duration = Duration::from_secs(1800);
 
 /// Canonical owner key for single-flight artwork prefetch requests.
@@ -130,10 +135,19 @@ pub(super) struct ArtworkServiceInner {
     pub(super) decode_semaphore: Arc<Semaphore>,
     pub(super) pending_notify: Arc<Notify>,
     pub(super) in_flight: Arc<Mutex<InFlightPrefetchMap>>,
+    pub(super) active_row_ids: Arc<Mutex<HashSet<i64>>>,
+    pub(super) cache_epoch: Arc<AtomicU64>,
+    pub(super) allow_local_fetch_for_tests: AtomicBool,
     pub(super) proxy_cache: Cache<String, Arc<ServedArtwork>>,
     pub(super) prefetch_tx: mpsc::Sender<PrefetchRequest>,
     pub(super) prefetch_rx: Arc<Mutex<Option<mpsc::Receiver<PrefetchRequest>>>>,
     pub(super) worker_started: Arc<AtomicBool>,
+}
+
+enum LookupOutcome {
+    Hit(ServedArtwork),
+    BackoffActive,
+    Miss,
 }
 
 /// Instance-owned local `media_cover/` cache coordinator.
@@ -155,7 +169,10 @@ impl ArtworkService {
     ) -> Self {
         let (prefetch_tx, prefetch_rx) = mpsc::channel(PREFETCH_QUEUE_CAPACITY);
         let proxy_cache = Cache::builder()
-            .max_capacity(PROXY_CACHE_MAX_ENTRIES)
+            .weigher(|_k: &String, v: &Arc<ServedArtwork>| {
+                u32::try_from(v.bytes.len()).unwrap_or(u32::MAX)
+            })
+            .max_capacity(PROXY_CACHE_MAX_BYTES)
             .time_to_live(PROXY_CACHE_TTL)
             .build();
         Self {
@@ -170,12 +187,23 @@ impl ArtworkService {
                 decode_semaphore: Arc::new(Semaphore::new(DECODE_CONCURRENCY)),
                 pending_notify: Arc::new(Notify::new()),
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
+                active_row_ids: Arc::new(Mutex::new(HashSet::new())),
+                cache_epoch: Arc::new(AtomicU64::new(0)),
+                allow_local_fetch_for_tests: AtomicBool::new(false),
                 proxy_cache,
                 prefetch_tx,
                 prefetch_rx: Arc::new(Mutex::new(Some(prefetch_rx))),
                 worker_started: Arc::new(AtomicBool::new(false)),
             }),
         }
+    }
+
+    /// Opts into `ArtworkFetchPolicy::AllowLoopbackForTests` for local `wiremock` test harnesses.
+    /// Production code must never enable this.
+    pub fn set_allow_local_fetch_for_tests(&self, allow: bool) {
+        self.inner
+            .allow_local_fetch_for_tests
+            .store(allow, Ordering::Release);
     }
 
     /// Returns the filesystem path to `<data_dir>/media_cover`.
@@ -208,6 +236,7 @@ impl ArtworkService {
     }
 
     /// Best-effort removal of a deleted collection's cached artwork directory.
+    #[allow(dead_code)]
     pub async fn remove_collection_dir(&self, collection_id: i64) {
         let root = self.inner.media_cover_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -217,8 +246,8 @@ impl ArtworkService {
     }
 
     /// Strictly `ReadDb`-only lookup for a media item's cached artwork variant.
-    /// On cache miss when enabled and the background worker is running, triggers a single-flight
-    /// prefetch and waits up to 4s for the worker to persist the file.
+    /// On cache miss when enabled and not in retry backoff, triggers a single-flight prefetch and
+    /// waits up to 4s for the worker to persist the file.
     pub async fn serve_media_artwork(
         &self,
         media_item_id: i64,
@@ -226,11 +255,18 @@ impl ArtworkService {
         variant: ArtworkVariant,
     ) -> Result<Option<ServedArtwork>, CoreError> {
         let rel = storage::media_variant_rel(media_item_id, kind, variant);
-        if let Some(served) = self
-            .try_read_media_artwork(media_item_id, kind, variant, &rel)
+        if let Some(cached) = self
+            .lookup_media_artwork_row(media_item_id, kind)
             .await?
         {
-            return Ok(Some(served));
+            match self
+                .resolve_row_or_backoff(cached, kind, variant, &rel, None)
+                .await?
+            {
+                LookupOutcome::Hit(served) => return Ok(Some(served)),
+                LookupOutcome::BackoffActive => return Ok(None),
+                LookupOutcome::Miss => {}
+            }
         }
 
         if !self.is_cache_enabled().await {
@@ -250,14 +286,15 @@ impl ArtworkService {
                     _ => None,
                 }
             }
-            ArtworkKind::Banner | ArtworkKind::Clearlogo => media_artwork::Entity::find()
-                .filter(media_artwork::Column::MediaItemId.eq(media_item_id))
-                .filter(media_artwork::Column::Kind.eq(kind.as_str()))
-                .one(self.inner.db.read().conn())
+            ArtworkKind::Banner | ArtworkKind::Clearlogo => self
+                .lookup_media_artwork_row(media_item_id, kind)
                 .await?
                 .map(|r| r.source_url),
         };
-        let Some(url) = source_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        let Some(url) = source_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(None);
         };
 
@@ -265,10 +302,12 @@ impl ArtworkService {
         if self
             .await_single_flight_prefetch(key, ArtworkOwnerKey::Media(media_item_id), kind, url)
             .await
+            && let Some(row) = self.lookup_media_artwork_row(media_item_id, kind).await?
+            && let LookupOutcome::Hit(served) = self
+                .resolve_row_or_backoff(row, kind, variant, &rel, None)
+                .await?
         {
-            return self
-                .try_read_media_artwork(media_item_id, kind, variant, &rel)
-                .await;
+            return Ok(Some(served));
         }
         Ok(None)
     }
@@ -289,22 +328,27 @@ impl ArtworkService {
             return Ok(None);
         };
         let rel = storage::season_variant_rel(media_item_id, season_number, variant);
-        if let Some(served) = self
-            .try_read_season_artwork(season.id, variant, &rel)
-            .await?
-        {
-            return Ok(Some(served));
+        let source_url_opt = season
+            .poster_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(row) = self.lookup_season_artwork_row(season.id).await? {
+            match self
+                .resolve_row_or_backoff(row, ArtworkKind::Poster, variant, &rel, source_url_opt)
+                .await?
+            {
+                LookupOutcome::Hit(served) => return Ok(Some(served)),
+                LookupOutcome::BackoffActive => return Ok(None),
+                LookupOutcome::Miss => {}
+            }
         }
 
         let meta = self.inner.settings.get_metadata().await?;
         if !meta.settings.artwork_cache_enabled || !meta.settings.artwork_cache_season_posters {
             return Ok(None);
         }
-        let Some(url) = season
-            .poster_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(url) = source_url_opt.map(ToString::to_string) else {
             return Ok(None);
         };
 
@@ -321,8 +365,12 @@ impl ArtworkService {
                 url,
             )
             .await
+            && let Some(row) = self.lookup_season_artwork_row(season.id).await?
+            && let LookupOutcome::Hit(served) = self
+                .resolve_row_or_backoff(row, ArtworkKind::Poster, variant, &rel, None)
+                .await?
         {
-            return self.try_read_season_artwork(season.id, variant, &rel).await;
+            return Ok(Some(served));
         }
         Ok(None)
     }
@@ -338,11 +386,18 @@ impl ArtworkService {
             return Ok(None);
         }
         let rel = storage::collection_variant_rel(collection_id, kind, variant);
-        if let Some(served) = self
-            .try_read_collection_artwork(collection_id, kind, variant, &rel)
+        if let Some(row) = self
+            .lookup_collection_artwork_row(collection_id, kind)
             .await?
         {
-            return Ok(Some(served));
+            match self
+                .resolve_row_or_backoff(row, kind, variant, &rel, None)
+                .await?
+            {
+                LookupOutcome::Hit(served) => return Ok(Some(served)),
+                LookupOutcome::BackoffActive => return Ok(None),
+                LookupOutcome::Miss => {}
+            }
         }
 
         if !self.is_cache_enabled().await {
@@ -359,7 +414,10 @@ impl ArtworkService {
             ArtworkKind::Fanart => col.backdrop_url,
             _ => None,
         };
-        let Some(url) = source_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        let Some(url) = source_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(None);
         };
 
@@ -372,74 +430,81 @@ impl ArtworkService {
                 url,
             )
             .await
+            && let Some(row) = self
+                .lookup_collection_artwork_row(collection_id, kind)
+                .await?
+            && let LookupOutcome::Hit(served) = self
+                .resolve_row_or_backoff(row, kind, variant, &rel, None)
+                .await?
         {
-            return self
-                .try_read_collection_artwork(collection_id, kind, variant, &rel)
-                .await;
+            return Ok(Some(served));
         }
         Ok(None)
     }
 
-    async fn try_read_media_artwork(
+    async fn lookup_media_artwork_row(
         &self,
         media_item_id: i64,
         kind: ArtworkKind,
-        variant: ArtworkVariant,
-        rel: &std::path::Path,
-    ) -> Result<Option<ServedArtwork>, CoreError> {
-        let row = media_artwork::Entity::find()
+    ) -> Result<Option<media_artwork::Model>, CoreError> {
+        media_artwork::Entity::find()
             .filter(media_artwork::Column::MediaItemId.eq(media_item_id))
             .filter(media_artwork::Column::Kind.eq(kind.as_str()))
-            .filter(media_artwork::Column::State.eq("cached"))
             .one(self.inner.db.read().conn())
-            .await?;
-        self.read_served_if_row_cached(row, kind, variant, rel).await
+            .await
+            .map_err(CoreError::from)
     }
 
-    async fn try_read_season_artwork(
+    async fn lookup_season_artwork_row(
         &self,
         season_id: i64,
-        variant: ArtworkVariant,
-        rel: &std::path::Path,
-    ) -> Result<Option<ServedArtwork>, CoreError> {
-        let row = media_artwork::Entity::find()
+    ) -> Result<Option<media_artwork::Model>, CoreError> {
+        media_artwork::Entity::find()
             .filter(media_artwork::Column::SeasonId.eq(season_id))
             .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
-            .filter(media_artwork::Column::State.eq("cached"))
             .one(self.inner.db.read().conn())
-            .await?;
-        self.read_served_if_row_cached(row, ArtworkKind::Poster, variant, rel)
             .await
+            .map_err(CoreError::from)
     }
 
-    async fn try_read_collection_artwork(
+    async fn lookup_collection_artwork_row(
         &self,
         collection_id: i64,
         kind: ArtworkKind,
-        variant: ArtworkVariant,
-        rel: &std::path::Path,
-    ) -> Result<Option<ServedArtwork>, CoreError> {
-        let row = media_artwork::Entity::find()
+    ) -> Result<Option<media_artwork::Model>, CoreError> {
+        media_artwork::Entity::find()
             .filter(media_artwork::Column::CollectionId.eq(collection_id))
             .filter(media_artwork::Column::Kind.eq(kind.as_str()))
-            .filter(media_artwork::Column::State.eq("cached"))
             .one(self.inner.db.read().conn())
-            .await?;
-        self.read_served_if_row_cached(row, kind, variant, rel).await
+            .await
+            .map_err(CoreError::from)
     }
 
-    async fn read_served_if_row_cached(
+    async fn resolve_row_or_backoff(
         &self,
-        row: Option<media_artwork::Model>,
+        row: media_artwork::Model,
         kind: ArtworkKind,
         variant: ArtworkVariant,
         rel: &std::path::Path,
-    ) -> Result<Option<ServedArtwork>, CoreError> {
-        let Some(row) = row else {
-            return Ok(None);
-        };
+        expected_source_url: Option<&str>,
+    ) -> Result<LookupOutcome, CoreError> {
+        if row.state == "failed" {
+            let same_url = expected_source_url
+                .is_none_or(|u| slots::sha256_hex(u) == row.source_url_hash);
+            if same_url
+                && row
+                    .next_retry_at
+                    .is_some_and(|next| next.with_timezone(&Utc) > Utc::now())
+            {
+                return Ok(LookupOutcome::BackoffActive);
+            }
+            return Ok(LookupOutcome::Miss);
+        }
+        if row.state != "cached" {
+            return Ok(LookupOutcome::Miss);
+        }
         let Some(content_hash) = row.content_hash.as_deref().filter(|s| !s.is_empty()) else {
-            return Ok(None);
+            return Ok(LookupOutcome::Miss);
         };
         let root = self.inner.media_cover_dir.clone();
         let rel_owned = rel.to_path_buf();
@@ -449,7 +514,7 @@ impl ArtworkService {
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Artwork read panicked: {e}")))??
         else {
-            return Ok(None);
+            return Ok(LookupOutcome::Miss);
         };
         let content_type = row
             .format
@@ -459,7 +524,7 @@ impl ArtworkService {
             .content_type();
         let rev = short_revision_from_hash(content_hash);
         let etag = format!("\"{rev}-{}\"", variant.as_str());
-        Ok(Some(ServedArtwork {
+        Ok(LookupOutcome::Hit(ServedArtwork {
             bytes,
             content_type,
             etag,
@@ -480,7 +545,11 @@ impl ArtworkService {
             return false;
         }
         let (mut rx, should_enqueue) = {
-            let mut map = self.inner.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&key) {
                 (existing.subscribe(), false)
             } else {
@@ -502,7 +571,11 @@ impl ArtworkService {
                 })
                 .is_err()
         {
-            let mut map = self.inner.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             map.remove(&key);
             return false;
         }
@@ -513,13 +586,25 @@ impl ArtworkService {
         )
     }
 
-    /// Returns aggregate read-only statistics for the local artwork cache.
+    /// Returns aggregate read-only statistics for the local artwork cache via SQL `GROUP BY`.
     pub async fn stats(&self) -> Result<ArtworkCacheStats, CoreError> {
+        use sea_orm::ExprTrait;
         let meta = self.inner.settings.get_metadata().await?;
-        let rows: Vec<(String, i64)> = media_artwork::Entity::find()
+        let rows: Vec<(String, i64, Option<i64>)> = media_artwork::Entity::find()
             .select_only()
             .column(media_artwork::Column::State)
-            .column(media_artwork::Column::ByteSize)
+            .expr_as(
+                Expr::col(media_artwork::Column::Id).count(),
+                "cnt",
+            )
+            .expr_as(
+                Func::coalesce([
+                    Expr::col(media_artwork::Column::ByteSize).sum(),
+                    Expr::value(0i64),
+                ]),
+                "bytes",
+            )
+            .group_by(media_artwork::Column::State)
             .into_tuple()
             .all(self.inner.db.read().conn())
             .await?;
@@ -528,14 +613,15 @@ impl ArtworkService {
         let mut pending_items = 0u64;
         let mut failed_items = 0u64;
         let mut total_bytes = 0u64;
-        for (state, size) in rows {
+        for (state, count, bytes) in rows {
+            let count_u64 = std::cmp::Ord::max(count, 0) as u64;
             match state.as_str() {
                 "cached" => {
-                    cached_items += 1;
-                    total_bytes = total_bytes.saturating_add(size.max(0) as u64);
+                    cached_items = count_u64;
+                    total_bytes = std::cmp::Ord::max(bytes.unwrap_or(0), 0) as u64;
                 }
-                "pending" => pending_items += 1,
-                "failed" => failed_items += 1,
+                "pending" => pending_items = count_u64,
+                "failed" => failed_items = count_u64,
                 _ => {}
             }
         }
@@ -551,9 +637,13 @@ impl ArtworkService {
         })
     }
 
-    /// Clears all cached files under `media_cover/`, resets `media_artwork` rows to `pending`,
-    /// and notifies the worker to re-sync if local caching is enabled.
+    /// Clears all cached files under `media_cover/`, invalidates `proxy_cache`, bumps
+    /// `cache_epoch` to discard in-flight writes, resets `media_artwork` rows to `pending`, and
+    /// notifies the worker to re-sync if local caching is enabled.
     pub async fn clear_cache(&self) -> Result<u64, CoreError> {
+        self.inner.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner.proxy_cache.invalidate_all();
+
         let root = self.inner.media_cover_dir.clone();
         tokio::task::spawn_blocking(move || storage::clear_all_cache_files(&root))
             .await
@@ -637,6 +727,7 @@ impl ArtworkService {
         if cancel.is_cancelled() {
             return Ok(0);
         }
+        let snapshot_started_at = SystemTime::now();
         let conn = self.inner.db.read().conn();
         let valid_media: HashSet<i64> = media_items::Entity::find()
             .select_only()
@@ -659,7 +750,7 @@ impl ArtworkService {
         }
         let root = self.inner.media_cover_dir.clone();
         let pruned = tokio::task::spawn_blocking(move || {
-            storage::prune_orphan_dirs(&root, &valid_media, &valid_collections)
+            storage::prune_orphan_dirs(&root, &valid_media, &valid_collections, snapshot_started_at)
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Artwork prune panicked: {e}")))?;

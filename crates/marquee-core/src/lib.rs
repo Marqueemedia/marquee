@@ -49,7 +49,7 @@ pub use marquee_integrations::http::{
 pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
-    AutoSearchOutcome, BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary,
+    AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, CdhCycleSummary, DelayedProcessSummary,
     DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView, GrabOutcome,
     GrabReleaseRequest,
     IndexerSearchTelemetry, IndexerView,

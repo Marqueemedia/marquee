@@ -532,17 +532,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backon"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
-dependencies = [
- "fastrand",
- "gloo-timers",
- "tokio",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1551,18 +1540,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "gloo-timers"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
-dependencies = [
- "futures-channel",
- "futures-core",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "governor"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2393,12 +2370,13 @@ dependencies = [
 
 [[package]]
 name = "marquee-arr-v3"
-version = "2.0.0-rc.24"
+version = "2.0.0-rc.25"
 dependencies = [
  "axum",
  "chrono",
  "marquee-core",
  "marquee-domain",
+ "secrecy",
  "serde",
  "serde_json",
  "tokio",
@@ -2409,12 +2387,11 @@ dependencies = [
 
 [[package]]
 name = "marquee-core"
-version = "2.0.0-rc.24"
+version = "2.0.0-rc.25"
 dependencies = [
  "anyhow",
  "argon2",
  "async-trait",
- "backon",
  "base64 0.23.1",
  "cap-std",
  "chacha20poly1305",
@@ -2451,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-db"
-version = "2.0.0-rc.24"
+version = "2.0.0-rc.25"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2471,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-domain"
-version = "2.0.0-rc.24"
+version = "2.0.0-rc.25"
 dependencies = [
  "fancy-regex",
  "proptest",
@@ -2485,11 +2462,10 @@ dependencies = [
 
 [[package]]
 name = "marquee-integrations"
-version = "2.0.0-rc.24"
+version = "2.0.0-rc.25"
 dependencies = [
  "anyhow",
  "async-trait",
- "backon",
  "base64 0.23.1",
  "cap-std",
  "chrono",
@@ -2526,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "marquee-server"
-version = "2.0.0-rc.24"
+version = "2.0.0-rc.25"
 dependencies = [
  "anyhow",
  "axum",

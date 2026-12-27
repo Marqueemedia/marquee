@@ -387,6 +387,16 @@ pub(super) fn validate_custom_format_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if input
+        .description
+        .as_deref()
+        .is_some_and(|d| d.chars().count() > 2_048)
+    {
+        return Err(CoreError::validation(
+            "Custom format description must not exceed 2048 characters",
+            Some("description"),
+        ));
+    }
 
     if input.conditions.is_empty() || input.conditions.len() > 64 {
         return Err(CoreError::validation(
@@ -397,6 +407,12 @@ pub(super) fn validate_custom_format_input(
 
     for cond in &mut input.conditions {
         cond.name = cond.name.trim().to_string();
+        if cond.name.chars().count() > 128 {
+            return Err(CoreError::validation(
+                "Custom format condition name must not exceed 128 characters",
+                Some("conditions"),
+            ));
+        }
         cond.condition_type = cond.condition_type.trim().to_string();
         cond.pattern = cond.pattern.trim().to_string();
         if cond.condition_type.is_empty() {
@@ -478,16 +494,31 @@ pub(super) fn validate_release_profile_input(
             Some("name"),
         ));
     }
+    if input.required.len() > 128 || input.ignored.len() > 128 {
+        return Err(CoreError::validation(
+            "Release profile terms cannot exceed 128 entries",
+            Some("required"),
+        ));
+    }
     input.required = rp_domain::normalize_terms(&input.required);
     input.ignored = rp_domain::normalize_terms(&input.ignored);
-    if input.required.len() > 128 || input.ignored.len() > 128 {
-        return Err(CoreError::validation("Release profile terms cannot exceed 128 entries", Some("required")));
-    }
     for term in &input.required {
+        if rp_domain::parse_regex_literal(term).is_none() && term.chars().count() > 512 {
+            return Err(CoreError::validation(
+                "Release profile plain-text term cannot exceed 512 characters",
+                Some("required"),
+            ));
+        }
         rp_domain::validate_term(term)
             .map_err(|msg| CoreError::validation(msg, Some("required")))?;
     }
     for term in &input.ignored {
+        if rp_domain::parse_regex_literal(term).is_none() && term.chars().count() > 512 {
+            return Err(CoreError::validation(
+                "Release profile plain-text term cannot exceed 512 characters",
+                Some("ignored"),
+            ));
+        }
         rp_domain::validate_term(term)
             .map_err(|msg| CoreError::validation(msg, Some("ignored")))?;
     }

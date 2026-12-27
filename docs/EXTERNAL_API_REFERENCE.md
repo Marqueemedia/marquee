@@ -407,12 +407,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 5.2 Prowlarr API v1
 - **Official Docs:** https://raw.githubusercontent.com/Prowlarr/Prowlarr/develop/src/Prowlarr.Api.V1/openapi.json
-- **Code Location:** `crates/marquee-integrations/src/indexers/prowlarr.rs`
+- **Code Location:** `crates/marquee-integrations/src/indexers/prowlarr/{mod,types,mapping,tests}.rs`
 
 #### Current Usage
 - Auth: `X-Api-Key: <api_key>` header.
-- Endpoints: `GET /api/v1/system/status`, `GET /api/v1/tag`, `GET /api/v1/indexer`, `GET /api/v1/downloadclient` (`HttpResilience`, 15s timeout).
-- **Known Gaps:** `fetch_snapshot` uses `try_join!` across `tag`, `indexer`, and `downloadclient` so a `/downloadclient` failure aborts the entire indexer sync.
+- Endpoints: `GET /api/v1/system/status`, `GET /api/v1/tag`, `GET /api/v1/indexer`, `GET /api/v1/downloadclient` (`HttpResilience`, 15s request / 30s snapshot deadline, `tokio::join!` so download-client fetch failures don't abort indexer sync).
 
 #### Possible Future Usage
 - `GET /api/v1/indexerstats` — Surface indexer health/failure/response-time telemetry in Marquee.

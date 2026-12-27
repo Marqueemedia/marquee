@@ -1,0 +1,393 @@
+//! Indexer route composition (`/indexers/*`) and shared request/response DTOs.
+//!
+//! Merges `crud` (CRUD, probe, health reset) and `search` (interactive/auto search, bulk search,
+//! RSS sync, missing/upgrade sweep) routers. Does *not* own Prowlarr routes (`prowlarr.rs`).
+//! Invariants: all secrets stay wrapped in `SecretString` and URLs are redacted in `Debug`.
+
+use std::fmt;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+
+use marquee_core::{
+    AutoSearchOutcome, EvaluatedReleaseView, IndexerView, SaveIndexerInput, TargetSearchResult,
+};
+use marquee_domain::quality::MatchedFormat;
+use marquee_domain::{
+    DownloadClientId, DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol,
+    TagId, VersionTargetId,
+};
+use marquee_integrations::http::redact_url_secrets;
+
+use super::default_true;
+use crate::middleware::ServerState;
+
+mod crud;
+mod search;
+
+fn default_priority() -> i32 {
+    25
+}
+
+fn default_rate_limit() -> i32 {
+    60
+}
+
+fn default_freeleech() -> FreeleechMode {
+    FreeleechMode::None
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IndexerResponse {
+    pub id: IndexerId,
+    pub name: String,
+    pub protocol: IndexerProtocol,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub categories: Vec<i32>,
+    pub enabled: bool,
+    pub enable_rss: bool,
+    pub enable_interactive_search: bool,
+    pub enable_automatic_search: bool,
+    pub priority: i32,
+    pub rate_limit_per_min: i32,
+    pub minimum_seeders: i32,
+    pub use_proxy: bool,
+    pub download_client_id: Option<DownloadClientId>,
+    pub api_path: String,
+    pub additional_params: Option<String>,
+    pub retention_days: Option<i32>,
+    pub allow_insecure_tls: bool,
+    pub total_queries: i64,
+    pub total_failures: i64,
+    pub consecutive_failures: i32,
+    pub avg_response_ms: i32,
+    pub last_error: Option<String>,
+    pub backoff_until: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+    pub season_pack_seed_time_mins: Option<i32>,
+    pub freeleech_mode: FreeleechMode,
+    pub skip_stalled_strikes: bool,
+    pub tag_ids: Vec<TagId>,
+    pub last_rss_guid: Option<String>,
+    pub last_rss_pub_date: Option<DateTime<Utc>>,
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<IndexerView> for IndexerResponse {
+    fn from(v: IndexerView) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            protocol: v.protocol,
+            base_url: v.base_url,
+            has_api_key: v.has_api_key,
+            categories: v.categories,
+            enabled: v.enabled,
+            enable_rss: v.enable_rss,
+            enable_interactive_search: v.enable_interactive_search,
+            enable_automatic_search: v.enable_automatic_search,
+            priority: v.priority,
+            rate_limit_per_min: v.rate_limit_per_min,
+            minimum_seeders: v.minimum_seeders,
+            use_proxy: v.use_proxy,
+            download_client_id: v.download_client_id,
+            api_path: v.api_path,
+            additional_params: v.additional_params,
+            retention_days: v.retention_days,
+            allow_insecure_tls: v.allow_insecure_tls,
+            total_queries: v.total_queries,
+            total_failures: v.total_failures,
+            consecutive_failures: v.consecutive_failures,
+            avg_response_ms: v.avg_response_ms,
+            last_error: v.last_error,
+            backoff_until: v.backoff_until,
+            last_checked_at: v.last_checked_at,
+            seed_ratio_limit: v.seed_ratio_limit,
+            seed_time_limit_mins: v.seed_time_limit_mins,
+            season_pack_seed_time_mins: v.season_pack_seed_time_mins,
+            freeleech_mode: v.freeleech_mode,
+            skip_stalled_strikes: v.skip_stalled_strikes,
+            tag_ids: v.tag_ids,
+            last_rss_guid: v.last_rss_guid,
+            last_rss_pub_date: v.last_rss_pub_date,
+            source: v.source,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SaveIndexerBody {
+    pub name: String,
+    pub protocol: IndexerProtocol,
+    pub base_url: String,
+    #[schema(value_type = Option<String>)]
+    pub api_key: Option<SecretString>,
+    #[serde(default)]
+    pub categories: Vec<i32>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub enable_rss: bool,
+    #[serde(default = "default_true")]
+    pub enable_interactive_search: bool,
+    #[serde(default = "default_true")]
+    pub enable_automatic_search: bool,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default = "default_rate_limit")]
+    pub rate_limit_per_min: i32,
+    #[serde(default)]
+    pub minimum_seeders: i32,
+    #[serde(default)]
+    pub use_proxy: bool,
+    pub download_client_id: Option<DownloadClientId>,
+    pub api_path: Option<String>,
+    pub additional_params: Option<String>,
+    pub retention_days: Option<i32>,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+    pub season_pack_seed_time_mins: Option<i32>,
+    #[serde(default = "default_freeleech")]
+    pub freeleech_mode: FreeleechMode,
+    #[serde(default)]
+    pub skip_stalled_strikes: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+}
+
+impl fmt::Debug for SaveIndexerBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveIndexerBody")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "additional_params",
+                &self.additional_params.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<SaveIndexerBody> for SaveIndexerInput {
+    fn from(b: SaveIndexerBody) -> Self {
+        Self {
+            name: b.name,
+            protocol: b.protocol,
+            base_url: b.base_url,
+            api_key: b.api_key,
+            categories: b.categories,
+            enabled: b.enabled,
+            enable_rss: b.enable_rss,
+            enable_interactive_search: b.enable_interactive_search,
+            enable_automatic_search: b.enable_automatic_search,
+            priority: b.priority,
+            rate_limit_per_min: b.rate_limit_per_min,
+            minimum_seeders: b.minimum_seeders,
+            use_proxy: b.use_proxy,
+            download_client_id: b.download_client_id,
+            api_path: b.api_path,
+            additional_params: b.additional_params,
+            retention_days: b.retention_days,
+            allow_insecure_tls: b.allow_insecure_tls,
+            seed_ratio_limit: b.seed_ratio_limit,
+            seed_time_limit_mins: b.seed_time_limit_mins,
+            season_pack_seed_time_mins: b.season_pack_seed_time_mins,
+            freeleech_mode: b.freeleech_mode,
+            skip_stalled_strikes: b.skip_stalled_strikes,
+            tag_ids: b.tag_ids,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct TestIndexerConfigBody {
+    pub id: Option<IndexerId>,
+    pub protocol: IndexerProtocol,
+    pub base_url: String,
+    pub api_path: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub api_key: Option<SecretString>,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+    pub additional_params: Option<String>,
+    #[serde(default)]
+    pub use_proxy: Option<bool>,
+}
+
+impl fmt::Debug for TestIndexerConfigBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestIndexerConfigBody")
+            .field("id", &self.id)
+            .field("protocol", &self.protocol)
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("api_path", &self.api_path)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field(
+                "additional_params",
+                &self.additional_params.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("use_proxy", &self.use_proxy)
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SearchTargetBody {
+    pub version_target_id: VersionTargetId,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    #[serde(default = "default_true")]
+    pub interactive: bool,
+    pub query_override: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EvaluatedReleaseResponse {
+    pub indexer_id: IndexerId,
+    pub indexer_name: String,
+    pub guid: String,
+    pub title: String,
+    pub download_url_redacted: String,
+    pub info_url: Option<String>,
+    pub protocol: DownloadProtocol,
+    pub size_bytes: Option<u64>,
+    pub seeders: Option<i32>,
+    pub leechers: Option<i32>,
+    pub peers: Option<i32>,
+    pub grabs: Option<i32>,
+    pub info_hash: Option<String>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub age_hours: Option<f64>,
+    pub is_freeleech: bool,
+    pub flags: Vec<String>,
+    pub quality: String,
+    pub quality_rank: Option<usize>,
+    pub matched_formats: Vec<MatchedFormat>,
+    pub custom_format_score: i32,
+    pub accepted: bool,
+    pub rejection_reasons: Vec<String>,
+    pub is_blocklisted: bool,
+    pub is_upgrade: bool,
+    pub matched_episode_ids: Vec<EpisodeId>,
+    pub is_season_pack: bool,
+}
+
+impl From<EvaluatedReleaseView> for EvaluatedReleaseResponse {
+    fn from(v: EvaluatedReleaseView) -> Self {
+        Self {
+            indexer_id: v.indexer_id,
+            indexer_name: v.indexer_name,
+            guid: v.guid,
+            title: v.title,
+            download_url_redacted: v.download_url_redacted,
+            info_url: v.info_url.map(|u| redact_url_secrets(&u)),
+            protocol: v.protocol,
+            size_bytes: v.size_bytes,
+            seeders: v.seeders,
+            leechers: v.leechers,
+            peers: v.peers,
+            grabs: v.grabs,
+            info_hash: v.info_hash,
+            published_at: v.published_at,
+            age_hours: v.age_hours,
+            is_freeleech: v.is_freeleech,
+            flags: v.flags,
+            quality: v.quality,
+            quality_rank: v.quality_rank,
+            matched_formats: v.matched_formats,
+            custom_format_score: v.custom_format_score,
+            accepted: v.accepted,
+            rejection_reasons: v.rejection_reasons,
+            is_blocklisted: v.is_blocklisted,
+            is_upgrade: v.is_upgrade,
+            matched_episode_ids: v.matched_episode_ids,
+            is_season_pack: v.is_season_pack,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IndexerSearchTelemetryResponse {
+    pub indexer_id: IndexerId,
+    pub indexer_name: String,
+    pub status: String,
+    pub result_count: usize,
+    pub latency_ms: i32,
+    pub error: Option<String>,
+}
+
+impl From<marquee_core::IndexerSearchTelemetry> for IndexerSearchTelemetryResponse {
+    fn from(v: marquee_core::IndexerSearchTelemetry) -> Self {
+        Self {
+            indexer_id: v.indexer_id,
+            indexer_name: v.indexer_name,
+            status: v.status,
+            result_count: v.result_count,
+            latency_ms: v.latency_ms,
+            error: v.error,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TargetSearchResponse {
+    pub version_target_id: VersionTargetId,
+    pub query_used: String,
+    pub has_quality_profile: bool,
+    pub indexers_queried: usize,
+    pub indexer_errors: Vec<String>,
+    pub indexer_telemetry: Vec<IndexerSearchTelemetryResponse>,
+    pub releases: Vec<EvaluatedReleaseResponse>,
+    pub grabbed: usize,
+    pub delayed: usize,
+    pub grab_errors: Vec<String>,
+}
+
+impl From<TargetSearchResult> for TargetSearchResponse {
+    fn from(v: TargetSearchResult) -> Self {
+        Self {
+            version_target_id: v.version_target_id,
+            query_used: v.query_used,
+            has_quality_profile: v.has_quality_profile,
+            indexers_queried: v.indexers_queried,
+            indexer_errors: v.indexer_errors,
+            indexer_telemetry: v.indexer_telemetry.into_iter().map(Into::into).collect(),
+            releases: v.releases.into_iter().map(Into::into).collect(),
+            grabbed: 0,
+            delayed: 0,
+            grab_errors: Vec::new(),
+        }
+    }
+}
+
+impl From<AutoSearchOutcome> for TargetSearchResponse {
+    fn from(v: AutoSearchOutcome) -> Self {
+        let mut resp: TargetSearchResponse = v.search.into();
+        resp.grabbed = v.grabbed;
+        resp.delayed = v.delayed;
+        resp.grab_errors = v.grab_errors;
+        resp
+    }
+}
+
+pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .merge(crud::router())
+        .merge(search::router())
+}

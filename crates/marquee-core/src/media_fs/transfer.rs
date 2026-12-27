@@ -673,7 +673,7 @@ fn cross_device_copy_and_unlink(
     Ok(actual_dest)
 }
 
-pub(super) fn parse_safe_unix_mode(raw: &str) -> Option<u32> {
+pub(crate) fn parse_safe_unix_mode(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     if !(3..=4).contains(&trimmed.len()) || !trimmed.chars().all(|c| matches!(c, '0'..='7')) {
         return None;
@@ -770,7 +770,7 @@ fn parse_group_gid_from_etc_group(contents: &str, group_name: &str) -> Option<u3
 }
 
 #[cfg(unix)]
-fn resolve_unix_gid(raw: &str) -> Option<u32> {
+pub(crate) fn resolve_unix_gid(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

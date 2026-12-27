@@ -454,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn sync_policies_etag_304_direct_paste_format_items_and_github_token_work() {
         use std::sync::Arc;
-        use secrecy::ExposeSecret;
+        use secrecy::{ExposeSecret, SecretString};
         use crate::config_store::ConfigStore;
         use crate::crypto::SecretKey;
 
@@ -465,7 +465,7 @@ mod tests {
         assert!(!quality.has_quality_github_token().await.unwrap());
         assert!(
             quality
-                .set_quality_github_token(Some("ghp_secret_123"))
+                .set_quality_github_token(Some(&SecretString::from("ghp_secret_123".to_string())))
                 .await
                 .unwrap()
         );

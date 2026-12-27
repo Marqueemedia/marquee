@@ -22,7 +22,7 @@ use axum::{
 use serde_json::json;
 use url::form_urlencoded;
 
-use marquee_core::{AppRuntime, CoreError};
+use marquee_core::{AppRuntime, AuthPrincipal, CoreError};
 use marquee_domain::LibraryId;
 
 use crate::extractors::{ArrError, ArrScope};
@@ -220,6 +220,22 @@ pub(crate) async fn path_library_scope_middleware(
     };
     if library_id <= 0 {
         return ArrError::bad_request(format!("Invalid library_id '{raw}'")).into_response();
+    }
+    let Some(principal) = req.extensions().get::<AuthPrincipal>() else {
+        return ArrError::unauthorized("Unauthorized").into_response();
+    };
+    let has_any_arr_perm = [
+        "library.view",
+        "library.manage",
+        "library.delete",
+        "queue.view",
+        "queue.manage",
+        "system.settings",
+    ]
+    .iter()
+    .any(|p| principal.has_permission(p));
+    if !has_any_arr_perm {
+        return ArrError::forbidden("Missing required Arr v3 permission").into_response();
     }
     let lib_id = LibraryId::new(library_id);
     if let Err(err) = runtime.libraries.get(lib_id).await {

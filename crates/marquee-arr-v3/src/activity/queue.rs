@@ -23,7 +23,8 @@ use crate::media::{
     movie_to_arr_json, series_to_arr_json,
 };
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
+    ArrScopeExt,
 };
 
 use super::{EmbedOptions, arr_page_response, load_target_scope_map_for_ids};
@@ -327,7 +328,8 @@ pub async fn list_queue(
 pub async fn delete_queue_item(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireQueueManage(principal): ArrRequireQueueManage,
     ArrId(id): ArrId,
     q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
@@ -358,13 +360,31 @@ pub async fn delete_queue_item(
             blocklist,
         )
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "queue.item_removed",
+            None,
+            audit_ctx,
+            Some(json!({
+                "tracked_download_id": id,
+                "client_id": td.client_id.as_i64(),
+                "remove_from_client": remove_from_client,
+                "blocklist": blocklist,
+                "via": "arr_v3",
+                "scope": scope.scope_tag(),
+            })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
 pub async fn delete_queue_bulk(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireQueueManage(principal): ArrRequireQueueManage,
     q: ArrQuery,
     Json(body): Json<ArrQueueBulkDeleteBody>,
 ) -> Result<StatusCode, ArrError> {
@@ -386,6 +406,7 @@ pub async fn delete_queue_bulk(
         })
         .collect();
     let mut seen_ids = HashSet::with_capacity(body.ids.len());
+    let mut removed = 0usize;
     for id in body.ids {
         if !seen_ids.insert(id) {
             continue;
@@ -403,8 +424,25 @@ pub async fn delete_queue_bulk(
                     blocklist,
                 )
                 .await?;
+            removed += 1;
         }
     }
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "queue.bulk_removed",
+            None,
+            audit_ctx,
+            Some(json!({
+                "removed": removed,
+                "remove_from_client": remove_from_client,
+                "blocklist": blocklist,
+                "via": "arr_v3",
+                "scope": scope.scope_tag(),
+            })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 

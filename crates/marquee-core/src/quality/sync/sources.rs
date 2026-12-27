@@ -14,7 +14,7 @@ use marquee_domain::ProfileSyncSourceId;
 use marquee_integrations::http::validate_base_url;
 use marquee_integrations::quality_sync::CatalogKind;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 use super::apply::{model_to_sync_source_view, serialize_selected_profiles};
 use crate::error::CoreError;
@@ -185,13 +185,19 @@ impl QualityService {
     }
 
     /// Save (encrypted via ChaCha20-Poly1305) or clear the GitHub Personal Access Token.
-    pub async fn set_quality_github_token(&self, token: Option<&str>) -> Result<bool, CoreError> {
+    pub async fn set_quality_github_token(
+        &self,
+        token: Option<&SecretString>,
+    ) -> Result<bool, CoreError> {
         let Some(ref store) = self.config_store else {
             return Err(CoreError::Internal(anyhow::anyhow!(
                 "ConfigStore is not configured on QualityService"
             )));
         };
-        match token.map(str::trim).filter(|s| !s.is_empty()) {
+        match token
+            .map(|s| s.expose_secret().trim())
+            .filter(|s| !s.is_empty())
+        {
             Some(clean) => {
                 if clean.len() > 512 || clean.chars().any(char::is_control) {
                     return Err(CoreError::validation(
@@ -214,6 +220,19 @@ impl QualityService {
                 Ok(false)
             }
         }
+    }
+
+    pub async fn get_sync_source(
+        &self,
+        id: ProfileSyncSourceId,
+    ) -> Result<ProfileSyncSourceView, CoreError> {
+        let row = profile_sync_sources::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Profile sync source {} not found", id.as_i64()))
+            })?;
+        Ok(model_to_sync_source_view(row))
     }
 
     pub async fn list_sync_sources(&self) -> Result<Vec<ProfileSyncSourceView>, CoreError> {

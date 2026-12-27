@@ -12,6 +12,8 @@ use marquee_domain::{
     LibraryId, MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId,
     VersionTargetId,
 };
+use marquee_integrations::http::{redact_additional_params, redact_url_secrets};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,7 +120,7 @@ pub struct SaveIndexerInput {
     pub name: String,
     pub protocol: IndexerProtocol,
     pub base_url: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<SecretString>,
     pub categories: Vec<i32>,
     pub enabled: bool,
     pub enable_rss: bool,
@@ -146,7 +148,7 @@ impl std::fmt::Debug for SaveIndexerInput {
         f.debug_struct("SaveIndexerInput")
             .field("name", &self.name)
             .field("protocol", &self.protocol)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("categories", &self.categories)
             .field("enabled", &self.enabled)
@@ -159,7 +161,13 @@ impl std::fmt::Debug for SaveIndexerInput {
             .field("use_proxy", &self.use_proxy)
             .field("download_client_id", &self.download_client_id)
             .field("api_path", &self.api_path)
-            .field("additional_params", &self.additional_params)
+            .field(
+                "additional_params",
+                &self
+                    .additional_params
+                    .as_deref()
+                    .map(redact_additional_params),
+            )
             .field("retention_days", &self.retention_days)
             .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("seed_ratio_limit", &self.seed_ratio_limit)
@@ -223,6 +231,14 @@ pub struct BlocklistEntryView {
     pub download_id: Option<String>,
     pub reason: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BlocklistFilter {
+    pub media_item_id: Option<MediaItemId>,
+    pub library_id: Option<LibraryId>,
+    pub media_types: Option<Vec<MediaType>>,
+    pub protocols: Option<Vec<DownloadProtocol>>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,7 +341,7 @@ pub struct ProwlarrConfigView {
 #[derive(Clone)]
 pub struct SaveProwlarrConfigInput {
     pub base_url: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<SecretString>,
     pub sync_indexers: bool,
     pub sync_download_clients: bool,
     pub tag_filter: String,
@@ -334,7 +350,7 @@ pub struct SaveProwlarrConfigInput {
 impl std::fmt::Debug for SaveProwlarrConfigInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SaveProwlarrConfigInput")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("sync_indexers", &self.sync_indexers)
             .field("sync_download_clients", &self.sync_download_clients)

@@ -88,6 +88,7 @@ struct TargetEvalEnv<'a> {
 }
 
 impl AcquisitionService {
+    /// Queries enabled indexers for `target_id` and persists per-indexer telemetry/backoff state.
     pub async fn search_target(
         &self,
         target_id: VersionTargetId,
@@ -99,9 +100,22 @@ impl AcquisitionService {
             .await
     }
 
+    /// Read-only variant of [`Self::search_target`] for HTTP `GET` handlers (e.g. `GET /api/v3/release`).
+    /// Never writes indexer telemetry/backoff rows to the database.
+    pub async fn search_target_read_only(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+        interactive: bool,
+    ) -> Result<TargetSearchResult, CoreError> {
+        self.search_target_with_query_inner(target_id, season, episode, interactive, None, false)
+            .await
+    }
+
     /// Queries enabled indexers for `target_id` (optionally scoped to a season, episode, or
     /// custom query string), ranks candidates against the target's quality profile and custom
-    /// formats, and returns scored release candidates without mutating DB state.
+    /// formats, and persists indexer outcome telemetry.
     pub async fn search_target_with_query(
         &self,
         target_id: VersionTargetId,
@@ -109,6 +123,26 @@ impl AcquisitionService {
         episode: Option<i32>,
         interactive: bool,
         query_override: Option<&str>,
+    ) -> Result<TargetSearchResult, CoreError> {
+        self.search_target_with_query_inner(
+            target_id,
+            season,
+            episode,
+            interactive,
+            query_override,
+            true,
+        )
+        .await
+    }
+
+    async fn search_target_with_query_inner(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+        interactive: bool,
+        query_override: Option<&str>,
+        persist_telemetry: bool,
     ) -> Result<TargetSearchResult, CoreError> {
         let now = Utc::now();
         let ctx = self
@@ -195,7 +229,7 @@ impl AcquisitionService {
             .unwrap_or_else(|| ctx.item.title.clone());
 
         let (raw_hits, mut indexer_errors, mut indexer_telemetry) = self
-            .query_eligible_indexers(&ctx.eligible_indexers, &query_params)
+            .query_eligible_indexers(&ctx.eligible_indexers, &query_params, persist_telemetry)
             .await;
         indexer_telemetry.extend(ctx.skipped_telemetry.iter().cloned());
 
@@ -325,6 +359,7 @@ impl AcquisitionService {
                     &mut evaluated,
                     &mut indexer_errors,
                     &mut indexer_telemetry,
+                    persist_telemetry,
                 )
                 .await
             {
@@ -370,6 +405,7 @@ impl AcquisitionService {
                         &mut evaluated,
                         &mut indexer_errors,
                         &mut indexer_telemetry,
+                        persist_telemetry,
                     )
                     .await
                 {
@@ -627,6 +663,7 @@ impl AcquisitionService {
         &self,
         eligible_indexers: &'a [indexers::Model],
         query_params: &SearchQueryParams,
+        persist_telemetry: bool,
     ) -> (
         Vec<(&'a indexers::Model, RawRelease)>,
         Vec<String>,
@@ -649,15 +686,17 @@ impl AcquisitionService {
                     }
                     Err(err) => {
                         let msg = redact_secrets_in_text(&err.to_string());
-                        self.record_indexer_outcome(
-                            idx_row.id,
-                            false,
-                            0,
-                            Some(msg.clone()),
-                            None,
-                            true,
-                        )
-                        .await;
+                        if persist_telemetry {
+                            self.record_indexer_outcome(
+                                idx_row.id,
+                                false,
+                                0,
+                                Some(msg.clone()),
+                                None,
+                                true,
+                            )
+                            .await;
+                        }
                         let telem = IndexerSearchTelemetry {
                             indexer_id: IndexerId::new(idx_row.id),
                             indexer_name: idx_row.name.clone(),
@@ -679,8 +718,12 @@ impl AcquisitionService {
                         let latency =
                             i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
                         let count = releases.len();
-                        self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
+                        if persist_telemetry {
+                            self.record_indexer_outcome(
+                                idx_row.id, true, latency, None, None, false,
+                            )
                             .await;
+                        }
                         let hits = releases.into_iter().map(|rel| (idx_row, rel)).collect();
                         let telem = IndexerSearchTelemetry {
                             indexer_id: IndexerId::new(idx_row.id),
@@ -697,15 +740,17 @@ impl AcquisitionService {
                             i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
                         let (retry_after, is_local) = classify_indexer_error(&err);
                         let msg = redact_secrets_in_text(&err.to_string());
-                        self.record_indexer_outcome(
-                            idx_row.id,
-                            false,
-                            latency,
-                            Some(msg.clone()),
-                            retry_after,
-                            is_local,
-                        )
-                        .await;
+                        if persist_telemetry {
+                            self.record_indexer_outcome(
+                                idx_row.id,
+                                false,
+                                latency,
+                                Some(msg.clone()),
+                                retry_after,
+                                is_local,
+                            )
+                            .await;
+                        }
                         let telem = IndexerSearchTelemetry {
                             indexer_id: IndexerId::new(idx_row.id),
                             indexer_name: idx_row.name.clone(),
@@ -918,9 +963,11 @@ impl AcquisitionService {
         evaluated: &mut Vec<EvaluatedReleaseView>,
         indexer_errors: &mut Vec<String>,
         indexer_telemetry: &mut Vec<IndexerSearchTelemetry>,
+        persist_telemetry: bool,
     ) -> bool {
-        let (extra_hits, extra_errors, extra_telemetry) =
-            self.query_eligible_indexers(eligible_indexers, params).await;
+        let (extra_hits, extra_errors, extra_telemetry) = self
+            .query_eligible_indexers(eligible_indexers, params, persist_telemetry)
+            .await;
         indexer_errors.extend(extra_errors);
         for extra in extra_telemetry {
             if let Some(existing) = indexer_telemetry

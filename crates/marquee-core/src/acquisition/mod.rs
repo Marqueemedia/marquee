@@ -28,11 +28,13 @@ pub use search::{
     AutoSearchOutcome, EvaluatedReleaseView, IndexerSearchTelemetry, PushReleaseOutcome,
     PushReleaseRequest, RssSyncSummary, SweepMode, SweepScope, SweepSummary, TargetSearchResult,
 };
+pub use prowlarr::check_prowlarr_secret_origin_binding;
 pub use types::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
-    DownloadClientView, IndexerView, MarkFailedResult, ProwlarrConfigView, ProwlarrSyncSummary,
-    ProwlarrTestResult, QueueStatusView, RemotePathMappingView, SaveDownloadClientInput,
-    SaveIndexerInput, SaveProwlarrConfigInput, SaveRemotePathMappingInput,
+    BlocklistFilter, DownloadClientView, IndexerView, MarkFailedResult, ProwlarrConfigView,
+    ProwlarrSyncSummary, ProwlarrTestResult, QueueStatusView, RemotePathMappingView,
+    SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
+    SaveRemotePathMappingInput,
 };
 
 pub(crate) use validation::{
@@ -41,6 +43,7 @@ pub(crate) use validation::{
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use marquee_db::entities::{anime_id_mappings, media_external_ids, media_items};
 use marquee_db::DbPools;
@@ -51,7 +54,9 @@ use marquee_integrations::quality_sync::{
     DEFAULT_SEADEX_BASE_URL, SeaDexClient, SeaDexEntry,
 };
 use marquee_integrations::resilience::HttpResilience;
+use moka::Expiry;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
@@ -80,6 +85,23 @@ pub(crate) fn aad_pending_grab(id: i64) -> Vec<u8> {
     format!("pending_delayed_grabs:download_url_enc:{id}").into_bytes()
 }
 
+struct IndexerCapsExpiry;
+
+impl Expiry<(i64, i64), Option<IndexerCapabilities>> for IndexerCapsExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &(i64, i64),
+        value: &Option<IndexerCapabilities>,
+        _created_at: Instant,
+    ) -> Option<Duration> {
+        Some(if value.is_some() {
+            Duration::from_secs(6 * 60 * 60)
+        } else {
+            Duration::from_secs(5 * 60)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct AcquisitionService {
     pub(crate) db: DbPools,
@@ -91,8 +113,8 @@ pub struct AcquisitionService {
     pub(crate) http_factory: HttpClientFactory,
     pub(crate) http_resilience: HttpResilience,
     pub(crate) seadex: SeaDexClient,
-    pub(crate) grab_url_cache: moka::future::Cache<String, String>,
-    pub(crate) indexer_caps_cache: moka::future::Cache<i64, Option<IndexerCapabilities>>,
+    pub(crate) grab_url_cache: moka::future::Cache<String, SecretString>,
+    pub(crate) indexer_caps_cache: moka::future::Cache<(i64, i64), Option<IndexerCapabilities>>,
     pub(crate) data_dir: Option<PathBuf>,
 }
 
@@ -109,12 +131,12 @@ impl AcquisitionService {
         http_resilience: HttpResilience,
     ) -> Self {
         let grab_url_cache = moka::future::Cache::builder()
-            .max_capacity(10_000)
-            .time_to_live(std::time::Duration::from_secs(30 * 60))
+            .max_capacity(20_000)
+            .time_to_live(Duration::from_secs(30 * 60))
             .build();
         let indexer_caps_cache = moka::future::Cache::builder()
             .max_capacity(500)
-            .time_to_live(std::time::Duration::from_secs(6 * 60 * 60))
+            .expire_after(IndexerCapsExpiry)
             .build();
         let seadex = SeaDexClient::new(http_factory.clone(), DEFAULT_SEADEX_BASE_URL)
             .expect("default SeaDex base URL is valid")
@@ -251,11 +273,12 @@ impl AcquisitionService {
         if redacted.is_empty() || real.is_empty() || redacted == real {
             return;
         }
+        let real_secret = SecretString::from(real.to_string());
         self.grab_url_cache
-            .insert(format!("{indexer_id}:{redacted}"), real.to_string())
+            .insert(format!("{indexer_id}:{redacted}"), real_secret.clone())
             .await;
         self.grab_url_cache
-            .insert(redacted.to_string(), real.to_string())
+            .insert(redacted.to_string(), real_secret)
             .await;
     }
 
@@ -273,10 +296,10 @@ impl AcquisitionService {
                 .get(&format!("{}:{trimmed}", id.as_i64()))
                 .await
         {
-            return Ok(real);
+            return Ok(real.expose_secret().to_string());
         }
         if let Some(real) = self.grab_url_cache.get(trimmed).await {
-            return Ok(real);
+            return Ok(real.expose_secret().to_string());
         }
         if trimmed.contains("=REDACTED") || trimmed.contains("/REDACTED") {
             return Err(CoreError::BadRequest(

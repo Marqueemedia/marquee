@@ -14,8 +14,8 @@ use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use marquee_core::{
-    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_LIBRARY_RESCAN, JOB_ORGANIZE_APPLY,
-    JOB_ORGANIZE_APPLY_BULK,
+    AppRuntime, AuthPrincipal, BlocklistFilter, EnqueueJobRequest, JOB_LIBRARY_RESCAN,
+    JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
 };
 use marquee_domain::{LibraryId, MediaItemId, QueueClass, VersionTargetId};
 
@@ -23,7 +23,6 @@ use crate::media::load_scoped_target_and_item;
 use crate::{ArrError, ArrScope};
 
 use super::super::MAX_COMMAND_TARGET_IDS;
-use super::super::blocklist::load_scoped_blocklist_entries;
 use super::{
     collect_body_i64_ids, enqueue_arr_command_job, ensure_target_in_scoped_library,
     job_to_arr_command,
@@ -70,16 +69,13 @@ pub(super) async fn handle_clear_blocklist_command(
         let effective_scope = scoped_library_id
             .map(|id| ArrScope::Library(LibraryId::new(id)))
             .unwrap_or(scope);
-        let scoped = load_scoped_blocklist_entries(runtime, effective_scope).await?;
-        let mut count = 0u64;
-        for (entry, _, _) in scoped {
-            runtime
-                .acquisition
-                .delete_blocklist_entry(entry.id)
-                .await?;
-            count += 1;
-        }
-        count
+        let filter = BlocklistFilter {
+            media_item_id: None,
+            library_id: effective_scope.library_id(),
+            media_types: crate::resolve_scope_media_types(runtime, effective_scope).await?,
+            protocols: None,
+        };
+        runtime.acquisition.clear_blocklist_filtered(filter).await?
     };
     Ok((
         StatusCode::CREATED,

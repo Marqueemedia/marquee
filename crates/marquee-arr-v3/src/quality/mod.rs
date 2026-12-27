@@ -14,6 +14,12 @@ use serde_json::{Value, json};
 
 use marquee_domain::quality::CANONICAL_QUALITIES;
 
+pub(super) const MAX_QUALITIES: usize = 64;
+pub(super) const MAX_FORMAT_SCORES: usize = 500;
+pub(super) const MAX_CONDITIONS: usize = 64;
+pub(super) const MAX_TAG_IDS: usize = 128;
+pub(super) const MAX_RELEASE_TERMS: usize = 128;
+
 pub use custom_formats::{
     create_custom_format, custom_format_schema, delete_custom_format, get_custom_format,
     list_custom_formats, update_custom_format,

@@ -127,7 +127,6 @@ impl QualityService {
     ) -> Result<ReleaseEvaluation, CoreError> {
         let profile = self.get_effective_domain_profile(profile_id).await?;
         let ruleset = self.compiled_ruleset().await?;
-        let loaded_bad_groups;
         let (cfg_best, cfg_pref) =
             if ctx.seadex_match.is_some()
                 && (ctx.seadex_best_bonus.is_none() || ctx.seadex_preferred_bonus.is_none())
@@ -136,27 +135,39 @@ impl QualityService {
             } else {
                 (None, None)
             };
-        let effective_ctx = if ctx.community_bad_groups.is_empty() {
-            loaded_bad_groups = self.active_bad_groups().await;
-            ScoreContext {
-                community_bad_groups: &loaded_bad_groups,
-                seadex_best_bonus: ctx.seadex_best_bonus.or(cfg_best),
-                seadex_preferred_bonus: ctx.seadex_preferred_bonus.or(cfg_pref),
-                ..ctx.clone()
-            }
+        let loaded_bad_groups = if ctx.community_bad_groups.is_empty() {
+            self.active_bad_groups().await
         } else {
-            ScoreContext {
-                seadex_best_bonus: ctx.seadex_best_bonus.or(cfg_best),
-                seadex_preferred_bonus: ctx.seadex_preferred_bonus.or(cfg_pref),
-                ..ctx.clone()
-            }
+            ctx.community_bad_groups.to_vec()
         };
-        Ok(score_release_with_context(
-            raw_title,
-            &profile,
-            &ruleset,
-            &effective_ctx,
-        ))
+        let raw_title_owned = raw_title.to_string();
+        let size_bytes = ctx.size_bytes;
+        let runtime_mins = ctx.runtime_mins;
+        let indexer_flags = ctx.indexer_flags.to_vec();
+        let original_language = ctx.original_language.map(str::to_string);
+        let release_year = ctx.release_year;
+        let seadex_match = ctx.seadex_match.cloned();
+        let seadex_best_bonus = ctx.seadex_best_bonus.or(cfg_best);
+        let seadex_preferred_bonus = ctx.seadex_preferred_bonus.or(cfg_pref);
+        let skip_unscored_cfs = ctx.skip_unscored_cfs;
+
+        tokio::task::spawn_blocking(move || {
+            let effective_ctx = ScoreContext {
+                size_bytes,
+                runtime_mins,
+                indexer_flags: &indexer_flags,
+                original_language: original_language.as_deref(),
+                release_year,
+                community_bad_groups: &loaded_bad_groups,
+                seadex_match: seadex_match.as_ref(),
+                seadex_best_bonus,
+                seadex_preferred_bonus,
+                skip_unscored_cfs,
+            };
+            score_release_with_context(&raw_title_owned, &profile, &ruleset, &effective_ctx)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Release scoring task panicked: {e}")))
     }
 
     /// Load the persisted Community Bad Release Groups feed (falling back to the built-in seed).
@@ -247,7 +258,10 @@ impl QualityService {
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(100_000.0));
 
-        let draft_owned = draft.clone();
+        let mut draft_owned = draft.clone();
+        if let Some(ref mut cfg) = draft_owned.simple_config {
+            super::validation::validate_and_normalize_simple_config(cfg)?;
+        }
         let custom_title_owned = custom_release_title.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             simulate_profile_with_ruleset(

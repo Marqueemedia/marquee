@@ -1,17 +1,19 @@
-//! Atomic, root-confined disk storage for cached JPEG artwork under `<data_dir>/media_cover/`.
+//! Atomic, root-confined disk storage for cached JPEG/PNG artwork under `<data_dir>/media_cover/`.
 //!
 //! Owns deterministic path resolution (`media/{id}/...`, `media/{id}/seasons/{n}/...`,
 //! `collections/{id}/...`), atomic `.tmp-{uuid}` write + `sync_all` + `rename`, symlink-safe
-//! reads (`open_regular_file_nofollow`), owner directory removal, cache clearing, and orphan pruning.
+//! bounded reads (`open_regular_file_nofollow`), owner directory removal, cache clearing, and
+//! TOCTOU-safe orphan pruning.
 //! Does *not* own DB rows (`artwork::sync`) or HTTP fetching (`marquee-integrations::artwork`).
 //! Invariant: every disk read/write/delete is confined inside `media_cover_dir` via `ensure_within_root`.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use marquee_domain::{ArtworkKind, ArtworkVariant};
-use marquee_integrations::ProcessedArtworkVariant;
+use marquee_integrations::{MAX_ARTWORK_DOWNLOAD_BYTES, ProcessedArtworkVariant};
 use uuid::Uuid;
 
 use crate::error::CoreError;
@@ -57,8 +59,7 @@ pub(super) fn collection_variant_rel(
         .join(ArtworkVariant::disk_filename(kind, variant))
 }
 
-/// Ensures `root` exists (without following a symlink leaf) and confines `root.join(rel)`.
-fn resolve_confined(root: &Path, rel: &Path) -> Result<PathBuf, CoreError> {
+fn check_root_not_symlink(root: &Path) -> Result<(), CoreError> {
     if let Ok(meta) = std::fs::symlink_metadata(root)
         && meta.file_type().is_symlink()
     {
@@ -66,13 +67,29 @@ fn resolve_confined(root: &Path, rel: &Path) -> Result<PathBuf, CoreError> {
             "media_cover directory must not be a symlink".to_string(),
         ));
     }
-    let joined = root.join(rel);
+    Ok(())
+}
+
+/// Confines `root.join(rel)` without creating any directories (strictly read-only).
+fn resolve_confined_existing(root: &Path, rel: &Path) -> Result<PathBuf, CoreError> {
+    check_root_not_symlink(root)?;
+    if !root.exists() {
+        return Err(CoreError::NotFound(
+            "media_cover directory does not exist".to_string(),
+        ));
+    }
+    ensure_within_root(root, &root.join(rel))
+}
+
+/// Ensures `root` exists (without following a symlink leaf) and confines `root.join(rel)`.
+fn resolve_confined_for_write(root: &Path, rel: &Path) -> Result<PathBuf, CoreError> {
+    check_root_not_symlink(root)?;
     if !root.exists() {
         std::fs::create_dir_all(root).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!("Failed creating media_cover dir: {e}"))
         })?;
     }
-    ensure_within_root(root, &joined)
+    ensure_within_root(root, &root.join(rel))
 }
 
 /// Atomically writes all encoded variants for an owner slot into `media_cover_dir`.
@@ -82,7 +99,7 @@ pub(super) fn write_variants_atomic(
     kind: ArtworkKind,
     variants: &[ProcessedArtworkVariant],
 ) -> Result<(), CoreError> {
-    let dir = resolve_confined(root, owner_rel_dir)?;
+    let dir = resolve_confined_for_write(root, owner_rel_dir)?;
     std::fs::create_dir_all(&dir).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed creating artwork directory '{}': {e}",
@@ -91,6 +108,7 @@ pub(super) fn write_variants_atomic(
     })?;
     let dir_canon = ensure_within_root(root, &dir)?;
 
+    let mut last_dest: Option<PathBuf> = None;
     for item in variants {
         let filename = ArtworkVariant::disk_filename(kind, item.variant);
         let dest = ensure_within_root(root, &dir_canon.join(filename))?;
@@ -122,21 +140,24 @@ pub(super) fn write_variants_atomic(
                 dest.display()
             )));
         }
+        last_dest = Some(dest);
     }
-    let _ = sync_parent_dir(&dir_canon);
+    // Pass a file path inside `dir_canon` so `sync_parent_dir` fsyncs `dir_canon` itself
+    // rather than its grandparent (`media_cover/media` or `media_cover/collections`).
+    if let Some(ref dest) = last_dest {
+        let _ = sync_parent_dir(dest);
+    }
     Ok(())
 }
 
-/// Reads an existing cached artwork file without following symlinks. Returns `Ok(None)` if missing.
+/// Reads an existing cached artwork file without following symlinks, capped at
+/// `MAX_ARTWORK_DOWNLOAD_BYTES`. Returns `Ok(None)` if missing.
 pub(super) fn read_variant_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>, CoreError> {
-    if !root.exists() {
-        return Ok(None);
-    }
-    let path = match resolve_confined(root, rel) {
+    let path = match resolve_confined_existing(root, rel) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
-    let mut file = match open_regular_file_nofollow(&path) {
+    let file = match open_regular_file_nofollow(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -145,32 +166,32 @@ pub(super) fn read_variant_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u
         }
     };
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(|e| {
+    let max_bytes = MAX_ARTWORK_DOWNLOAD_BYTES as u64;
+    file.take(max_bytes + 1).read_to_end(&mut buf).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed reading cached artwork '{}': {e}",
             path.display()
         ))
     })?;
+    if buf.len() as u64 > max_bytes {
+        tracing::warn!(path = %path.display(), "cached artwork file exceeded max byte limit");
+        return Ok(None);
+    }
     Ok(Some(buf))
 }
 
 /// Checks whether a cached variant file currently exists as a regular file on disk.
 pub(super) fn variant_exists(root: &Path, rel: &Path) -> bool {
-    if !root.exists() {
-        return false;
-    }
-    let Ok(path) = resolve_confined(root, rel) else {
+    let Ok(path) = resolve_confined_existing(root, rel) else {
         return false;
     };
     std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// Removes all variant files for a specific `(owner_rel_dir, kind)` slot (best-effort).
+/// Removes all variant files for a specific `(owner_rel_dir, kind)` slot and best-effort prunes
+/// the owner directory if it is now an empty `seasons/{n}` directory.
 pub(super) fn remove_kind_variants(root: &Path, owner_rel_dir: &Path, kind: ArtworkKind) {
-    if !root.exists() {
-        return;
-    }
-    let Ok(dir) = resolve_confined(root, owner_rel_dir) else {
+    let Ok(dir) = resolve_confined_existing(root, owner_rel_dir) else {
         return;
     };
     for &variant in ArtworkVariant::variants_for_kind(kind) {
@@ -179,11 +200,21 @@ pub(super) fn remove_kind_variants(root: &Path, owner_rel_dir: &Path, kind: Artw
             let _ = std::fs::remove_file(path);
         }
     }
+    if owner_rel_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == SEASONS_DIR)
+    {
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 /// Removes a media item's cached artwork directory (best-effort, root-confined).
 pub(super) fn remove_media_dir_sync(root: &Path, media_item_id: i64) {
-    remove_owner_dir_sync(root, &PathBuf::from(MEDIA_DIR).join(media_item_id.to_string()));
+    remove_owner_dir_sync(
+        root,
+        &PathBuf::from(MEDIA_DIR).join(media_item_id.to_string()),
+    );
 }
 
 /// Removes a collection's cached artwork directory (best-effort, root-confined).
@@ -195,10 +226,7 @@ pub(super) fn remove_collection_dir_sync(root: &Path, collection_id: i64) {
 }
 
 fn remove_owner_dir_sync(root: &Path, rel_dir: &Path) {
-    if !root.exists() {
-        return;
-    }
-    let Ok(dir) = resolve_confined(root, rel_dir) else {
+    let Ok(dir) = resolve_confined_existing(root, rel_dir) else {
         return;
     };
     if let Ok(meta) = std::fs::symlink_metadata(&dir)
@@ -215,13 +243,7 @@ pub(super) fn clear_all_cache_files(root: &Path) -> Result<(), CoreError> {
     if !root.exists() {
         return Ok(());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(root)
-        && meta.file_type().is_symlink()
-    {
-        return Err(CoreError::Forbidden(
-            "media_cover directory must not be a symlink".to_string(),
-        ));
-    }
+    check_root_not_symlink(root)?;
     for subdir in [MEDIA_DIR, COLLECTIONS_DIR] {
         let path = root.join(subdir);
         if let Ok(meta) = std::fs::symlink_metadata(&path)
@@ -249,7 +271,6 @@ pub(super) fn clear_all_cache_files(root: &Path) -> Result<(), CoreError> {
             }
         }
     }
-    // Best-effort sweep of any leftover `.clearing-*` directories from an interrupted prior clear.
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -267,30 +288,63 @@ pub(super) fn clear_all_cache_files(root: &Path) -> Result<(), CoreError> {
 
 /// Deletes orphaned numeric directories under `media_cover/{media,collections}/` whose IDs are no
 /// longer present in `existing_media_ids` / `existing_collection_ids`.
+/// Guards against TOCTOU races with concurrent inserts by skipping directories with IDs greater than
+/// the snapshot maximum or modified at/after `snapshot_started_at`.
 pub(super) fn prune_orphan_dirs(
     root: &Path,
     existing_media_ids: &HashSet<i64>,
     existing_collection_ids: &HashSet<i64>,
+    snapshot_started_at: SystemTime,
 ) -> u64 {
-    if !root.exists() {
+    if !root.exists() || check_root_not_symlink(root).is_err() {
         return 0;
     }
+    let max_media_id = existing_media_ids.iter().copied().max().unwrap_or(0);
+    let max_collection_id = existing_collection_ids.iter().copied().max().unwrap_or(0);
     let mut pruned = 0u64;
-    pruned += prune_bucket_dir(&root.join(MEDIA_DIR), existing_media_ids);
-    pruned += prune_bucket_dir(&root.join(COLLECTIONS_DIR), existing_collection_ids);
+    pruned += prune_bucket_dir(
+        &root.join(MEDIA_DIR),
+        existing_media_ids,
+        max_media_id,
+        snapshot_started_at,
+    );
+    pruned += prune_bucket_dir(
+        &root.join(COLLECTIONS_DIR),
+        existing_collection_ids,
+        max_collection_id,
+        snapshot_started_at,
+    );
     pruned
 }
 
-fn prune_bucket_dir(bucket: &Path, valid_ids: &HashSet<i64>) -> u64 {
+fn prune_bucket_dir(
+    bucket: &Path,
+    valid_ids: &HashSet<i64>,
+    max_snapshot_id: i64,
+    snapshot_started_at: SystemTime,
+) -> u64 {
+    let Ok(bucket_meta) = std::fs::symlink_metadata(bucket) else {
+        return 0;
+    };
+    if !bucket_meta.file_type().is_dir() || bucket_meta.file_type().is_symlink() {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(bucket) else {
         return 0;
     };
     let mut pruned = 0u64;
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
+        let ft = meta.file_type();
         if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        if meta
+            .modified()
+            .is_ok_and(|modified| modified >= snapshot_started_at)
+        {
             continue;
         }
         let name = entry.file_name();
@@ -298,6 +352,7 @@ fn prune_bucket_dir(bucket: &Path, valid_ids: &HashSet<i64>) -> u64 {
             continue;
         };
         if let Ok(id) = name_str.parse::<i64>()
+            && id <= max_snapshot_id
             && !valid_ids.contains(&id)
             && std::fs::remove_dir_all(entry.path()).is_ok()
         {

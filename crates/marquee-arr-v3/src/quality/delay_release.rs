@@ -19,8 +19,9 @@ use marquee_domain::{
     DelayProfileId, IndexerId, MediaType, ReleaseProfileId, RuleMediaScope, TagId,
 };
 
+use super::{MAX_RELEASE_TERMS, MAX_TAG_IDS};
 use crate::{
-    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrRequireSystemSettings, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrRequireSystemSettings, ArrScopeExt,
     resolve_scope_media_types,
 };
 
@@ -86,25 +87,73 @@ fn clamp_i32(v: i64) -> i32 {
     v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-fn clamp_non_neg_i32(v: i64) -> i32 {
-    v.clamp(0, i64::from(i32::MAX)) as i32
+fn parse_non_neg_delay(v: Option<&Value>, field: &str) -> Result<i32, ArrError> {
+    match v {
+        None | Some(Value::Null) => Ok(0),
+        Some(raw) => {
+            let n = raw
+                .as_i64()
+                .ok_or_else(|| ArrError::bad_request(format!("'{field}' must be an integer")))?;
+            if n < 0 {
+                return Err(ArrError::bad_request(format!(
+                    "'{field}' must be non-negative"
+                )));
+            }
+            Ok(n.min(i64::from(i32::MAX)) as i32)
+        }
+    }
+}
+
+fn parse_tag_ids(v: Option<&Value>) -> Result<Vec<TagId>, ArrError> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_TAG_IDS {
+                return Err(ArrError::bad_request(format!(
+                    "'tags' cannot exceed {MAX_TAG_IDS} entries"
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let id = item
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| ArrError::bad_request("Each entry in 'tags' must be a positive integer"))?;
+                out.push(TagId::new(id));
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ArrError::bad_request("'tags' must be a JSON array")),
+    }
 }
 
 fn parse_delay_input(
     body: &Value,
     default_media_type: RuleMediaScope,
     existing: Option<&DelayProfileView>,
-) -> SaveDelayProfileInput {
-    let pref = match body
-        .get("preferredProtocol")
-        .and_then(Value::as_str)
-        .unwrap_or("usenet")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "torrent" => PreferredProtocol::Torrent,
-        "usenet" => PreferredProtocol::Usenet,
-        _ => PreferredProtocol::None,
+) -> Result<SaveDelayProfileInput, ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request(
+            "Delay profile payload must be a JSON object",
+        ));
+    }
+    let pref = match body.get("preferredProtocol") {
+        None | Some(Value::Null) => PreferredProtocol::Usenet,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "torrent" => PreferredProtocol::Torrent,
+            "usenet" => PreferredProtocol::Usenet,
+            "none" => PreferredProtocol::None,
+            _ => {
+                return Err(ArrError::bad_request(
+                    "'preferredProtocol' must be 'usenet', 'torrent', or 'none'",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(ArrError::bad_request(
+                "'preferredProtocol' must be a string",
+            ));
+        }
     };
     let bypass_cf = body
         .get("bypassIfAboveCustomFormatScore")
@@ -114,17 +163,7 @@ fn parse_delay_input(
         .get("minimumCustomFormatScore")
         .and_then(Value::as_i64)
         .map(clamp_i32);
-    let tag_ids: Vec<TagId> = body
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .map(TagId::new)
-                .collect()
-        })
-        .unwrap_or_default();
+    let tag_ids = parse_tag_ids(body.get("tags"))?;
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -141,8 +180,10 @@ fn parse_delay_input(
         .get("enableTorrent")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let usenet_delay_mins = parse_non_neg_delay(body.get("usenetDelay"), "usenetDelay")?;
+    let torrent_delay_mins = parse_non_neg_delay(body.get("torrentDelay"), "torrentDelay")?;
 
-    SaveDelayProfileInput {
+    Ok(SaveDelayProfileInput {
         name,
         priority: clamp_i32(body.get("order").and_then(Value::as_i64).unwrap_or(1)),
         enabled: enable_usenet || enable_torrent,
@@ -151,14 +192,8 @@ fn parse_delay_input(
         enable_usenet,
         enable_torrent,
         preferred_protocol: pref,
-        usenet_delay_mins: clamp_non_neg_i32(
-            body.get("usenetDelay").and_then(Value::as_i64).unwrap_or(0),
-        ),
-        torrent_delay_mins: clamp_non_neg_i32(
-            body.get("torrentDelay")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-        ),
+        usenet_delay_mins,
+        torrent_delay_mins,
         fallback_protocol_delay_mins: existing.map_or(0, |e| e.fallback_protocol_delay_mins),
         min_usenet_age_mins: existing.map_or(0, |e| e.min_usenet_age_mins),
         bypass_if_highest_quality: body
@@ -171,15 +206,14 @@ fn parse_delay_input(
             None
         },
         tag_ids,
-    }
+    })
 }
 
 pub async fn list_delay_profiles(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
     let rows = runtime.quality.list_delay_profiles().await?;
     Ok(Json(Value::Array(
@@ -193,10 +227,9 @@ pub async fn list_delay_profiles(
 pub async fn get_delay_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
     let row = runtime
         .quality
@@ -211,25 +244,35 @@ pub async fn get_delay_profile(
 pub async fn create_delay_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
-    let created = runtime
-        .quality
-        .create_delay_profile(parse_delay_input(
-            &body,
-            default_rule_media_type(&allowed_mts),
+    let input = parse_delay_input(&body, default_rule_media_type(&allowed_mts), None)?;
+    let created = runtime.quality.create_delay_profile(input).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "delay_profile.created",
             None,
-        ))
-        .await?;
+            audit_ctx,
+            Some(json!({
+                "delay_profile_id": created.id.as_i64(),
+                "name": created.name,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(delay_to_arr_json(&created))))
 }
 
 pub async fn update_delay_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -241,13 +284,25 @@ pub async fn update_delay_profile(
     if !rule_visible_in_scope(existing.media_type, &allowed_mts) {
         return Err(ArrError::not_found(format!("Delay profile {id} not found")));
     }
+    let input = parse_delay_input(&body, existing.media_type, Some(&existing))?;
     let updated = runtime
         .quality
-        .update_delay_profile(
-            DelayProfileId::new(id),
-            parse_delay_input(&body, existing.media_type, Some(&existing)),
-        )
+        .update_delay_profile(DelayProfileId::new(id), input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "delay_profile.updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "delay_profile_id": updated.id.as_i64(),
+                "name": updated.name,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(delay_to_arr_json(&updated)))
 }
 
@@ -303,7 +358,12 @@ fn parse_release_profile_input(
     body: &Value,
     default_media_type: RuleMediaScope,
     existing: Option<&ReleaseProfileView>,
-) -> SaveReleaseProfileInput {
+) -> Result<SaveReleaseProfileInput, ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request(
+            "Release profile payload must be a JSON object",
+        ));
+    }
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -316,26 +376,25 @@ fn parse_release_profile_input(
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let required = parse_string_or_array(body.get("required"));
-    let ignored = parse_string_or_array(body.get("ignored"));
-    let indexer_id = body
-        .get("indexerId")
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .map(IndexerId::new);
-    let tag_ids: Vec<TagId> = body
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .map(TagId::new)
-                .collect()
-        })
-        .unwrap_or_default();
+    let required = parse_string_or_array(body.get("required"), "required")?;
+    let ignored = parse_string_or_array(body.get("ignored"), "ignored")?;
+    let indexer_id = match body.get("indexerId") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let id = raw
+                .as_i64()
+                .ok_or_else(|| ArrError::bad_request("'indexerId' must be an integer"))?;
+            if id < 0 {
+                return Err(ArrError::bad_request(
+                    "'indexerId' must be non-negative",
+                ));
+            }
+            (id > 0).then(|| IndexerId::new(id))
+        }
+    };
+    let tag_ids = parse_tag_ids(body.get("tags"))?;
 
-    SaveReleaseProfileInput {
+    Ok(SaveReleaseProfileInput {
         name,
         enabled,
         media_type: existing.map_or(default_media_type, |e| e.media_type),
@@ -343,34 +402,55 @@ fn parse_release_profile_input(
         ignored,
         indexer_id,
         tag_ids,
-    }
+    })
 }
 
-fn parse_string_or_array(v: Option<&Value>) -> Vec<String> {
+fn parse_string_or_array(v: Option<&Value>, field: &str) -> Result<Vec<String>, ArrError> {
     match v {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-        Some(Value::String(s)) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_RELEASE_TERMS {
+                return Err(ArrError::bad_request(format!(
+                    "'{field}' cannot exceed {MAX_RELEASE_TERMS} entries"
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| ArrError::bad_request(format!("Each entry in '{field}' must be a string")))?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::String(s)) => {
+            let raw: Vec<&str> = s.split(',').collect();
+            if raw.len() > MAX_RELEASE_TERMS {
+                return Err(ArrError::bad_request(format!(
+                    "'{field}' cannot exceed {MAX_RELEASE_TERMS} entries"
+                )));
+            }
+            Ok(raw
+                .into_iter()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect())
+        }
+        Some(_) => Err(ArrError::bad_request(format!(
+            "'{field}' must be a string or array of strings"
+        ))),
     }
 }
 
 pub async fn list_release_profiles(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
     let rows = runtime.quality.list_release_profiles().await?;
     Ok(Json(Value::Array(
@@ -384,10 +464,9 @@ pub async fn list_release_profiles(
 pub async fn get_release_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("system.settings")?;
     let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
     let row = runtime
         .quality
@@ -404,18 +483,27 @@ pub async fn get_release_profile(
 pub async fn create_release_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
-    let created = runtime
-        .quality
-        .create_release_profile(parse_release_profile_input(
-            &body,
-            default_rule_media_type(&allowed_mts),
+    let input = parse_release_profile_input(&body, default_rule_media_type(&allowed_mts), None)?;
+    let created = runtime.quality.create_release_profile(input).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "release_profile.created",
             None,
-        ))
-        .await?;
+            audit_ctx,
+            Some(json!({
+                "release_profile_id": created.id.as_i64(),
+                "name": created.name,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok((
         StatusCode::CREATED,
         Json(release_profile_to_arr_json(&created)),
@@ -425,7 +513,8 @@ pub async fn create_release_profile(
 pub async fn update_release_profile(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -439,13 +528,25 @@ pub async fn update_release_profile(
             "Release profile {id} not found"
         )));
     }
+    let input = parse_release_profile_input(&body, existing.media_type, Some(&existing))?;
     let updated = runtime
         .quality
-        .update_release_profile(
-            ReleaseProfileId::new(id),
-            parse_release_profile_input(&body, existing.media_type, Some(&existing)),
-        )
+        .update_release_profile(ReleaseProfileId::new(id), input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "release_profile.updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "release_profile_id": updated.id.as_i64(),
+                "name": updated.name,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(release_profile_to_arr_json(&updated)))
 }
 
@@ -492,16 +593,35 @@ mod tests {
         let parsed = parse_delay_input(
             &json!({
                 "preferredProtocol": "torrent",
-                "usenetDelay": -50,
+                "usenetDelay": 0,
                 "torrentDelay": 9_999_999_999_i64,
                 "bypassIfAboveCustomFormatScore": true
             }),
             RuleMediaScope::Movie,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(parsed.usenet_delay_mins, 0);
         assert_eq!(parsed.torrent_delay_mins, i32::MAX);
         assert_eq!(parsed.bypass_if_above_cf_score, Some(0));
         assert_eq!(parsed.media_type, RuleMediaScope::Movie);
+
+        assert!(
+            parse_delay_input(
+                &json!({ "preferredProtocol": "torrent", "usenetDelay": -50 }),
+                RuleMediaScope::Movie,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_delay_input(
+                &json!({ "preferredProtocol": "pigeon" }),
+                RuleMediaScope::Movie,
+                None
+            )
+            .is_err()
+        );
+        assert!(parse_delay_input(&json!([]), RuleMediaScope::Movie, None).is_err());
     }
 }

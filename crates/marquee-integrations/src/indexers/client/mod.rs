@@ -1,29 +1,25 @@
 //! Newznab, Torznab, and Torrent RSS indexer client and 3-stage search orchestrator.
 //!
 //! Owns `probe_capabilities`, `search_indexer`, `search_indexer_with_caps`, `fetch_rss_feed`,
-//! resilient HTTP GET transport (`send_indexer_get`), and Stage 1→2→3 search fallback logic.
-//! Does *not* own query sanitization/ID selection (`client::query`) or `<caps>`/`<rss>` XML
-//! parsing (`client::xml`).
-//! Invariants: enforces cloud-metadata & proxy SSRF checks, per-indexer `HttpResilience` rate
-//! limits + retries, 20-second search deadlines, bounded response sizes, and API key redaction.
+//! and Stage 1→2→3 search fallback logic. Does *not* own HTTP transport (`client::transport`),
+//! query sanitization/ID selection (`client::query`), or `<caps>`/`<rss>` XML parsing (`client::xml`).
+//! Invariants: 20-second outer deadlines on probe/search, reserved-param pollution blocking,
+//! and Stage 1→2→3 fallbacks for unsupported params (`201`/`202`/`203`) and missing IDs (`200`).
 
 mod query;
+mod transport;
 mod xml;
 
 use std::time::Duration;
 
 use anyhow::Result;
-use secrecy::ExposeSecret;
 use tracing::debug;
 use url::form_urlencoded;
 
 use marquee_domain::{IndexerProtocol, MediaType};
 
-use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, check_proxy_target_ssrf, is_ssrf_blocked_error,
-    read_limited_text, redact_url_secrets, reject_cloud_metadata_url,
-};
-use crate::resilience::{GatedRetryError, HttpResilience, is_transient_status, parse_retry_after};
+use crate::http::HttpClientFactory;
+use crate::resilience::HttpResilience;
 
 use super::{IndexerCapabilities, IndexerConfig, IndexerError, RawRelease, SearchQueryParams};
 
@@ -36,113 +32,60 @@ pub use self::xml::{parse_caps_xml, parse_rss_xml};
 use self::query::{
     append_movie_year_if_missing, merge_unique_releases, parse_daily_air_date, select_media_ids,
 };
+use self::transport::{sanitize_indexer_error_text, send_indexer_get, trim_api_key};
 
 const INDEXER_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+const INDEXER_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const INDEXER_DEFAULT_LIMIT: usize = 100;
 const LOW_YIELD_SUPPLEMENT_THRESHOLD: usize = 5;
 
-fn trim_api_key(config: &IndexerConfig) -> Option<&str> {
-    config
-        .api_key
-        .as_ref()
-        .map(|s| s.expose_secret().trim())
-        .filter(|s| !s.is_empty())
-}
+const RESERVED_EXTRA_PARAMS: &[&str] = &[
+    "t",
+    "apikey",
+    "api_key",
+    "limit",
+    "q",
+    "imdbid",
+    "tmdbid",
+    "tvdbid",
+    "season",
+    "ep",
+];
 
-fn sanitize_url_for_error(url: &str, config: &IndexerConfig) -> String {
-    let mut redacted = redact_url_secrets(url);
-    if let Some(key) = trim_api_key(config) {
-        redacted = redacted.replace(key, "[REDACTED]");
+fn map_indexer_err_redacted(err: IndexerError, config: &IndexerConfig) -> anyhow::Error {
+    match err {
+        IndexerError::ApiError { code, description } => anyhow::Error::new(IndexerError::ApiError {
+            code,
+            description: sanitize_indexer_error_text(&description, config),
+        }),
+        IndexerError::Other(e) => {
+            anyhow::anyhow!("{}", sanitize_indexer_error_text(&e.to_string(), config))
+        }
+        other => other.into(),
     }
-    redacted
 }
 
-async fn send_indexer_get(
+/// Probe Newznab/Torznab `<caps>` or Torrent RSS feed health within a 20-second outer deadline.
+pub async fn probe_capabilities(
     http: &HttpClientFactory,
     resilience: &HttpResilience,
     config: &IndexerConfig,
-    url: &str,
-    query: &[(&str, String)],
-    timeout: Duration,
-) -> std::result::Result<String, IndexerError> {
-    reject_cloud_metadata_url(url).map_err(|e| IndexerError::SsrfBlocked(e.to_string()))?;
-
-    let proxy_url = config
-        .proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if proxy_url.is_some() {
-        check_proxy_target_ssrf(url)
-            .await
-            .map_err(|e| IndexerError::SsrfBlocked(e.to_string()))?;
+) -> Result<IndexerCapabilities> {
+    let deadline = tokio::time::timeout(
+        INDEXER_PROBE_TIMEOUT,
+        probe_capabilities_inner(http, resilience, config),
+    );
+    match deadline.await {
+        Ok(res) => res,
+        Err(_) => anyhow::bail!(
+            "Indexer '{}' capability probe timed out after {}s",
+            config.name,
+            INDEXER_PROBE_TIMEOUT.as_secs()
+        ),
     }
-
-    let client = http
-        .get_or_build_no_redirects(config.allow_insecure_tls, proxy_url)
-        .await
-        .map_err(IndexerError::Other)?;
-
-    let res = resilience
-        .send_with_retry_gated(
-            "indexer",
-            || async {
-                if let Some(rpm) = config.rate_limit_per_min
-                    && rpm > 0
-                {
-                    resilience
-                        .check_rate_limit(&config.id, rpm)
-                        .await
-                        .map_err(|e| IndexerError::LocalRateLimited(e.to_string()))?;
-                }
-                Ok::<(), IndexerError>(())
-            },
-            || {
-                let mut req = client.get(url).timeout(timeout);
-                if !query.is_empty() {
-                    req = req.query(query);
-                }
-                req
-            },
-        )
-        .await
-        .map_err(|gated| match gated {
-            GatedRetryError::Gate(e) => e,
-            GatedRetryError::Http(err) => {
-                if err.chain().any(is_ssrf_blocked_error) {
-                    return IndexerError::SsrfBlocked(
-                        "Blocked indexer URL targeting restricted metadata/link-local address"
-                            .to_string(),
-                    );
-                }
-                IndexerError::Other(anyhow::anyhow!(
-                    "Indexer request failed ({}): {err}",
-                    sanitize_url_for_error(url, config)
-                ))
-            }
-        })?;
-
-    let status = res.status();
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let retry_after = parse_retry_after(res.headers()).map(|d| d.as_secs());
-        return Err(IndexerError::RateLimited {
-            retry_after_secs: retry_after,
-        });
-    }
-    if is_transient_status(status) {
-        return Err(IndexerError::TransientHttp(status.as_u16()));
-    }
-    if !status.is_success() {
-        return Err(IndexerError::HttpStatus(status.as_u16()));
-    }
-
-    read_limited_text(res, DEFAULT_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(IndexerError::Other)
 }
 
-/// Probe Newznab/Torznab `<caps>` or Torrent RSS feed health.
-pub async fn probe_capabilities(
+async fn probe_capabilities_inner(
     http: &HttpClientFactory,
     resilience: &HttpResilience,
     config: &IndexerConfig,
@@ -159,7 +102,7 @@ pub async fn probe_capabilities(
                 Duration::from_secs(12),
             )
             .await
-            .map_err(anyhow::Error::from)?
+            .map_err(|e| map_indexer_err_redacted(e, config))?
         }
         IndexerProtocol::Newznab | IndexerProtocol::Torznab => {
             let endpoint = build_api_url_with_path(&config.base_url, config.api_path.as_deref());
@@ -176,12 +119,13 @@ pub async fn probe_capabilities(
                 Duration::from_secs(12),
             )
             .await
-            .map_err(anyhow::Error::from)?
+            .map_err(|e| map_indexer_err_redacted(e, config))?
         }
     };
 
     if config.protocol == IndexerProtocol::TorrentRss {
-        let items = parse_rss_xml(&body, config.protocol).map_err(anyhow::Error::from)?;
+        let items = parse_rss_xml(&body, config.protocol)
+            .map_err(|e| map_indexer_err_redacted(e, config))?;
         return Ok(IndexerCapabilities {
             server_title: Some(format!("Torrent RSS Feed ({} items)", items.len())),
             supports_search: false,
@@ -195,7 +139,7 @@ pub async fn probe_capabilities(
         });
     }
 
-    parse_caps_xml(&body).map_err(anyhow::Error::from)
+    parse_caps_xml(&body).map_err(|e| map_indexer_err_redacted(e, config))
 }
 
 /// Execute a 3-stage search (ID primary -> title fallback -> generic `t=search` fallback)
@@ -217,6 +161,9 @@ pub async fn search_indexer_with_caps(
     caps: Option<&IndexerCapabilities>,
     query: &SearchQueryParams,
 ) -> Result<Vec<RawRelease>> {
+    if query.limit == Some(0) {
+        return Ok(Vec::new());
+    }
     let deadline = tokio::time::timeout(
         INDEXER_SEARCH_TIMEOUT,
         search_indexer_inner(http, resilience, config, caps, query),
@@ -264,8 +211,9 @@ async fn search_indexer_inner(
             Duration::from_secs(15),
         )
         .await
-        .map_err(anyhow::Error::from)?;
-        let mut items = parse_rss_xml(&body, config.protocol).map_err(anyhow::Error::from)?;
+        .map_err(|e| map_indexer_err_redacted(e, config))?;
+        let mut items = parse_rss_xml(&body, config.protocol)
+            .map_err(|e| map_indexer_err_redacted(e, config))?;
         if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if query.raw_query {
                 let needle = q.to_ascii_lowercase();
@@ -301,24 +249,21 @@ async fn search_indexer_inner(
         .filter(|s| !s.is_empty());
 
     let daily_parts = parse_daily_air_date(query.air_date.as_deref());
-    let has_tv_scope = query.season.is_some()
+    let has_tv_scope = query.season.is_some_and(|s| s >= 0)
         || daily_parts.is_some()
         || query.absolute_episode.is_some_and(|a| a > 0);
 
-    // If cached `<caps>` explicitly advertises that `movie-search` or `tv-search` is unavailable
-    // while generic `search` IS available, skip directly to Stage 3 `t=search` to save round-trips.
     let skip_typed_movie = search_type == "movie"
         && trimmed_title.is_some()
         && caps.is_some_and(|c| !c.supports_movies && c.supports_search);
     let skip_typed_tv = search_type == "tvsearch"
         && trimmed_title.is_some()
-        && has_tv_scope
         && caps.is_some_and(|c| !c.supports_tv && c.supports_search);
 
     let mut movie_needs_generic_fallback = skip_typed_movie;
+    let mut tv_needs_generic_fallback = skip_typed_tv;
 
     // Stage 1: Primary search — try ordered supported media IDs before falling back to text.
-    // On Stage 1 movie text queries (no media ID, non-raw), append release year to avoid wrong-year floods.
     let mut items = if skip_typed_movie || skip_typed_tv {
         Vec::new()
     } else if has_media_id {
@@ -349,8 +294,13 @@ async fn search_indexer_inner(
                 }
                 Err(err)
                     if (trimmed_title.is_some() || idx + 1 < media_ids.len())
-                        && err.is_fallback_unsupported_param() =>
+                        && (err.is_fallback_unsupported_param()
+                            || (trimmed_title.is_some()
+                                && matches!(err, IndexerError::ApiError { code: 200, .. }))) =>
                 {
+                    if search_type == "tvsearch" && err.is_fallback_unsupported_param() {
+                        tv_needs_generic_fallback = true;
+                    }
                     debug!(
                         indexer = %config.name,
                         id_param = *id_key,
@@ -358,7 +308,7 @@ async fn search_indexer_inner(
                         "Indexer rejected structured ID parameter; continuing"
                     );
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(map_indexer_err_redacted(err, config)),
             }
         }
         found
@@ -384,12 +334,14 @@ async fn search_indexer_inner(
         {
             Ok(res) => res,
             Err(err)
-                if (search_type == "movie" || (search_type == "tvsearch" && has_tv_scope))
+                if (search_type == "movie" || search_type == "tvsearch")
                     && trimmed_title.is_some()
                     && err.is_fallback_unsupported_param() =>
             {
                 if search_type == "movie" {
                     movie_needs_generic_fallback = true;
+                } else {
+                    tv_needs_generic_fallback = true;
                 }
                 debug!(
                     indexer = %config.name,
@@ -398,12 +350,11 @@ async fn search_indexer_inner(
                 );
                 Vec::new()
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(map_indexer_err_redacted(err, config)),
         }
     };
 
-    // Stage 2: Title fallback when structured ID query yielded 0 results, OR yielded fewer than
-    // `LOW_YIELD_SUPPLEMENT_THRESHOLD` results on an interactive search (`supplement_low_yield`).
+    // Stage 2: Title fallback when structured ID query yielded 0 results, OR low yield on interactive search.
     let should_run_stage2 = !skip_typed_movie
         && !skip_typed_tv
         && has_media_id
@@ -413,6 +364,7 @@ async fn search_indexer_inner(
     if should_run_stage2 {
         let mut fallback_q = query.clone();
         if search_type == "movie"
+            && !query.raw_query
             && let Some(title) = trimmed_title
         {
             fallback_q.query = Some(append_movie_year_if_missing(title, query.year));
@@ -437,11 +389,13 @@ async fn search_indexer_inner(
                 }
             }
             Err(err)
-                if ((search_type == "tvsearch" && has_tv_scope) || search_type == "movie")
+                if (search_type == "tvsearch" || search_type == "movie")
                     && err.is_fallback_unsupported_param() =>
             {
                 if search_type == "movie" {
                     movie_needs_generic_fallback = true;
+                } else {
+                    tv_needs_generic_fallback = true;
                 }
                 debug!(
                     indexer = %config.name,
@@ -451,7 +405,7 @@ async fn search_indexer_inner(
             }
             Err(err) => {
                 if items.is_empty() {
-                    return Err(err.into());
+                    return Err(map_indexer_err_redacted(err, config));
                 }
                 debug!(
                     indexer = %config.name,
@@ -462,8 +416,7 @@ async fn search_indexer_inner(
         }
     }
 
-    // Stage 3: Generic `t=search` fallback for TV/Anime (daily air-date, `SxxExx`/`Sxx`, and
-    // absolute anime episode fallback) and for movies when `t=movie` is unsupported.
+    // Stage 3: Generic `t=search` fallback for TV/Anime (including whole-series) and Movies.
     if items.is_empty()
         && search_type == "tvsearch"
         && let Some(title) = trimmed_title
@@ -485,16 +438,16 @@ async fn search_indexer_inner(
                 true,
             )
             .await
-            .map_err(anyhow::Error::from)?;
-        } else if let Some(season) = query.season {
+            .map_err(|e| map_indexer_err_redacted(e, config))?;
+        } else if let Some(season) = query.season.filter(|&s| s >= 0) {
             let mut text_q = query.clone();
             if text_q.categories.is_empty() {
                 text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
             }
-            text_q.query = Some(if let Some(ep) = query.episode {
-                format!("{title} S{:02}E{:02}", season.max(0), ep.max(0))
+            text_q.query = Some(if let Some(ep) = query.episode.filter(|&e| e >= 0) {
+                format!("{title} S{:02}E{:02}", season, ep)
             } else {
-                format!("{title} S{:02}", season.max(0))
+                format!("{title} S{:02}", season)
             });
             items = run_indexer_query(
                 http,
@@ -507,11 +460,27 @@ async fn search_indexer_inner(
                 true,
             )
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(|e| map_indexer_err_redacted(e, config))?;
+        } else if !has_tv_scope || tv_needs_generic_fallback {
+            let mut text_q = query.clone();
+            if text_q.categories.is_empty() {
+                text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
+            }
+            text_q.query = Some(title.to_string());
+            items = run_indexer_query(
+                http,
+                resilience,
+                config,
+                "search",
+                &text_q,
+                true,
+                None,
+                true,
+            )
+            .await
+            .map_err(|e| map_indexer_err_redacted(e, config))?;
         }
 
-        // Anime absolute-episode fallback (`"{title} 05"` / `"{title} 1080"`) when SxE/typed
-        // queries returned 0 results.
         if items.is_empty()
             && let Some(abs_ep) = query.absolute_episode.filter(|&a| a > 0)
         {
@@ -531,7 +500,7 @@ async fn search_indexer_inner(
                 true,
             )
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(|e| map_indexer_err_redacted(e, config))?;
         }
     } else if items.is_empty()
         && search_type == "movie"
@@ -542,7 +511,11 @@ async fn search_indexer_inner(
         if text_q.categories.is_empty() {
             text_q.categories = resolve_search_categories(&[], &config.categories, "movie");
         }
-        text_q.query = Some(append_movie_year_if_missing(title, query.year));
+        text_q.query = Some(if query.raw_query {
+            title.to_string()
+        } else {
+            append_movie_year_if_missing(title, query.year)
+        });
         items = run_indexer_query(
             http,
             resilience,
@@ -554,10 +527,9 @@ async fn search_indexer_inner(
             true,
         )
         .await
-        .map_err(anyhow::Error::from)?;
+        .map_err(|e| map_indexer_err_redacted(e, config))?;
     }
 
-    // Apply Usenet retention filter if configured on Newznab indexers.
     if config.protocol == IndexerProtocol::Newznab
         && let Some(max_days) = config.retention_days.filter(|&d| d > 0)
     {
@@ -612,14 +584,13 @@ async fn run_indexer_query(
 
     if !omit_season_ep {
         if let Some((y, m, d)) = parse_daily_air_date(query.air_date.as_deref()) {
-            // Newznab/Torznab daily-show convention (same as Sonarr): `season=YYYY&ep=MM/DD`.
             params.push(("season", y.to_string()));
             params.push(("ep", format!("{m}/{d}")));
         } else {
-            if let Some(season) = query.season {
+            if let Some(season) = query.season.filter(|&s| s >= 0) {
                 params.push(("season", season.to_string()));
             }
-            if let Some(ep) = query.episode {
+            if let Some(ep) = query.episode.filter(|&e| e >= 0) {
                 params.push(("ep", ep.to_string()));
             }
         }
@@ -645,8 +616,9 @@ async fn run_indexer_query(
             for (k, v) in form_urlencoded::parse(clean.as_bytes()) {
                 let key_trim = k.trim();
                 if key_trim.is_empty()
-                    || key_trim.eq_ignore_ascii_case("t")
-                    || key_trim.eq_ignore_ascii_case("apikey")
+                    || RESERVED_EXTRA_PARAMS
+                        .iter()
+                        .any(|r| key_trim.eq_ignore_ascii_case(r))
                 {
                     continue;
                 }
@@ -671,116 +643,5 @@ async fn run_indexer_query(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::query::normalize_imdb_digits;
-    use super::*;
-
-    #[test]
-    fn normalize_imdb_digits_rejects_non_numeric_and_zero_values() {
-        assert_eq!(normalize_imdb_digits("tt0133093"), Some("0133093"));
-        assert_eq!(normalize_imdb_digits("0133093"), Some("0133093"));
-        assert_eq!(normalize_imdb_digits("TT1234567"), Some("1234567"));
-        assert_eq!(normalize_imdb_digits("N/A"), None);
-        assert_eq!(normalize_imdb_digits("tt0000000"), None);
-        assert_eq!(normalize_imdb_digits("tt12345/evil"), None);
-        assert_eq!(normalize_imdb_digits("tt1234567890123"), None);
-    }
-
-    #[test]
-    fn sanitize_indexer_search_query_normalizes_ampersands_and_punctuation() {
-        assert_eq!(
-            sanitize_indexer_search_query("Dungeons & Dragons: Honor Among Thieves"),
-            "Dungeons and Dragons Honor Among Thieves"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Dungeons & Dragons: Honor Among Thieves 2023"),
-            "Dungeons and Dragons Honor Among Thieves 2023"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Spider-Man: Across the Spider-Verse"),
-            "Spider Man Across the Spider Verse"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Mission: Impossible - Dead Reckoning"),
-            "Mission Impossible Dead Reckoning"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Ocean's Eleven"),
-            "Oceans Eleven"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("3:10 to Yuma"),
-            "3 10 to Yuma"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Evangelion: 2.0 You Can (Not) Advance"),
-            "Evangelion 2.0 You Can Not Advance"
-        );
-        assert_eq!(sanitize_indexer_search_query("Mr. Robot"), "Mr Robot");
-        assert_eq!(
-            sanitize_indexer_search_query("(500) Days of Summer"),
-            "500 Days of Summer"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Who Framed Roger Rabbit?"),
-            "Who Framed Roger Rabbit"
-        );
-        assert_eq!(sanitize_indexer_search_query("Face/Off"), "Face Off");
-        assert_eq!(sanitize_indexer_search_query("WALL·E"), "WALL E");
-        assert_eq!(
-            sanitize_indexer_search_query("Pokémon: Detective Pikachu"),
-            "Pokemon Detective Pikachu"
-        );
-        assert_eq!(sanitize_indexer_search_query("Amélie"), "Amelie");
-        assert_eq!(sanitize_indexer_search_query("Ame\u{0301}lie"), "Amelie");
-        assert_eq!(
-            sanitize_indexer_search_query("Léon: The Professional"),
-            "Leon The Professional"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Les Misérables"),
-            "Les Miserables"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("Æon Flux & Straße"),
-            "Aeon Flux and Strasse"
-        );
-        assert_eq!(
-            sanitize_indexer_search_query("進撃の巨人：Final"),
-            "進撃の巨人 Final"
-        );
-        assert_eq!(sanitize_indexer_search_query("!!!"), "!!!");
-        assert_eq!(sanitize_indexer_search_query("   "), "");
-    }
-
-    #[test]
-    fn parse_rss_xml_ignores_malformed_imdb_attr() {
-        let xml = r#"<rss><channel><item>
-            <title>Test.2024.1080p</title>
-            <enclosure url="https://idx.example/dl/1" length="1000" />
-            <torznab:attr name="imdbid" value="N/A" />
-        </item></channel></rss>"#;
-        let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].imdb_id, None);
-    }
-
-    #[test]
-    fn parse_caps_requires_caps_root_and_rss_accepts_short_tmdb_tvdb_attrs() {
-        assert!(matches!(
-            parse_caps_xml("<rss><channel></channel></rss>"),
-            Err(IndexerError::InvalidXml(_))
-        ));
-
-        let xml = r#"<rss><channel><item>
-            <title>Test.2024.1080p</title>
-            <enclosure url="https://idx.example/dl/1" length="1000" />
-            <torznab:attr name="tmdb" value="42" />
-            <torznab:attr name="tvdb" value="99" />
-        </item></channel></rss>"#;
-        let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].tmdb_id, Some(42));
-        assert_eq!(items[0].tvdb_id, Some(99));
-    }
-}
+#[path = "tests.rs"]
+mod tests;

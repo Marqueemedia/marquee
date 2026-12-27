@@ -387,6 +387,22 @@ impl ConfigStore {
         Ok(Some(parsed))
     }
 
+    /// Reads and decrypts a secret string setting inside an existing `DatabaseTransaction`.
+    pub(crate) async fn get_secret_tx(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+    ) -> Result<Option<SecretString>, CoreError> {
+        let Some(row) = settings::Entity::find_by_id(key).one(tx).await? else {
+            return Ok(None);
+        };
+        if row.encrypted {
+            Ok(Some(self.decrypt_entry(key, &row.value_text)?))
+        } else {
+            Ok(Some(SecretString::from(row.value_text)))
+        }
+    }
+
     /// Reads and decrypts an AEAD-encrypted JSON setting inside an existing `DatabaseTransaction`.
     pub(crate) async fn get_secret_json_tx<T: DeserializeOwned>(
         &self,
@@ -423,6 +439,22 @@ impl ConfigStore {
         let serialized = serde_json::to_string(value)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to serialize '{key}': {e}")))?;
         Self::upsert_raw_tx(tx, key, serialized, false, schema_version).await
+    }
+
+    /// Upserts an AEAD-encrypted secret string setting inside an existing caller-managed
+    /// `DatabaseTransaction`. Callers MUST invoke [`Self::invalidate_keys`] after commit.
+    pub(crate) async fn upsert_secret_tx(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+        secret: &SecretString,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        let encrypted = self
+            .secret_key
+            .encrypt_with_aad(secret.expose_secret(), &Self::setting_aad(key))
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed to encrypt '{key}': {e}")))?;
+        Self::upsert_raw_tx(tx, key, encrypted, true, schema_version).await
     }
 
     /// Upserts an AEAD-encrypted JSON setting inside an existing caller-managed `DatabaseTransaction`.

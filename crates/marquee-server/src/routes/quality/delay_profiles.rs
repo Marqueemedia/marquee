@@ -1,8 +1,9 @@
 //! Delay profile CRUD HTTP routes (`/quality/delay-profiles/*`).
 //!
 //! Owns delay profile DTOs and tag bounds while delegating protocol/delay rule persistence to
-//! `marquee-core::quality` and auditing deletions.
-//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+//! `marquee-core::quality` and auditing all mutations.
+//! Invariants: all endpoints require pre-path/pre-body `RequireSystemSettings`, rate limits on
+//! mutations, and `JsonObject` validation.
 
 use std::sync::Arc;
 
@@ -21,9 +22,9 @@ use marquee_core::{DelayProfileView, PreferredProtocol, SaveDelayProfileInput};
 use marquee_domain::{DelayProfileId, RuleMediaScope, TagId};
 
 use super::{MAX_TAG_IDS, default_true, validate_vec_bound};
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
@@ -142,13 +143,16 @@ pub struct SaveDelayProfileBody {
     path = "/quality/delay-profiles",
     tag = "Quality",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "List delay profiles", body = [DelayProfileResponse]))
+    responses(
+        (status = 200, description = "List delay profiles", body = [DelayProfileResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn list_delay_profiles(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<Vec<DelayProfileResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
     let rows = state.runtime.quality.list_delay_profiles().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -159,14 +163,23 @@ async fn list_delay_profiles(
     tag = "Quality",
     request_body = SaveDelayProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Delay profile created", body = DelayProfileResponse))
+    responses(
+        (status = 201, description = "Delay profile created", body = DelayProfileResponse),
+        (status = 400, description = "Invalid delay profile payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn create_delay_profile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveDelayProfileBody>,
+    JsonObject(body): JsonObject<SaveDelayProfileBody>,
 ) -> Result<(StatusCode, Json<DelayProfileResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.delay_profile_create", principal.user_id)
+        .await?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let saved = state
         .runtime
@@ -189,6 +202,18 @@ async fn create_delay_profile(
             tag_ids: body.tag_ids,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.delay_profile_created",
+            None,
+            &ctx,
+            json!({
+                "delay_profile_id": saved.id.as_i64(),
+                "name": saved.name,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -198,14 +223,18 @@ async fn create_delay_profile(
     tag = "Quality",
     params(("id" = DelayProfileId, Path, description = "Delay profile ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Delay profile detail", body = DelayProfileResponse))
+    responses(
+        (status = 200, description = "Delay profile detail", body = DelayProfileResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
 )]
 async fn get_delay_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<Json<DelayProfileResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let dp = state
         .runtime
         .quality
@@ -221,15 +250,25 @@ async fn get_delay_profile(
     params(("id" = DelayProfileId, Path, description = "Delay profile ID")),
     request_body = SaveDelayProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Delay profile updated", body = DelayProfileResponse))
+    responses(
+        (status = 200, description = "Delay profile updated", body = DelayProfileResponse),
+        (status = 400, description = "Invalid delay profile payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn update_delay_profile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<SaveDelayProfileBody>,
+    JsonObject(body): JsonObject<SaveDelayProfileBody>,
 ) -> Result<Json<DelayProfileResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.delay_profile_update", principal.user_id)
+        .await?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let updated = state
         .runtime
@@ -255,6 +294,18 @@ async fn update_delay_profile(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.delay_profile_updated",
+            None,
+            &ctx,
+            json!({
+                "delay_profile_id": updated.id.as_i64(),
+                "name": updated.name,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -264,15 +315,23 @@ async fn update_delay_profile(
     tag = "Quality",
     params(("id" = DelayProfileId, Path, description = "Delay profile ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Delay profile deleted"))
+    responses(
+        (status = 204, description = "Delay profile deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_delay_profile(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.delay_profile_delete", principal.user_id)
+        .await?;
     state
         .runtime
         .quality

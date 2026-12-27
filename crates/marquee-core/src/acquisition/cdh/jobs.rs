@@ -585,10 +585,17 @@ impl JobHandler for ProwlarrSyncJobHandler {
             .payload
             .get("sync_download_clients")
             .and_then(Value::as_bool);
-        let summary = tokio::select! {
-            _ = ctx.cancel.cancelled() => anyhow::bail!("Prowlarr sync cancelled"),
-            r = ctx.runtime.acquisition.sync_prowlarr(None, None, sync_indexers, sync_download_clients) => r?,
-        };
+        let summary = ctx
+            .runtime
+            .acquisition
+            .sync_prowlarr_with_cancel(
+                None,
+                None,
+                sync_indexers,
+                sync_download_clients,
+                Some(&ctx.cancel),
+            )
+            .await?;
         if ctx.cancel.is_cancelled() {
             anyhow::bail!("Prowlarr sync cancelled");
         }

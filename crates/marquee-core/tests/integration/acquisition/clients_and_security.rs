@@ -148,7 +148,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
             name: "Main Torznab".to_string(),
             protocol: IndexerProtocol::Torznab,
             base_url: idx_srv.uri(),
-            api_key: Some("secret-idx-key".to_string()),
+            api_key: Some(secrecy::SecretString::from("secret-idx-key".to_string())),
             categories: vec![2000],
             enabled: true,
             enable_rss: true,
@@ -278,7 +278,7 @@ async fn acquisition_origin_change_guard_and_url_redaction() {
             name: "Torznab Guard".to_string(),
             protocol: IndexerProtocol::Torznab,
             base_url: idx_a.uri(),
-            api_key: Some("idx-key-123".to_string()),
+            api_key: Some(secrecy::SecretString::from("idx-key-123".to_string())),
             categories: vec![2000],
             enabled: true,
             enable_rss: true,
@@ -399,14 +399,14 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
         .await;
     assert!(matches!(err_dc, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "secret"));
 
-    // Create indexer with non-finite seed_ratio_limit (must normalize to None) and secret API key.
-    let idx = rt
+    // Non-finite seed_ratio_limit must be rejected with Validation.
+    let err_ratio = rt
         .acquisition
         .create_indexer(SaveIndexerInput {
-            name: "Idx Secret".to_string(),
+            name: "Idx Bad Ratio".to_string(),
             protocol: IndexerProtocol::Torznab,
             base_url: "http://127.0.0.1:19117".to_string(),
-            api_key: Some("super-secret-idx".to_string()),
+            api_key: Some(secrecy::SecretString::from("super-secret-idx".to_string())),
             categories: vec![2000],
             enabled: true,
             enable_rss: true,
@@ -422,6 +422,41 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
             retention_days: None,
             allow_insecure_tls: false,
             seed_ratio_limit: Some(f64::INFINITY),
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await;
+    assert!(matches!(
+        err_ratio,
+        Err(CoreError::Validation { field: Some(ref f), .. }) if f == "seed_ratio_limit"
+    ));
+
+    // Create indexer with valid seed_ratio_limit and secret API key.
+    let idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Idx Secret".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: "http://127.0.0.1:19117".to_string(),
+            api_key: Some(secrecy::SecretString::from("super-secret-idx".to_string())),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 10,
+            rate_limit_per_min: 30,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
             seed_time_limit_mins: None,
             season_pack_seed_time_mins: None,
             freeleech_mode: FreeleechMode::None,
@@ -452,7 +487,7 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
     rt.acquisition
         .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
             base_url: "http://127.0.0.1:19696".to_string(),
-            api_key: Some("prowlarr-secret".to_string()),
+            api_key: Some(secrecy::SecretString::from("prowlarr-secret".to_string())),
             sync_indexers: true,
             sync_download_clients: true,
             tag_filter: String::new(),
@@ -578,7 +613,7 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
     rt.acquisition
         .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
             base_url: prowlarr_srv.uri(),
-            api_key: Some("prowlarr-key-123".to_string()),
+            api_key: Some(secrecy::SecretString::from("prowlarr-key-123".to_string())),
             sync_indexers: true,
             sync_download_clients: true,
             tag_filter: "Marquee".to_string(),
@@ -610,7 +645,7 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
                 name: idxs[0].name.clone(),
                 protocol: idxs[0].protocol,
                 base_url: idxs[0].base_url.clone(),
-                api_key: None,
+                api_key: Some(secrecy::SecretString::from("updated-local-key".to_string())),
                 categories: idxs[0].categories.clone(),
                 enabled: true,
                 enable_rss: false,
@@ -905,4 +940,453 @@ async fn wave2a_read_only_safe_mode_blocks_grabs_blackhole_probes_and_short_circ
 
     let delayed = rt.acquisition.process_due_delayed_grabs().await.unwrap();
     assert_eq!(delayed.checked, 0);
+}
+
+#[tokio::test]
+async fn indexer_secret_reuse_guards_and_caps_cache_no_poisoning() {
+    let (_dir, rt) = test_runtime().await;
+    let live_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "saved-caps-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server title="LiveCaps" />
+  <searching><search available="yes" /><movie-search available="yes" /></searching>
+  <categories><category id="2000" name="Movies" /></categories>
+</caps>"#,
+        ))
+        .mount(&live_srv)
+        .await;
+    // Second endpoint on same origin returning different caps (must not poison live cache).
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "unsaved-temp-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server title="PoisonCaps" />
+  <searching><search available="no" /></searching>
+  <categories><category id="5000" name="TV" /></categories>
+</caps>"#,
+        ))
+        .mount(&live_srv)
+        .await;
+
+    let idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "SecretReuseIdx".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: live_srv.uri(),
+            api_key: Some(secrecy::SecretString::from("saved-caps-key".to_string())),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 10,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Missing existing_id returns NotFound.
+    let missing_err = rt
+        .acquisition
+        .test_indexer_config(
+            Some(marquee_domain::IndexerId::new(999_999)),
+            IndexerProtocol::Torznab,
+            &live_srv.uri(),
+            Some("/api".to_string()),
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(missing_err, Err(CoreError::NotFound(_))));
+
+    // Reusing stored api_key while enabling allow_insecure_tls fails validation.
+    let tls_err = rt
+        .acquisition
+        .test_indexer_config(
+            Some(idx.id),
+            IndexerProtocol::Torznab,
+            &live_srv.uri(),
+            Some("/api".to_string()),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        tls_err,
+        Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"
+    ));
+
+    // Reusing stored api_key across api_path change fails validation.
+    let path_err = rt
+        .acquisition
+        .test_indexer_config(
+            Some(idx.id),
+            IndexerProtocol::Torznab,
+            &live_srv.uri(),
+            Some("/other-api".to_string()),
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        path_err,
+        Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"
+    ));
+
+    // Reusing stored api_key across protocol change fails validation.
+    let proto_err = rt
+        .acquisition
+        .test_indexer_config(
+            Some(idx.id),
+            IndexerProtocol::Newznab,
+            &live_srv.uri(),
+            Some("/api".to_string()),
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        proto_err,
+        Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"
+    ));
+
+    // Prime live caps cache, then run unsaved test_indexer_config with a different key.
+    let live_caps = rt.acquisition.test_indexer(idx.id).await.unwrap();
+    assert!(live_caps.supports_movies);
+
+    let unsaved_caps = rt
+        .acquisition
+        .test_indexer_config(
+            Some(idx.id),
+            IndexerProtocol::Torznab,
+            &live_srv.uri(),
+            Some("/api".to_string()),
+            Some(secrecy::SecretString::from("unsaved-temp-key".to_string())),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!unsaved_caps.supports_search);
+
+    // Calling test_indexer again still sees LiveCaps (and update_indexer with allow_insecure_tls fails too).
+    let update_tls_err = rt
+        .acquisition
+        .update_indexer(
+            idx.id,
+            SaveIndexerInput {
+                name: idx.name.clone(),
+                protocol: idx.protocol,
+                base_url: live_srv.uri(),
+                api_key: None,
+                categories: vec![2000],
+                enabled: true,
+                enable_rss: true,
+                enable_interactive_search: true,
+                enable_automatic_search: true,
+                priority: 10,
+                rate_limit_per_min: 60,
+                minimum_seeders: 0,
+                use_proxy: false,
+                download_client_id: None,
+                api_path: Some("/api".to_string()),
+                additional_params: None,
+                retention_days: None,
+                allow_insecure_tls: true,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::None,
+                skip_stalled_strikes: false,
+                tag_ids: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(
+        update_tls_err,
+        Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"
+    ));
+
+    // >512-byte encrypted TorrentRss base_url persists cleanly (validates m0030 TEXT column).
+    let long_token = "a".repeat(600);
+    let long_url = format!("http://127.0.0.1:19876/rss?passkey={long_token}");
+    assert!(long_url.len() > 512);
+    let rss_idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "LongTorrentRss".to_string(),
+            protocol: IndexerProtocol::TorrentRss,
+            base_url: long_url,
+            api_key: None,
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: false,
+            enable_automatic_search: false,
+            priority: 20,
+            rate_limit_per_min: 30,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let fetched = rt.acquisition.get_indexer(rss_idx.id).await.unwrap();
+    assert!(fetched.base_url.contains("passkey=REDACTED"));
+}
+
+#[tokio::test]
+async fn prowlarr_origin_binding_history_media_types_and_idempotent_mark_failed() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+
+    // 1. Prowlarr origin binding check rejects partial backup origin change while key is stored.
+    let err = marquee_core::acquisition::check_prowlarr_secret_origin_binding(
+        "http://127.0.0.1:9696/prowlarr",
+        "http://127.0.0.1:9697/prowlarr",
+        true,
+        false,
+    );
+    assert!(matches!(
+        err,
+        Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"
+    ));
+    // Clearing base_url returns Ok(true) so caller deletes stored key.
+    assert!(
+        marquee_core::acquisition::check_prowlarr_secret_origin_binding(
+            "http://127.0.0.1:9696",
+            "",
+            true,
+            false
+        )
+        .unwrap()
+    );
+
+    // 2. Case-insensitive blocklist lookup.
+    rt.acquisition
+        .add_blocklist_entry(marquee_core::AddBlocklistInput {
+            media_item_id: Some(item.id),
+            indexer_name: Some("Idx".to_string()),
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Dune.Part.Two.2024.1080p.BluRay-GRP".to_string(),
+            download_id: Some("AABBCCDDEE".to_string()),
+            reason: "bad".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        rt.acquisition
+            .is_release_blocklisted("dune.part.two.2024.1080p.bluray-grp", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        rt.acquisition
+            .is_release_blocklisted("unrelated title", Some("aabbccddee"))
+            .await
+            .unwrap()
+    );
+
+    // 3. Idempotent mark_tracked_download_failed + Conflict on already-imported download.
+    let now = Utc::now().fixed_offset();
+    let (failed_td_id, imported_td_id, null_history_id) = rt
+        .db
+        .write_tx(|tx| {
+            let mid = item.id.as_i64();
+            let tid = target.summary.id.as_i64();
+            Box::pin(async move {
+                let td_fail = tracked_downloads::ActiveModel {
+                    client_id: Set(None),
+                    external_id: Set(Some("hash-fail-1".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("Fail.Once.Movie.2025.1080p-GRP".to_string()),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(tid)),
+                    state: Set(DownloadState::Downloading.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td_imp = tracked_downloads::ActiveModel {
+                    client_id: Set(None),
+                    external_id: Set(Some("hash-imp-1".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("Imported.Movie.2025.1080p-GRP".to_string()),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(tid)),
+                    state: Set(DownloadState::Imported.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let h_null = marquee_db::entities::activity_history::ActiveModel {
+                    event_type: Set(ActivityEventType::Grabbed.as_str().to_string()),
+                    media_item_id: Set(None),
+                    version_target_id: Set(None),
+                    episode_id: Set(None),
+                    tracked_download_id: Set(None),
+                    source_title: Set("Orphan.Release.2025".to_string()),
+                    protocol: Set(Some(DownloadProtocol::Torrent.as_str().to_string())),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((td_fail.id, td_imp.id, h_null.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let first_fail = rt
+        .acquisition
+        .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(failed_td_id), true)
+        .await
+        .unwrap();
+    let second_fail = rt
+        .acquisition
+        .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(failed_td_id), true)
+        .await
+        .unwrap();
+    assert!(first_fail.blocklisted);
+    assert!(second_fail.blocklisted);
+    assert_eq!(first_fail.blocklist_entry_id, second_fail.blocklist_entry_id);
+
+    let imported_err = rt
+        .acquisition
+        .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(imported_td_id), true)
+        .await;
+    assert!(matches!(imported_err, Err(CoreError::Conflict(_))));
+
+    // 4. list_activity_history with media_types filter excludes null-target rows.
+    let hist = rt
+        .acquisition
+        .list_activity_history(
+            marquee_core::ActivityHistoryFilter {
+                media_types: Some(vec![MediaType::Movie]),
+                ..Default::default()
+            },
+            PageRequest {
+                page: Some(1),
+                page_size: Some(50),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hist.items.iter().all(|h| h.id.as_i64() != null_history_id),
+        "null-target history row must not leak into media_types-filtered query"
+    );
+}
+
+#[tokio::test]
+async fn cross_seed_outbox_handler_dispatches_normalized_info_hash_and_api_key() {
+    use marquee_core::outbox::OutboxHandler;
+
+    use wiremock::matchers::{body_json, header};
+
+    let (_dir, rt) = test_runtime().await;
+    let cs_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhook"))
+        .and(header("x-api-key", "cs-secret-key"))
+        .and(body_json(json!({
+            "path": "/media/Movies/Dune (2024)/Dune.mkv",
+            "infoHash": "abcdef0123456789abcdef0123456789abcdef01"
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&cs_srv)
+        .await;
+
+    let mut auto = rt.settings.get_automation().await.unwrap();
+    auto.cross_seed_webhook_url = Some(format!("{}/api/webhook", cs_srv.uri()));
+    rt.settings
+        .update_automation_with_secrets(marquee_core::UpdateAutomationSettingsInput {
+            settings: auto,
+            cross_seed_api_key: Some(secrecy::SecretString::from("cs-secret-key".to_string())),
+        })
+        .await
+        .unwrap();
+
+    let handler = marquee_core::importer::CrossSeedOutboxHandler::new(
+        rt.settings.clone(),
+        rt.http_factory.clone(),
+    );
+    let cancel = CancellationToken::new();
+
+    // Invalid path rejected.
+    let bad = handler
+        .dispatch_with_cancel(
+            marquee_core::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
+            &json!({ "path": "   " }),
+            &cancel,
+        )
+        .await;
+    assert!(bad.is_err());
+
+    // Valid payload delivers normalized lowercase infoHash and X-Api-Key.
+    handler
+        .dispatch_with_cancel(
+            marquee_core::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
+            &json!({
+                "path": "/media/Movies/Dune (2024)/Dune.mkv",
+                "info_hash": "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
 }

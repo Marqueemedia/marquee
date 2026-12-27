@@ -1,92 +1,76 @@
 //! Arr v3 `/blocklist` listing and single/bulk deletion handlers.
 //!
-//! Owns translating Radarr/Sonarr blocklist endpoints into `AcquisitionService` blocklist calls
-//! with library scoping. Does *not* own blocklist persistence (`marquee-core`).
-//! Invariant: pure DTO compatibility layer; zero direct SeaORM queries.
+//! Owns translating Radarr/Sonarr blocklist endpoints into `AcquisitionService` filtered queries
+//! and batch deletions with library scoping. Does *not* own blocklist persistence (`marquee-core`).
+//! Invariant: pure DTO compatibility layer; zero direct SeaORM queries; records audit entries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::Json;
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, BlocklistEntryView, PageRequest, TargetListFilter};
+use marquee_core::{AppRuntime, BlocklistEntryView, BlocklistFilter, PageRequest, TargetListFilter};
 use marquee_domain::{BlocklistId, DownloadProtocol, LibraryId, MediaItemId, MediaType};
 
 use crate::media::{arr_quality_payload, list_targets_with_filter};
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
+    ArrScopeExt, resolve_scope_media_types,
 };
 
 use super::arr_page_response;
 use super::queue::ArrQueueBulkDeleteBody;
 
-const MAX_BLOCKLIST_SCAN_PAGES: u64 = 20;
-
-pub(super) async fn load_scoped_blocklist_entries(
+async fn scope_blocklist_filter(
     runtime: &AppRuntime,
     scope: ArrScope,
-) -> Result<Vec<(BlocklistEntryView, Option<i64>, Option<MediaType>)>, ArrError> {
+    protocols: Option<Vec<DownloadProtocol>>,
+) -> Result<BlocklistFilter, ArrError> {
+    Ok(BlocklistFilter {
+        media_item_id: None,
+        library_id: scope.library_id(),
+        media_types: resolve_scope_media_types(runtime, scope).await?,
+        protocols,
+    })
+}
+
+async fn resolve_blocklist_targets(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    entries: &[BlocklistEntryView],
+) -> Result<HashMap<MediaItemId, Option<(i64, MediaType)>>, ArrError> {
     let libs = runtime.libraries.list().await?;
     let lib_media_types: HashMap<LibraryId, MediaType> =
         libs.into_iter().map(|l| (l.id, l.media_type)).collect();
-
-    let mut all_entries = Vec::new();
-    for page_num in 1..=MAX_BLOCKLIST_SCAN_PAGES {
-        let page = runtime
-            .acquisition
-            .list_blocklist(
-                None,
-                PageRequest {
-                    page: Some(page_num),
-                    page_size: Some(200),
-                },
-            )
-            .await?;
-        all_entries.extend(page.items);
-        if !page.has_more {
-            break;
-        }
-    }
-
     let mut item_target_cache: HashMap<MediaItemId, Option<(i64, MediaType)>> = HashMap::new();
-    let mut out = Vec::new();
-
-    for entry in all_entries {
-        if let Some(mid) = entry.media_item_id {
-            let resolved = if let Some(cached) = item_target_cache.get(&mid) {
-                *cached
-            } else {
-                let summaries = list_targets_with_filter(
-                    runtime,
-                    TargetListFilter {
-                        library_id: scope.library_id(),
-                        media_item_id: Some(mid),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                let matched = summaries.into_iter().find_map(|s| {
-                    let mt = lib_media_types.get(&s.library_id).copied()?;
-                    scope
-                        .allows_library(s.library_id, mt)
-                        .then_some((s.id.as_i64(), mt))
-                });
-                item_target_cache.insert(mid, matched);
-                matched
-            };
-            match resolved {
-                Some((tid, mt)) => out.push((entry, Some(tid), Some(mt))),
-                None if scope == ArrScope::Unified => out.push((entry, None, None)),
-                None => {}
-            }
-        } else if scope == ArrScope::Unified {
-            out.push((entry, None, None));
+    for entry in entries {
+        let Some(mid) = entry.media_item_id else {
+            continue;
+        };
+        if item_target_cache.contains_key(&mid) {
+            continue;
         }
+        let summaries = list_targets_with_filter(
+            runtime,
+            TargetListFilter {
+                library_id: scope.library_id(),
+                media_item_id: Some(mid),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let matched = summaries.into_iter().find_map(|s| {
+            let mt = lib_media_types.get(&s.library_id).copied()?;
+            scope
+                .allows_library(s.library_id, mt)
+                .then_some((s.id.as_i64(), mt))
+        });
+        item_target_cache.insert(mid, matched);
     }
-    Ok(out)
+    Ok(item_target_cache)
 }
 
 fn blocklist_entry_to_arr(
@@ -123,7 +107,7 @@ pub async fn list_blocklist(
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.view")?;
-    let proto_filters: HashSet<DownloadProtocol> = q
+    let proto_filters: Vec<DownloadProtocol> = q
         .get_strings("protocols")
         .into_iter()
         .chain(q.get_strings("protocol"))
@@ -133,28 +117,39 @@ pub async fn list_blocklist(
             _ => None,
         })
         .collect();
-
-    let mut scoped = load_scoped_blocklist_entries(&runtime, scope).await?;
-    if !proto_filters.is_empty() {
-        scoped.retain(|(e, _, _)| proto_filters.contains(&e.protocol));
-    }
-    let total = scoped.len() as u64;
-    let page = q.page().unwrap_or(1).max(1);
+    let protocols = (!proto_filters.is_empty()).then_some(proto_filters);
+    let filter = scope_blocklist_filter(&runtime, scope, protocols).await?;
+    let page_num = q.page().unwrap_or(1).max(1);
     let page_size = q.page_size().unwrap_or(20).clamp(1, 200);
-    let offset = usize::try_from((page - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let records: Vec<Value> = scoped
-        .into_iter()
-        .skip(offset)
-        .take(page_size as usize)
-        .map(|(entry, tid, mt)| blocklist_entry_to_arr(&entry, tid, mt))
+    let page = runtime
+        .acquisition
+        .list_blocklist_filtered(
+            filter,
+            PageRequest {
+                page: Some(page_num),
+                page_size: Some(page_size),
+            },
+        )
+        .await?;
+    let target_map = resolve_blocklist_targets(&runtime, scope, &page.items).await?;
+    let records: Vec<Value> = page
+        .items
+        .iter()
+        .map(|entry| {
+            let (tid, mt) = entry
+                .media_item_id
+                .and_then(|mid| target_map.get(&mid).copied().flatten())
+                .map_or((None, None), |(t, m)| (Some(t), Some(m)));
+            blocklist_entry_to_arr(entry, tid, mt)
+        })
         .collect();
     Ok(Json(arr_page_response(
         &q,
-        page,
-        page_size,
+        page.page,
+        page.page_size,
         "date",
         "descending",
-        total,
+        page.total,
         records,
     )))
 }
@@ -162,7 +157,8 @@ pub async fn list_blocklist(
 pub async fn delete_blocklist_item(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireQueueManage(principal): ArrRequireQueueManage,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     let entry = runtime
@@ -199,28 +195,98 @@ pub async fn delete_blocklist_item(
         .acquisition
         .delete_blocklist_entry(BlocklistId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.blocklist_deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "id": id, "via": "arr_v3", "scope": scope.scope_tag() })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
 pub async fn delete_blocklist_bulk(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireQueueManage(_principal): ArrRequireQueueManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireQueueManage(principal): ArrRequireQueueManage,
     Json(body): Json<ArrQueueBulkDeleteBody>,
 ) -> Result<StatusCode, ArrError> {
     if body.ids.len() > 200 {
         return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
     }
-    let scoped = load_scoped_blocklist_entries(&runtime, scope).await?;
-    let visible_ids: HashSet<i64> = scoped.iter().map(|(e, _, _)| e.id.as_i64()).collect();
     let mut seen = HashSet::with_capacity(body.ids.len());
-    for id in body.ids {
-        if seen.insert(id) && visible_ids.contains(&id) {
-            runtime
-                .acquisition
-                .delete_blocklist_entry(BlocklistId::new(id))
-                .await?;
-        }
+    let unique_ids: Vec<i64> = body
+        .ids
+        .into_iter()
+        .filter(|&id| id > 0 && seen.insert(id))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(StatusCode::OK);
     }
+
+    let to_delete: Vec<BlocklistId> = if scope == ArrScope::Unified {
+        unique_ids.into_iter().map(BlocklistId::new).collect()
+    } else {
+        let libs = runtime.libraries.list().await?;
+        let lib_media_types: HashMap<LibraryId, MediaType> =
+            libs.into_iter().map(|l| (l.id, l.media_type)).collect();
+        let mut item_visible: HashMap<MediaItemId, bool> = HashMap::new();
+        let mut allowed = Vec::new();
+        for id in unique_ids {
+            let Some(entry) = runtime
+                .acquisition
+                .get_blocklist_entry(BlocklistId::new(id))
+                .await?
+            else {
+                continue;
+            };
+            let Some(mid) = entry.media_item_id else {
+                continue;
+            };
+            let visible = if let Some(&cached) = item_visible.get(&mid) {
+                cached
+            } else {
+                let summaries = list_targets_with_filter(
+                    &runtime,
+                    TargetListFilter {
+                        library_id: scope.library_id(),
+                        media_item_id: Some(mid),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let ok = summaries.into_iter().any(|s| {
+                    lib_media_types
+                        .get(&s.library_id)
+                        .is_some_and(|&mt| scope.allows_library(s.library_id, mt))
+                });
+                item_visible.insert(mid, ok);
+                ok
+            };
+            if visible {
+                allowed.push(BlocklistId::new(id));
+            }
+        }
+        allowed
+    };
+
+    let deleted = runtime
+        .acquisition
+        .delete_blocklist_entries(&to_delete)
+        .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.blocklist_bulk_deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "deleted": deleted, "via": "arr_v3", "scope": scope.scope_tag() })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }

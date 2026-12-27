@@ -18,7 +18,7 @@ use marquee_core::{ArtworkCacheStats, EnqueueJobRequest, JOB_ARTWORK_SYNC};
 use marquee_domain::QueueClass;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AdminSessionUser, AuthUser, ServerState};
+use crate::middleware::{AdminSessionUser, RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -61,14 +61,14 @@ pub struct ArtworkCacheClearResponse {
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Local artwork cache statistics", body = ArtworkCacheStatsResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn artwork_stats(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<ArtworkCacheStatsResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let stats = state.runtime.artwork.stats().await?;
     Ok(Json(stats.into()))
 }
@@ -80,14 +80,19 @@ pub(super) async fn artwork_stats(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Artwork sync job enqueued", body = AsyncJobAcceptedResponse),
-        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn artwork_sync(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    Extension(ctx): Extension<RequestContext>,
+    RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("system.artwork_sync", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .jobs
@@ -101,6 +106,15 @@ pub(super) async fn artwork_sync(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "artwork.sync_triggered",
+            None,
+            &ctx,
+            json!({ "job_id": res.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(res.into())))
 }
 
@@ -111,25 +125,26 @@ pub(super) async fn artwork_sync(
     security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Artwork cache cleared and queued for rebuild", body = ArtworkCacheClearResponse),
-        (status = 403, description = "Interactive Admin session required", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Interactive Admin session required", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn artwork_clear_cache(
     State(state): State<Arc<ServerState>>,
-    req_ctx: Option<Extension<RequestContext>>,
+    Extension(ctx): Extension<RequestContext>,
     AdminSessionUser(principal): AdminSessionUser,
 ) -> Result<Json<ArtworkCacheClearResponse>, ApiError> {
-    let cleared_rows = state.runtime.artwork.clear_cache().await?;
-    let ip = req_ctx
-        .as_ref()
-        .and_then(|c| c.0.client_ip_string());
-    let ua = req_ctx.and_then(|c| c.0.user_agent);
     state
-        .record_security_audit(
+        .check_ops_rate_limit("system.artwork_clear_cache", principal.user_id)
+        .await?;
+    let cleared_rows = state.runtime.artwork.clear_cache().await?;
+    state
+        .record_audit(
             Some(principal.user_id),
             "artwork.cache_cleared",
-            ip,
-            ua,
+            None,
+            &ctx,
             json!({ "cleared_rows": cleared_rows }),
         )
         .await;

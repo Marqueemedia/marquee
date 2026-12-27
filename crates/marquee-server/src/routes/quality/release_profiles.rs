@@ -1,8 +1,9 @@
 //! Release profile (must-contain/must-not-contain/preferred terms) HTTP routes (`/quality/release-profiles/*`).
 //!
 //! Owns release profile DTOs and bounded term validation while delegating persistence to
-//! `marquee-core::quality` and auditing deletions.
-//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+//! `marquee-core::quality` and auditing all mutations.
+//! Invariants: all endpoints require pre-path/pre-body `RequireSystemSettings`, rate limits on
+//! mutations, and `JsonObject` validation.
 
 use std::sync::Arc;
 
@@ -22,9 +23,9 @@ use marquee_domain::quality::compiled::CompileWarning;
 use marquee_domain::{IndexerId, ReleaseProfileId, RuleMediaScope, TagId};
 
 use super::{MAX_RELEASE_TERMS, MAX_TAG_IDS, default_true, validate_vec_bound};
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -81,13 +82,16 @@ pub struct SaveReleaseProfileBody {
     path = "/quality/release-profiles",
     tag = "Quality",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "List release profiles", body = [ReleaseProfileResponse]))
+    responses(
+        (status = 200, description = "List release profiles", body = [ReleaseProfileResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn list_release_profiles(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
 ) -> Result<Json<Vec<ReleaseProfileResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
     let rows = state.runtime.quality.list_release_profiles().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -98,14 +102,23 @@ async fn list_release_profiles(
     tag = "Quality",
     request_body = SaveReleaseProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Release profile created", body = ReleaseProfileResponse))
+    responses(
+        (status = 201, description = "Release profile created", body = ReleaseProfileResponse),
+        (status = 400, description = "Invalid release profile payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn create_release_profile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveReleaseProfileBody>,
+    JsonObject(body): JsonObject<SaveReleaseProfileBody>,
 ) -> Result<(StatusCode, Json<ReleaseProfileResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.release_profile_create", principal.user_id)
+        .await?;
     validate_vec_bound("required", body.required.len(), MAX_RELEASE_TERMS)?;
     validate_vec_bound("ignored", body.ignored.len(), MAX_RELEASE_TERMS)?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
@@ -122,6 +135,18 @@ async fn create_release_profile(
             tag_ids: body.tag_ids,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.release_profile_created",
+            None,
+            &ctx,
+            json!({
+                "release_profile_id": saved.id.as_i64(),
+                "name": saved.name,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -131,14 +156,18 @@ async fn create_release_profile(
     tag = "Quality",
     params(("id" = ReleaseProfileId, Path, description = "Release profile ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Release profile detail", body = ReleaseProfileResponse))
+    responses(
+        (status = 200, description = "Release profile detail", body = ReleaseProfileResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
 )]
 async fn get_release_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(_principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<Json<ReleaseProfileResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
     let rp = state
         .runtime
         .quality
@@ -154,15 +183,25 @@ async fn get_release_profile(
     params(("id" = ReleaseProfileId, Path, description = "Release profile ID")),
     request_body = SaveReleaseProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Release profile updated", body = ReleaseProfileResponse))
+    responses(
+        (status = 200, description = "Release profile updated", body = ReleaseProfileResponse),
+        (status = 400, description = "Invalid release profile payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn update_release_profile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<SaveReleaseProfileBody>,
+    JsonObject(body): JsonObject<SaveReleaseProfileBody>,
 ) -> Result<Json<ReleaseProfileResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.release_profile_update", principal.user_id)
+        .await?;
     validate_vec_bound("required", body.required.len(), MAX_RELEASE_TERMS)?;
     validate_vec_bound("ignored", body.ignored.len(), MAX_RELEASE_TERMS)?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
@@ -182,6 +221,18 @@ async fn update_release_profile(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.release_profile_updated",
+            None,
+            &ctx,
+            json!({
+                "release_profile_id": updated.id.as_i64(),
+                "name": updated.name,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -191,15 +242,23 @@ async fn update_release_profile(
     tag = "Quality",
     params(("id" = ReleaseProfileId, Path, description = "Release profile ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Release profile deleted"))
+    responses(
+        (status = 204, description = "Release profile deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_release_profile(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.release_profile_delete", principal.user_id)
+        .await?;
     state
         .runtime
         .quality

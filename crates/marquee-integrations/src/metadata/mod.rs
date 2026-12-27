@@ -162,3 +162,32 @@ where
         Err(GatedRetryError::Gate(infallible)) => match infallible {},
     }
 }
+
+/// Variant of [`send_with_resilience`] for read-only/idempotent `POST` endpoints (e.g. GraphQL
+/// queries and stateless TVDB login).
+pub(crate) async fn send_idempotent_post_with_resilience<F>(
+    resilience: &HttpResilience,
+    provider_label: &str,
+    make_req: F,
+) -> Result<reqwest::Response>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let rps = metadata_provider_rps(provider_label);
+    let rate_key = format!("metadata:{provider_label}");
+    match resilience
+        .send_with_retry_gated_idempotent(
+            provider_label,
+            || async {
+                resilience.acquire_rate_limit(&rate_key, rps).await;
+                Ok::<(), std::convert::Infallible>(())
+            },
+            make_req,
+        )
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(GatedRetryError::Http(err)) => Err(err),
+        Err(GatedRetryError::Gate(infallible)) => match infallible {},
+    }
+}

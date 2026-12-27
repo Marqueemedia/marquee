@@ -319,7 +319,11 @@ fn build_router_with_concurrency_semaphore(
             get(marquee_arr_v3::api_version_info),
         )
         .nest("/api/v1", api_v1)
-        .merge(mediacover::mediacover_routes(state.clone()).layer(arr_timeout))
+        .merge(
+            mediacover::mediacover_routes(state.clone())
+                .layer(arr_timeout)
+                .layer(middleware::from_fn(error_request_id_middleware)),
+        )
         .nest(
             "/api/v3",
             marquee_arr_v3::router_with_limiter(

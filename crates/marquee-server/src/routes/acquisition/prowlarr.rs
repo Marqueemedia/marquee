@@ -2,7 +2,8 @@
 //!
 //! Delegates config persistence, connection tests, and deduplicated background sync jobs to
 //! `marquee-core::acquisition` and `marquee-core::jobs`.
-//! Invariants: all endpoints require `AuthUser` with `system.settings` and redact API keys in logs.
+//! Invariants: all endpoints enforce `RequireSystemSettings` pre-body, use `JsonObject` for JSON
+//! payloads, keep API keys in `SecretString`, and redact URLs and secrets in logs/audits.
 
 use std::fmt;
 use std::sync::Arc;
@@ -20,11 +21,12 @@ use marquee_core::{
     EnqueueJobRequest, ProwlarrConfigView, ProwlarrTestResult, SaveProwlarrConfigInput,
 };
 use marquee_domain::QueueClass;
+use marquee_integrations::http::redact_url_secrets;
 
 use super::default_true;
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -67,7 +69,7 @@ pub struct SaveProwlarrConfigBody {
 impl fmt::Debug for SaveProwlarrConfigBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SaveProwlarrConfigBody")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("sync_indexers", &self.sync_indexers)
             .field("sync_download_clients", &self.sync_download_clients)
@@ -88,7 +90,10 @@ pub struct ProwlarrActionBody {
 impl fmt::Debug for ProwlarrActionBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProwlarrActionBody")
-            .field("base_url", &self.base_url)
+            .field(
+                "base_url",
+                &self.base_url.as_deref().map(redact_url_secrets),
+            )
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("sync_indexers", &self.sync_indexers)
             .field("sync_download_clients", &self.sync_download_clients)
@@ -122,13 +127,20 @@ impl From<ProwlarrTestResult> for ProwlarrTestResponse {
     path = "/indexers/prowlarr",
     tag = "Indexers",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Prowlarr sync configuration", body = ProwlarrConfigResponse))
+    responses(
+        (status = 200, description = "Prowlarr sync configuration", body = ProwlarrConfigResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn get_prowlarr_config(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<Json<ProwlarrConfigResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("prowlarr.config.read", principal.user_id)
+        .await?;
     let cfg = state.runtime.acquisition.get_prowlarr_config().await?;
     Ok(Json(cfg.into()))
 }
@@ -139,22 +151,30 @@ async fn get_prowlarr_config(
     tag = "Indexers",
     request_body = SaveProwlarrConfigBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Updated Prowlarr sync configuration", body = ProwlarrConfigResponse))
+    responses(
+        (status = 200, description = "Updated Prowlarr sync configuration", body = ProwlarrConfigResponse),
+        (status = 400, description = "Invalid configuration", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn save_prowlarr_config(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveProwlarrConfigBody>,
+    JsonObject(body): JsonObject<SaveProwlarrConfigBody>,
 ) -> Result<Json<ProwlarrConfigResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("prowlarr.config.save", principal.user_id)
+        .await?;
     let api_key_updated = body.api_key.is_some();
     let cfg = state
         .runtime
         .acquisition
         .save_prowlarr_config(SaveProwlarrConfigInput {
             base_url: body.base_url,
-            api_key: body.api_key.map(|s| s.expose_secret().to_string()),
+            api_key: body.api_key,
             sync_indexers: body.sync_indexers,
             sync_download_clients: body.sync_download_clients,
             tag_filter: body.tag_filter,
@@ -167,7 +187,7 @@ async fn save_prowlarr_config(
             None,
             &ctx,
             json!({
-                "base_url": cfg.base_url,
+                "base_url": redact_url_secrets(&cfg.base_url),
                 "api_key_updated": api_key_updated,
                 "sync_indexers": cfg.sync_indexers,
                 "sync_download_clients": cfg.sync_download_clients,
@@ -183,21 +203,26 @@ async fn save_prowlarr_config(
     tag = "Indexers",
     request_body = ProwlarrActionBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Prowlarr connection test result", body = ProwlarrTestResponse))
+    responses(
+        (status = 200, description = "Prowlarr connection test result", body = ProwlarrTestResponse),
+        (status = 400, description = "Connection test failed or invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn test_prowlarr(
     State(state): State<Arc<ServerState>>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<ProwlarrActionBody>,
+    JsonObject(body): JsonObject<ProwlarrActionBody>,
 ) -> Result<Json<ProwlarrTestResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("prowlarr.test", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .acquisition
-        .test_prowlarr_connection(
-            body.base_url.as_deref(),
-            body.api_key.as_ref().map(|s| s.expose_secret()),
-        )
+        .test_prowlarr_connection(body.base_url.as_deref(), body.api_key.as_ref())
         .await?;
     Ok(Json(res.into()))
 }
@@ -208,15 +233,23 @@ async fn test_prowlarr(
     tag = "Indexers",
     request_body = ProwlarrActionBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 202, description = "Prowlarr sync job queued (uses saved Prowlarr credentials)", body = AsyncJobAcceptedResponse))
+    responses(
+        (status = 202, description = "Prowlarr sync job queued (uses saved Prowlarr credentials)", body = AsyncJobAcceptedResponse),
+        (status = 400, description = "Invalid sync request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn sync_prowlarr(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<ProwlarrActionBody>,
+    JsonObject(body): JsonObject<ProwlarrActionBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("prowlarr.sync", principal.user_id)
+        .await?;
     if body.base_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
         return Err(ApiError::validation(
             "base_url",

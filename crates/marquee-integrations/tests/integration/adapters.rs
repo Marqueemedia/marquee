@@ -17,7 +17,7 @@ use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload, hmac_sha256_hex,
 };
-use marquee_integrations::resilience::{HttpResilience, TransientError, is_transient_status};
+use marquee_integrations::resilience::HttpResilience;
 use secrecy::SecretString;
 use serde_json::json;
 use tempfile::TempDir;
@@ -44,16 +44,7 @@ async fn http_ssrf_and_resilience_rate_limit_and_retry() {
         .expect("first call allowed");
     assert!(resilience.check_rate_limit("idx:1", 1).await.is_err());
 
-    // Cache stores and retrieves short-lived values
-    resilience
-        .put_cached("tmdb:1".to_string(), "{\"ok\":true}".to_string())
-        .await;
-    assert_eq!(
-        resilience.get_cached("tmdb:1").await.as_deref(),
-        Some("{\"ok\":true}")
-    );
-
-    // Retry transient 503 then succeed on attempt 2
+    // Retry transient 503 then succeed on attempt 2 via send_with_retry
     let server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_clone = attempts.clone();
@@ -76,31 +67,17 @@ async fn http_ssrf_and_resilience_rate_limit_and_retry() {
         .mount(&server)
         .await;
 
-    let http = HttpClientFactory::new_default().default_client().unwrap();
+    let http = HttpClientFactory::new_default()
+        .get_or_build_no_redirects(false, None)
+        .await
+        .unwrap();
     let url = format!("{}/flaky", server.uri());
 
-    let body = resilience
-        .retry_transient(|| async {
-            let res = http
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| TransientError::Transient(e.to_string()))?;
-            let status = res.status();
-            if is_transient_status(status) {
-                return Err(TransientError::Transient(format!("HTTP {status}")));
-            }
-            if !status.is_success() {
-                return Err(TransientError::Permanent(format!("HTTP {status}")));
-            }
-            res.text()
-                .await
-                .map_err(|e| TransientError::Permanent(e.to_string()))
-        })
+    let res = resilience
+        .send_with_retry("test_flaky", || http.get(&url))
         .await
         .expect("retry succeeds on second attempt");
-
-    assert_eq!(body, "ok-second-try");
+    assert_eq!(res.text().await.unwrap(), "ok-second-try");
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 

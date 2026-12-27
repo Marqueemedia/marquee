@@ -1,8 +1,9 @@
 //! Download client and remote path mapping HTTP routes (`/downloads/clients/*`, `/downloads/mappings/*`).
 //!
-//! Owns DTO mapping, secret redaction in `Debug`, and audit logging while delegating CRUD and
-//! connection tests to `marquee-core::acquisition`.
-//! Invariants: every endpoint requires `AuthUser` with `system.settings` permission.
+//! Owns DTO mapping, secret/URL redaction in `Debug` and audits, and rate limiting while
+//! delegating CRUD and connection tests to `marquee-core::acquisition`.
+//! Invariants: every endpoint enforces `RequireSystemSettings` pre-Path/pre-body and uses
+//! `JsonObject` for JSON payloads.
 
 use std::fmt;
 use std::sync::Arc;
@@ -27,11 +28,12 @@ use marquee_domain::{
     RemotePathMappingId, TagId,
 };
 use marquee_integrations::ClientTestResult;
+use marquee_integrations::http::redact_url_secrets;
 
 use super::{MAX_TAG_IDS, default_true, validate_vec_bound};
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -128,7 +130,7 @@ impl fmt::Debug for SaveDownloadClientBody {
         f.debug_struct("SaveDownloadClientBody")
             .field("name", &self.name)
             .field("client_type", &self.client_type)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("username", &self.username)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .finish_non_exhaustive()
@@ -177,7 +179,7 @@ impl fmt::Debug for TestDownloadClientConfigBody {
         f.debug_struct("TestDownloadClientConfigBody")
             .field("id", &self.id)
             .field("client_type", &self.client_type)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("username", &self.username)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .field("ignore_tls_errors", &self.ignore_tls_errors)
@@ -221,13 +223,20 @@ pub struct SaveRemotePathMappingBody {
     path = "/downloads/clients",
     tag = "Downloads",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "List download clients", body = [DownloadClientResponse]))
+    responses(
+        (status = 200, description = "List download clients", body = [DownloadClientResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn list_download_clients(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<Json<Vec<DownloadClientResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("downloads.clients.list", principal.user_id)
+        .await?;
     let rows = state.runtime.acquisition.list_download_clients().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -238,14 +247,24 @@ async fn list_download_clients(
     tag = "Downloads",
     request_body = SaveDownloadClientBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Download client created", body = DownloadClientResponse))
+    responses(
+        (status = 201, description = "Download client created", body = DownloadClientResponse),
+        (status = 400, description = "Invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn create_download_client(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveDownloadClientBody>,
+    JsonObject(body): JsonObject<SaveDownloadClientBody>,
 ) -> Result<(StatusCode, Json<DownloadClientResponse>), ApiError> {
+    state
+        .check_interactive_rate_limit("downloads.clients.create", principal.user_id)
+        .await?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let saved = state
         .runtime
@@ -262,7 +281,7 @@ async fn create_download_client(
                 "id": saved.id.as_i64(),
                 "name": saved.name,
                 "client_type": saved.client_type,
-                "base_url": saved.base_url,
+                "base_url": redact_url_secrets(&saved.base_url),
             }),
         )
         .await;
@@ -275,14 +294,22 @@ async fn create_download_client(
     tag = "Downloads",
     params(("id" = DownloadClientId, Path, description = "Download client ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Download client detail", body = DownloadClientResponse))
+    responses(
+        (status = 200, description = "Download client detail", body = DownloadClientResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn get_download_client(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<Json<DownloadClientResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("downloads.clients.read", principal.user_id)
+        .await?;
     let row = state
         .runtime
         .acquisition
@@ -298,15 +325,26 @@ async fn get_download_client(
     params(("id" = DownloadClientId, Path, description = "Download client ID")),
     request_body = SaveDownloadClientBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Download client updated", body = DownloadClientResponse))
+    responses(
+        (status = 200, description = "Download client updated", body = DownloadClientResponse),
+        (status = 400, description = "Invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn update_download_client(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<SaveDownloadClientBody>,
+    JsonObject(body): JsonObject<SaveDownloadClientBody>,
 ) -> Result<Json<DownloadClientResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("downloads.clients.update", principal.user_id)
+        .await?;
     validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
     let updated = state
         .runtime
@@ -323,7 +361,7 @@ async fn update_download_client(
                 "id": updated.id.as_i64(),
                 "name": updated.name,
                 "client_type": updated.client_type,
-                "base_url": updated.base_url,
+                "base_url": redact_url_secrets(&updated.base_url),
                 "enabled": updated.enabled,
             }),
         )
@@ -337,15 +375,23 @@ async fn update_download_client(
     tag = "Downloads",
     params(("id" = DownloadClientId, Path, description = "Download client ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Download client deleted"))
+    responses(
+        (status = 204, description = "Download client deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_download_client(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("downloads.clients.delete", principal.user_id)
+        .await?;
     state
         .runtime
         .acquisition
@@ -369,14 +415,23 @@ async fn delete_download_client(
     tag = "Downloads",
     params(("id" = DownloadClientId, Path, description = "Download client ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Download client test result", body = ClientTestResult))
+    responses(
+        (status = 200, description = "Download client test result", body = ClientTestResult),
+        (status = 400, description = "Test failed", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn test_download_client(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<Json<ClientTestResult>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_ops_rate_limit("downloads.clients.test", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .acquisition
@@ -391,13 +446,23 @@ async fn test_download_client(
     tag = "Downloads",
     request_body = TestDownloadClientConfigBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Unsaved download client test result", body = ClientTestResult))
+    responses(
+        (status = 200, description = "Unsaved download client test result", body = ClientTestResult),
+        (status = 400, description = "Invalid request or test failed", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Referenced client not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn test_download_client_config(
     State(state): State<Arc<ServerState>>,
-    RequireSystemSettings(_principal): RequireSystemSettings,
-    Json(body): Json<TestDownloadClientConfigBody>,
+    RequireSystemSettings(principal): RequireSystemSettings,
+    JsonObject(body): JsonObject<TestDownloadClientConfigBody>,
 ) -> Result<Json<ClientTestResult>, ApiError> {
+    state
+        .check_ops_rate_limit("downloads.clients.test_config", principal.user_id)
+        .await?;
     let res = state
         .runtime
         .acquisition
@@ -419,13 +484,20 @@ async fn test_download_client_config(
     path = "/downloads/mappings",
     tag = "Downloads",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "List remote path mappings", body = [RemotePathMappingResponse]))
+    responses(
+        (status = 200, description = "List remote path mappings", body = [RemotePathMappingResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn list_mappings(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
 ) -> Result<Json<Vec<RemotePathMappingResponse>>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("downloads.mappings.list", principal.user_id)
+        .await?;
     let rows = state.runtime.acquisition.list_remote_path_mappings().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -436,14 +508,24 @@ async fn list_mappings(
     tag = "Downloads",
     request_body = SaveRemotePathMappingBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Remote path mapping created", body = RemotePathMappingResponse))
+    responses(
+        (status = 201, description = "Remote path mapping created", body = RemotePathMappingResponse),
+        (status = 400, description = "Invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn create_mapping(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveRemotePathMappingBody>,
+    JsonObject(body): JsonObject<SaveRemotePathMappingBody>,
 ) -> Result<(StatusCode, Json<RemotePathMappingResponse>), ApiError> {
+    state
+        .check_interactive_rate_limit("downloads.mappings.create", principal.user_id)
+        .await?;
     let saved = state
         .runtime
         .acquisition
@@ -477,15 +559,26 @@ async fn create_mapping(
     params(("id" = RemotePathMappingId, Path, description = "Remote path mapping ID")),
     request_body = SaveRemotePathMappingBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Remote path mapping updated", body = RemotePathMappingResponse))
+    responses(
+        (status = 200, description = "Remote path mapping updated", body = RemotePathMappingResponse),
+        (status = 400, description = "Invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn update_mapping(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<SaveRemotePathMappingBody>,
+    JsonObject(body): JsonObject<SaveRemotePathMappingBody>,
 ) -> Result<Json<RemotePathMappingResponse>, ApiError> {
+    state
+        .check_interactive_rate_limit("downloads.mappings.update", principal.user_id)
+        .await?;
     let updated = state
         .runtime
         .acquisition
@@ -521,15 +614,23 @@ async fn update_mapping(
     tag = "Downloads",
     params(("id" = RemotePathMappingId, Path, description = "Remote path mapping ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Remote path mapping deleted"))
+    responses(
+        (status = 204, description = "Remote path mapping deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_mapping(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("downloads.mappings.delete", principal.user_id)
+        .await?;
     state
         .runtime
         .acquisition

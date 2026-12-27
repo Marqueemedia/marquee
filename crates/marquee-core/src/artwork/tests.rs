@@ -44,6 +44,7 @@ async fn test_runtime_with_dir() -> (TempDir, Arc<AppRuntime>) {
         HttpClientFactory::new_default(),
         dir.path().to_path_buf(),
     ));
+    rt.artwork.set_allow_local_fetch_for_tests(true);
     (dir, rt)
 }
 
@@ -130,12 +131,56 @@ async fn artwork_lifecycle_prefetch_preserves_siblings_clears_and_prunes_orphans
     let stats_after_clear = rt.artwork.stats().await.unwrap();
     assert_eq!(stats_after_clear.cached_items, 0);
 
-    // Create an orphan directory under media_cover/media/999999 and verify prune_orphans deletes it.
-    let orphan_dir = rt.artwork.cache_dir().join("media").join("999999");
+    // TOCTOU safety: directory IDs above max_snapshot_id (999999) must NOT be deleted.
+    let future_id_dir = rt.artwork.cache_dir().join("media").join("999999");
+    std::fs::create_dir_all(&future_id_dir).unwrap();
+    let pruned_future = rt.artwork.prune_orphans(&CancellationToken::new()).await.unwrap();
+    assert_eq!(pruned_future, 0, "TOCTOU guard must skip IDs above max_snapshot_id");
+    assert!(future_id_dir.exists());
+
+    // Real orphan (ID below max_snapshot_id and mtime before snapshot_started_at) IS pruned.
+    let keeper = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Keeper Movie".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(90),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "424243".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    assert!(keeper.id.as_i64() > movie.id.as_i64());
+    let deleted_id = movie.id.as_i64();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::media_items::Entity::delete_by_id(deleted_id)
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    let orphan_dir = rt.artwork.cache_dir().join("media").join(deleted_id.to_string());
     std::fs::create_dir_all(&orphan_dir).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     let pruned = rt.artwork.prune_orphans(&CancellationToken::new()).await.unwrap();
     assert_eq!(pruned, 1);
     assert!(!orphan_dir.exists());
+    assert!(future_id_dir.exists());
 
     // Collection artwork caching works identically.
     let col = rt
@@ -299,6 +344,16 @@ async fn banner_clearlogo_extra_sync_and_proxy_hmac_security() {
     assert!(proxy::verify_proxy_token(&new_key, &token, "poster.jpg").is_none());
     assert_eq!(
         proxy::verify_proxy_token(&rotating, &token, "poster.jpg").as_deref(),
+        Some(tmdb_url)
+    );
+    // v2 token format includes expiry bucket and rejects expired timestamps.
+    assert_eq!(token.split('-').count(), 3, "v2 proxy token must have 3 segments");
+    let expired_token =
+        proxy::sign_proxy_token_with_exp(&old_key, tmdb_url, "poster.jpg", 1_700_000_000)
+            .expect("sign expired");
+    assert!(proxy::verify_proxy_token_at(&old_key, &expired_token, "poster.jpg", 1_700_000_000).is_none());
+    assert_eq!(
+        proxy::verify_proxy_token_at(&old_key, &expired_token, "poster.jpg", 1_699_999_999).as_deref(),
         Some(tmdb_url)
     );
     assert!(proxy::sign_proxy_token(&old_key, tvdb_url, "poster.jpg").is_some());
@@ -499,11 +554,15 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
         .cloned()
         .expect("poster media_artwork row");
 
+    let cancel = CancellationToken::new();
     // Read-only mode must block all sidecar writes while still allowing local cache fill.
     let mut ro_cfg = cfg.clone();
     ro_cfg.read_only_mode = true;
     rt.importer.update_media_management_config(ro_cfg).await.unwrap();
-    assert!(rt.artwork.process_artwork_row(poster_row).await.unwrap());
+    assert_eq!(
+        rt.artwork.process_artwork_row(poster_row, &cancel).await.unwrap(),
+        sync::ProcessRowOutcome::Cached
+    );
     assert!(!movie_folder.join("poster.jpg").exists(), "read_only_mode must block sidecar write");
 
     // Re-enable writes; process remaining artwork rows so process_artwork_row exports sidecars.
@@ -514,7 +573,10 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
             .find(|r| r.kind == kind)
             .cloned()
             .expect("extra movie media_artwork row");
-        assert!(rt.artwork.process_artwork_row(row).await.unwrap());
+        assert_eq!(
+            rt.artwork.process_artwork_row(row, &cancel).await.unwrap(),
+            sync::ProcessRowOutcome::Cached
+        );
     }
     assert!(movie_folder.join("fanart.jpg").exists());
     assert!(movie_folder.join("banner.jpg").exists());
@@ -743,7 +805,10 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
         .unwrap();
     assert_eq!(tv_media_rows.len(), 4);
     for row in tv_media_rows {
-        assert!(rt.artwork.process_artwork_row(row).await.unwrap());
+        assert_eq!(
+            rt.artwork.process_artwork_row(row, &cancel).await.unwrap(),
+            sync::ProcessRowOutcome::Cached
+        );
     }
     let season_ids: Vec<i64> = seasons::Entity::find()
         .filter(seasons::Column::MediaItemId.eq(sid))
@@ -760,7 +825,10 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
         .unwrap();
     assert_eq!(tv_season_rows.len(), 2);
     for row in tv_season_rows {
-        assert!(rt.artwork.process_artwork_row(row).await.unwrap());
+        assert_eq!(
+            rt.artwork.process_artwork_row(row, &cancel).await.unwrap(),
+            sync::ProcessRowOutcome::Cached
+        );
     }
     assert!(!show_dir.join("season01-poster.jpg").exists());
 
@@ -774,6 +842,254 @@ async fn sidecar_artwork_export_movies_standalone_series_permissions_and_safety(
     assert!(show_dir.join("season-specials-poster.jpg").exists());
     assert!(show_dir.join("season01-poster.jpg").exists());
     assert!(!missing_folder.exists(), "bulk sidecar export must never create missing folders");
+
+    rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn public_only_blocks_loopback_and_eviction_backoff_backfill_requeue_work() {
+    use marquee_integrations::{ArtworkFetchPolicy, fetch_and_process_artwork_with_policy};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (_dir, rt) = test_runtime_with_dir().await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/poster.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(TINY_JPEG))
+        .mount(&server)
+        .await;
+    let poster_url = format!("{}/poster.jpg", server.uri());
+
+    // 1. ArtworkFetchPolicy::PublicOnly must reject loopback URLs.
+    let res = fetch_and_process_artwork_with_policy(
+        &rt.http_factory,
+        &rt.http_resilience,
+        &rt.artwork.inner.decode_semaphore,
+        &poster_url,
+        ArtworkKind::Poster,
+        ArtworkFetchPolicy::PublicOnly,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(res.is_err(), "PublicOnly must block loopback artwork URL");
+
+    // 2. Backfill missing rows when media_artwork slot is removed.
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Eviction Backfill Film".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: Some(poster_url.clone()),
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "888001".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let mid = movie.id.as_i64();
+    let cancel = CancellationToken::new();
+
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_artwork::Entity::delete_many()
+                    .filter(media_artwork::Column::MediaItemId.eq(mid))
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    let backfilled = rt.artwork.backfill_missing_rows(false, &cancel).await.unwrap();
+    assert_eq!(backfilled, 1, "backfill should recreate missing poster slot");
+
+    let row = media_artwork::Entity::find()
+        .filter(media_artwork::Column::MediaItemId.eq(mid))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("backfilled poster row");
+    assert_eq!(
+        rt.artwork.process_artwork_row(row.clone(), &cancel).await.unwrap(),
+        sync::ProcessRowOutcome::Cached
+    );
+
+    // 3. requeue_missing_files flips cached rows whose Full file vanished back to pending.
+    let full_path = rt.artwork.cache_dir().join(storage::media_variant_rel(
+        mid,
+        ArtworkKind::Poster,
+        ArtworkVariant::Full,
+    ));
+    assert!(full_path.exists());
+    std::fs::remove_file(&full_path).unwrap();
+    let requeued = rt.artwork.requeue_missing_files(&cancel).await.unwrap();
+    assert_eq!(requeued, 1);
+    let after_requeue = media_artwork::Entity::find_by_id(row.id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_requeue.state, "pending");
+
+    // Re-cache, inflate bytes above 1 MiB, and verify enforce_soft_max_mb transitions to 'evicted'.
+    assert_eq!(
+        rt.artwork.process_artwork_row(after_requeue, &cancel).await.unwrap(),
+        sync::ProcessRowOutcome::Cached
+    );
+    let cached_row = media_artwork::Entity::find_by_id(row.id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let mut inflated: media_artwork::ActiveModel = cached_row.into();
+                inflated.byte_size = Set(2 * 1024 * 1024);
+                inflated.update(tx).await
+            })
+        })
+        .await
+        .unwrap();
+
+    let evicted = rt.artwork.enforce_soft_max_mb(1, &cancel).await.unwrap();
+    assert_eq!(evicted, 1);
+    let evicted_row = media_artwork::Entity::find_by_id(row.id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evicted_row.state, "evicted");
+
+    // On-demand serve_media_artwork re-hydrates 'evicted' rows when worker is running.
+    ArtworkService::spawn_worker(rt.clone());
+    let rehydrated = rt
+        .artwork
+        .serve_media_artwork(mid, ArtworkKind::Poster, ArtworkVariant::W250)
+        .await
+        .unwrap()
+        .expect("evicted artwork must re-hydrate on demand");
+    assert_eq!(rehydrated.content_type, "image/jpeg");
+
+    // 4. serve_media_artwork respects failed + future next_retry_at backoff.
+    let failed_row = media_artwork::Entity::find_by_id(row.id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let mut failed_am: media_artwork::ActiveModel = failed_row.into();
+                failed_am.state = Set("failed".to_string());
+                failed_am.next_retry_at =
+                    Set(Some((Utc::now() + chrono::Duration::hours(2)).fixed_offset()));
+                failed_am.update(tx).await
+            })
+        })
+        .await
+        .unwrap();
+    let backoff_res = rt
+        .artwork
+        .serve_media_artwork(mid, ArtworkKind::Poster, ArtworkVariant::W250)
+        .await
+        .unwrap();
+    assert!(backoff_res.is_none(), "serve_media_artwork must honor failed backoff");
+
+    // 5. export_import_sidecars ignores stale disk files when DB state != 'cached'.
+    let media_dir = TempDir::new().unwrap();
+    let movie_folder = media_dir.path().join("Stale Sidecar (2025)");
+    std::fs::create_dir_all(&movie_folder).unwrap();
+    let mut cfg = marquee_domain::naming::MediaManagementConfig::preset_trash();
+    cfg.metadata_artwork_enabled = true;
+    cfg.metadata_artwork_movies = true;
+    cfg.metadata_artwork_overwrite = true;
+    cfg.read_only_mode = false;
+    rt.artwork
+        .export_import_sidecars(&cfg, mid, "movie", media_dir.path(), "Stale Sidecar (2025)", None)
+        .await;
+    assert!(
+        !movie_folder.join("poster.jpg").exists(),
+        "stale non-cached DB row must not export sidecar"
+    );
+
+    // 6. Proxy cache invalidates on clear_cache and disables when artwork_cache_enabled = false.
+    let tmdb_url = "https://image.tmdb.org/t/p/w500/cache_invalidation.jpg";
+    let token = proxy::sign_proxy_token(&rt.secret_key, tmdb_url, "poster.jpg").unwrap();
+    let cache_key = format!("{tmdb_url}:jpg");
+    rt.artwork
+        .inner
+        .proxy_cache
+        .insert(
+            cache_key.clone(),
+            Arc::new(ServedArtwork {
+                bytes: TINY_JPEG.to_vec(),
+                content_type: "image/jpeg",
+                etag: "\"proxy-test\"".to_string(),
+                content_hash: "001122334455".to_string(),
+                updated_at: Utc::now(),
+            }),
+        )
+        .await;
+    assert!(
+        rt.artwork
+            .serve_proxy_artwork(&token, "poster.jpg", "user:1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // clear_cache must invalidate proxy_cache.
+    rt.artwork.clear_cache().await.unwrap();
+    assert!(rt.artwork.inner.proxy_cache.get(&cache_key).await.is_none());
+
+    // Disabled artwork_cache_enabled must disable proxy serving even on warm cache.
+    rt.artwork
+        .inner
+        .proxy_cache
+        .insert(
+            cache_key,
+            Arc::new(ServedArtwork {
+                bytes: TINY_JPEG.to_vec(),
+                content_type: "image/jpeg",
+                etag: "\"proxy-test\"".to_string(),
+                content_hash: "001122334455".to_string(),
+                updated_at: Utc::now(),
+            }),
+        )
+        .await;
+    let mut meta = rt.settings.get_metadata().await.unwrap().settings;
+    meta.artwork_cache_enabled = false;
+    rt.settings
+        .update_metadata(crate::settings::UpdateMetadataSettingsInput {
+            settings: meta,
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        rt.artwork
+            .serve_proxy_artwork(&token, "poster.jpg", "user:1")
+            .await
+            .unwrap()
+            .is_none(),
+        "proxy serve must return None when artwork_cache_enabled is false"
+    );
 
     rt.shutdown_gracefully(std::time::Duration::from_secs(2)).await;
 }

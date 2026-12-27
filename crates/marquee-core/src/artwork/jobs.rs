@@ -1,11 +1,12 @@
-//! Background artwork sync job (`artwork_sync`) and reactive single-flight worker loop.
+//! Background artwork sync job (`artwork_sync`) and reactive bounded-concurrency worker loops.
 //!
 //! Owns `JOB_ARTWORK_SYNC`, `ArtworkSyncJobHandler` (backfill, missing-file verification, retry
 //! sweep, soft cap enforcement), and `ArtworkService::spawn_worker` (reactive pending drain +
-//! on-demand cache-miss prefetch coalescing).
+//! bounded-concurrency on-demand cache-miss prefetch coalescing).
 //! Does *not* own HTTP routes (`marquee-server`) or disk path layout (`artwork::storage`).
-//! Invariants: honors `CancellationToken` shutdown cleanly, bounds concurrency to 4, and never
-//! lets HTTP `GET` handlers write to the DB.
+//! Invariants: honors `CancellationToken` shutdown cleanly, keyset-paginates `drain_due_rows` and
+//! `requeue_missing_files` (never looping infinitely on storage errors), never re-downloads
+//! `'evicted'` rows during bulk sync, and respects `failed` retry backoff on prefetch.
 
 use std::sync::Arc;
 
@@ -14,8 +15,10 @@ use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use marquee_db::entities::media_artwork;
 use marquee_domain::{ArtworkKind, ArtworkVariant};
+use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
@@ -23,12 +26,14 @@ use crate::jobs::{JobContext, JobHandler};
 use crate::runtime::AppRuntime;
 
 use super::storage::variant_exists;
-use super::sync::resolve_variant_rel_path;
+use super::sync::{ProcessRowOutcome, batch_load_seasons, resolve_variant_rel_path_from_map};
 use super::{ArtworkOwnerKey, ArtworkService, PrefetchRequest};
 
 pub const JOB_ARTWORK_SYNC: &str = "artwork_sync";
 const ARTWORK_SYNC_CONCURRENCY: usize = 4;
+const PREFETCH_CONCURRENCY: usize = 4;
 const ARTWORK_BATCH_LIMIT: u64 = 500;
+const MAX_REACTIVE_DRAIN_BATCHES: usize = 40;
 
 /// Scheduled & on-demand job handler for `JOB_ARTWORK_SYNC`.
 pub struct ArtworkSyncJobHandler;
@@ -47,13 +52,17 @@ impl JobHandler for ArtworkSyncJobHandler {
         let backfilled = ctx
             .runtime
             .artwork
-            .backfill_missing_rows(meta.settings.artwork_cache_season_posters)
+            .backfill_missing_rows(meta.settings.artwork_cache_season_posters, &ctx.cancel)
             .await?;
         if ctx.cancel.is_cancelled() {
             return Ok(None);
         }
 
-        let restored_pending = ctx.runtime.artwork.requeue_missing_files().await?;
+        let restored_pending = ctx
+            .runtime
+            .artwork
+            .requeue_missing_files(&ctx.cancel)
+            .await?;
         let (cached_ok, failed) = ctx
             .runtime
             .artwork
@@ -62,7 +71,7 @@ impl JobHandler for ArtworkSyncJobHandler {
         let evicted = ctx
             .runtime
             .artwork
-            .enforce_soft_max_mb(meta.settings.artwork_cache_max_mb)
+            .enforce_soft_max_mb(meta.settings.artwork_cache_max_mb, &ctx.cancel)
             .await?;
         let sidecar_summary = if !ctx.cancel.is_cancelled() {
             ctx.runtime
@@ -96,29 +105,65 @@ impl JobHandler for ArtworkSyncJobHandler {
 }
 
 impl ArtworkService {
-    /// Scans `cached` rows and resets any whose canonical `Full` file vanished from disk back to
-    /// `pending` (e.g., after a database restore onto an empty `media_cover/` folder).
-    pub(super) async fn requeue_missing_files(&self) -> Result<u64, CoreError> {
+    /// Keyset-paginated scan of `cached` rows that resets any whose canonical `Full` file vanished
+    /// from disk back to `pending` (e.g., after a DB restore onto an empty `media_cover/` folder).
+    pub(super) async fn requeue_missing_files(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<u64, CoreError> {
         let conn = self.inner.db.read().conn();
-        let cached_rows = media_artwork::Entity::find()
-            .filter(media_artwork::Column::State.eq("cached"))
-            .all(conn)
-            .await?;
-
+        let mut last_id = 0i64;
         let mut missing_ids = Vec::new();
-        for row in cached_rows {
-            let Ok(kind) = row.kind.parse::<ArtworkKind>() else {
-                continue;
-            };
-            let Some(rel) = resolve_variant_rel_path(conn, &row, kind, ArtworkVariant::Full).await?
-            else {
-                continue;
-            };
-            if !variant_exists(&self.inner.media_cover_dir, &rel) {
-                missing_ids.push(row.id);
+
+        while !cancel.is_cancelled() {
+            let batch = media_artwork::Entity::find()
+                .filter(media_artwork::Column::State.eq("cached"))
+                .filter(media_artwork::Column::Id.gt(last_id))
+                .order_by_asc(media_artwork::Column::Id)
+                .limit(ARTWORK_BATCH_LIMIT)
+                .all(conn)
+                .await?;
+            if batch.is_empty() {
+                break;
             }
+            last_id = batch.last().map(|r| r.id).unwrap_or(last_id);
+
+            let season_ids: Vec<i64> = batch.iter().filter_map(|r| r.season_id).collect();
+            let season_map = batch_load_seasons(conn, &season_ids).await?;
+            let mut checks = Vec::with_capacity(batch.len());
+            for row in batch {
+                let Ok(kind) = row.kind.parse::<ArtworkKind>() else {
+                    continue;
+                };
+                if let Some(rel) = resolve_variant_rel_path_from_map(
+                    &row,
+                    kind,
+                    ArtworkVariant::Full,
+                    &season_map,
+                ) {
+                    checks.push((row.id, rel));
+                }
+            }
+            let root = self.inner.media_cover_dir.clone();
+            let cancel_fs = cancel.clone();
+            let batch_missing = tokio::task::spawn_blocking(move || {
+                let mut miss = Vec::new();
+                for (id, rel) in checks {
+                    if cancel_fs.is_cancelled() {
+                        break;
+                    }
+                    if !variant_exists(&root, &rel) {
+                        miss.push(id);
+                    }
+                }
+                miss
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Artwork verify panicked: {e}")))?;
+            missing_ids.extend(batch_missing);
         }
-        if missing_ids.is_empty() {
+
+        if missing_ids.is_empty() || cancel.is_cancelled() {
             return Ok(0);
         }
         let count = missing_ids.len() as u64;
@@ -150,7 +195,9 @@ impl ArtworkService {
         Ok(count)
     }
 
-    /// Drains `pending` rows (and optionally due `failed` rows) with bounded concurrency.
+    /// Keyset-paginated drain of `pending` rows (and optionally due `failed` rows, never
+    /// `'evicted'`) with bounded concurrency. Aborts immediately on local storage write errors so
+    /// a full/read-only disk cannot spin downloading upstream CDNs forever.
     pub(super) async fn drain_due_rows(
         &self,
         cancel: &CancellationToken,
@@ -159,8 +206,15 @@ impl ArtworkService {
     ) -> Result<(u64, u64), CoreError> {
         let mut cached_ok = 0u64;
         let mut failed = 0u64;
+        let mut last_id = 0i64;
+        let mut batches = 0usize;
 
         while !cancel.is_cancelled() {
+            if !include_due_failed && batches >= MAX_REACTIVE_DRAIN_BATCHES {
+                break;
+            }
+            batches += 1;
+
             let now = Utc::now().fixed_offset();
             let mut cond = Condition::any().add(media_artwork::Column::State.eq("pending"));
             if include_due_failed {
@@ -176,6 +230,7 @@ impl ArtworkService {
             }
             let mut q = media_artwork::Entity::find()
                 .filter(cond)
+                .filter(media_artwork::Column::Id.gt(last_id))
                 .filter(media_artwork::Column::Kind.is_in([
                     ArtworkKind::Poster.as_str(),
                     ArtworkKind::Fanart.as_str(),
@@ -186,7 +241,6 @@ impl ArtworkService {
                 q = q.filter(media_artwork::Column::SeasonId.is_null());
             }
             let batch = q
-                .order_by_asc(media_artwork::Column::UpdatedAt)
                 .order_by_asc(media_artwork::Column::Id)
                 .limit(ARTWORK_BATCH_LIMIT)
                 .all(self.inner.db.read().conn())
@@ -195,21 +249,23 @@ impl ArtworkService {
             if batch.is_empty() {
                 break;
             }
+            last_id = batch.last().map(|r| r.id).unwrap_or(last_id);
             let batch_len = batch.len();
             let service = self.clone();
-            let results: Vec<bool> = stream::iter(batch)
+            let results: Vec<ProcessRowOutcome> = stream::iter(batch)
                 .map(|row| {
                     let svc = service.clone();
                     let cancel = cancel.clone();
                     async move {
                         if cancel.is_cancelled() {
-                            return false;
+                            return ProcessRowOutcome::Cancelled;
                         }
-                        match svc.process_artwork_row(row).await {
-                            Ok(ok) => ok,
+                        match svc.process_artwork_row(row, &cancel).await {
+                            Ok(outcome) => outcome,
                             Err(err) => {
-                                tracing::warn!(error = %err, "artwork processing failed");
-                                false
+                                let safe = redact_secrets_in_text(&err.to_string());
+                                tracing::warn!(error = %safe, "artwork processing failed");
+                                ProcessRowOutcome::Failed
                             }
                         }
                     }
@@ -218,22 +274,35 @@ impl ArtworkService {
                 .collect()
                 .await;
 
-            for ok in results {
-                if ok {
-                    cached_ok += 1;
-                } else {
-                    failed += 1;
+            let mut saw_storage_error = false;
+            for outcome in results {
+                match outcome {
+                    ProcessRowOutcome::Cached => cached_ok += 1,
+                    ProcessRowOutcome::Failed => failed += 1,
+                    ProcessRowOutcome::StorageError => {
+                        failed += 1;
+                        saw_storage_error = true;
+                    }
+                    ProcessRowOutcome::Skipped
+                    | ProcessRowOutcome::AlreadyActive
+                    | ProcessRowOutcome::Cancelled => {}
                 }
             }
-            if (batch_len as u64) < ARTWORK_BATCH_LIMIT || !include_due_failed {
+            if saw_storage_error {
+                tracing::warn!("aborting artwork drain sweep due to local storage write error");
+                break;
+            }
+            if (batch_len as u64) < ARTWORK_BATCH_LIMIT {
                 break;
             }
         }
         Ok((cached_ok, failed))
     }
 
-    async fn handle_prefetch_request(&self, req: PrefetchRequest) {
-        let result = self.execute_prefetch(&req.owner, req.kind, &req.source_url).await;
+    async fn handle_prefetch_request(&self, req: PrefetchRequest, cancel: &CancellationToken) {
+        let result = self
+            .execute_prefetch(&req.owner, req.kind, &req.source_url, cancel)
+            .await;
         let msg = result.map_err(|e| e.to_string());
         let tx = {
             let mut map = self
@@ -253,19 +322,19 @@ impl ArtworkService {
         owner: &ArtworkOwnerKey,
         kind: ArtworkKind,
         source_url: &str,
+        cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
         let owner_val = *owner;
         let url_owned = source_url.to_string();
 
-        // Ensure a media_artwork row exists for ONLY the requested slot (never touch sibling slots).
         let row = self
             .inner
             .db
             .write_tx_retry(|tx| {
                 let url_owned = url_owned.clone();
                 Box::pin(async move {
-                    let _ = super::sync::sync_single_artwork_slot_in_tx(
+                    let _ = super::slots::sync_single_artwork_slot_in_tx(
                         tx,
                         owner_val,
                         kind,
@@ -300,17 +369,65 @@ impl ArtworkService {
         let Some(row) = row else {
             return Err(CoreError::NotFound("Artwork row missing".to_string()));
         };
-        let ok = self.process_artwork_row(row).await?;
-        if ok {
-            Ok(())
-        } else {
-            Err(CoreError::External("Artwork fetch failed".to_string()))
+        if row.state == "failed"
+            && row
+                .next_retry_at
+                .is_some_and(|next| next.with_timezone(&Utc) > Utc::now())
+        {
+            return Err(CoreError::External(
+                "Artwork is in retry backoff".to_string(),
+            ));
+        }
+        if row.state == "cached" {
+            return Ok(());
+        }
+        let row_id = row.id;
+        match self.process_artwork_row(row, cancel).await? {
+            ProcessRowOutcome::Cached => Ok(()),
+            ProcessRowOutcome::AlreadyActive => {
+                // Another worker (e.g. background drain) is currently downloading this row.
+                // Wait briefly for it to leave `active_row_ids`, then confirm cached state.
+                let deadline = tokio::time::Instant::now() + super::PREFETCH_WAIT_TIMEOUT;
+                while tokio::time::Instant::now() < deadline {
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::External("Artwork cancelled".into()));
+                    }
+                    let still_active = self
+                        .inner
+                        .active_row_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&row_id);
+                    if !still_active {
+                        break;
+                    }
+                    tokio::select! {
+                        () = cancel.cancelled() => {
+                            return Err(CoreError::External("Artwork cancelled".into()));
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                    }
+                }
+                let state = media_artwork::Entity::find_by_id(row_id)
+                    .select_only()
+                    .column(media_artwork::Column::State)
+                    .into_tuple::<String>()
+                    .one(self.inner.db.read().conn())
+                    .await?;
+                if state.as_deref() == Some("cached") {
+                    Ok(())
+                } else {
+                    Err(CoreError::External("Artwork fetch failed".to_string()))
+                }
+            }
+            ProcessRowOutcome::Cancelled => Err(CoreError::External("Artwork cancelled".into())),
+            _ => Err(CoreError::External("Artwork fetch failed".to_string())),
         }
     }
 
     /// Spawns the instance-owned reactive artwork workers on `runtime.tasks`.
-    /// Runs on-demand HTTP `GET` cache-miss prefetches and reactive `pending_notify` background
-    /// drains on separate tasks so interactive misses never block behind a large sync sweep.
+    /// Runs on-demand HTTP `GET` cache-miss prefetches with bounded concurrency so a single slow
+    /// upstream never head-of-line blocks unrelated misses.
     pub fn spawn_worker(runtime: Arc<AppRuntime>) {
         let mut rx_opt = runtime
             .artwork
@@ -330,15 +447,27 @@ impl ArtworkService {
 
         let prefetch_svc = runtime.artwork.clone();
         let prefetch_cancel = runtime.shutdown.clone();
+        let prefetch_tasks = runtime.tasks.clone();
+        let prefetch_sem = Arc::new(Semaphore::new(PREFETCH_CONCURRENCY));
         runtime.tasks.spawn(async move {
             loop {
                 tokio::select! {
                     _ = prefetch_cancel.cancelled() => break,
                     maybe_req = prefetch_rx.recv() => {
-                        match maybe_req {
-                            Some(req) => prefetch_svc.handle_prefetch_request(req).await,
-                            None => break,
-                        }
+                        let Some(req) = maybe_req else { break };
+                        let permit = tokio::select! {
+                            _ = prefetch_cancel.cancelled() => break,
+                            p = prefetch_sem.clone().acquire_owned() => match p {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            }
+                        };
+                        let svc = prefetch_svc.clone();
+                        let cancel = prefetch_cancel.clone();
+                        prefetch_tasks.spawn(async move {
+                            let _permit = permit;
+                            svc.handle_prefetch_request(req, &cancel).await;
+                        });
                     }
                 }
             }

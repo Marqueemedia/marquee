@@ -259,9 +259,8 @@ impl AnimeClient {
     pub async fn sync_fribb_index(&self, if_none_match: Option<&str>) -> Result<FribbSyncResult> {
         const MAX_FRIBB_REDIRECTS: usize = 5;
         let _guard = self.fribb_sync_lock.lock().await;
-        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let initial_url = Url::parse(&self.fribb_url).context("Invalid Fribb URL")?;
-        let started_public = is_public_origin_url(&initial_url);
+        let mut entered_public = is_public_origin_url(&initial_url);
         let mut current_url = initial_url;
         let clean_etag = if_none_match
             .map(str::trim)
@@ -271,6 +270,13 @@ impl AnimeClient {
         let res = 'redir: {
             for hop in 0..=MAX_FRIBB_REDIRECTS {
                 reject_cloud_metadata_url(current_url.as_str())?;
+                let client = if entered_public {
+                    self.http
+                        .get_or_build_public_only_no_redirects(false, None)
+                        .await?
+                } else {
+                    self.http.get_or_build_no_redirects(false, None).await?
+                };
                 let req_url = current_url.to_string();
                 let res = send_with_resilience(&self.resilience, "fribb", || {
                     let mut req = client.get(&req_url).timeout(FRIBB_TIMEOUT);
@@ -302,9 +308,10 @@ impl AnimeClient {
                         .filter(|s| !s.is_empty())
                         .context("Fribb redirect missing Location header")?;
                     current_url =
-                        validate_redirect_target(&current_url, location, started_public)
+                        validate_redirect_target(&current_url, location, entered_public)
                             .await
                             .context("Blocked unsafe Fribb redirect")?;
+                    entered_public |= is_public_origin_url(&current_url);
                     continue;
                 }
 

@@ -1,20 +1,17 @@
-//! Arr v3 `/customformat` and `/customformat/schema` CRUD and specification translation handlers.
+//! Bidirectional Radarr/Sonarr v3 custom-format specification and field mapping helpers.
 //!
-//! Owns bidirectional translation between Radarr/Sonarr v3 custom-format specifications/fields
-//! (including Radarr vs. Sonarr source IDs and indexer flags) and Marquee `FormatCondition` models.
-//! Does *not* own custom-format evaluation or storage (`marquee-domain::quality`, `marquee-core::quality`).
-//! Invariant: enforces `library.view` for reads and `system.settings` for mutations; zero SeaORM access.
+//! Owns translating between Arr `specifications[]`/`fields` wire objects (including Radarr vs.
+//! Sonarr source IDs, language exceptions, and indexer flag bitmasks) and Marquee `FormatCondition`.
+//! Does *not* own HTTP handlers (`custom_formats::mod`) or evaluation (`marquee-domain::quality`).
+//! Invariant: rejects non-object JSON bodies, non-object spec entries, and `> MAX_CONDITIONS`.
 
-use std::sync::Arc;
-
-use axum::{Json, extract::State, http::StatusCode};
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, CustomFormatView, SaveCustomFormatInput};
-use marquee_domain::CustomFormatId;
+use marquee_core::{CustomFormatView, SaveCustomFormatInput};
 use marquee_domain::quality::FormatCondition;
 
-use crate::{ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrRequireSystemSettings, ArrScopeExt};
+use super::super::MAX_CONDITIONS;
+use crate::ArrError;
 
 fn arr_release_type_id_to_name(id: i64) -> Option<&'static str> {
     match id {
@@ -195,7 +192,7 @@ fn extract_arr_field<'a>(spec: &'a Value, field_name: &str) -> Option<&'a Value>
     }
 }
 
-fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
+pub(super) fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
     let implementation: &str = match cond.condition_type.as_str() {
         "release_title" => "ReleaseTitleSpecification",
         "release_group" => "ReleaseGroupSpecification",
@@ -286,7 +283,7 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
     })
 }
 
-fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatCondition> {
+pub(super) fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatCondition> {
     if !spec.is_object() {
         return None;
     }
@@ -436,7 +433,7 @@ fn json_value_to_pattern(v: &Value) -> String {
     }
 }
 
-fn cf_to_arr_json(cf: &CustomFormatView, is_sonarr: bool) -> Value {
+pub(super) fn cf_to_arr_json(cf: &CustomFormatView, is_sonarr: bool) -> Value {
     let specs: Vec<Value> = cf
         .conditions
         .iter()
@@ -450,7 +447,15 @@ fn cf_to_arr_json(cf: &CustomFormatView, is_sonarr: bool) -> Value {
     })
 }
 
-fn parse_cf_input(body: &Value, is_sonarr: bool) -> Result<SaveCustomFormatInput, ArrError> {
+pub(super) fn parse_cf_input(
+    body: &Value,
+    is_sonarr: bool,
+) -> Result<SaveCustomFormatInput, ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request(
+            "Custom format payload must be a JSON object",
+        ));
+    }
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -462,125 +467,39 @@ fn parse_cf_input(body: &Value, is_sonarr: bool) -> Result<SaveCustomFormatInput
         .get("includeCustomFormatWhenRenaming")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let conditions: Vec<FormatCondition> = body
-        .get("specifications")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| arr_spec_to_condition(s, is_sonarr))
-                .collect()
-        })
-        .unwrap_or_default();
+    let conditions: Vec<FormatCondition> = match body.get("specifications") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_CONDITIONS {
+                return Err(ArrError::bad_request(format!(
+                    "'specifications' cannot exceed {MAX_CONDITIONS} entries"
+                )));
+            }
+            let mut parsed = Vec::with_capacity(arr.len());
+            for s in arr {
+                if !s.is_object() {
+                    return Err(ArrError::bad_request(
+                        "Each entry in 'specifications' must be a JSON object",
+                    ));
+                }
+                if let Some(cond) = arr_spec_to_condition(s, is_sonarr) {
+                    parsed.push(cond);
+                }
+            }
+            parsed
+        }
+        Some(_) => {
+            return Err(ArrError::bad_request(
+                "'specifications' must be a JSON array",
+            ));
+        }
+    };
     Ok(SaveCustomFormatInput {
         name,
         description: None,
         include_when_renaming,
         conditions,
     })
-}
-
-pub async fn custom_format_schema(
-    ArrPrincipal(principal): ArrPrincipal,
-) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
-    Ok(Json(json!([
-        { "implementation": "ReleaseTitleSpecification", "implementationName": "Release Title", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] },
-        { "implementation": "ReleaseGroupSpecification", "implementationName": "Release Group", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] },
-        { "implementation": "EditionSpecification", "implementationName": "Edition", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] },
-        { "implementation": "SourceSpecification", "implementationName": "Source", "fields": [{ "name": "value", "label": "Source", "type": "select" }] },
-        { "implementation": "ResolutionSpecification", "implementationName": "Resolution", "fields": [{ "name": "value", "label": "Resolution", "type": "select" }] },
-        { "implementation": "QualityModifierSpecification", "implementationName": "Quality Modifier", "fields": [{ "name": "value", "label": "Quality Modifier", "type": "select" }] },
-        { "implementation": "LanguageSpecification", "implementationName": "Language", "fields": [{ "name": "value", "label": "Language", "type": "select" }, { "name": "exceptLanguage", "label": "Except Language", "type": "checkbox" }] },
-        { "implementation": "IndexerFlagSpecification", "implementationName": "Indexer Flag", "fields": [{ "name": "value", "label": "Flag", "type": "select" }] },
-        { "implementation": "SizeSpecification", "implementationName": "Size", "fields": [{ "name": "min", "type": "number" }, { "name": "max", "type": "number" }] },
-        { "implementation": "ReleaseTypeSpecification", "implementationName": "Release Type", "fields": [{ "name": "value", "label": "Release Type", "type": "select" }] },
-        { "implementation": "YearSpecification", "implementationName": "Year", "fields": [{ "name": "min", "type": "number" }, { "name": "max", "type": "number" }] },
-        { "implementation": "AudioChannelsSpecification", "implementationName": "Audio Channels", "fields": [{ "name": "value", "label": "Regular Expression", "type": "textbox" }] }
-    ])))
-}
-
-pub async fn list_custom_formats(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
-) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
-    let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let rows = runtime.quality.list_custom_formats().await?;
-    Ok(Json(Value::Array(
-        rows.iter().map(|cf| cf_to_arr_json(cf, is_sonarr)).collect(),
-    )))
-}
-
-pub async fn get_custom_format(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
-    ArrId(id): ArrId,
-) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
-    let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let cf = runtime
-        .quality
-        .get_custom_format(CustomFormatId::new(id))
-        .await?;
-    Ok(Json(cf_to_arr_json(&cf, is_sonarr)))
-}
-
-pub async fn create_custom_format(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
-    Json(body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>), ArrError> {
-    let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let input = parse_cf_input(&body, is_sonarr)?;
-    let created = runtime.quality.create_custom_format(input).await?;
-    Ok((StatusCode::CREATED, Json(cf_to_arr_json(&created, is_sonarr))))
-}
-
-pub async fn update_custom_format(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
-    ArrId(id): ArrId,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ArrError> {
-    let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
-    let existing = runtime
-        .quality
-        .get_custom_format(CustomFormatId::new(id))
-        .await?;
-    let mut input = parse_cf_input(&body, is_sonarr)?;
-    input.description = existing.description;
-    let updated = runtime
-        .quality
-        .update_custom_format(CustomFormatId::new(id), input)
-        .await?;
-    Ok(Json(cf_to_arr_json(&updated, is_sonarr)))
-}
-
-pub async fn delete_custom_format(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
-    ArrAuditContext(audit_ctx): ArrAuditContext,
-    ArrId(id): ArrId,
-) -> Result<StatusCode, ArrError> {
-    runtime
-        .quality
-        .delete_custom_format(CustomFormatId::new(id))
-        .await?;
-    let _ = runtime
-        .auth
-        .record_audit(
-            Some(principal.user_id),
-            "custom_format.deleted",
-            None,
-            audit_ctx,
-            Some(json!({ "custom_format_id": id, "via": "arr_v3" })),
-        )
-        .await;
-    Ok(StatusCode::OK)
 }
 
 #[cfg(test)]
@@ -592,6 +511,25 @@ mod tests {
         assert!(arr_spec_to_condition(&json!(null), false).is_none());
         assert!(arr_spec_to_condition(&json!(42), false).is_none());
         assert!(arr_spec_to_condition(&json!("bad"), true).is_none());
+    }
+
+    #[test]
+    fn parse_cf_input_rejects_non_object_body_and_specs() {
+        assert!(parse_cf_input(&json!([]), false).is_err());
+        assert!(
+            parse_cf_input(
+                &json!({ "name": "Bad Spec", "specifications": [42] }),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cf_input(
+                &json!({ "name": "Bad Spec Type", "specifications": {} }),
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]

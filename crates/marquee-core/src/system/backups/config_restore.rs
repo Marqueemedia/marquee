@@ -11,13 +11,14 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use marquee_db::entities::{roles, root_folders, sessions};
+use marquee_db::entities::{roles, root_folders, sessions, settings};
 use marquee_domain::UserId;
 use marquee_domain::naming::MediaManagementConfig;
 use secrecy::ExposeSecret;
 use serde_json::Value;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
+use crate::acquisition::check_prowlarr_secret_origin_binding;
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::jobs::JobEngine;
@@ -121,6 +122,7 @@ impl SystemService {
         let mut restored_email_cfg: Option<EmailSettings> = None;
         let mut restored_meta_cfg: Option<MetadataSettings> = None;
         let mut restored_auto_cfg: Option<AutomationSettings> = None;
+        let mut restored_prowlarr_base_url: Option<String> = None;
 
         for row in &mut snapshot.settings {
             let key = row.key.trim();
@@ -223,6 +225,10 @@ impl SystemService {
                 restored_meta_cfg = serde_json::from_str(&row.value_text).ok();
             } else if key == CONFIG_KEY_AUTOMATION {
                 restored_auto_cfg = serde_json::from_str(&row.value_text).ok();
+            } else if key == "prowlarr.config" {
+                restored_prowlarr_base_url = serde_json::from_str::<Value>(&row.value_text)
+                    .ok()
+                    .and_then(|v| v.get("base_url").and_then(Value::as_str).map(str::to_string));
             }
         }
 
@@ -265,6 +271,8 @@ impl SystemService {
         let seen_meta_secrets = seen_keys.contains(CONFIG_KEY_METADATA_SECRETS);
         let seen_auto = seen_keys.contains(CONFIG_KEY_AUTOMATION);
         let seen_auto_secrets = seen_keys.contains(CONFIG_KEY_AUTOMATION_SECRETS);
+        let seen_prowlarr_config = seen_keys.contains("prowlarr.config");
+        let seen_prowlarr_api_key = seen_keys.contains("prowlarr.api_key");
         let has_recycle_bin = recycle_bin_to_check.is_some();
 
         let forward_auth_revoked = self
@@ -277,6 +285,7 @@ impl SystemService {
                 let restored_email_cfg = restored_email_cfg.clone();
                 let restored_meta_cfg = restored_meta_cfg.clone();
                 let restored_auto_cfg = restored_auto_cfg.clone();
+                let restored_prowlarr_base_url = restored_prowlarr_base_url.clone();
                 let prechecked_roots = prechecked_roots.clone();
                 Box::pin(async move {
                     let rows = rows_cell
@@ -460,6 +469,32 @@ impl SystemService {
                                     &auto_secrets,
                                     1,
                                 )
+                                .await?;
+                        }
+                    }
+                    if seen_prowlarr_config
+                        && !seen_prowlarr_api_key
+                        && let Some(ref next_base_url) = restored_prowlarr_base_url
+                    {
+                        let prev_base_url = config_store
+                            .get_json_tx::<Value>(tx, "prowlarr.config")
+                            .await?
+                            .and_then(|v| {
+                                v.get("base_url").and_then(Value::as_str).map(str::to_string)
+                            })
+                            .unwrap_or_default();
+                        let has_stored_key = config_store
+                            .get_secret_tx(tx, "prowlarr.api_key")
+                            .await?
+                            .is_some_and(|s| !s.expose_secret().trim().is_empty());
+                        if check_prowlarr_secret_origin_binding(
+                            &prev_base_url,
+                            next_base_url,
+                            has_stored_key,
+                            false,
+                        )? {
+                            settings::Entity::delete_by_id("prowlarr.api_key".to_string())
+                                .exec(tx)
                                 .await?;
                         }
                     }

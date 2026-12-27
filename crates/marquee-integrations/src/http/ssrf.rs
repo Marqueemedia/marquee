@@ -1,17 +1,77 @@
-//! SSRF protection, DNS-rebinding-safe resolver, and base-URL validation helpers.
+//! SSRF protection, DNS-rebinding-safe resolvers, and base-URL validation helpers.
 //!
-//! Owns cloud-metadata/link-local IP blocking, `MetadataSafeDnsResolver`, `validate_base_url`,
-//! and `same_url_origin`. Does *not* own secret redaction (`http::redact`) or pooled HTTP client
-//! construction (`http::mod`).
-//! Invariant: blocks link-local/cloud-metadata IPv4/IPv6 (including IPv4-mapped IPv6) at both
-//! URL pre-flight and DNS resolution time while permitting operator LAN/Docker hosts.
+//! Owns cloud-metadata/link-local IP blocking, IPv6-transition unwrapping, `MetadataSafeDnsResolver`,
+//! `PublicOnlyDnsResolver`, `validate_base_url`, `validate_public_backchannel_url`,
+//! `validate_redirect_target`, and `same_url_origin`. Does *not* own secret redaction
+//! (`http::redact`), body readers (`http::body`), or pooled HTTP client construction (`http::client`).
+//! Invariant: blocks link-local/cloud-metadata IPv4/IPv6 (including NAT64/6to4/Teredo/SIIT/mapped)
+//! at both URL pre-flight and DNS resolution time while permitting operator LAN/Docker hosts.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, Result, bail};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
 
+/// Extracts an embedded IPv4 address from IPv6 transition/mapping encodings:
+/// IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), local-use NAT64 (`64:ff9b:1::/48`),
+/// SIIT (`::ffff:0:0:0/96`), deprecated IPv4-compatible (`::/96`, excluding `::` and `::1`),
+/// 6to4 (`2002::/16`), and Teredo (`2001:0000::/32`).
+fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let seg = v6.segments();
+    let is_v4_mapped = seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0xffff;
+    let is_nat64 = seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0;
+    let is_local_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+    let is_siit = seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0xffff
+        && seg[5] == 0;
+    let is_ipv4_compat = seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+        && !v6.is_loopback()
+        && !v6.is_unspecified();
+    if is_v4_mapped || is_nat64 || is_local_nat64 || is_siit || is_ipv4_compat {
+        return Some(Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        ));
+    }
+    if seg[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        ));
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return Some(Ipv4Addr::new(
+            !((seg[6] >> 8) as u8),
+            !((seg[6] & 0xff) as u8),
+            !((seg[7] >> 8) as u8),
+            !((seg[7] & 0xff) as u8),
+        ));
+    }
+    None
+}
 
 fn is_blocked_metadata_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
@@ -23,8 +83,22 @@ fn is_blocked_metadata_v4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
 }
 
+fn is_non_public_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    is_blocked_metadata_v4(v4)
+        || v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_documentation()
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // deprecated 6to4 relay 192.88.99.0/24
+        || (o[0] == 198 && matches!(o[1], 18 | 19)) // benchmarking 198.18.0.0/15
+        || o[0] >= 240 // reserved Class E 240.0.0.0/4
+}
+
 /// Returns true if an IP address belongs to cloud instance metadata, link-local,
-/// unspecified, multicast, broadcast, or NAT64/SIIT ranges embedding those IPv4s.
+/// unspecified, multicast, broadcast, or NAT64/6to4/Teredo/SIIT ranges embedding those IPv4s.
 pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => is_blocked_metadata_v4(v4),
@@ -38,64 +112,40 @@ pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
             {
                 return true;
             }
-            // NAT64 well-known prefix 64:ff9b::/96, local-use NAT64 64:ff9b:1::/48,
-            // SIIT ::ffff:0:0/96, or deprecated IPv4-compatible ::/96 (excluding :: and ::1).
-            let is_nat64 = seg[0] == 0x0064
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0;
-            let is_local_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
-            let is_siit = seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0xffff
-                && seg[5] == 0;
-            let is_ipv4_compat = seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-                && !v6.is_loopback()
-                && !v6.is_unspecified();
-            if is_nat64 || is_local_nat64 || is_siit || is_ipv4_compat {
-                let embedded = Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    (seg[6] & 0xff) as u8,
-                    (seg[7] >> 8) as u8,
-                    (seg[7] & 0xff) as u8,
-                );
-                return is_blocked_metadata_v4(embedded);
-            }
-            // 6to4 prefix 2002::/16 embeds IPv4 in segments 1..=2.
-            if seg[0] == 0x2002 {
-                let embedded = Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    (seg[1] & 0xff) as u8,
-                    (seg[2] >> 8) as u8,
-                    (seg[2] & 0xff) as u8,
-                );
-                return is_blocked_metadata_v4(embedded);
-            }
-            // Teredo prefix 2001:0000::/32 embeds bitwise-inverted IPv4 in segments 6..=7.
-            if seg[0] == 0x2001 && seg[1] == 0x0000 {
-                let embedded = Ipv4Addr::new(
-                    !((seg[6] >> 8) as u8),
-                    !((seg[6] & 0xff) as u8),
-                    !((seg[7] >> 8) as u8),
-                    !((seg[7] & 0xff) as u8),
-                );
-                return is_blocked_metadata_v4(embedded);
-            }
-            false
+            extract_embedded_ipv4(v6).is_some_and(is_blocked_metadata_v4)
         }
     }
 }
 
-/// Custom error returned by `MetadataSafeDnsResolver` so callers (such as `resolve_torrent_payload`)
+/// Returns `true` if `ip` is a private, loopback, CGNAT, link-local, ULA, site-local, discard,
+/// benchmarking, ORCHID, NAT64/6to4/Teredo/SIIT-wrapped non-public, unspecified, multicast,
+/// or broadcast IP address (i.e. NOT globally routable public space).
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    if is_blocked_metadata_ip(ip) {
+        return true;
+    }
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => is_non_public_v4(v4),
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if v6.is_loopback()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // discard-only 100::/64
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // local-use NAT64 64:ff9b:1::/48
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // benchmarking 2001:2::/48
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010) // ORCHID 2001:10::/28
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // ORCHIDv2 2001:20::/28
+            {
+                return true;
+            }
+            extract_embedded_ipv4(v6).is_some_and(is_non_public_v4)
+        }
+    }
+}
+
+/// Custom error returned by DNS resolvers so callers (such as `resolve_torrent_payload`)
 /// can distinguish SSRF policy blocks from ordinary network errors and never fall back.
 #[derive(Debug)]
 pub struct SsrfBlockedError(pub String);
@@ -137,6 +187,16 @@ pub fn reject_blocked_metadata_addrs(addrs: &[SocketAddr]) -> Result<()> {
     Ok(())
 }
 
+fn normalized_host(parsed: &Url) -> Result<String> {
+    Ok(parsed
+        .host_str()
+        .context("URL is missing a host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase())
+}
+
 /// Pre-flight DNS SSRF check for user-supplied HTTP(S) URLs (and redirect targets).
 ///
 /// Enforces HTTP(S) scheme + cloud metadata hostname/IP blocking, then resolves domain names
@@ -146,12 +206,7 @@ pub async fn resolve_and_check_ssrf(raw_url: &str) -> Result<Url> {
     reject_cloud_metadata_url(raw_url)
         .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
     let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
-    let host = parsed
-        .host_str()
-        .context("URL is missing a host")?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
+    let host = normalized_host(&parsed)?;
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_metadata_ip(ip) {
             return Err(anyhow::Error::new(SsrfBlockedError(
@@ -161,7 +216,7 @@ pub async fn resolve_and_check_ssrf(raw_url: &str) -> Result<Url> {
         return Ok(parsed);
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let resolved = tokio::net::lookup_host((host, port))
+    let resolved = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|_| anyhow::anyhow!("Failed to resolve target hostname"))?;
     let addrs: Vec<SocketAddr> = resolved.collect();
@@ -176,16 +231,17 @@ pub async fn resolve_and_check_ssrf(raw_url: &str) -> Result<Url> {
 ///
 /// When a request uses a proxy, `reqwest` sends the target hostname to the proxy instead of
 /// invoking `MetadataSafeDnsResolver` on the target host. This helper checks literal metadata
-/// hosts/IPs and resolves domain names locally via `tokio::net::lookup_host`, failing closed
-/// with `SsrfBlockedError` if any resolved A/AAAA record is a blocked cloud metadata / link-local IP.
+/// hosts/IPs (with trailing-dot normalization) and resolves domain names locally via
+/// `tokio::net::lookup_host`, failing closed with `SsrfBlockedError` if any resolved A/AAAA
+/// record is a blocked cloud metadata / link-local IP (or if resolution returns an empty set).
+/// Local DNS lookup errors are logged and permitted so split-horizon VPN/Gluetun/`.onion`
+/// hostnames resolved exclusively by the proxy continue to work (direct non-proxied callers
+/// use [`resolve_and_check_ssrf`], which remains strictly fail-closed on DNS errors).
 pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
-    reject_cloud_metadata_url(raw_url).map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
+    reject_cloud_metadata_url(raw_url)
+        .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
     let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
-    let host = parsed
-        .host_str()
-        .context("URL is missing a host")?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let host = normalized_host(&parsed)?;
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_metadata_ip(ip) {
             return Err(anyhow::Error::new(SsrfBlockedError(
@@ -194,10 +250,26 @@ pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
         }
         return Ok(());
     }
+    // `.onion` addresses cannot resolve on standard local DNS and are exclusively routed by Tor/SOCKS5h.
+    if host.ends_with(".onion") {
+        return Ok(());
+    }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(resolved) = tokio::net::lookup_host((host, port)).await {
-        let addrs: Vec<SocketAddr> = resolved.collect();
-        reject_blocked_metadata_addrs(&addrs)?;
+    match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(resolved) => {
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                bail!("Proxy target hostname resolved to no addresses");
+            }
+            reject_blocked_metadata_addrs(&addrs)?;
+        }
+        Err(err) => {
+            tracing::debug!(
+                host = %host,
+                error = %err,
+                "local DNS lookup failed for proxied target; allowing proxy-side resolution"
+            );
+        }
     }
     Ok(())
 }
@@ -236,7 +308,7 @@ impl Resolve for MetadataSafeDnsResolver {
 }
 
 /// Custom DNS resolver for public-origin fetches that blocks both cloud metadata endpoints
-/// and any non-public IP (loopback, RFC1918, CGNAT, link-local, ULA, documentation, etc.),
+/// and any non-public IP (loopback, RFC1918, CGNAT, link-local, ULA, transition encodings, etc.),
 /// preventing DNS-rebinding TOCTOU pivots into internal services.
 #[derive(Debug, Default)]
 pub(super) struct PublicOnlyDnsResolver;
@@ -252,10 +324,12 @@ impl Resolve for PublicOnlyDnsResolver {
                 .trim_end_matches('.')
                 .to_ascii_lowercase();
             if is_blocked_metadata_hostname(&clean)
+                || !clean.contains('.')
                 || clean == "localhost"
                 || clean.ends_with(".localhost")
                 || clean.ends_with(".local")
                 || clean.ends_with(".internal")
+                || clean.ends_with(".home.arpa")
             {
                 return Err(Box::new(SsrfBlockedError(
                     "Blocked public-origin DNS resolution targeting local or metadata host"
@@ -392,31 +466,8 @@ pub fn reject_url_credentials(url: &Url) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` if `ip` is a private, loopback, CGNAT, link-local, ULA, unspecified,
-/// multicast, or broadcast IP address (i.e. NOT globally routable public space).
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    if is_blocked_metadata_ip(ip) {
-        return true;
-    }
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_documentation()
-                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            v6.is_loopback()
-                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
-        }
-    }
-}
-
-/// Returns `true` if `url` points at a public hostname or public literal IP (not RFC1918/loopback/local).
+/// Returns `true` if `url` points at a public hostname or public literal IP (not RFC1918,
+/// loopback, single-label Docker/LAN hostnames, `.local`, `.internal`, or `.home.arpa`).
 pub fn is_public_origin_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -430,26 +481,38 @@ pub fn is_public_origin_url(url: &Url) -> bool {
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return !is_non_public_ip(ip);
     }
+    if !clean.contains('.') {
+        return false;
+    }
     !(clean == "localhost"
         || clean.ends_with(".localhost")
         || clean.ends_with(".local")
-        || clean.ends_with(".internal"))
+        || clean.ends_with(".internal")
+        || clean.ends_with(".home.arpa"))
 }
 
 /// Enforces that a discovered back-channel URL (e.g. OIDC `token_endpoint`, `jwks_uri`, or
-/// `userinfo_endpoint` advertised by a public issuer) targets a public host and resolves
-/// exclusively to globally routable IP addresses.
+/// `userinfo_endpoint` advertised by a public issuer) uses HTTP(S), has no embedded credentials,
+/// targets a public host, and resolves exclusively to globally routable IP addresses.
 pub async fn validate_public_backchannel_url(url: &Url) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(anyhow::Error::new(SsrfBlockedError(format!(
+            "Unsupported back-channel URL scheme '{}'",
+            url.scheme()
+        ))));
+    }
+    reject_url_credentials(url).map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
     if !is_public_origin_url(url) {
         return Err(anyhow::Error::new(SsrfBlockedError(
             "Blocked public-to-private back-channel endpoint".to_string(),
         )));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Back-channel URL is missing a host"))?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let host = normalized_host(url)?;
+    if is_blocked_metadata_hostname(&host) {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Blocked back-channel metadata endpoint".to_string(),
+        )));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_non_public_ip(ip) {
             return Err(anyhow::Error::new(SsrfBlockedError(
@@ -459,7 +522,7 @@ pub async fn validate_public_backchannel_url(url: &Url) -> Result<()> {
         return Ok(());
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|_| anyhow::anyhow!("Failed to resolve back-channel endpoint hostname"))?
         .collect();
@@ -477,7 +540,8 @@ pub async fn validate_public_backchannel_url(url: &Url) -> Result<()> {
 }
 
 /// Validates an HTTP redirect target against SSRF, DNS-rebinding public-to-private pivots,
-/// `https` -> `http` downgrades, control characters, and embedded credentials.
+/// `https` -> `http` downgrades, control characters, and embedded credentials in a single
+/// DNS lookup.
 pub async fn validate_redirect_target(
     current: &Url,
     raw_location: &str,
@@ -504,58 +568,54 @@ pub async fn validate_redirect_target(
     }
     reject_url_credentials(&next)
         .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
+    reject_cloud_metadata_url(next.as_str())
+        .map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
 
-    let checked = resolve_and_check_ssrf(next.as_str()).await?;
-    if started_public {
-        let host = checked
-            .host_str()
-            .context("Redirect URL is missing a host")?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.');
-        if is_blocked_metadata_hostname(host) || !is_public_origin_url(&checked) {
-            return Err(anyhow::Error::new(SsrfBlockedError(
-                "Blocked redirect from public origin to private or local host".to_string(),
-            )));
-        }
-        if let Ok(ip) = host.parse::<IpAddr>() {
+    let host = normalized_host(&next)?;
+    if started_public && (is_blocked_metadata_hostname(&host) || !is_public_origin_url(&next)) {
+        return Err(anyhow::Error::new(SsrfBlockedError(
+            "Blocked redirect from public origin to private or local host".to_string(),
+        )));
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if started_public {
             if is_non_public_ip(ip) {
                 return Err(anyhow::Error::new(SsrfBlockedError(
                     "Blocked redirect from public origin to non-public IP".to_string(),
                 )));
             }
-        } else {
-            let port = checked.port_or_known_default().unwrap_or(80);
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| anyhow::anyhow!("Failed to resolve redirect hostname"))?
-                .collect();
-            if addrs.is_empty() {
-                bail!("Redirect hostname resolved to no addresses");
+        } else if is_blocked_metadata_ip(ip) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Target address is in a blocked cloud metadata / link-local range".to_string(),
+            )));
+        }
+        return Ok(next);
+    }
+
+    let port = next.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| anyhow::anyhow!("Failed to resolve redirect hostname"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("Redirect hostname resolved to no addresses");
+    }
+    for addr in &addrs {
+        if started_public {
+            if is_non_public_ip(addr.ip()) {
+                return Err(anyhow::Error::new(SsrfBlockedError(
+                    "Blocked redirect from public origin to hostname resolving to private/local IP"
+                        .to_string(),
+                )));
             }
-            for addr in &addrs {
-                if is_non_public_ip(addr.ip()) {
-                    return Err(anyhow::Error::new(SsrfBlockedError(
-                        "Blocked redirect from public origin to hostname resolving to private/local IP"
-                            .to_string(),
-                    )));
-                }
-            }
+        } else if is_blocked_metadata_ip(addr.ip()) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Resolved address is in a blocked cloud metadata / link-local range".to_string(),
+            )));
         }
     }
-    Ok(checked)
-}
-
-/// Serde helper that treats explicit JSON `null` identically to a missing field for `Default` types.
-pub(crate) fn deserialize_null_default<'de, D, T>(
-    deserializer: D,
-) -> std::result::Result<T, D::Error>
-where
-    T: Default + serde::Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    let opt = <Option<T> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
+    Ok(next)
 }
 
 /// Returns true iff both URLs parse cleanly and share the exact same scheme, host, and effective port.
@@ -582,66 +642,5 @@ pub fn same_url_origin(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn validate_redirect_target_blocks_downgrade_credentials_controls_and_private_ips() {
-        let public_https = Url::parse("https://api.example.com/v1/resource").unwrap();
-
-        assert!(
-            validate_redirect_target(&public_https, "http://cdn.example.com/file", true)
-                .await
-                .is_err(),
-            "https -> http downgrade must be blocked"
-        );
-        assert!(
-            validate_redirect_target(
-                &public_https,
-                "https://user:pass@cdn.example.com/file",
-                true
-            )
-            .await
-            .is_err(),
-            "embedded credentials in redirect target must be blocked"
-        );
-        assert!(
-            validate_redirect_target(
-                &public_https,
-                "https://cdn.example.com/file\r\nX-Injected: 1",
-                true
-            )
-            .await
-            .is_err(),
-            "control characters in Location header must be blocked"
-        );
-        assert!(
-            validate_redirect_target(&public_https, "https://127.0.0.1/internal", true)
-                .await
-                .is_err(),
-            "redirect from public origin to loopback IP must be blocked"
-        );
-        assert!(
-            validate_redirect_target(&public_https, "https://10.0.0.5/internal", true)
-                .await
-                .is_err(),
-            "redirect from public origin to RFC1918 private IP must be blocked"
-        );
-        assert!(
-            validate_redirect_target(&public_https, "https://100.64.0.1/internal", true)
-                .await
-                .is_err(),
-            "redirect from public origin to CGNAT IP must be blocked"
-        );
-        assert!(
-            validate_redirect_target(&public_https, "https://169.254.169.254/latest", false)
-                .await
-                .is_err(),
-            "redirect to cloud metadata IP must always be blocked"
-        );
-        let ok = validate_redirect_target(&public_https, "https://8.8.8.8/ok", true)
-            .await
-            .unwrap();
-        assert_eq!(ok.as_str(), "https://8.8.8.8/ok");
-    }
-}
+#[path = "ssrf_tests.rs"]
+mod tests;

@@ -333,6 +333,10 @@ define_perm_extractor!(
     pub struct RequireLibraryManage(AuthUser, ["library.manage"]);
 );
 define_perm_extractor!(
+    /// Authenticated principal with `queue.view`, enforced before Path/Query/JSON extraction.
+    pub struct RequireQueueView(AuthUser, ["queue.view"]);
+);
+define_perm_extractor!(
     /// Authenticated principal with `queue.manage`, enforced before JSON body extraction.
     pub struct RequireQueueManage(AuthUser, ["queue.manage"]);
 );

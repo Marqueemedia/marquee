@@ -26,7 +26,8 @@ use crate::media::{
     load_target_detail_and_item_map, movie_to_arr_json, series_to_arr_json,
 };
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireQueueManage, ArrScope,
+    ArrScopeExt,
 };
 
 use super::{
@@ -527,6 +528,7 @@ pub async fn list_history_series(
 pub async fn mark_history_failed(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrRequireQueueManage(principal): ArrRequireQueueManage,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
@@ -555,6 +557,7 @@ pub async fn mark_history_failed(
         .acquisition
         .mark_history_failed(ActivityHistoryId::new(id))
         .await?;
+    let mut search_job_id = None;
     if let Some(tid) = res.version_target_id {
         let mut payload = json!({
             "version_target_id": tid.as_i64(),
@@ -565,7 +568,7 @@ pub async fn mark_history_failed(
         {
             obj.insert("library_id".to_string(), json!(lib_id.as_i64()));
         }
-        let _ = runtime
+        match runtime
             .jobs
             .enqueue(EnqueueJobRequest {
                 kind: JOB_TARGET_SEARCH.to_string(),
@@ -576,8 +579,34 @@ pub async fn mark_history_failed(
                 max_attempts: 1,
                 created_by_user_id: Some(principal.user_id),
             })
-            .await;
+            .await
+        {
+            Ok(enqueued) => search_job_id = Some(enqueued.job_id.as_i64()),
+            Err(err) => {
+                tracing::warn!(
+                    history_id = id,
+                    version_target_id = tid.as_i64(),
+                    error = %err,
+                    "arr_v3 failed to enqueue follow-up search job after marking history failed"
+                );
+            }
+        }
     }
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.history_marked_failed",
+            None,
+            audit_ctx,
+            Some(json!({
+                "history_id": id,
+                "search_job_id": search_job_id,
+                "via": "arr_v3",
+                "scope": scope.scope_tag(),
+            })),
+        )
+        .await;
     Ok(Json(json!({})))
 }
 

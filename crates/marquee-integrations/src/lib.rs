@@ -24,10 +24,11 @@ pub mod resilience;
 pub mod update_check;
 
 pub use artwork::{
-    ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, BANNER_MAX_H, BANNER_MAX_W, CLEARLOGO_MAX_H,
-    CLEARLOGO_MAX_W, FANART_MAX_H, FANART_MAX_W, FetchedArtwork, JPEG_QUALITY,
-    MAX_ARTWORK_DOWNLOAD_BYTES, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION, POSTER_MAX_H,
-    POSTER_MAX_W, ProcessedArtworkVariant, ProxyImageResult, fetch_and_process_artwork,
+    ARTWORK_FETCH_TIMEOUT, ArtworkFetchError, ArtworkFetchPolicy, BANNER_MAX_H, BANNER_MAX_W,
+    CLEARLOGO_MAX_H, CLEARLOGO_MAX_W, FANART_MAX_H, FANART_MAX_W, FetchedArtwork, JPEG_QUALITY,
+    MAX_ARTWORK_DOWNLOAD_BYTES, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
+    POSTER_MAX_H, POSTER_MAX_W, ProcessedArtworkVariant, ProxyImageResult,
+    fetch_and_process_artwork, fetch_and_process_artwork_with_policy,
     fetch_and_process_proxy_image, process_artwork_bytes,
 };
 pub use auth_providers::{
@@ -134,7 +135,7 @@ pub use quality_sync::{
     fetch_bad_groups_feed_with_resilience, map_arr_numeric_field, map_trash_implementation,
     match_release_to_seadex, slug_from_url, slugify,
 };
-pub use resilience::{HttpResilience, TransientError, is_transient_status};
+pub use resilience::{HttpResilience, is_transient_status};
 pub use update_check::{
     BranchUpdateFetchResult, BranchUpdateInfo, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE,
     DEFAULT_UPDATE_REPO_NAME, DEFAULT_UPDATE_REPO_OWNER, RemoteChangelogEntry,

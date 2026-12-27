@@ -19,8 +19,9 @@ mod system;
 
 pub use auth::{ArrClientIp, FailedCredentialLimiter};
 pub use extractors::{
-    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireAnyCommandPermission,
-    ArrRequireLibraryDelete, ArrRequireLibraryManage, ArrRequireLibraryManageAndSystemSettings,
+    ArrAuditContext, ArrError, ArrId, ArrMediaCoverPath, ArrPrincipal, ArrProxyCoverPath,
+    ArrQuery, ArrRequireAnyCommandPermission, ArrRequireCommandRead, ArrRequireLibraryDelete,
+    ArrRequireLibraryManage, ArrRequireLibraryManageAndSystemSettings, ArrRequireLibraryView,
     ArrRequireQueueManage, ArrRequireSystemSettings, ArrScope, ArrScopeExt,
 };
 pub(crate) use extractors::{resolve_scope_media_types, scope_is_sonarr};

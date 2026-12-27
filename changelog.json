@@ -1,5 +1,23 @@
 [
   {
+    "version": "2.0.0-rc.25",
+    "date": "2026-12-27",
+    "title": "HTTP Transport, Indexers, Local Artwork & Quality Routes Hardening",
+    "new": [],
+    "improved": [
+      "Split oversized HTTP, indexer, acquisition, artwork, and quality modules into cohesive submodules (http/{body,client,redact/}, indexers/{client/transport,prowlarr/}, acquisition/{validation/,indexers/}, artwork/{slots,revisions,sidecar/writer}, routes/acquisition/{indexers/,queue/}, routes/quality/sync/, marquee-arr-v3/quality/custom_formats/) so every audited non-test source file stays well below 800 lines",
+      "Hardened outbound HTTP/SSRF transport, resilience, indexers, Prowlarr sync, Cross-Seed, update checks, and acquisition validation/routes with DNS/redirect checks, secret redaction, bounded readers, and migration m0030 widening indexers.base_url to TEXT for dual SQLite/PostgreSQL parity",
+      "Hardened local artwork caching and sidecars with PublicOnly SSRF/redirect/16 MP pixel guards, cancellable resilience, PG advisory slot locking, m0031 'evicted' state avoiding sync thrashing, v2 expiring lowercase-hex HMAC proxy tokens, byte-weighted 32 MiB proxy cache with single-flight coalescing and clear-cache invalidation, TOCTOU-safe orphan pruning, and non-replacing sidecar writes",
+      "Hardened native and Arr v3 quality and mediacover routes with pre-path/pre-body RBAC extractors, JsonObject/body.is_object() validation, SecretString GitHub sync tokens, spawn_blocking scoring/raw-import parsing with a 256 KiB payload cap, ops/interactive rate limits, redacted audit logs, and complete OpenAPI ErrorEnvelope annotations"
+    ],
+    "fixed": [
+      "Fixed on-demand artwork prefetch failing immediately when colliding with a background drain fetching the same row by adding ProcessRowOutcome::AlreadyActive with bounded waiting and ReadDb state confirmation",
+      "Fixed MediaCover library-scoped middleware exposing a 404-vs-403 library-existence oracle to callers without any Arr v3 permission",
+      "Fixed Arr v3 quality endpoints silently falling back on items: [], ignoring malformed specifications/formatItems, or coercing invalid preferredProtocol and negative delays instead of returning 400 Bad Request",
+      "Fixed artwork stats() SeaORM aggregation and prune_orphans TOCTOU safety, export_import_sidecars stale non-cached disk exports, and clone-advanced silently ignoring malformed JSON bodies"
+    ]
+  },
+  {
     "version": "2.0.0-rc.24",
     "date": "2026-12-27",
     "title": "Settings, DB Pools, Crypto & Server Edge Hardening",

@@ -17,7 +17,8 @@ use marquee_domain::QualityDefinitionId;
 
 use super::{canonical_quality_id, quality_object_json};
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrRequireSystemSettings, ArrScope, ArrScopeExt, scope_is_sonarr,
+    ArrAuditContext, ArrError, ArrId, ArrRequireLibraryView, ArrRequireSystemSettings, ArrScope,
+    ArrScopeExt, scope_is_sonarr,
 };
 
 const MAX_BULK_QUALITY_DEFINITIONS: usize = 200;
@@ -102,10 +103,9 @@ fn qdef_to_arr_json(d: &QualityDefinitionView) -> Value {
 
 pub async fn list_quality_definitions(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrScopeExt(scope): ArrScopeExt,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let filter = scope_definition_filter(is_sonarr, scope);
     let defs = runtime
@@ -120,10 +120,9 @@ pub async fn list_quality_definitions(
 pub async fn get_quality_definition(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let filter = scope_definition_filter(is_sonarr, scope);
     let defs = runtime
@@ -140,7 +139,8 @@ pub async fn get_quality_definition(
 pub async fn update_quality_definition(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -160,13 +160,29 @@ pub async fn update_quality_definition(
         .quality
         .update_quality_definition(QualityDefinitionId::new(id), input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "quality_definition.updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "quality_definition_id": updated.id.as_i64(),
+                "quality_name": updated.quality_name,
+                "media_type": updated.media_type,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(qdef_to_arr_json(&updated)))
 }
 
 pub async fn bulk_update_quality_definitions(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     Json(items): Json<Vec<Value>>,
 ) -> Result<Json<Value>, ArrError> {
     if items.len() > MAX_BULK_QUALITY_DEFINITIONS {
@@ -214,6 +230,19 @@ pub async fn bulk_update_quality_definitions(
         .quality
         .bulk_update_quality_definitions(updates)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "quality_definition.bulk_updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "count": updated.len(),
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(Value::Array(
         updated.iter().map(qdef_to_arr_json).collect(),
     )))

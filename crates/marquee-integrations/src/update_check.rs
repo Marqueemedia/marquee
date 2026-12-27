@@ -10,7 +10,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::http::{HttpClientFactory, read_limited_json, read_limited_text};
+use crate::http::{
+    HttpClientFactory, is_public_origin_url, read_limited_json, read_limited_text,
+    validate_base_url, validate_redirect_target,
+};
 
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
@@ -20,7 +23,8 @@ pub const DEFAULT_UPDATE_REPO_NAME: &str = "marquee";
 const MAX_BRANCH_LEN: usize = 64;
 const MAX_GITHUB_JSON_BYTES: usize = 512 * 1024;
 const MAX_CARGO_TOML_BYTES: usize = 256 * 1024;
-const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_COMMIT_MSG_CHARS: usize = 256;
+const MAX_UPDATE_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteChangelogEntry {
@@ -131,18 +135,11 @@ fn validate_repo_segment(raw: &str, label: &str) -> Result<String, String> {
 }
 
 fn validate_clean_base_url(raw: &str, label: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let parsed = url::Url::parse(trimmed).map_err(|_| format!("Invalid {label} URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("{label} must use http:// or https://"));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!("{label} must not contain embedded credentials"));
-    }
-    if parsed.origin().ascii_serialization() == "null" {
-        return Err(format!("{label} must have a valid host"));
-    }
-    Ok(trimmed.to_string())
+    validate_base_url(trimmed, "").map_err(|e| format!("Invalid {label}: {e}"))
 }
 
 /// Extracts `version = "..."` from `[workspace.package]` (or `[package]`) in a `Cargo.toml`.
@@ -153,8 +150,10 @@ pub fn parse_workspace_cargo_version(toml_text: &str) -> Option<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_pkg_section = line == "[workspace.package]" || line == "[package]";
+        let header_candidate = line.split('#').next().unwrap_or("").trim();
+        if header_candidate.starts_with('[') && header_candidate.ends_with(']') {
+            in_pkg_section =
+                header_candidate == "[workspace.package]" || header_candidate == "[package]";
             continue;
         }
         if !in_pkg_section {
@@ -195,9 +194,72 @@ fn sanitize_commit_url(raw: Option<String>) -> Option<String> {
         return None;
     }
     match parsed.scheme() {
-        "https" | "http" => Some(candidate),
+        "https" | "http" => Some(parsed.to_string()),
         _ => None,
     }
+}
+
+async fn send_update_get(
+    http: &HttpClientFactory,
+    initial_url: &str,
+    if_none_match: Option<&str>,
+    github_api_headers: bool,
+) -> Result<reqwest::Response, String> {
+    let mut current = url::Url::parse(initial_url).map_err(|_| "Invalid update URL".to_string())?;
+    let mut entered_public = is_public_origin_url(&current);
+    for hop in 0..=MAX_UPDATE_REDIRECTS {
+        let client = if entered_public {
+            http.get_or_build_public_only_no_redirects(false, None)
+                .await
+        } else {
+            http.get_or_build_no_redirects(false, None).await
+        }
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+        let mut req = client
+            .get(current.as_str())
+            .timeout(Duration::from_secs(10));
+        if github_api_headers {
+            req = req
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+        }
+        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("GitHub request failed: {}", e.without_url()))?;
+
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            if hop == MAX_UPDATE_REDIRECTS {
+                return Err("GitHub exceeded maximum redirect hops".to_string());
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "GitHub redirect omitted Location header".to_string())?;
+            let next = validate_redirect_target(&current, loc, entered_public)
+                .await
+                .map_err(|e| format!("Blocked unsafe GitHub redirect: {e}"))?;
+            entered_public |= is_public_origin_url(&next);
+            current = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("GitHub exceeded maximum redirect hops".to_string())
 }
 
 /// Fetches the latest commit metadata and Cargo workspace version for `branch` from GitHub.
@@ -219,23 +281,8 @@ pub async fn check_github_branch_update(
     let owner = validate_repo_segment(owner, "owner")?;
     let repo = validate_repo_segment(repo, "repo")?;
     let encoded_branch = encode_branch_segments(&branch);
-    let client = http
-        .default_client()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-
     let commit_url = format!("{api_base}/repos/{owner}/{repo}/commits/{encoded_branch}");
-    let mut req = client
-        .get(&commit_url)
-        .timeout(UPDATE_CHECK_TIMEOUT)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("GitHub request failed: {}", e.without_url()))?;
+    let resp = send_update_get(http, &commit_url, if_none_match, true).await?;
 
     let response_etag = resp
         .headers()
@@ -266,7 +313,11 @@ pub async fn check_github_branch_update(
         .await
         .map_err(|e| format!("Failed to parse GitHub commit response: {e}"))?;
 
-    let short_sha: String = commit_data.sha.chars().take(12).collect();
+    let trimmed_sha = commit_data.sha.trim();
+    if trimmed_sha.is_empty() || !trimmed_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("GitHub returned an invalid commit SHA".to_string());
+    }
+    let short_sha: String = trimmed_sha.chars().take(12).collect();
     let latest_commit_message = commit_data
         .commit
         .as_ref()
@@ -274,7 +325,7 @@ pub async fn check_github_branch_update(
         .and_then(|m| m.lines().next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| s.chars().take(MAX_COMMIT_MSG_CHARS).collect::<String>());
     let latest_commit_date = commit_data.commit.as_ref().and_then(|c| {
         c.committer
             .as_ref()
@@ -284,17 +335,15 @@ pub async fn check_github_branch_update(
 
     // Best-effort concurrent fetch of Cargo.toml (workspace version) and changelog.json (notes).
     // Pin to the exact commit SHA when valid hex to avoid Fastly CDN 5-minute branch skew.
-    let raw_ref = if commit_data.sha.len() == 40
-        && commit_data.sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        commit_data.sha.as_str()
+    let raw_ref = if trimmed_sha.len() == 40 {
+        trimmed_sha
     } else {
         encoded_branch.as_str()
     };
     let raw_url = format!("{raw_base}/{owner}/{repo}/{raw_ref}/Cargo.toml");
     let changelog_url = format!("{raw_base}/{owner}/{repo}/{raw_ref}/changelog.json");
     let cargo_fut = async {
-        match client.get(&raw_url).timeout(UPDATE_CHECK_TIMEOUT).send().await {
+        match send_update_get(http, &raw_url, None, false).await {
             Ok(r) if r.status().is_success() => read_limited_text(r, MAX_CARGO_TOML_BYTES)
                 .await
                 .ok()
@@ -303,12 +352,7 @@ pub async fn check_github_branch_update(
         }
     };
     let changelog_fut = async {
-        match client
-            .get(&changelog_url)
-            .timeout(UPDATE_CHECK_TIMEOUT)
-            .send()
-            .await
-        {
+        match send_update_get(http, &changelog_url, None, false).await {
             Ok(r) if r.status().is_success() => {
                 read_limited_json::<Vec<RemoteChangelogEntry>>(r, MAX_CARGO_TOML_BYTES)
                     .await
@@ -405,5 +449,52 @@ version = "2.1.0+build#1" # trailing
             None
         );
         assert_eq!(sanitize_commit_url(Some("not-a-url".into())), None);
+        assert_eq!(
+            sanitize_commit_url(Some("https://github.com/org/repo/commit/ab\ncd".into())).as_deref(),
+            Some("https://github.com/org/repo/commit/abcd")
+        );
+    }
+
+    #[test]
+    fn parses_workspace_cargo_version_with_table_header_comments() {
+        let sample = r#"
+[workspace.package] # meta
+version = "2.2.0"
+
+[workspace.dependencies] # deps
+version = "9.9.9"
+"#;
+        assert_eq!(parse_workspace_cargo_version(sample).as_deref(), Some("2.2.0"));
+    }
+
+    #[tokio::test]
+    async fn update_check_blocks_metadata_ip_and_query_base_url() {
+        let http = HttpClientFactory::new_default();
+        assert!(
+            check_github_branch_update(
+                &http,
+                "http://169.254.169.254",
+                "https://raw.githubusercontent.com",
+                "Marqueemedia",
+                "marquee",
+                "develop",
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            check_github_branch_update(
+                &http,
+                "https://api.github.com?evil=1",
+                "https://raw.githubusercontent.com",
+                "Marqueemedia",
+                "marquee",
+                "develop",
+                None,
+            )
+            .await
+            .is_err()
+        );
     }
 }

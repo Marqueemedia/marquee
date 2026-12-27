@@ -304,6 +304,8 @@ pub(crate) fn episodes_overlap(a: &[i64], b: &[i64]) -> bool {
     a.iter().any(|ep| b.contains(ep))
 }
 
+const MAX_DOWNLOAD_URL_LEN: usize = 8192;
+
 pub(crate) fn validate_grab_download_url(
     protocol: DownloadProtocol,
     download_url: &str,
@@ -312,6 +314,12 @@ pub(crate) fn validate_grab_download_url(
     if trimmed.is_empty() {
         return Err(CoreError::validation(
             "download_url cannot be empty",
+            Some("download_url"),
+        ));
+    }
+    if trimmed.len() > MAX_DOWNLOAD_URL_LEN {
+        return Err(CoreError::validation(
+            format!("download_url must not exceed {MAX_DOWNLOAD_URL_LEN} bytes"),
             Some("download_url"),
         ));
     }

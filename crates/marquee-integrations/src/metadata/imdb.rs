@@ -85,9 +85,8 @@ impl ImdbRatingsClient {
             });
         }
 
-        let client = self.factory.get_or_build_no_redirects(false, None).await?;
         let initial_url = Url::parse(&self.dataset_url).context("Invalid IMDb dataset URL")?;
-        let started_public = is_public_origin_url(&initial_url);
+        let mut entered_public = is_public_origin_url(&initial_url);
         let mut current_url = initial_url;
         let etag_hdr = cached_etag
             .map(str::trim)
@@ -97,6 +96,13 @@ impl ImdbRatingsClient {
         let resp = 'redir: {
             for hop in 0..=MAX_IMDB_REDIRECTS {
                 reject_cloud_metadata_url(current_url.as_str())?;
+                let client = if entered_public {
+                    self.factory
+                        .get_or_build_public_only_no_redirects(false, None)
+                        .await?
+                } else {
+                    self.factory.get_or_build_no_redirects(false, None).await?
+                };
                 let req_url = current_url.to_string();
                 let make_req = || {
                     let mut req = client.get(&req_url).timeout(Duration::from_secs(120));
@@ -139,9 +145,10 @@ impl ImdbRatingsClient {
                         .filter(|s| !s.is_empty())
                         .context("IMDb ratings redirect missing Location header")?;
                     current_url =
-                        validate_redirect_target(&current_url, location, started_public)
+                        validate_redirect_target(&current_url, location, entered_public)
                             .await
                             .context("Blocked unsafe IMDb ratings redirect")?;
+                    entered_public |= is_public_origin_url(&current_url);
                     continue;
                 }
 

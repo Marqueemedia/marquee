@@ -46,13 +46,14 @@ pub struct ReleaseProfileRule {
 
 /// Normalize and deduplicate a list of terms (trimming whitespace and dropping blanks).
 pub fn normalize_terms(terms: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::with_capacity(terms.len());
+    let mut out = Vec::with_capacity(terms.len());
     for raw in terms {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !out.iter().any(|existing: &String| existing == trimmed) {
+        if seen.insert(trimmed) {
             out.push(trimmed.to_string());
         }
     }

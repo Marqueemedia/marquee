@@ -321,6 +321,9 @@ async fn update_metadata(
             trakt_client_secret: body.trakt_client_secret,
         })
         .await?;
+    if updated.settings.artwork_cache_enabled {
+        state.runtime.artwork.notify_pending();
+    }
     state
         .record_audit(
             Some(principal.user_id),
@@ -341,6 +344,9 @@ async fn update_metadata(
                 "trakt_secret_updated": trakt_secret_updated,
                 "tvmaze_enabled": updated.settings.tvmaze_enabled,
                 "mdblist_ratings_sync_enabled": updated.settings.mdblist_ratings_sync_enabled,
+                "artwork_cache_enabled": updated.settings.artwork_cache_enabled,
+                "artwork_cache_season_posters": updated.settings.artwork_cache_season_posters,
+                "artwork_cache_max_mb": updated.settings.artwork_cache_max_mb,
             }),
         )
         .await;

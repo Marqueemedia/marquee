@@ -21,7 +21,7 @@ use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_ssrf_blocked_error, read_limited_bytes,
     validate_base_url,
 };
-use crate::metadata::send_with_resilience;
+use crate::metadata::send_idempotent_post_with_resilience;
 use crate::resilience::{CircuitBreakerOpenError, ClassifiedHttpError, HttpResilience};
 
 use super::http_fetch::{sanitize_https_poster_url, scrub_secret_text};
@@ -244,7 +244,7 @@ impl AniListImportListProvider {
         let token = self.require_token()?.to_string();
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = self.graphql_url.clone();
-        let res = send_with_resilience(&self.resilience, "anilist", || {
+        let res = send_idempotent_post_with_resilience(&self.resilience, "anilist", || {
             client
                 .post(&url)
                 .header(reqwest::header::ACCEPT, "application/json")

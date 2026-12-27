@@ -4,13 +4,15 @@
 //! into `AcquisitionService` calls. Does *not* own indexer HTTP probing (`marquee-integrations`)
 //! or DB persistence (`marquee-core::acquisition`).
 //! Invariants: requires pre-body `ArrRequireSystemSettings`, caps `categories` (500) and
-//! `tag_ids` (100), and preserves Marquee-only fields (`allow_insecure_tls`, rate limits) on PUT/test.
+//! `tag_ids` (128), wraps API keys in `SecretString`, records audit entries, and preserves
+//! Marquee-only fields (`allow_insecure_tls`, rate limits) on PUT/test.
 
 use super::*;
-use crate::ArrRequireSystemSettings;
+use crate::{ArrAuditContext, ArrRequireSystemSettings};
+use secrecy::SecretString;
 
 const MAX_INDEXER_CATEGORIES: usize = 500;
-const MAX_TAG_IDS: usize = 100;
+const MAX_TAG_IDS: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Indexers (/indexer) — Prowlarr & Arr v3 compatibility
@@ -98,7 +100,9 @@ fn parse_arr_indexer_input(body: &Value) -> Result<SaveIndexerInput, ArrError> {
     let base_url = field_str(obj, "baseUrl")
         .or_else(|| field_str(obj, "url"))
         .ok_or_else(|| ArrError::bad_request("Indexer baseUrl field is required"))?;
-    let raw_key = field_str(obj, "apiKey").filter(|k| !k.chars().all(|c| c == '*'));
+    let raw_key = field_str(obj, "apiKey")
+        .filter(|k| !k.chars().all(|c| c == '*'))
+        .map(SecretString::from);
     let api_path = field_str(obj, "apiPath");
     let additional_params = field_str(obj, "additionalParameters");
     let mut categories = field_i32_vec(obj, "categories");
@@ -192,17 +196,34 @@ pub async fn get_indexer(
 
 pub async fn create_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let input = parse_arr_indexer_input(&body)?;
     let saved = runtime.acquisition.create_indexer(input).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.indexer_created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "protocol": saved.protocol,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(indexer_to_arr_json(&saved))))
 }
 
 pub async fn update_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -233,19 +254,46 @@ pub async fn update_indexer(
         .acquisition
         .update_indexer(IndexerId::new(id), input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.indexer_updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "protocol": saved.protocol,
+                "enabled": saved.enabled,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(indexer_to_arr_json(&saved)))
 }
 
 
 pub async fn delete_indexer(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     runtime
         .acquisition
         .delete_indexer(IndexerId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.indexer_deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 

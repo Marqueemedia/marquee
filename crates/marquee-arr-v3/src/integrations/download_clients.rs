@@ -8,9 +8,9 @@
 //! client `options` on Arr updates; routes `/downloadclient/test` through config validation.
 
 use super::*;
-use crate::ArrRequireSystemSettings;
+use crate::{ArrAuditContext, ArrRequireSystemSettings};
 
-const MAX_TAG_IDS: usize = 100;
+const MAX_TAG_IDS: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Download Clients (/downloadclient)
@@ -283,13 +283,29 @@ pub async fn get_download_client(
 
 pub async fn create_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrScopeExt(scope): ArrScopeExt,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
     let input = parse_arr_download_client_input(&body)?;
     let saved = runtime.acquisition.create_download_client(input).await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.download_client_created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "client_type": saved.client_type,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok((
         StatusCode::CREATED,
         Json(download_client_to_arr_json(&saved, is_sonarr)),
@@ -298,7 +314,8 @@ pub async fn create_download_client(
 
 pub async fn update_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrScopeExt(scope): ArrScopeExt,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
@@ -334,18 +351,45 @@ pub async fn update_download_client(
         .acquisition
         .update_download_client(client_id, input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.download_client_updated",
+            None,
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "client_type": saved.client_type,
+                "enabled": saved.enabled,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(download_client_to_arr_json(&saved, is_sonarr)))
 }
 
 pub async fn delete_download_client(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     runtime
         .acquisition
         .delete_download_client(DownloadClientId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.download_client_deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
@@ -503,7 +547,8 @@ pub async fn list_remote_path_mappings(
 
 pub async fn create_remote_path_mapping(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let input = parse_rpm_input(&body)?;
@@ -511,12 +556,23 @@ pub async fn create_remote_path_mapping(
         .acquisition
         .create_remote_path_mapping(input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.remote_path_mapping_created",
+            None,
+            audit_ctx,
+            Some(json!({ "id": saved.id.as_i64(), "host": saved.host, "via": "arr_v3" })),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(rpm_to_arr_json(&saved))))
 }
 
 pub async fn update_remote_path_mapping(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -525,18 +581,39 @@ pub async fn update_remote_path_mapping(
         .acquisition
         .update_remote_path_mapping(RemotePathMappingId::new(id), input)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.remote_path_mapping_updated",
+            None,
+            audit_ctx,
+            Some(json!({ "id": saved.id.as_i64(), "host": saved.host, "via": "arr_v3" })),
+        )
+        .await;
     Ok(Json(rpm_to_arr_json(&saved)))
 }
 
 pub async fn delete_remote_path_mapping(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireSystemSettings(principal): ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     runtime
         .acquisition
         .delete_remote_path_mapping(RemotePathMappingId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "integration.remote_path_mapping_deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 

@@ -2,7 +2,8 @@
 //!
 //! Validates bounded release titles, indexer flags, and draft profile inputs, delegating evaluation
 //! and simulation runs to `marquee-core::quality` without mutating persisted state.
-//! Invariants: requires `AuthUser` with `library.view`.
+//! Invariants: requires pre-body `RequireLibraryView`, rejects non-object JSON bodies, enforces
+//! rate limits and input bounds, and offloads regex evaluation/simulation to `spawn_blocking`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,8 +23,24 @@ use super::{
     MAX_FORMAT_SCORES, MAX_INDEXER_FLAGS, MAX_QUALITIES, MAX_RELEASE_TITLE_LEN, default_true,
     validate_vec_bound,
 };
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
 use crate::middleware::{RequireLibraryView, ServerState};
+
+const MAX_INDEXER_FLAG_LEN: usize = 64;
+const MAX_RUNTIME_MINS: i32 = 10_000;
+
+fn validate_runtime_mins(runtime_mins: Option<i32>) -> Result<(), ApiError> {
+    if let Some(m) = runtime_mins
+        && !(1..=MAX_RUNTIME_MINS).contains(&m)
+    {
+        return Err(ApiError::validation(
+            "runtime_mins",
+            format!("runtime_mins must be between 1 and {MAX_RUNTIME_MINS}"),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct EvaluateReleaseBody {
@@ -87,14 +104,23 @@ pub struct SimulationResponse {
     tag = "Quality",
     request_body = EvaluateReleaseBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Release evaluation score and matched formats", body = ReleaseEvaluation))
+    responses(
+        (status = 200, description = "Release evaluation score and matched formats", body = ReleaseEvaluation),
+        (status = 400, description = "Invalid evaluation payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Quality profile not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn evaluate_release(
     State(state): State<Arc<ServerState>>,
     RequireLibraryView(principal): RequireLibraryView,
-    Json(body): Json<EvaluateReleaseBody>,
+    JsonObject(body): JsonObject<EvaluateReleaseBody>,
 ) -> Result<Json<ReleaseEvaluation>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("quality.evaluate", principal.user_id)
+        .await?;
     if body.release_title.trim().is_empty()
         || body.release_title.chars().count() > MAX_RELEASE_TITLE_LEN
     {
@@ -105,8 +131,25 @@ async fn evaluate_release(
             ),
         ));
     }
-    let flags = body.indexer_flags.unwrap_or_default();
-    validate_vec_bound("indexer_flags", flags.len(), MAX_INDEXER_FLAGS)?;
+    validate_runtime_mins(body.runtime_mins)?;
+    let raw_flags = body.indexer_flags.unwrap_or_default();
+    validate_vec_bound("indexer_flags", raw_flags.len(), MAX_INDEXER_FLAGS)?;
+    let mut flags = Vec::with_capacity(raw_flags.len());
+    for flag in raw_flags {
+        let trimmed = flag.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_INDEXER_FLAG_LEN
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(ApiError::validation(
+                "indexer_flags",
+                format!(
+                    "Each indexer flag must be non-empty, at most {MAX_INDEXER_FLAG_LEN} characters, and contain no control characters"
+                ),
+            ));
+        }
+        flags.push(trimmed.to_string());
+    }
     let ctx = ScoreContext {
         size_bytes: body.size_bytes,
         runtime_mins: body.runtime_mins,
@@ -128,14 +171,22 @@ async fn evaluate_release(
     tag = "Quality",
     request_body = SimulateProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Live draft quality profile simulation", body = SimulationResponse))
+    responses(
+        (status = 200, description = "Live draft quality profile simulation", body = SimulationResponse),
+        (status = 400, description = "Invalid simulation payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn simulate_profile(
     State(state): State<Arc<ServerState>>,
     RequireLibraryView(principal): RequireLibraryView,
-    Json(body): Json<SimulateProfileBody>,
+    JsonObject(body): JsonObject<SimulateProfileBody>,
 ) -> Result<Json<SimulationResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    state
+        .check_interactive_rate_limit("quality.simulate", principal.user_id)
+        .await?;
     let dp = body.draft_profile;
     validate_vec_bound("draft_profile.qualities", dp.qualities.len(), MAX_QUALITIES)?;
     validate_vec_bound(
@@ -143,6 +194,7 @@ async fn simulate_profile(
         dp.format_scores.len(),
         MAX_FORMAT_SCORES,
     )?;
+    validate_runtime_mins(body.runtime_mins)?;
     if let Some(ref title) = body.custom_release_title
         && title.chars().count() > MAX_RELEASE_TITLE_LEN
     {
@@ -166,10 +218,7 @@ async fn simulate_profile(
         cfg.enabled = true;
         Some(cfg)
     } else {
-        dp.simple_config.map(|mut c| {
-            c.enabled = false;
-            c
-        })
+        None
     };
     let domain_profile = QualityProfile {
         id: QualityProfileId::new(0),

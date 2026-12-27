@@ -25,7 +25,7 @@ use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
     redact_url_secrets, validate_base_url,
 };
-use crate::metadata::{ConditionalFetch, send_with_resilience};
+use crate::metadata::{ConditionalFetch, send_idempotent_post_with_resilience, send_with_resilience};
 use crate::resilience::{ClassifiedHttpError, HttpResilience};
 
 use self::dto::TvdbLoginResponse;
@@ -214,7 +214,7 @@ impl TvdbClient {
         };
 
         let started = Instant::now();
-        let res = send_with_resilience(&self.resilience, "tvdb", || {
+        let res = send_idempotent_post_with_resilience(&self.resilience, "tvdb", || {
             client
                 .post(&url)
                 .header(reqwest::header::ACCEPT, "application/json")
@@ -344,7 +344,7 @@ impl TvdbClient {
                 let mut attempt = 0u8;
                 loop {
                     let token = self.direct_token(api_key, pin, session_cache_key).await?;
-                    let res = send_with_resilience(&self.resilience, "tvdb", || {
+                    let res = send_idempotent_post_with_resilience(&self.resilience, "tvdb", || {
                         let mut req = client
                             .get(&url)
                             .header(reqwest::header::ACCEPT, "application/json")

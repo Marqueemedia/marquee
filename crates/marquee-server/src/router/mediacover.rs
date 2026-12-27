@@ -28,7 +28,8 @@ use marquee_domain::LibraryId;
 use crate::error::ApiError;
 use crate::middleware::{
     API_KEY_HEADER_NAME, AuditActor, AuditActorSlot, AuthUser, ServerState,
-    check_failed_credential_rate_limit, security_audit_middleware,
+    check_failed_credential_rate_limit, has_bearer_authorization_header,
+    security_audit_middleware,
 };
 use crate::proxy::RequestContext;
 
@@ -45,10 +46,12 @@ impl MediaCoverQuery {
         if let Some(q) = raw {
             for (k, v) in form_urlencoded::parse(q.as_bytes()) {
                 if k.eq_ignore_ascii_case("apikey") {
-                    out.apikey_present = true;
-                    let trimmed = v.trim();
-                    if !trimmed.is_empty() && out.apikey.is_none() {
-                        out.apikey = Some(trimmed.to_string());
+                    if !out.apikey_present {
+                        out.apikey_present = true;
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() {
+                            out.apikey = Some(trimmed.to_string());
+                        }
                     }
                 } else if k.eq_ignore_ascii_case("lastwrite") && out.last_write.is_none() {
                     let trimmed = v.trim();
@@ -84,17 +87,9 @@ impl FromRequestParts<Arc<ServerState>> for MediaCoverAuth {
         parts: &mut Parts,
         state: &Arc<ServerState>,
     ) -> Result<Self, Self::Rejection> {
-        let has_bearer = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .is_some_and(|s| {
-                s.as_bytes()
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
-            });
-        if parts.headers.contains_key(API_KEY_HEADER_NAME) || has_bearer {
+        if parts.headers.contains_key(API_KEY_HEADER_NAME)
+            || has_bearer_authorization_header(&parts.headers)
+        {
             let principal = AuthUser::from_request_parts(parts, state).await?.0;
             principal.require_permission("library.view")?;
             return Ok(Self(principal));
@@ -171,12 +166,16 @@ async fn handle_target_cover(
     query: MediaCoverQuery,
     principal: AuthPrincipal,
 ) -> Response {
-    let has_lw = query
-        .last_write
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    match serve_scoped_mediacover(&state.runtime, scope, &principal, id, &filename, &headers, has_lw)
-        .await
+    match serve_scoped_mediacover(
+        &state.runtime,
+        scope,
+        &principal,
+        id,
+        &filename,
+        &headers,
+        query.last_write.as_deref(),
+    )
+    .await
     {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
@@ -192,10 +191,6 @@ async fn handle_collection_cover(
     query: MediaCoverQuery,
     principal: AuthPrincipal,
 ) -> Response {
-    let has_lw = query
-        .last_write
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
     match serve_collection_mediacover(
         &state.runtime,
         scope,
@@ -203,7 +198,7 @@ async fn handle_collection_cover(
         id,
         &filename,
         &headers,
-        has_lw,
+        query.last_write.as_deref(),
     )
     .await
     {

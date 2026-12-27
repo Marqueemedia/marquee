@@ -2328,3 +2328,343 @@ async fn libraries_routing_media_management_audit_hardening() {
         );
     }
 }
+
+#[tokio::test]
+async fn acquisition_audit_hardening() {
+    let (_tmp, runtime, app, admin, _admin_key) =
+        boot_admin_env("acquisition_audit_hardening.sqlite", ProxyConfig::default()).await;
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+
+    let make_user_cookie = |username: &'static str, perms: Vec<String>| {
+        let rt = runtime.clone();
+        async move {
+            let role = rt
+                .iam
+                .create_role(
+                    SaveRoleInput {
+                        name: format!("role_{username}"),
+                        description: None,
+                        permissions: perms,
+                    },
+                    None,
+                    AuditContext::default(),
+                )
+                .await
+                .unwrap();
+            rt.iam
+                .create_user(
+                    CreateUserInput {
+                        username: username.to_string(),
+                        email: None,
+                        password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                        role_ids: vec![role.id],
+                        disabled: false,
+                    },
+                    None,
+                    AuditContext::default(),
+                )
+                .await
+                .unwrap();
+            let (_, tok) = rt
+                .auth
+                .login_local(username, "StrongPassword123!", None, None)
+                .await
+                .unwrap();
+            format!("marquee_v2_session={tok}")
+        }
+    };
+
+    let empty_cookie = make_user_cookie("zero_perm_acq", vec![]).await;
+    let viewer_cookie = make_user_cookie(
+        "viewer_acq",
+        vec!["library.view".to_string(), "calendar.view".to_string()],
+    )
+    .await;
+    let (_, no_cmd_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "RequestsCreateOnly",
+            Some(vec!["requests.create".to_string()]),
+        )
+        .await
+        .unwrap();
+
+    // 1. Pre-Path / pre-Query 403 (not 400/422) for unauthorized callers.
+    for (method, path) in [
+        (Method::GET, "/api/v1/indexers/notanid"),
+        (Method::DELETE, "/api/v1/downloads/clients/notanid"),
+        (Method::GET, "/api/v1/downloads/history?event_type=invalid"),
+        (Method::GET, "/api/v1/downloads/delayed?state=invalid"),
+    ] {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &empty_cookie);
+        if method != Method::GET {
+            builder = builder.header("x-requested-with", "Marquee");
+        }
+        let resp = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path} must return 403 before Path/Query parsing"
+        );
+    }
+
+    let arr_cmd_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v3/command/notanid")
+        .header("x-api-key", &no_cmd_key)
+        .body(Body::empty())
+        .unwrap();
+    let arr_cmd_resp = app.clone().oneshot(arr_cmd_req).await.unwrap();
+    assert_eq!(
+        arr_cmd_resp.status(),
+        StatusCode::FORBIDDEN,
+        "GET /api/v3/command/notanid must return 403 before ArrId parsing"
+    );
+
+    // 2. JsonObject rejects top-level JSON array `[]` with 400 Bad Request.
+    for (method, path) in [
+        (Method::POST, "/api/v1/indexers/prowlarr/test"),
+        (Method::POST, "/api/v1/indexers/prowlarr/sync"),
+        (Method::POST, "/api/v1/downloads/tracked/999999/mark-failed"),
+    ] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &admin_cookie)
+            .header("x-requested-with", "Marquee")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{method} {path} must reject JSON array `[]` with 400"
+        );
+    }
+
+    // 3. Viewer gets 403 on acquisition read & mutation endpoints.
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/indexers", ""),
+        (Method::GET, "/api/v1/indexers/prowlarr", ""),
+        (Method::GET, "/api/v1/downloads/queue", ""),
+        (Method::GET, "/api/v1/downloads/queue/status", ""),
+        (Method::GET, "/api/v1/downloads/history", ""),
+        (Method::GET, "/api/v1/downloads/blocklist", ""),
+        (Method::GET, "/api/v1/downloads/delayed", ""),
+        (
+            Method::DELETE,
+            "/api/v1/downloads/queue/bulk",
+            r#"{"items":[{"client_id":1,"external_id":"abc"}]}"#,
+        ),
+        (
+            Method::POST,
+            "/api/v1/indexers/rss-sync",
+            "",
+        ),
+    ] {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::COOKIE, &viewer_cookie);
+        let body_val = if method == Method::GET {
+            Body::empty()
+        } else {
+            builder = builder.header("x-requested-with", "Marquee");
+            if body.is_empty() {
+                Body::empty()
+            } else {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body)
+            }
+        };
+        let resp = app.clone().oneshot(builder.body(body_val).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Viewer must get 403 on {method} {path}"
+        );
+    }
+
+    // 4. DELETE /api/v1/downloads/queue/bulk rejects control chars, deduplicates case-insensitively,
+    //    and never leaks raw internal errors or secrets.
+    let bulk_req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/api/v1/downloads/queue/bulk")
+        .header(header::COOKIE, &admin_cookie)
+        .header("x-requested-with", "Marquee")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "items": [
+                    { "client_id": 99999, "external_id": "bad\nctrl" },
+                    { "client_id": 99999, "external_id": "apikey=SUPER_SECRET_TOKEN_XYZ" },
+                    { "client_id": 99999, "external_id": "APIKEY=super_secret_token_xyz" }
+                ],
+                "delete_files": false,
+                "blocklist": false
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let bulk_resp = app.clone().oneshot(bulk_req).await.unwrap();
+    assert_eq!(bulk_resp.status(), StatusCode::OK);
+    let bulk_bytes = bulk_resp.into_body().collect().await.unwrap().to_bytes();
+    let bulk_json: Value = serde_json::from_slice(&bulk_bytes).unwrap();
+    assert_eq!(bulk_json["removed"], 0);
+    let failed = bulk_json["failed"].as_array().unwrap();
+    assert_eq!(
+        failed.len(),
+        2,
+        "case-insensitive duplicate external_id must be deduplicated: {failed:?}"
+    );
+    assert!(
+        failed[0].as_str().unwrap_or("").contains("invalid external_id"),
+        "control-char external_id must be rejected: {failed:?}"
+    );
+    let failed_text = serde_json::to_string(failed).unwrap();
+    assert!(
+        !failed_text.contains("SUPER_SECRET_TOKEN_XYZ"),
+        "bulk error output must redact secrets: {failed_text}"
+    );
+}
+
+#[tokio::test]
+async fn artwork_and_quality_audit_hardening() {
+    let (_dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("rbac_artwork_quality_audit.sqlite", ProxyConfig::default()).await;
+
+    let zero_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "zero_art_q".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                role_ids: vec![],
+                disabled: false,
+            },
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, zero_key) = runtime
+        .auth
+        .create_api_key(zero_user.id, "zero-art-q", None)
+        .await
+        .unwrap();
+    let viewer_role = runtime
+        .iam
+        .list_roles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "Viewer")
+        .expect("Viewer role");
+    let viewer_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "viewer_art_q".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, viewer_key) = runtime
+        .auth
+        .create_api_key(viewer_user.id, "viewer-art-q", None)
+        .await
+        .unwrap();
+
+    let zero_headers = [("x-api-key", zero_key.as_str())];
+    let viewer_headers = [("x-api-key", viewer_key.as_str())];
+    let admin_headers = [("x-api-key", admin_key.as_str())];
+
+    // 1. Pre-Path/Query RBAC: unauthorized caller must receive 403, never 400 path-parse error.
+    for (method, uri) in [
+        (Method::GET, "/api/v1/artwork/media/notanid/poster"),
+        (Method::GET, "/api/v1/quality/profiles/notanid"),
+        (Method::POST, "/api/v1/quality/sync-sources/notanid/run"),
+        (Method::GET, "/api/v3/delayprofile/notanid"),
+        (Method::GET, "/api/v3/mediacover/notanid/poster.jpg"),
+    ] {
+        let (st, _, resp) = send(&app, method.clone(), uri, &zero_headers, None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "zero-perm caller must get 403 before Path extraction on {method} {uri}: {resp}"
+        );
+    }
+
+    // 2. Viewer (library.view only) gets 403 on system.settings quality routes.
+    for (method, uri) in [
+        (Method::GET, "/api/v1/quality/delay-profiles"),
+        (Method::GET, "/api/v1/quality/release-profiles"),
+        (Method::GET, "/api/v1/quality/sync-sources"),
+        (Method::GET, "/api/v1/quality/sync-settings"),
+        (Method::GET, "/api/v1/quality/bad-groups"),
+    ] {
+        let (st, _, resp) = send(&app, method.clone(), uri, &viewer_headers, None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Viewer must get 403 on {method} {uri}: {resp}"
+        );
+    }
+
+    // 3. JsonObject rejects `[]` and malformed JSON on quality routes with 400.
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/v1/quality/profiles/999999/clone-advanced",
+            Some(json!([])),
+        ),
+        (
+            Method::POST,
+            "/api/v1/quality/delay-profiles",
+            Some(json!([])),
+        ),
+        (
+            Method::POST,
+            "/api/v1/quality/release-profiles",
+            Some(json!([])),
+        ),
+    ] {
+        let (st, _, resp) = send(&app, method.clone(), uri, &admin_headers, body).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{method} {uri} must reject [] with 400: {resp}"
+        );
+    }
+
+    let bad_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/quality/profiles/999999/clone-advanced")
+        .header("x-api-key", &admin_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{bad"))
+        .unwrap();
+    let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(
+        bad_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "malformed JSON on clone-advanced must return 400"
+    );
+}

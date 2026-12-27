@@ -206,7 +206,12 @@ pub fn normalize_torznab_flag(raw: &str) -> String {
     }
 }
 
+pub(super) const MAX_ITEM_FLAGS: usize = 64;
+
 pub(super) fn push_unique_flag(flags: &mut Vec<String>, raw: &str) {
+    if flags.len() >= MAX_ITEM_FLAGS {
+        return;
+    }
     let norm = normalize_torznab_flag(raw);
     if !norm.is_empty() && !flags.iter().any(|f| f.eq_ignore_ascii_case(&norm)) {
         flags.push(norm);
@@ -229,11 +234,20 @@ pub(super) fn parse_daily_air_date(raw: Option<&str>) -> Option<(&str, &str, &st
     {
         return None;
     }
+    let year_num: u32 = y.parse().ok()?;
+    let month_num: u32 = m.parse().ok()?;
+    let day_num: u32 = d.parse().ok()?;
+    if !(1888..=2200).contains(&year_num)
+        || !(1..=12).contains(&month_num)
+        || !(1..=31).contains(&day_num)
+    {
+        return None;
+    }
     Some((y, m, d))
 }
 
 pub(super) fn append_movie_year_if_missing(title: &str, year: Option<i32>) -> String {
-    if let Some(y) = year {
+    if let Some(y) = year.filter(|&y| (1888..=2200).contains(&y)) {
         let year_str = y.to_string();
         if !title.contains(&year_str) {
             return format!("{title} {year_str}");
@@ -251,27 +265,32 @@ pub(super) fn select_media_ids(
     match search_type {
         "movie" => {
             let params = caps.map(|c| c.movie_search_params.as_slice()).unwrap_or(&[]);
-            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
-            let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
+            let allow_imdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("imdbid"));
+            let allow_tmdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("tmdbid"));
             if allow_imdb
                 && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Some(digits) = normalize_imdb_digits(imdb)
             {
                 out.push(("imdbid", digits.to_string()));
             }
-            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id.filter(|&id| id > 0) {
                 out.push(("tmdbid", tmdb.to_string()));
             }
         }
         "tvsearch" => {
             let params = caps.map(|c| c.tv_search_params.as_slice()).unwrap_or(&[]);
-            let allow_tvdb = params.is_empty() || params.iter().any(|p| p == "tvdbid");
-            let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
-            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
-            if allow_tvdb && let Some(tvdb) = query.tvdb_id {
+            let allow_tvdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("tvdbid"));
+            let allow_tmdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("tmdbid"));
+            let allow_imdb = params.is_empty()
+                || params.iter().any(|p| p.eq_ignore_ascii_case("imdbid"));
+            if allow_tvdb && let Some(tvdb) = query.tvdb_id.filter(|&id| id > 0) {
                 out.push(("tvdbid", tvdb.to_string()));
             }
-            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id.filter(|&id| id > 0) {
                 out.push(("tmdbid", tmdb.to_string()));
             }
             if allow_imdb

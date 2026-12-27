@@ -16,7 +16,8 @@ use marquee_domain::{EpisodeId, MediaType, VersionTargetId};
 
 use crate::media::{arr_quality_payload, load_scoped_target_and_item};
 use crate::{
-    ArrError, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScope,
+    ArrScopeExt,
 };
 
 use super::{MAX_COMMAND_TARGET_IDS, load_target_scope_map_for_ids};
@@ -155,6 +156,7 @@ pub async fn manual_import_scan(
 pub async fn manual_import_execute(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -312,6 +314,16 @@ pub async fn manual_import_execute(
             "mediaFileId": res.media_file.id.as_i64(),
         }));
     }
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.manual_import",
+            None,
+            audit_ctx,
+            Some(json!({ "count": results.len(), "via": "arr_v3", "scope": scope.scope_tag() })),
+        )
+        .await;
     Ok(Json(Value::Array(results)))
 }
 

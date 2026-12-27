@@ -1937,6 +1937,7 @@ async fn local_artwork_cache_v1_and_mediacover_end_to_end() {
 
     let (dir, runtime, app, _admin, api_key) =
         boot_admin_env("artwork_http_e2e.sqlite", ProxyConfig::default()).await;
+    runtime.artwork.set_allow_local_fetch_for_tests(true);
     marquee_core::ArtworkService::spawn_worker(runtime.clone());
 
     let (_, admin_session) = runtime
@@ -2461,7 +2462,107 @@ async fn local_artwork_cache_v1_and_mediacover_end_to_end() {
         Some("https://image.tmdb.org/t/p/w500/proxy_preview.jpg")
     );
 
-    // 9. Clean shutdown of background artwork workers
+    // 9. Library-scoped /arr/library/{library_id}/api/v3/mediacover* routes + zero-perm oracle check
+    let (st, lib_mc) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/arr/library/{}/api/v3/mediacover/{}/poster-250.jpg",
+            movie_lib.id.as_i64(),
+            movie.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "library-scoped mediacover failed: {lib_mc}");
+
+    let (st, lib_col_mc) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/arr/library/{}/api/v3/mediacover/collection/999999/poster.jpg",
+            movie_lib.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "library-scoped collection mediacover should route and 404: {lib_col_mc}");
+
+    let proxy_token = lp_url
+        .split('/')
+        .nth(3)
+        .expect("proxy token segment");
+    let (st, lib_proxy) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/arr/library/{}/api/v3/mediacoverproxy/{proxy_token}/poster.jpg",
+            movie_lib.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_ne!(st, StatusCode::UNAUTHORIZED, "library-scoped proxy must auth: {lib_proxy}");
+    assert_ne!(st, StatusCode::FORBIDDEN, "library-scoped proxy must authorize: {lib_proxy}");
+
+    // Zero-permission caller must get 403 (not 404 library-existence oracle) on unknown library ID.
+    let zero_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "zero_mc".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPassword123!".to_string())),
+                role_ids: vec![],
+                disabled: false,
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, zero_key) = runtime
+        .auth
+        .create_api_key(zero_user.id, "zero-mc-key", None)
+        .await
+        .unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/arr/library/999999/api/v3/mediacover/1/poster.jpg",
+        Some(&zero_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "zero-perm caller must not probe library existence");
+
+    // 10. Arr v3 quality endpoints reject non-object bodies, invalid preferredProtocol, and negative delays with 400.
+    for (method, path, body) in [
+        (Method::POST, "/radarr/api/v3/qualityprofile", json!([])),
+        (Method::POST, "/radarr/api/v3/customformat", json!([])),
+        (
+            Method::POST,
+            "/radarr/api/v3/delayprofile",
+            json!({ "preferredProtocol": "pigeon" }),
+        ),
+        (
+            Method::POST,
+            "/radarr/api/v3/delayprofile",
+            json!({ "preferredProtocol": "usenet", "usenetDelay": -10 }),
+        ),
+    ] {
+        let (st, resp) = arr_req(&app, method.clone(), path, Some(&api_key), Some(body)).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{method} {path} must reject invalid payload with 400: {resp}"
+        );
+    }
+
+    // 11. Clean shutdown of background artwork workers
     runtime.shutdown.cancel();
     runtime.tasks.close();
     runtime.tasks.wait().await;

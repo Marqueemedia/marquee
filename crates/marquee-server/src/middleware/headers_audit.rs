@@ -141,7 +141,10 @@ pub async fn security_headers_middleware(
         .get::<RequestContext>()
         .is_some_and(|ctx| ctx.is_https);
     let req_path = req.uri().path();
-    let is_api = req_path.contains("/api/v1/") || req_path.contains("/api/v3/");
+    let path_lower = req_path.to_ascii_lowercase();
+    let is_api = req_path.contains("/api/v1/")
+        || req_path.contains("/api/v3/")
+        || path_lower.contains("/mediacover");
 
     let mut res = next.run(req).await;
     let headers = res.headers_mut();

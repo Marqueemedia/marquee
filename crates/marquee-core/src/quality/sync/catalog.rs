@@ -21,6 +21,8 @@ use crate::error::CoreError;
 use crate::quality::QualityService;
 use crate::quality::types::{CatalogImportSummary, CatalogProfileEntryView, SyncApplySummary};
 
+const MAX_RAW_IMPORT_PAYLOAD_BYTES: usize = 256 * 1024;
+
 impl QualityService {
     /// Parses and imports a pasted Profilarr YAML or TRaSH JSON custom format or quality profile.
     pub async fn import_raw_payload(
@@ -35,8 +37,21 @@ impl QualityService {
                 Some("payload"),
             ));
         }
-        let parsed = QualitySyncClient::parse_raw_payload(kind, media_type, payload)
-            .map_err(|e| CoreError::BadRequest(e.to_string()))?;
+        if payload.len() > MAX_RAW_IMPORT_PAYLOAD_BYTES {
+            return Err(CoreError::validation(
+                "Import payload must not exceed 256 KiB",
+                Some("payload"),
+            ));
+        }
+        let kind_owned = kind.to_string();
+        let media_type_owned = media_type.to_string();
+        let payload_owned = payload.to_string();
+        let parsed = tokio::task::spawn_blocking(move || {
+            QualitySyncClient::parse_raw_payload(&kind_owned, &media_type_owned, &payload_owned)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Raw import parse task panicked: {e}")))?
+        .map_err(|e| CoreError::BadRequest(e.to_string()))?;
         let bundle = match parsed {
             ParsedRawPayload::CustomFormat(cf) => QualitySyncResult {
                 kind: kind.trim().to_ascii_lowercase(),

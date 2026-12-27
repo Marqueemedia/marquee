@@ -1,13 +1,15 @@
 //! Quality profile CRUD, simple-mode catalog, and clone-to-advanced HTTP routes (`/quality/profiles/*`, `/quality/simple-catalog`).
 //!
 //! Owns profile DTOs and delegates Simple/Advanced profile persistence and cloning to `marquee-core::quality`.
-//! Invariants: read endpoints and catalog lookup require `library.view`; mutations require `system.settings`.
+//! Invariants: read endpoints and catalog lookup require pre-path `RequireLibraryView`; mutations
+//! require pre-path/pre-body `RequireSystemSettings`, rate limits, `JsonObject`, and audit logging.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -24,8 +26,8 @@ use marquee_domain::{CustomFormatId, ProfileMode, QualityProfileId, VirtualMedia
 
 use super::{MAX_FORMAT_SCORES, MAX_QUALITIES, default_true, validate_vec_bound};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::extractors::{JsonObject, parse_optional_json_object};
+use crate::middleware::{RequireLibraryView, RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 fn default_vmt() -> VirtualMediaType {
@@ -145,13 +147,16 @@ fn parse_format_scores(
     path = "/quality/profiles",
     tag = "Quality",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "List quality profiles", body = [QualityProfileResponse]))
+    responses(
+        (status = 200, description = "List quality profiles", body = [QualityProfileResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn list_profiles(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<Vec<QualityProfileResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let rows = state.runtime.quality.list_profiles().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -162,14 +167,24 @@ async fn list_profiles(
     tag = "Quality",
     request_body = SaveQualityProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Quality profile created", body = QualityProfileResponse))
+    responses(
+        (status = 201, description = "Quality profile created", body = QualityProfileResponse),
+        (status = 400, description = "Invalid quality profile payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn create_profile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveQualityProfileBody>,
+    JsonObject(body): JsonObject<SaveQualityProfileBody>,
 ) -> Result<(StatusCode, Json<QualityProfileResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.profile_create", principal.user_id)
+        .await?;
     validate_vec_bound("qualities", body.qualities.len(), MAX_QUALITIES)?;
     let format_scores = parse_format_scores(body.format_scores)?;
     let saved = state
@@ -190,6 +205,19 @@ async fn create_profile(
             simple_config: body.simple_config,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.profile_created",
+            None,
+            &ctx,
+            json!({
+                "profile_id": saved.id.as_i64(),
+                "name": saved.name,
+                "mode": format!("{:?}", saved.mode),
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -201,15 +229,16 @@ async fn create_profile(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Quality profile detail", body = QualityProfileResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 async fn get_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
 ) -> Result<Json<QualityProfileResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let p = state
         .runtime
         .quality
@@ -225,15 +254,26 @@ async fn get_profile(
     params(("id" = QualityProfileId, Path, description = "Quality profile ID")),
     request_body = SaveQualityProfileBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Quality profile updated", body = QualityProfileResponse))
+    responses(
+        (status = 200, description = "Quality profile updated", body = QualityProfileResponse),
+        (status = 400, description = "Invalid quality profile payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn update_profile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<SaveQualityProfileBody>,
+    JsonObject(body): JsonObject<SaveQualityProfileBody>,
 ) -> Result<Json<QualityProfileResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.profile_update", principal.user_id)
+        .await?;
     validate_vec_bound("qualities", body.qualities.len(), MAX_QUALITIES)?;
     let format_scores = parse_format_scores(body.format_scores)?;
     let updated = state
@@ -257,6 +297,19 @@ async fn update_profile(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.profile_updated",
+            None,
+            &ctx,
+            json!({
+                "profile_id": updated.id.as_i64(),
+                "name": updated.name,
+                "mode": format!("{:?}", updated.mode),
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -266,15 +319,24 @@ async fn update_profile(
     tag = "Quality",
     params(("id" = QualityProfileId, Path, description = "Quality profile ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Quality profile deleted"))
+    responses(
+        (status = 204, description = "Quality profile deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_profile(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.profile_delete", principal.user_id)
+        .await?;
     state
         .runtime
         .quality
@@ -297,12 +359,15 @@ async fn delete_profile(
     path = "/quality/simple-catalog",
     tag = "Quality",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Embedded Simple Lifecycle Mode catalog (stages, presets, size strategies)", body = SimpleCatalog))
+    responses(
+        (status = 200, description = "Embedded Simple Lifecycle Mode catalog (stages, presets, size strategies)", body = SimpleCatalog),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn get_simple_catalog(
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<SimpleCatalog>, ApiError> {
-    principal.require_permission("library.view")?;
     Ok(Json(simple_catalog().clone()))
 }
 
@@ -315,7 +380,12 @@ async fn get_simple_catalog(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Cloned Advanced profile created with translated Custom Formats", body = QualityProfileResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 400, description = "Invalid clone payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
     )
 )]
 async fn clone_profile_to_advanced(
@@ -323,14 +393,16 @@ async fn clone_profile_to_advanced(
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    body: Option<Json<CloneAdvancedBody>>,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<QualityProfileResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
-    let name = body.and_then(|Json(b)| b.name);
+    state
+        .check_interactive_rate_limit("quality.profile_clone", principal.user_id)
+        .await?;
+    let parsed: CloneAdvancedBody = parse_optional_json_object(&body)?;
     let cloned = state
         .runtime
         .quality
-        .clone_simple_to_advanced(QualityProfileId::new(id), name)
+        .clone_simple_to_advanced(QualityProfileId::new(id), parsed.name)
         .await?;
     state
         .record_audit(

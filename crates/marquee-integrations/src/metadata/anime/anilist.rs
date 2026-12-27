@@ -11,7 +11,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json};
-use crate::metadata::{deserialize_null_default, send_with_resilience};
+use crate::metadata::{deserialize_null_default, send_idempotent_post_with_resilience};
 use crate::resilience::ClassifiedHttpError;
 
 use super::dto::{AniListMediaInfo, AniListNextAiring, AniListRelation};
@@ -305,7 +305,7 @@ impl AnimeClient {
         json_context: &str,
     ) -> Result<Option<T>> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
-        let res = send_with_resilience(&self.resilience, "anilist", || {
+        let res = send_idempotent_post_with_resilience(&self.resilience, "anilist", || {
             client
                 .post(&self.anilist_url)
                 .timeout(ANILIST_TIMEOUT)

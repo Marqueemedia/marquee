@@ -23,8 +23,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::http::{
-    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, SsrfBlockedError, read_limited_json,
-    redact_urls_in_text, reject_cloud_metadata_url, validate_base_url,
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, SsrfBlockedError, is_public_origin_url,
+    read_limited_json, redact_urls_in_text, reject_cloud_metadata_url, validate_base_url,
 };
 
 fn is_ssrf_blocked(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -183,6 +183,26 @@ impl OidcHttpClient {
             .await;
     }
 
+    async fn client_for_url(
+        &self,
+        raw_url: &str,
+        allow_insecure_tls: bool,
+    ) -> std::result::Result<reqwest::Client, OidcHttpError> {
+        let public_only = url::Url::parse(raw_url.trim())
+            .ok()
+            .is_some_and(|u| is_public_origin_url(&u));
+        let res = if public_only {
+            self.http
+                .get_or_build_public_only_no_redirects(allow_insecure_tls, None)
+                .await
+        } else {
+            self.http
+                .get_or_build_no_redirects(allow_insecure_tls, None)
+                .await
+        };
+        res.map_err(|e| OidcHttpError::External(redact_urls_in_text(&e.to_string())))
+    }
+
     /// Fetches `{issuer}/.well-known/openid-configuration` (returns `(validated_issuer, doc)`).
     /// Callers must invoke [`Self::cache_validated_discovery`] after validating the document
     /// (and never cache when `bypass_cache` is `true`).
@@ -212,11 +232,7 @@ impl OidcHttpClient {
         }
 
         let discovery_url = format!("{validated_issuer}/.well-known/openid-configuration");
-        let client = self
-            .http
-            .get_or_build_no_redirects(allow_insecure_tls, None)
-            .await
-            .map_err(|e| OidcHttpError::External(redact_urls_in_text(&e.to_string())))?;
+        let client = self.client_for_url(&discovery_url, allow_insecure_tls).await?;
 
         let res = client
             .get(&discovery_url)
@@ -249,10 +265,8 @@ impl OidcHttpClient {
         reject_cloud_metadata_url(req.token_endpoint)
             .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
         let client = self
-            .http
-            .get_or_build_no_redirects(req.allow_insecure_tls, None)
-            .await
-            .map_err(|e| OidcHttpError::External(redact_urls_in_text(&e.to_string())))?;
+            .client_for_url(req.token_endpoint, req.allow_insecure_tls)
+            .await?;
 
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
@@ -315,11 +329,7 @@ impl OidcHttpClient {
     ) -> std::result::Result<Value, OidcHttpError> {
         reject_cloud_metadata_url(jwks_uri)
             .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
-        let client = self
-            .http
-            .get_or_build_no_redirects(allow_insecure_tls, None)
-            .await
-            .map_err(|e| OidcHttpError::External(redact_urls_in_text(&e.to_string())))?;
+        let client = self.client_for_url(jwks_uri, allow_insecure_tls).await?;
 
         let res = client
             .get(jwks_uri)
@@ -348,10 +358,8 @@ impl OidcHttpClient {
         reject_cloud_metadata_url(userinfo_endpoint)
             .map_err(|e| OidcHttpError::SsrfBlocked(e.to_string()))?;
         let client = self
-            .http
-            .get_or_build_no_redirects(allow_insecure_tls, None)
-            .await
-            .map_err(|e| OidcHttpError::External(redact_urls_in_text(&e.to_string())))?;
+            .client_for_url(userinfo_endpoint, allow_insecure_tls)
+            .await?;
 
         let res = client
             .get(userinfo_endpoint)

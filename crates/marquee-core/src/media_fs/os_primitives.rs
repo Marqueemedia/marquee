@@ -191,7 +191,7 @@ pub fn rename_noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::rename(src, dest)
 }
 
-pub(super) fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
     for &delay_ms in RENAME_LOCK_BACKOFF_MS {
         match rename_noreplace(src, dest) {
             Ok(()) => return Ok(()),
@@ -204,7 +204,7 @@ pub(super) fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::R
     rename_noreplace(src, dest)
 }
 
-pub(super) fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
     for &delay_ms in RENAME_LOCK_BACKOFF_MS {
         match std::fs::rename(src, dest) {
             Ok(()) => return Ok(()),

@@ -1534,10 +1534,28 @@ async fn assert_media_artwork_constraints_parity(pools: &DbPools) {
     )
     .await;
 
-    // Insert one row for each owner type and verify partial unique index blocks duplicate.
+    // Insert one row for each owner type (including 'evicted' state added in m0031) and verify
+    // partial unique index blocks duplicate.
     pools
         .write_tx(|tx| {
             Box::pin(async move {
+                media_artwork::ActiveModel {
+                    media_item_id: Set(Some(item_id)),
+                    season_id: Set(None),
+                    collection_id: Set(None),
+                    kind: Set("fanart".to_string()),
+                    source_url: Set("https://example.com/evicted.jpg".to_string()),
+                    source_url_hash: Set("ev1".to_string()),
+                    byte_size: Set(0),
+                    variants_mask: Set(0),
+                    state: Set("evicted".to_string()),
+                    failure_count: Set(0),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .expect("media_artwork state='evicted' must be accepted after m0031");
                 media_artwork::ActiveModel {
                     media_item_id: Set(Some(item_id)),
                     season_id: Set(None),

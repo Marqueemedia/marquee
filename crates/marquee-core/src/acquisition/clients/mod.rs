@@ -28,9 +28,9 @@ use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 
 use super::types::{DownloadClientView, SaveDownloadClientInput};
 use super::validation::{
-    SQL_IN_CHUNK_SIZE, clean_opt, dedup_tag_ids, ensure_tags_exist, model_to_client_view,
-    normalize_category, validate_client_url_async, validate_required_name,
-    validate_seed_relocate_path_async,
+    MAX_GENERAL_API_SECRET_BYTES, SQL_IN_CHUNK_SIZE, clean_opt, dedup_tag_ids, ensure_tags_exist,
+    model_to_client_view, normalize_category, validate_client_url_async,
+    validate_optional_api_secret, validate_required_name, validate_seed_relocate_path_async,
 };
 use super::{AcquisitionService, aad_download_client};
 
@@ -155,12 +155,11 @@ impl AcquisitionService {
         )
         .await?;
         let protocol = client_protocol(input.client_type);
-        let raw_secret = input
-            .secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let raw_secret = validate_optional_api_secret(
+            input.secret.as_deref(),
+            "secret",
+            MAX_GENERAL_API_SECRET_BYTES,
+        )?;
         let seed_relocate = validate_seed_relocate_path_async(
             input.client_type,
             input.seed_relocate_path.as_deref(),
@@ -264,10 +263,18 @@ impl AcquisitionService {
         let new_secret_op: Option<Option<String>> = match input.secret.as_deref() {
             None => None,
             Some(raw) if raw.trim().is_empty() => Some(None),
-            Some(raw) => Some(Some(
-                self.secret_key
-                    .encrypt_with_aad(raw.trim(), &aad_download_client(id.as_i64()))?,
-            )),
+            Some(raw) => {
+                let clean = validate_optional_api_secret(
+                    Some(raw),
+                    "secret",
+                    MAX_GENERAL_API_SECRET_BYTES,
+                )?
+                .expect("non-empty secret validated");
+                Some(Some(
+                    self.secret_key
+                        .encrypt_with_aad(&clean, &aad_download_client(id.as_i64()))?,
+                ))
+            }
         };
         let seed_relocate = validate_seed_relocate_path_async(
             input.client_type,

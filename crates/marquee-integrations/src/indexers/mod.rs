@@ -179,7 +179,7 @@ pub enum IndexerError {
 
 impl IndexerError {
     pub fn is_fallback_unsupported_param(&self) -> bool {
-        matches!(self, Self::ApiError { code: 201 | 202, .. })
+        matches!(self, Self::ApiError { code: 201..=203, .. })
     }
 }
 

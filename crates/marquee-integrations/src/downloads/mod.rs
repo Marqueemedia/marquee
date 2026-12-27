@@ -30,9 +30,8 @@ use marquee_domain::{DownloadClientType, DownloadProtocol};
 use crate::http::{HttpClientFactory, reject_cloud_metadata_url, reject_url_credentials};
 use crate::resilience::HttpResilience;
 
-pub(crate) use self::infohash::normalize_infohash;
 pub use self::infohash::{
-    extract_magnet_infohash, extract_torrent_infohash, validate_torrent_hash,
+    extract_magnet_infohash, extract_torrent_infohash, normalize_infohash, validate_torrent_hash,
 };
 pub(crate) use self::path_mapping::join_safe_output_path;
 pub use self::path_mapping::{

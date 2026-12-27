@@ -233,7 +233,7 @@ pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
 
 /// Normalize a standalone torrent infohash (`40`-char hex SHA1, `64`-char hex SHA256,
 /// or `32`-char RFC 4648 base32 SHA1 decoded to lowercase 40-char hex).
-pub(crate) fn normalize_infohash(raw: &str) -> Option<String> {
+pub fn normalize_infohash(raw: &str) -> Option<String> {
     let hash = raw.trim();
     if (hash.len() == 40 || hash.len() == 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(hash.to_ascii_lowercase());

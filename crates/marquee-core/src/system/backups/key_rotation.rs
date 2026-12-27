@@ -17,6 +17,10 @@ use marquee_db::entities::{
 };
 use marquee_db::{DbPools, PgLockExt, acquire_tx_advisory_lock_key};
 
+use crate::acquisition::{
+    aad_download_client, aad_indexer, aad_indexer_additional_params, aad_indexer_base_url,
+    aad_pending_grab,
+};
 use crate::error::CoreError;
 use crate::external_auth::discovery::{
     LEGACY_PLEX_DISCOVERY_TOKEN_AAD, PLEX_DISCOVERY_TOKEN_SETTING_KEY,
@@ -130,14 +134,14 @@ pub async fn rotate_database_secret_key(
                 if let Some(ref ct) = row.api_key_enc
                     && !ct.trim().is_empty()
                 {
-                    let aad = format!("indexers:api_key_enc:{row_id}").into_bytes();
+                    let aad = aad_indexer(row_id);
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
                     am.api_key_enc =
                         Set(Some(new_key.encrypt_with_aad(plain.expose_secret(), &aad)?));
                     changed = true;
                 }
                 if let Some(ct) = row.base_url.strip_prefix("enc:") {
-                    let aad = format!("indexers:base_url:{row_id}").into_bytes();
+                    let aad = aad_indexer_base_url(row_id);
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
                     am.base_url = Set(format!(
                         "enc:{}",
@@ -148,7 +152,7 @@ pub async fn rotate_database_secret_key(
                 if let Some(ref raw_params) = row.additional_params
                     && let Some(ct) = raw_params.strip_prefix("enc:")
                 {
-                    let aad = format!("indexers:additional_params:{row_id}").into_bytes();
+                    let aad = aad_indexer_additional_params(row_id);
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
                     am.additional_params = Set(Some(format!(
                         "enc:{}",
@@ -173,7 +177,7 @@ pub async fn rotate_database_secret_key(
                 if let Some(ref ct) = row.secret_enc
                     && !ct.trim().is_empty()
                 {
-                    let aad = format!("download_clients:secret_enc:{}", row.id).into_bytes();
+                    let aad = aad_download_client(row.id);
                     let plain = decrypt_any_aad(&reader_key, ct, &aad, &[])?;
                     let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
                     let mut am: download_clients::ActiveModel = row.into();
@@ -191,8 +195,7 @@ pub async fn rotate_database_secret_key(
                 .await?;
             for row in pdg_rows {
                 if !row.download_url_enc.trim().is_empty() {
-                    let aad =
-                        format!("pending_delayed_grabs:download_url_enc:{}", row.id).into_bytes();
+                    let aad = aad_pending_grab(row.id);
                     let plain = decrypt_any_aad(&reader_key, &row.download_url_enc, &aad, &[])?;
                     let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
                     let mut am: pending_delayed_grabs::ActiveModel = row.into();

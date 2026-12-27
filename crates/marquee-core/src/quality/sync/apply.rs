@@ -118,6 +118,21 @@ pub(super) async fn upsert_synced_custom_formats_in_tx(
             continue;
         }
         let name = truncate_chars(raw_name, 128);
+        if cf.conditions.is_empty() || cf.conditions.len() > 64 {
+            warnings.push(format!(
+                "Skipped custom format '{name}': must define between 1 and 64 conditions"
+            ));
+            continue;
+        }
+        if cf.conditions.iter().any(|c| {
+            c.pattern.len() > marquee_domain::quality::compiled::MAX_REGEX_PATTERN_BYTES
+                || c.name.chars().count() > 128
+        }) {
+            warnings.push(format!(
+                "Skipped custom format '{name}': condition name or pattern exceeded maximum length"
+            ));
+            continue;
+        }
         let source = normalize_sync_source_col(&cf.source);
         let cond_json =
             serde_json::to_string(&cf.conditions).map_err(|e| CoreError::Internal(e.into()))?;

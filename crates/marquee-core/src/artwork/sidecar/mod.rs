@@ -1,52 +1,31 @@
-//! Kodi/Jellyfin/Emby media-folder sidecar artwork exporter (`poster.jpg`, `fanart.jpg`,
-//! `banner.jpg`, `clearlogo.png`, `seasonXX-poster.jpg`).
+//! Async `ReadDb` orchestration for Kodi/Jellyfin/Emby media-folder sidecar artwork export.
 //!
-//! Owns atomic, root-confined, permission-aware copies directly from `<data_dir>/media_cover/`
-//! into existing media target folders (never triggering upstream HTTP fetches and never creating
-//! empty folders). Does *not* own upstream fetching (`marquee-integrations::artwork`) or `.nfo`
-//! XML generation (`importer::nfo`).
-//! Invariants: honors `metadata_artwork_enabled` and `read_only_mode`, refuses symlinks and
-//! library-root bare writes, and never fails parent imports or artwork caching on I/O errors.
+//! Owns `SidecarExportSummary`, `export_import_sidecars`, `export_sidecars_for_cached_row`, and
+//! `export_all_cached_sidecars`. Does *not* own low-level atomic file writes (`sidecar::writer`).
+//! Invariants: honors `metadata_artwork_enabled`, `read_only_mode`, and `MARQUEE_READ_ONLY`;
+//! queries `media_artwork` (`state = 'cached'`) even on post-import exports so stale rematched
+//! files on disk are never copied; passes `CancellationToken` into bulk `spawn_blocking` loops.
+
+mod writer;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use marquee_db::entities::{media_artwork, media_items, root_folders, seasons, version_targets};
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::{
-    ArtworkKind, ArtworkVariant, sidecar_artwork_filename, sidecar_season_poster_filename,
-};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use marquee_domain::{ArtworkKind, ArtworkVariant};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::error::CoreError;
-use crate::media_fs::{
-    apply_file_permissions, apply_group_ownership, ensure_within_root, is_read_only_env_locked,
-    load_media_management_config, open_regular_file_nofollow, resolve_target_base_dir,
-    resolve_target_dir, sync_parent_dir,
-};
+use crate::media_fs::{is_read_only_env_locked, load_media_management_config};
 
+use self::writer::{OwnedSidecarPerms, SidecarItem, SidecarSlot, export_items_into_target};
 use super::{ArtworkService, storage};
 
 const SQL_IN_CHUNK_SIZE: usize = 500;
 const EXPORT_TARGET_CHUNK_SIZE: usize = 50;
-const ALL_MEDIA_KINDS: [ArtworkKind; 4] = [
-    ArtworkKind::Poster,
-    ArtworkKind::Fanart,
-    ArtworkKind::Banner,
-    ArtworkKind::Clearlogo,
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SidecarWriteOutcome {
-    Written,
-    SkippedExisting,
-    Unchanged,
-    SourceMissing,
-}
 
 /// Summary counters returned by bulk media-folder sidecar artwork export.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -57,256 +36,16 @@ pub struct SidecarExportSummary {
 }
 
 #[derive(Clone)]
-struct OwnedSidecarPerms {
-    perms: Option<(String, String)>,
-    chown_group: Option<String>,
-    overwrite: bool,
-}
-
-impl OwnedSidecarPerms {
-    fn from_config(cfg: &MediaManagementConfig) -> Self {
-        Self {
-            perms: cfg
-                .set_permissions
-                .then(|| (cfg.chmod_folder.clone(), cfg.chmod_file.clone())),
-            chown_group: cfg
-                .chown_group
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            overwrite: cfg.metadata_artwork_overwrite,
-        }
-    }
-
-    fn perms_ref(&self) -> Option<(&str, &str)> {
-        self.perms.as_ref().map(|(d, f)| (d.as_str(), f.as_str()))
-    }
-}
-
-#[derive(Clone)]
 struct TargetSidecarPlan {
     root_path: PathBuf,
     folder_path: String,
     exports: Vec<SidecarItem>,
 }
 
-#[derive(Clone)]
-struct SidecarItem {
-    cache_rel: PathBuf,
-    slot: SidecarSlot,
-}
-
-#[derive(Clone, Copy)]
-enum SidecarSlot {
-    Media(ArtworkKind),
-    Season(i32),
-}
-
-/// Atomically copies one locally cached `media_cover/` variant into an existing media folder
-/// destination, enforcing root confinement, symlink rejection, idempotency, and Unix permissions.
-fn write_sidecar_artwork_atomic(
-    media_cover_dir: &Path,
-    cache_rel: &Path,
-    root_path: &Path,
-    dest_path: &Path,
-    overwrite: bool,
-    perms: Option<(&str, &str)>,
-    chown_group: Option<&str>,
-) -> Result<SidecarWriteOutcome, CoreError> {
-    let Some(bytes) = storage::read_variant_bytes(media_cover_dir, cache_rel)? else {
-        return Ok(SidecarWriteOutcome::SourceMissing);
-    };
-
-    let safe_dest = ensure_within_root(root_path, dest_path)?;
-    let Some(parent) = safe_dest.parent() else {
-        return Err(CoreError::Internal(anyhow::anyhow!(
-            "Artwork sidecar destination '{}' has no parent directory",
-            safe_dest.display()
-        )));
-    };
-    let parent_meta = match std::fs::symlink_metadata(parent) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SidecarWriteOutcome::SkippedExisting);
-        }
-        Err(e) => {
-            return Err(CoreError::Internal(anyhow::anyhow!(
-                "Failed inspecting artwork sidecar parent '{}': {e}",
-                parent.display()
-            )));
-        }
-    };
-    if !parent_meta.file_type().is_dir() || parent_meta.file_type().is_symlink() {
-        return Err(CoreError::validation(
-            format!(
-                "Refusing to write artwork sidecar into non-directory or symlink '{}'",
-                parent.display()
-            ),
-            Some("artwork_path"),
-        ));
-    }
-
-    if let Ok(existing_meta) = std::fs::symlink_metadata(&safe_dest) {
-        if existing_meta.file_type().is_symlink() {
-            return Err(CoreError::validation(
-                format!(
-                    "Refusing to overwrite symlink artwork sidecar '{}'",
-                    safe_dest.display()
-                ),
-                Some("artwork_path"),
-            ));
-        }
-        if !existing_meta.file_type().is_file() {
-            return Err(CoreError::validation(
-                format!(
-                    "Refusing to overwrite non-regular artwork sidecar '{}'",
-                    safe_dest.display()
-                ),
-                Some("artwork_path"),
-            ));
-        }
-        if !overwrite {
-            return Ok(SidecarWriteOutcome::SkippedExisting);
-        }
-        if existing_meta.len() == bytes.len() as u64
-            && let Ok(mut existing_file) = open_regular_file_nofollow(&safe_dest)
-        {
-            let mut existing_bytes = Vec::with_capacity(bytes.len());
-            if existing_file.read_to_end(&mut existing_bytes).is_ok() && existing_bytes == bytes {
-                return Ok(SidecarWriteOutcome::Unchanged);
-            }
-        }
-    }
-
-    let tmp = parent.join(format!(".marquee-art-{}", Uuid::new_v4().simple()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        apply_file_permissions(&tmp, perms);
-        apply_group_ownership(&tmp, chown_group);
-        std::fs::rename(&tmp, &safe_dest)?;
-        let _ = sync_parent_dir(&safe_dest);
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(CoreError::Internal(anyhow::anyhow!(
-            "Failed writing artwork sidecar '{}': {err}",
-            safe_dest.display()
-        )));
-    }
-    Ok(SidecarWriteOutcome::Written)
-}
-
-/// Resolves `(target_dir, optional_standalone_stem)` for an existing media target folder.
-/// Returns `None` when `folder_path` is empty, does not exist on disk yet, points at a symlink,
-/// or resolves to the top-level library `root_path` itself (for non-standalone targets).
-fn resolve_sidecar_target(
-    root_path: &Path,
-    folder_path: &str,
-    dest_abs_hint: Option<&Path>,
-) -> Option<(PathBuf, Option<String>)> {
-    let trimmed = folder_path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (base_dir, is_standalone) = resolve_target_base_dir(root_path, trimmed).ok()?;
-    let base_meta = std::fs::symlink_metadata(&base_dir).ok()?;
-    if !base_meta.file_type().is_dir() || base_meta.file_type().is_symlink() {
-        return None;
-    }
-
-    if is_standalone {
-        let raw_stem = dest_abs_hint
-            .and_then(|p| p.file_stem())
-            .map(std::ffi::OsStr::to_os_string)
-            .or_else(|| {
-                resolve_target_dir(root_path, trimmed)
-                    .ok()
-                    .and_then(|p| p.file_stem().map(std::ffi::OsStr::to_os_string))
-            })?;
-        let stem = raw_stem.to_str()?.trim();
-        if stem.is_empty() {
-            return None;
-        }
-        Some((base_dir, Some(stem.to_string())))
-    } else {
-        let root_canon = std::fs::canonicalize(root_path).ok()?;
-        let base_canon = std::fs::canonicalize(&base_dir).ok()?;
-        if base_canon == root_canon {
-            return None;
-        }
-        Some((base_dir, None))
-    }
-}
-
-fn export_items_into_target(
-    media_cover_dir: &Path,
-    root_path: &Path,
-    folder_path: &str,
-    dest_abs_hint: Option<&Path>,
-    exports: &[SidecarItem],
-    opts: &OwnedSidecarPerms,
-) -> SidecarExportSummary {
-    let mut summary = SidecarExportSummary::default();
-    let Some((base_dir, standalone_stem)) =
-        resolve_sidecar_target(root_path, folder_path, dest_abs_hint)
-    else {
-        return summary;
-    };
-
-    for item in exports {
-        let filename = match item.slot {
-            SidecarSlot::Media(kind) => {
-                sidecar_artwork_filename(kind, standalone_stem.as_deref())
-            }
-            SidecarSlot::Season(season_number) => {
-                if standalone_stem.is_some() {
-                    continue;
-                }
-                let Some(name) = sidecar_season_poster_filename(season_number) else {
-                    continue;
-                };
-                name
-            }
-        };
-        let dest = base_dir.join(&filename);
-        match write_sidecar_artwork_atomic(
-            media_cover_dir,
-            &item.cache_rel,
-            root_path,
-            &dest,
-            opts.overwrite,
-            opts.perms_ref(),
-            opts.chown_group.as_deref(),
-        ) {
-            Ok(SidecarWriteOutcome::Written) => summary.written += 1,
-            Ok(SidecarWriteOutcome::SkippedExisting | SidecarWriteOutcome::Unchanged) => {
-                summary.skipped += 1;
-            }
-            Ok(SidecarWriteOutcome::SourceMissing) => {}
-            Err(err) => {
-                summary.failed += 1;
-                tracing::warn!(
-                    artwork_path = %dest.display(),
-                    error = %err,
-                    "Failed writing sidecar artwork file"
-                );
-            }
-        }
-    }
-    summary
-}
-
 impl ArtworkService {
     /// Best-effort export of locally cached sidecar artwork into a target folder right after a
-    /// media import. Reads strictly from `ReadDb` and `media_cover/`; never fails the import.
+    /// media import. Queries `media_artwork` (`state = 'cached'`) on `ReadDb` so stale/rematched
+    /// cache files left on disk are never exported; never fails the parent import.
     pub async fn export_import_sidecars(
         &self,
         cfg: &MediaManagementConfig,
@@ -327,37 +66,80 @@ impl ArtworkService {
             return;
         }
 
+        let conn = self.inner.db.read().conn();
         let mut exports = Vec::new();
         if (is_movie && cfg.metadata_artwork_movies) || (!is_movie && cfg.metadata_artwork_series) {
-            for kind in ALL_MEDIA_KINDS {
-                exports.push(SidecarItem {
-                    cache_rel: storage::media_variant_rel(
+            match media_artwork::Entity::find()
+                .select_only()
+                .column(media_artwork::Column::Kind)
+                .filter(media_artwork::Column::MediaItemId.eq(media_item_id))
+                .filter(media_artwork::Column::State.eq("cached"))
+                .into_tuple::<String>()
+                .all(conn)
+                .await
+            {
+                Ok(kinds) => {
+                    for kind_str in kinds {
+                        if let Ok(kind) = kind_str.parse::<ArtworkKind>() {
+                            exports.push(SidecarItem {
+                                cache_rel: storage::media_variant_rel(
+                                    media_item_id,
+                                    kind,
+                                    ArtworkVariant::Full,
+                                ),
+                                slot: SidecarSlot::Media(kind),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
                         media_item_id,
-                        kind,
-                        ArtworkVariant::Full,
-                    ),
-                    slot: SidecarSlot::Media(kind),
-                });
+                        error = %err,
+                        "Failed loading cached media_artwork rows for import sidecar export"
+                    );
+                }
             }
         }
         if !is_movie && cfg.metadata_artwork_seasons {
-            let conn = self.inner.db.read().conn();
             match seasons::Entity::find()
+                .select_only()
+                .column(seasons::Column::Id)
+                .column(seasons::Column::SeasonNumber)
                 .filter(seasons::Column::MediaItemId.eq(media_item_id))
+                .into_tuple::<(i64, i32)>()
                 .all(conn)
                 .await
             {
                 Ok(season_rows) => {
-                    for season in season_rows {
-                        if season.season_number >= 0 {
-                            exports.push(SidecarItem {
-                                cache_rel: storage::season_variant_rel(
-                                    media_item_id,
-                                    season.season_number,
-                                    ArtworkVariant::Full,
-                                ),
-                                slot: SidecarSlot::Season(season.season_number),
-                            });
+                    let season_num_by_id: HashMap<i64, i32> = season_rows
+                        .into_iter()
+                        .filter(|&(_, sn)| sn >= 0)
+                        .collect();
+                    let season_ids: Vec<i64> = season_num_by_id.keys().copied().collect();
+                    for chunk in season_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                        if let Ok(cached_sids) = media_artwork::Entity::find()
+                            .select_only()
+                            .column(media_artwork::Column::SeasonId)
+                            .filter(media_artwork::Column::SeasonId.is_in(chunk.to_vec()))
+                            .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
+                            .filter(media_artwork::Column::State.eq("cached"))
+                            .into_tuple::<Option<i64>>()
+                            .all(conn)
+                            .await
+                        {
+                            for sid in cached_sids.into_iter().flatten() {
+                                if let Some(&sn) = season_num_by_id.get(&sid) {
+                                    exports.push(SidecarItem {
+                                        cache_rel: storage::season_variant_rel(
+                                            media_item_id,
+                                            sn,
+                                            ArtworkVariant::Full,
+                                        ),
+                                        slot: SidecarSlot::Season(sn),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -552,17 +334,22 @@ impl ArtworkService {
             .map(|r| (r.id, PathBuf::from(r.path)))
             .collect();
 
-        let targets: Vec<version_targets::Model> = version_targets::Entity::find()
+        let targets: Vec<(i64, i64, String)> = version_targets::Entity::find()
+            .select_only()
+            .column(version_targets::Column::MediaItemId)
+            .column(version_targets::Column::RootFolderId)
+            .column(version_targets::Column::FolderPath)
+            .into_tuple::<(i64, i64, String)>()
             .all(conn)
             .await?
             .into_iter()
-            .filter(|t| !t.folder_path.trim().is_empty() && root_map.contains_key(&t.root_folder_id))
+            .filter(|(_, rf_id, fp)| !fp.trim().is_empty() && root_map.contains_key(rf_id))
             .collect();
         if targets.is_empty() {
             return Ok(SidecarExportSummary::default());
         }
 
-        let mut media_ids: Vec<i64> = targets.iter().map(|t| t.media_item_id).collect();
+        let mut media_ids: Vec<i64> = targets.iter().map(|t| t.0).collect();
         media_ids.sort_unstable();
         media_ids.dedup();
 
@@ -574,25 +361,32 @@ impl ArtworkService {
             if cancel.is_cancelled() {
                 return Ok(SidecarExportSummary::default());
             }
-            let items = media_items::Entity::find()
+            let items: Vec<(i64, String)> = media_items::Entity::find()
+                .select_only()
+                .column(media_items::Column::Id)
+                .column(media_items::Column::MediaType)
                 .filter(media_items::Column::Id.is_in(chunk.to_vec()))
+                .into_tuple()
                 .all(conn)
                 .await?;
-            for item in items {
-                if item.media_type != "movie" {
-                    non_movie_ids.push(item.id);
+            for (id, mt) in items {
+                if mt != "movie" {
+                    non_movie_ids.push(id);
                 }
-                media_types.insert(item.id, item.media_type);
+                media_types.insert(id, mt);
             }
 
-            let art_rows = media_artwork::Entity::find()
+            let art_rows: Vec<(Option<i64>, String)> = media_artwork::Entity::find()
+                .select_only()
+                .column(media_artwork::Column::MediaItemId)
+                .column(media_artwork::Column::Kind)
                 .filter(media_artwork::Column::MediaItemId.is_in(chunk.to_vec()))
                 .filter(media_artwork::Column::State.eq("cached"))
+                .into_tuple()
                 .all(conn)
                 .await?;
-            for row in art_rows {
-                if let (Some(mid), Ok(kind)) = (row.media_item_id, row.kind.parse::<ArtworkKind>())
-                {
+            for (mid_opt, kind_str) in art_rows {
+                if let (Some(mid), Ok(kind)) = (mid_opt, kind_str.parse::<ArtworkKind>()) {
                     cached_kinds_by_media.entry(mid).or_default().push(kind);
                 }
             }
@@ -605,13 +399,18 @@ impl ArtworkService {
                 if cancel.is_cancelled() {
                     return Ok(SidecarExportSummary::default());
                 }
-                let rows = seasons::Entity::find()
+                let rows: Vec<(i64, i64, i32)> = seasons::Entity::find()
+                    .select_only()
+                    .column(seasons::Column::Id)
+                    .column(seasons::Column::MediaItemId)
+                    .column(seasons::Column::SeasonNumber)
                     .filter(seasons::Column::MediaItemId.is_in(chunk.to_vec()))
+                    .into_tuple()
                     .all(conn)
                     .await?;
-                for s in rows {
-                    if s.season_number >= 0 {
-                        season_owner_by_id.insert(s.id, (s.media_item_id, s.season_number));
+                for (id, mid, sn) in rows {
+                    if sn >= 0 {
+                        season_owner_by_id.insert(id, (mid, sn));
                     }
                 }
             }
@@ -621,15 +420,17 @@ impl ArtworkService {
                 if cancel.is_cancelled() {
                     return Ok(SidecarExportSummary::default());
                 }
-                let art_rows = media_artwork::Entity::find()
+                let art_rows: Vec<Option<i64>> = media_artwork::Entity::find()
+                    .select_only()
+                    .column(media_artwork::Column::SeasonId)
                     .filter(media_artwork::Column::SeasonId.is_in(chunk.to_vec()))
                     .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
                     .filter(media_artwork::Column::State.eq("cached"))
+                    .into_tuple()
                     .all(conn)
                     .await?;
-                for row in art_rows {
-                    if let Some(sid) = row.season_id
-                        && let Some(&(mid, sn)) = season_owner_by_id.get(&sid)
+                for sid in art_rows.into_iter().flatten() {
+                    if let Some(&(mid, sn)) = season_owner_by_id.get(&sid)
                         && seen_season_pairs.insert((mid, sn))
                     {
                         cached_seasons_by_media.entry(mid).or_default().push(sn);
@@ -639,23 +440,23 @@ impl ArtworkService {
         }
 
         let mut plans: Vec<TargetSidecarPlan> = Vec::new();
-        for target in targets {
-            let Some(root_path) = root_map.get(&target.root_folder_id) else {
+        for (media_item_id, root_folder_id, folder_path) in targets {
+            let Some(root_path) = root_map.get(&root_folder_id) else {
                 continue;
             };
-            let Some(media_type) = media_types.get(&target.media_item_id) else {
+            let Some(media_type) = media_types.get(&media_item_id) else {
                 continue;
             };
             let is_movie = media_type == "movie";
             let mut exports = Vec::new();
             if ((is_movie && cfg.metadata_artwork_movies)
                 || (!is_movie && cfg.metadata_artwork_series))
-                && let Some(kinds) = cached_kinds_by_media.get(&target.media_item_id)
+                && let Some(kinds) = cached_kinds_by_media.get(&media_item_id)
             {
                 for &kind in kinds {
                     exports.push(SidecarItem {
                         cache_rel: storage::media_variant_rel(
-                            target.media_item_id,
+                            media_item_id,
                             kind,
                             ArtworkVariant::Full,
                         ),
@@ -665,12 +466,12 @@ impl ArtworkService {
             }
             if !is_movie
                 && cfg.metadata_artwork_seasons
-                && let Some(season_nums) = cached_seasons_by_media.get(&target.media_item_id)
+                && let Some(season_nums) = cached_seasons_by_media.get(&media_item_id)
             {
                 for &sn in season_nums {
                     exports.push(SidecarItem {
                         cache_rel: storage::season_variant_rel(
-                            target.media_item_id,
+                            media_item_id,
                             sn,
                             ArtworkVariant::Full,
                         ),
@@ -681,7 +482,7 @@ impl ArtworkService {
             if !exports.is_empty() {
                 plans.push(TargetSidecarPlan {
                     root_path: root_path.clone(),
-                    folder_path: target.folder_path,
+                    folder_path,
                     exports,
                 });
             }
@@ -696,9 +497,13 @@ impl ArtworkService {
             let chunk_plans = chunk.to_vec();
             let media_cover_dir = self.inner.media_cover_dir.clone();
             let opts_chunk = opts.clone();
+            let cancel_chunk = cancel.clone();
             let chunk_summary = tokio::task::spawn_blocking(move || {
                 let mut acc = SidecarExportSummary::default();
                 for plan in chunk_plans {
+                    if cancel_chunk.is_cancelled() {
+                        break;
+                    }
                     let s = export_items_into_target(
                         &media_cover_dir,
                         &plan.root_path,

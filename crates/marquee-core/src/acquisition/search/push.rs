@@ -49,7 +49,7 @@ const MAX_PUSH_URL_LEN: usize = 8192;
 const MAX_PUSH_INFO_URL_LEN: usize = 2048;
 
 /// Input payload for real-time release pushing (Autobrr / Arr v3 `POST /release/push`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PushReleaseRequest {
     pub title: String,
     pub download_url: String,
@@ -70,6 +70,32 @@ pub struct PushReleaseRequest {
     pub tvdb_id: Option<i64>,
     pub media_type_filter: Option<Vec<MediaType>>,
     pub library_id_filter: Option<LibraryId>,
+}
+
+impl std::fmt::Debug for PushReleaseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushReleaseRequest")
+            .field("title", &self.title)
+            .field("download_url", &redact_url_secrets(&self.download_url))
+            .field("protocol", &self.protocol)
+            .field("guid", &self.guid)
+            .field("size_bytes", &self.size_bytes)
+            .field("indexer", &self.indexer)
+            .field("indexer_id", &self.indexer_id)
+            .field("download_client_id", &self.download_client_id)
+            .field(
+                "info_url",
+                &self.info_url.as_deref().map(redact_url_secrets),
+            )
+            .field(
+                "magnet_url",
+                &self.magnet_url.as_deref().map(redact_url_secrets),
+            )
+            .field("imdb_id", &self.imdb_id)
+            .field("tmdb_id", &self.tmdb_id)
+            .field("tvdb_id", &self.tvdb_id)
+            .finish()
+    }
 }
 
 /// Evaluation and grab outcome for a pushed release against a matched target (or rejection stub).

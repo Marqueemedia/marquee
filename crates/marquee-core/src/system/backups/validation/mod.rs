@@ -153,11 +153,19 @@ pub(super) fn validate_known_setting_json(
             Ok(None)
         }
         KEY_PROWLARR_CONFIG => {
-            let parsed =
+            let mut parsed =
                 serde_json::from_str::<ProwlarrConfigBackup>(json_text).map_err(parse_err)?;
-            if !parsed.base_url.trim().is_empty() {
-                validate_backup_clean_url(parsed.base_url.trim(), "prowlarr.config.base_url")?;
+            let trimmed_url = parsed.base_url.trim().trim_end_matches('/').to_string();
+            if !trimmed_url.is_empty() {
+                if trimmed_url.chars().count() > 512 {
+                    return Err(CoreError::validation(
+                        "prowlarr.config.base_url exceeds 512 characters",
+                        Some("content"),
+                    ));
+                }
+                validate_backup_clean_url(&trimmed_url, "prowlarr.config.base_url")?;
             }
+            parsed.base_url = trimmed_url;
             if parsed.tag_filter.chars().any(char::is_control)
                 || parsed.tag_filter.chars().count() > 255
             {
@@ -166,7 +174,20 @@ pub(super) fn validate_known_setting_json(
                     Some("content"),
                 ));
             }
-            Ok(None)
+            if parsed.synced_indexer_ids.len() > 2_000
+                || parsed.synced_download_client_ids.len() > 2_000
+            {
+                return Err(CoreError::validation(
+                    "prowlarr.config synced ID arrays cannot exceed 2000 entries",
+                    Some("content"),
+                ));
+            }
+            let normalized = serde_json::to_string(&parsed).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!(
+                    "Failed re-serializing prowlarr.config backup: {e}"
+                ))
+            })?;
+            Ok(Some(normalized))
         }
         KEY_PROWLARR_API_KEY => {
             if json_text.chars().any(char::is_control) || json_text.len() > 512 {

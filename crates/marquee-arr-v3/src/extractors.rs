@@ -269,6 +269,22 @@ where
     }
 }
 
+/// Pre-body RBAC extractor requiring `library.view`.
+pub struct ArrRequireLibraryView(pub AuthPrincipal);
+
+impl<S> FromRequestParts<S> for ArrRequireLibraryView
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
+        principal.require_permission("library.view")?;
+        Ok(Self(principal))
+    }
+}
+
 /// Pre-body RBAC extractor requiring `library.manage`.
 pub struct ArrRequireLibraryManage(pub AuthPrincipal);
 
@@ -350,6 +366,30 @@ where
     }
 }
 
+/// Pre-body RBAC extractor for `GET /command*`: requires `library.view`, `queue.view`, or
+/// `system.settings` before path parameter extraction.
+pub struct ArrRequireCommandRead(pub AuthPrincipal);
+
+impl<S> FromRequestParts<S> for ArrRequireCommandRead
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.view")
+            && !principal.has_permission("queue.view")
+            && !principal.has_permission("system.settings")
+        {
+            return Err(ArrError::forbidden(
+                "Missing required permission (library.view, queue.view, or system.settings)",
+            ));
+        }
+        Ok(Self(principal))
+    }
+}
+
 /// Pre-body RBAC extractor for `POST /command`: rejects callers holding none of the command
 /// permissions (`system.settings`, `queue.manage`, `library.manage`) before inspecting the body.
 pub struct ArrRequireAnyCommandPermission(pub AuthPrincipal);
@@ -390,6 +430,65 @@ where
             .copied()
             .map(Self)
             .ok_or_else(|| ArrError::internal("Missing ArrScope extension"))
+    }
+}
+
+/// Nested-router-safe extractor for `{id}/{filename}` MediaCover routes.
+pub struct ArrMediaCoverPath {
+    pub id: i64,
+    pub filename: String,
+}
+
+impl<S> FromRequestParts<S> for ArrMediaCoverPath
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ArrError::bad_request("Invalid path parameters"))?;
+        let raw_id = params
+            .get("id")
+            .ok_or_else(|| ArrError::bad_request("Missing 'id' path parameter"))?;
+        let id = raw_id
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| ArrError::bad_request(format!("Invalid integer id '{raw_id}'")))?;
+        let filename = params
+            .get("filename")
+            .cloned()
+            .ok_or_else(|| ArrError::bad_request("Missing 'filename' path parameter"))?;
+        Ok(Self { id, filename })
+    }
+}
+
+/// Nested-router-safe extractor for `{token}/{filename}` MediaCoverProxy routes.
+pub struct ArrProxyCoverPath {
+    pub token: String,
+    pub filename: String,
+}
+
+impl<S> FromRequestParts<S> for ArrProxyCoverPath
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ArrError::bad_request("Invalid path parameters"))?;
+        let token = params
+            .get("token")
+            .cloned()
+            .ok_or_else(|| ArrError::bad_request("Missing 'token' path parameter"))?;
+        let filename = params
+            .get("filename")
+            .cloned()
+            .ok_or_else(|| ArrError::bad_request("Missing 'filename' path parameter"))?;
+        Ok(Self { token, filename })
     }
 }
 

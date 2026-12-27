@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -22,7 +22,7 @@ use marquee_domain::{
     dotnet_ticks_from_unix_millis, parse_collection_cover_filename, parse_mediacover_filename,
 };
 
-use crate::{ArrError, ArrPrincipal, ArrQuery, ArrScope, ArrScopeExt};
+use crate::{ArrError, ArrQuery, ArrScope, ArrScopeExt};
 
 /// Canonical Arr v3 mount prefix for the active scope (matches `/api/v3/system/status` `urlBase`).
 pub(crate) fn arr_scope_prefix(scope: ArrScope) -> String {
@@ -213,9 +213,14 @@ fn build_artwork_response_with_cache_control(
 fn build_artwork_response(
     art: ServedArtwork,
     headers: &HeaderMap,
-    has_cache_buster: bool,
+    last_write: Option<&str>,
 ) -> Response {
-    let cache_control = if has_cache_buster {
+    let expected_ticks = dotnet_ticks_from_unix_millis(art.updated_at.timestamp_millis());
+    let matches_ticks = last_write
+        .map(str::trim)
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|ticks| ticks == expected_ticks);
+    let cache_control = if matches_ticks {
         "private, max-age=31536000, immutable"
     } else {
         "private, max-age=3600, must-revalidate"
@@ -232,7 +237,7 @@ pub async fn serve_scoped_mediacover(
     target_id: i64,
     filename: &str,
     headers: &HeaderMap,
-    has_last_write: bool,
+    last_write: Option<&str>,
 ) -> Result<Response, ArrError> {
     principal.require_permission("library.view")?;
     if target_id <= 0 {
@@ -272,7 +277,7 @@ pub async fn serve_scoped_mediacover(
     let Some(art) = served else {
         return Err(ArrError::not_found("Artwork not found"));
     };
-    Ok(build_artwork_response(art, headers, has_last_write))
+    Ok(build_artwork_response(art, headers, last_write))
 }
 
 /// Shared scope-enforcing handler for both `/api/v3/mediacover/collection/{id}/{filename}` and
@@ -284,7 +289,7 @@ pub async fn serve_collection_mediacover(
     collection_id: i64,
     filename: &str,
     headers: &HeaderMap,
-    has_last_write: bool,
+    last_write: Option<&str>,
 ) -> Result<Response, ArrError> {
     principal.require_permission("library.view")?;
     if collection_id <= 0 || !scope.allows_media_type(MediaType::Movie) {
@@ -311,33 +316,49 @@ pub async fn serve_collection_mediacover(
     else {
         return Err(ArrError::not_found("Artwork not found"));
     };
-    Ok(build_artwork_response(art, headers, has_last_write))
+    Ok(build_artwork_response(art, headers, last_write))
 }
 
 /// `GET /api/v3/mediacover/{id}/{filename}`
 pub async fn get_mediacover(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
-    Path((id, filename)): Path<(i64, String)>,
+    crate::ArrRequireLibraryView(principal): crate::ArrRequireLibraryView,
+    crate::ArrMediaCoverPath { id, filename }: crate::ArrMediaCoverPath,
     headers: HeaderMap,
     query: ArrQuery,
 ) -> Result<Response, ArrError> {
-    let has_lw = query.get_non_empty_str("lastWrite").is_some();
-    serve_scoped_mediacover(&runtime, scope, &principal, id, &filename, &headers, has_lw).await
+    serve_scoped_mediacover(
+        &runtime,
+        scope,
+        &principal,
+        id,
+        &filename,
+        &headers,
+        query.get_non_empty_str("lastWrite"),
+    )
+    .await
 }
 
 /// `GET /api/v3/mediacover/collection/{id}/{filename}`
 pub async fn get_collection_mediacover(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
-    Path((id, filename)): Path<(i64, String)>,
+    crate::ArrRequireLibraryView(principal): crate::ArrRequireLibraryView,
+    crate::ArrMediaCoverPath { id, filename }: crate::ArrMediaCoverPath,
     headers: HeaderMap,
     query: ArrQuery,
 ) -> Result<Response, ArrError> {
-    let has_lw = query.get_non_empty_str("lastWrite").is_some();
-    serve_collection_mediacover(&runtime, scope, &principal, id, &filename, &headers, has_lw).await
+    serve_collection_mediacover(
+        &runtime,
+        scope,
+        &principal,
+        id,
+        &filename,
+        &headers,
+        query.get_non_empty_str("lastWrite"),
+    )
+    .await
 }
 
 /// Shared handler for authenticated, HMAC-signed, CDN-allowlisted `/MediaCoverProxy/*` routes.
@@ -349,7 +370,12 @@ pub async fn serve_proxy_mediacover(
     headers: &HeaderMap,
 ) -> Result<Response, ArrError> {
     principal.require_permission("library.view")?;
-    let Some(art) = runtime.artwork.serve_proxy_artwork(token, filename).await? else {
+    let actor_key = principal.user_id.to_string();
+    let Some(art) = runtime
+        .artwork
+        .serve_proxy_artwork(token, filename, &actor_key)
+        .await?
+    else {
         return Err(ArrError::not_found("Artwork not found"));
     };
     Ok(build_artwork_response_with_cache_control(
@@ -362,8 +388,8 @@ pub async fn serve_proxy_mediacover(
 /// `GET /api/v3/mediacoverproxy/{token}/{filename}`
 pub async fn get_mediacover_proxy(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
-    Path((token, filename)): Path<(String, String)>,
+    crate::ArrRequireLibraryView(principal): crate::ArrRequireLibraryView,
+    crate::ArrProxyCoverPath { token, filename }: crate::ArrProxyCoverPath,
     headers: HeaderMap,
 ) -> Result<Response, ArrError> {
     serve_proxy_mediacover(&runtime, &principal, &token, &filename, &headers).await

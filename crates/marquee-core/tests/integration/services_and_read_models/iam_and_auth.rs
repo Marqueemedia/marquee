@@ -2372,7 +2372,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             name: "idx".to_string(),
             protocol: IndexerProtocol::Torznab,
             base_url: "http://localhost:9696".to_string(),
-            api_key: Some("SUPER_SECRET_IDX".to_string()),
+            api_key: Some(secrecy::SecretString::from("SUPER_SECRET_IDX".to_string())),
             categories: vec![],
             enabled: true,
             enable_rss: true,
@@ -2401,7 +2401,7 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
         "{:?}",
         SaveProwlarrConfigInput {
             base_url: "http://prowlarr:9696".to_string(),
-            api_key: Some("SUPER_SECRET_PROWLARR".to_string()),
+            api_key: Some(secrecy::SecretString::from("SUPER_SECRET_PROWLARR".to_string())),
             sync_indexers: true,
             sync_download_clients: false,
             tag_filter: String::new(),

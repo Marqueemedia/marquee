@@ -42,20 +42,28 @@ pub use paths::{
     validate_recycle_bin_path_async, validate_recycle_bin_path_async_with_data_dir,
     validate_recycle_bin_path_with_data_dir,
 };
+pub(crate) use os_primitives::{rename_noreplace_with_retry, rename_with_retry};
 pub use os_primitives::{open_regular_file_nofollow, rename_noreplace, sync_parent_dir};
 pub use recycle_bin::{
     RecycleBinCleanupSummary, cleanup_expired_recycle_bin,
     cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
     prune_empty_dirs_up_to,
 };
-pub(crate) use transfer::{apply_file_permissions, apply_group_ownership, create_dir_all_with_perms};
+pub(crate) use transfer::{
+    apply_file_permissions, apply_group_ownership, create_dir_all_with_perms, parse_safe_unix_mode,
+};
+#[cfg(unix)]
+pub(crate) use transfer::resolve_unix_gid;
 pub use transfer::{
     TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback, atomic_transfer_file,
     atomic_transfer_file_with_fallback, atomic_transfer_file_with_group_fallback,
     is_case_only_same_file,
 };
 
-use transfer::parse_safe_unix_mode;
+#[cfg(not(unix))]
+pub(crate) fn resolve_unix_gid(_raw: &str) -> Option<u32> {
+    None
+}
 
 pub(crate) fn is_valid_safe_unix_mode(raw: &str) -> bool {
     parse_safe_unix_mode(raw).is_some()

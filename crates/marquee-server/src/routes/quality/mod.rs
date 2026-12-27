@@ -1,7 +1,10 @@
 //! Quality engine route composition (`/quality/*`) and shared payload size bounds.
 //!
 //! Merges `definitions`, `profiles`, `custom_formats`, `release_profiles`, `delay_profiles`,
-//! `evaluation`, and `sync` OpenAPI routers. Delegates all scoring and persistence to `marquee-core::quality`.
+//! `sync` (`sources`, `catalog`, `bad_groups`), and `evaluation` OpenAPI routers.
+//! Does *not* own scoring or persistence (`marquee-domain::quality`, `marquee-core::quality`).
+//! Invariants: all handlers declare pre-path/pre-body RBAC extractors (`RequireLibraryView` /
+//! `RequireSystemSettings`), reject non-object JSON bodies, and audit mutating actions.
 
 use std::sync::Arc;
 

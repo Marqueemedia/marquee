@@ -2,7 +2,8 @@
 //!
 //! Owns custom format request/response DTOs and specification bounds while delegating persistence
 //! and validation to `marquee-core::quality`.
-//! Invariants: read endpoints require `library.view`; create, update, and delete require `system.settings`.
+//! Invariants: read endpoints require pre-path `RequireLibraryView`; mutations require
+//! pre-path/pre-body `RequireSystemSettings`, rate limits, `JsonObject`, and audit logging.
 
 use std::sync::Arc;
 
@@ -22,9 +23,9 @@ use marquee_domain::CustomFormatId;
 use marquee_domain::quality::{FormatCondition, compiled::CompileWarning};
 
 use super::{MAX_CONDITIONS, validate_vec_bound};
-use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
-use crate::middleware::{RequireSystemSettings};
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
+use crate::middleware::{RequireLibraryView, RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -75,13 +76,16 @@ pub struct SaveCustomFormatBody {
     path = "/quality/formats",
     tag = "Quality",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "List custom formats", body = [CustomFormatResponse]))
+    responses(
+        (status = 200, description = "List custom formats", body = [CustomFormatResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
 )]
 async fn list_custom_formats(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
 ) -> Result<Json<Vec<CustomFormatResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
     let rows = state.runtime.quality.list_custom_formats().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -92,14 +96,24 @@ async fn list_custom_formats(
     tag = "Quality",
     request_body = SaveCustomFormatBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Custom format created", body = CustomFormatResponse))
+    responses(
+        (status = 201, description = "Custom format created", body = CustomFormatResponse),
+        (status = 400, description = "Invalid custom format payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn create_custom_format(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<SaveCustomFormatBody>,
+    JsonObject(body): JsonObject<SaveCustomFormatBody>,
 ) -> Result<(StatusCode, Json<CustomFormatResponse>), ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.custom_format_create", principal.user_id)
+        .await?;
     validate_vec_bound("conditions", body.conditions.len(), MAX_CONDITIONS)?;
     let saved = state
         .runtime
@@ -111,6 +125,18 @@ async fn create_custom_format(
             conditions: body.conditions,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.custom_format_created",
+            None,
+            &ctx,
+            json!({
+                "custom_format_id": saved.id.as_i64(),
+                "name": saved.name,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -120,14 +146,18 @@ async fn create_custom_format(
     tag = "Quality",
     params(("id" = CustomFormatId, Path, description = "Custom format ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Custom format detail", body = CustomFormatResponse))
+    responses(
+        (status = 200, description = "Custom format detail", body = CustomFormatResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
 )]
 async fn get_custom_format(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(_principal): RequireLibraryView,
     Path(id): Path<i64>,
 ) -> Result<Json<CustomFormatResponse>, ApiError> {
-    principal.require_permission("library.view")?;
     let cf = state
         .runtime
         .quality
@@ -143,15 +173,26 @@ async fn get_custom_format(
     params(("id" = CustomFormatId, Path, description = "Custom format ID")),
     request_body = SaveCustomFormatBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Custom format updated", body = CustomFormatResponse))
+    responses(
+        (status = 200, description = "Custom format updated", body = CustomFormatResponse),
+        (status = 400, description = "Invalid custom format payload", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn update_custom_format(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
-    Json(body): Json<SaveCustomFormatBody>,
+    JsonObject(body): JsonObject<SaveCustomFormatBody>,
 ) -> Result<Json<CustomFormatResponse>, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.custom_format_update", principal.user_id)
+        .await?;
     validate_vec_bound("conditions", body.conditions.len(), MAX_CONDITIONS)?;
     let updated = state
         .runtime
@@ -166,6 +207,18 @@ async fn update_custom_format(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.custom_format_updated",
+            None,
+            &ctx,
+            json!({
+                "custom_format_id": updated.id.as_i64(),
+                "name": updated.name,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -175,15 +228,23 @@ async fn update_custom_format(
     tag = "Quality",
     params(("id" = CustomFormatId, Path, description = "Custom format ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Custom format deleted"))
+    responses(
+        (status = 204, description = "Custom format deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 429, description = "Too many requests", body = ErrorEnvelope)
+    )
 )]
 async fn delete_custom_format(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("system.settings")?;
+    state
+        .check_interactive_rate_limit("quality.custom_format_delete", principal.user_id)
+        .await?;
     state
         .runtime
         .quality

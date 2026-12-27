@@ -21,12 +21,13 @@ use tokio::sync::Semaphore;
 use crate::proxy::{ProxyConfigHandle, RequestContext};
 
 pub use self::csrf::csrf_guard_middleware;
-pub(crate) use self::csrf::extract_forward_auth_headers;
+pub(crate) use self::csrf::{extract_forward_auth_headers, has_bearer_authorization_header};
 pub use self::extractors::{
     AdminSessionSystemSettingsAndUsers, AdminSessionUser, AuthUser, RequireCalendarView,
     RequireDiscoverView, RequireLibraryDelete, RequireLibraryManage,
     RequireLibraryManageAndSystemSettings, RequireLibraryManageOrSystemSettings,
-    RequireLibraryView, RequireManualImportPerms, RequireQueueManage, RequireRequestsManage,
+    RequireLibraryView, RequireManualImportPerms, RequireQueueManage, RequireQueueView,
+    RequireRequestsManage,
     RequireSystemSettings, SessionCalendarView, SessionPersonalLists, SessionSystemSettings,
     SessionSystemSettingsAndUsers, SessionSystemUsers, SessionUser,
     check_failed_credential_rate_limit,

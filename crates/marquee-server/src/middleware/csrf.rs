@@ -75,7 +75,7 @@ pub(super) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-pub(super) fn has_bearer_authorization_header(headers: &HeaderMap) -> bool {
+pub(crate) fn has_bearer_authorization_header(headers: &HeaderMap) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
