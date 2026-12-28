@@ -11,6 +11,7 @@ const props = defineProps<{
   status?: GrabStatusEntry;
   grabbingKey: string | null;
   canGrab: boolean;
+  disabledReason?: string;
   compact?: boolean;
 }>();
 
@@ -42,7 +43,7 @@ const key = () => releaseKey(props.release);
       class="btn btn-sm"
       :class="release.accepted ? 'btn-primary' : ''"
       :disabled="Boolean(grabbingKey) || !canGrab"
-      :title="!canGrab ? 'Requires queue.manage permission' : undefined"
+      :title="!canGrab ? (disabledReason || 'Requires queue.manage permission') : undefined"
       @click="emit('grab', release, true)"
     >
       <Loader2 v-if="grabbingKey === key()" class="h-3.5 w-3.5 animate-spin" />
@@ -77,7 +78,7 @@ const key = () => releaseKey(props.release);
         class="btn btn-sm"
         :class="release.accepted ? 'btn-primary' : ''"
         :disabled="Boolean(grabbingKey) || !canGrab"
-        :title="!canGrab ? 'Requires queue.manage permission' : undefined"
+        :title="!canGrab ? (disabledReason || 'Requires queue.manage permission') : undefined"
         @click="emit('grab', release, true)"
       >
         <Loader2 v-if="grabbingKey === key()" class="h-3.5 w-3.5 animate-spin" />

@@ -343,6 +343,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
   ): Promise<void> {
     if (!opts.targetId.value || !opts.canGrab.value || grabbingKey.value) return;
     if (!rel.accepted && !confirmed) {
+      overridePrompt.value = null;
       confirmRejectedOverride.value = rel;
       return;
     }
@@ -353,6 +354,7 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
     }
     const matched = (rel.matched_episode_ids ?? []).map(String);
     const scopeIds = opts.scopeEpisodeIds.value;
+    const preselectedScopeIds = scopeIds.length <= 500 ? [...scopeIds] : [];
     const wrongMatchedOnOverride =
       !rel.accepted &&
       scopeIds.length > 0 &&
@@ -364,14 +366,22 @@ export function useInteractiveSearch(opts: UseInteractiveSearchOptions) {
     }
     if (wrongMatchedOnOverride) {
       if (opts.availableEpisodes.value.length > 0) {
-        overridePrompt.value = { rel, bypassDelay, selectedIds: [...scopeIds] };
+        overridePrompt.value = { rel, bypassDelay, selectedIds: preselectedScopeIds };
         return;
       }
+      await submitGrab(rel, bypassDelay, preselectedScopeIds);
+      return;
+    }
+    if (scopeIds.length === 1) {
       await submitGrab(rel, bypassDelay, scopeIds);
       return;
     }
-    if (scopeIds.length > 0) {
-      await submitGrab(rel, bypassDelay, scopeIds);
+    if (scopeIds.length > 1) {
+      if (opts.availableEpisodes.value.length > 0) {
+        overridePrompt.value = { rel, bypassDelay, selectedIds: preselectedScopeIds };
+        return;
+      }
+      await submitGrab(rel, bypassDelay, preselectedScopeIds);
       return;
     }
     if (opts.availableEpisodes.value.length > 0) {

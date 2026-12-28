@@ -26,7 +26,6 @@ import {
 import {
   getAutomationSettings,
   putAutomationSettings,
-  type AutomationSettingsDto,
 } from '@/api/settings';
 import { listTags, type TagResponse } from '@/api/tags';
 import { useSettingsTab } from '@/composables/useSettingsTab';
@@ -44,8 +43,13 @@ const feedback = ref('');
 
 const indexers = ref<IndexerResponse[]>([]);
 const downloadClients = ref<DownloadClientResponse[]>([]);
+const clientsLoaded = ref(false);
 const tags = ref<TagResponse[]>([]);
 const prowlarrConfig = ref<ProwlarrConfigResponse | null>(null);
+const prowlarrLoadError = ref('');
+const automationLoaded = ref(false);
+const automationLoadError = ref('');
+let loadSeq = 0;
 
 const tagNameMap = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {};
@@ -70,7 +74,6 @@ function closeDeleteModal(): void {
   deleteError.value = null;
 }
 
-const automationBase = ref<AutomationSettingsDto | null>(null);
 const savingSearchAuto = ref(false);
 const searchAuto = reactive<SearchAutoForm>({
   rss_sync_interval_minutes: 15,
@@ -78,7 +81,6 @@ const searchAuto = reactive<SearchAutoForm>({
   sweep_batch_size: 25,
   sweep_cooldown_hours: 24,
   max_auto_grabs_per_hour: 10,
-  protocol_preference: 'none',
   propers_repacks_policy: 'prefer_and_upgrade',
   auto_search_on_add: true,
   broadcast_pre_air_guard_enabled: true,
@@ -91,45 +93,83 @@ const tabs = computed(() => [
 ]);
 
 async function loadAll(): Promise<void> {
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = '';
+  prowlarrLoadError.value = '';
+  automationLoadError.value = '';
   try {
-    const [idx, clients, prow, auto, tagList] = await Promise.all([
+    const [idxRes, clientsRes, prowRes, autoRes, tagsRes] = await Promise.allSettled([
       listIndexers(),
-      listDownloadClients().catch(() => [] as DownloadClientResponse[]),
-      getProwlarrConfig().catch(() => null),
-      getAutomationSettings().catch(() => null),
-      listTags().catch(() => [] as TagResponse[]),
+      listDownloadClients(),
+      getProwlarrConfig(),
+      getAutomationSettings(),
+      listTags(),
     ]);
-    indexers.value = idx;
-    downloadClients.value = clients;
-    tags.value = tagList;
-    if (prow) prowlarrConfig.value = prow;
-    if (auto) {
-      automationBase.value = auto;
+    if (seq !== loadSeq) return;
+
+    if (idxRes.status === 'fulfilled') {
+      indexers.value = idxRes.value;
+    } else {
+      error.value =
+        idxRes.reason instanceof ApiClientError
+          ? idxRes.reason.message
+          : 'Failed to load indexer settings.';
+    }
+
+    if (clientsRes.status === 'fulfilled') {
+      downloadClients.value = clientsRes.value;
+      clientsLoaded.value = true;
+    } else {
+      clientsLoaded.value = false;
+    }
+
+    if (tagsRes.status === 'fulfilled') {
+      tags.value = tagsRes.value;
+    }
+
+    if (prowRes.status === 'fulfilled') {
+      prowlarrConfig.value = prowRes.value;
+      prowlarrLoadError.value = '';
+    } else {
+      prowlarrLoadError.value =
+        prowRes.reason instanceof ApiClientError
+          ? prowRes.reason.message
+          : 'Failed to load Prowlarr configuration.';
+    }
+
+    if (autoRes.status === 'fulfilled') {
+      const auto = autoRes.value;
+      automationLoaded.value = true;
       searchAuto.rss_sync_interval_minutes = auto.rss_sync_interval_minutes;
       searchAuto.missing_upgrade_sweep_interval_minutes = auto.missing_upgrade_sweep_interval_minutes;
       searchAuto.sweep_batch_size = auto.sweep_batch_size ?? 25;
       searchAuto.sweep_cooldown_hours = auto.sweep_cooldown_hours ?? 24;
       searchAuto.max_auto_grabs_per_hour = auto.max_auto_grabs_per_hour ?? 20;
-      searchAuto.protocol_preference = auto.protocol_preference ?? 'none';
       searchAuto.propers_repacks_policy = (auto.propers_repacks_policy ?? 'prefer_and_upgrade') as SearchAutoForm['propers_repacks_policy'];
       searchAuto.auto_search_on_add = auto.auto_search_on_add;
       searchAuto.broadcast_pre_air_guard_enabled = auto.broadcast_pre_air_guard_enabled ?? true;
+    } else {
+      automationLoaded.value = false;
+      automationLoadError.value =
+        autoRes.reason instanceof ApiClientError
+          ? autoRes.reason.message
+          : 'Failed to load search automation settings.';
     }
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load indexer settings.';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
 async function handleSaveSearchAuto(): Promise<void> {
+  if (savingSearchAuto.value || !automationLoaded.value) return;
   savingSearchAuto.value = true;
   error.value = '';
   feedback.value = '';
   try {
-    const current = automationBase.value ?? (await getAutomationSettings());
+    // Always re-fetch fresh automation settings immediately before saving so edits made in
+    // other tabs (e.g. Cross-Seed webhook/API key or protocol preference) are never clobbered.
+    const current = await getAutomationSettings();
     const saved = await putAutomationSettings({
       ...current,
       rss_sync_interval_minutes: toFiniteInt(searchAuto.rss_sync_interval_minutes, 15, { min: 5, max: 1440 }),
@@ -141,13 +181,19 @@ async function handleSaveSearchAuto(): Promise<void> {
       sweep_batch_size: toFiniteInt(searchAuto.sweep_batch_size, 25, { min: 1, max: 500 }),
       sweep_cooldown_hours: toFiniteInt(searchAuto.sweep_cooldown_hours, 24, { min: 0, max: 720 }),
       max_auto_grabs_per_hour: toFiniteInt(searchAuto.max_auto_grabs_per_hour, 20, { min: 0, max: 1000 }),
-      protocol_preference: searchAuto.protocol_preference,
       propers_repacks_policy: searchAuto.propers_repacks_policy,
       auto_search_on_add: searchAuto.auto_search_on_add,
       broadcast_pre_air_guard_enabled: searchAuto.broadcast_pre_air_guard_enabled,
       cross_seed_api_key: null,
     });
-    automationBase.value = saved;
+    searchAuto.rss_sync_interval_minutes = saved.rss_sync_interval_minutes;
+    searchAuto.missing_upgrade_sweep_interval_minutes = saved.missing_upgrade_sweep_interval_minutes;
+    searchAuto.sweep_batch_size = saved.sweep_batch_size ?? 25;
+    searchAuto.sweep_cooldown_hours = saved.sweep_cooldown_hours ?? 24;
+    searchAuto.max_auto_grabs_per_hour = saved.max_auto_grabs_per_hour ?? 20;
+    searchAuto.propers_repacks_policy = (saved.propers_repacks_policy ?? 'prefer_and_upgrade') as SearchAutoForm['propers_repacks_policy'];
+    searchAuto.auto_search_on_add = saved.auto_search_on_add;
+    searchAuto.broadcast_pre_air_guard_enabled = saved.broadcast_pre_air_guard_enabled ?? true;
     feedback.value = 'Search & RSS automation settings saved.';
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save search automation settings.';
@@ -197,7 +243,7 @@ onMounted(() => void loadAll());
     <IndexersListTab
       v-else-if="activeTab === 'indexers'"
       :indexers="indexers"
-      :download-clients="downloadClients"
+      :download-clients="clientsLoaded ? downloadClients : undefined"
       :tag-name-map="tagNameMap"
       @add="idxEditing = null; idxModalOpen = true"
       @edit="idxEditing = $event; idxModalOpen = true"
@@ -210,6 +256,7 @@ onMounted(() => void loadAll());
     <ProwlarrSyncTab
       v-else-if="activeTab === 'prowlarr'"
       v-model:config="prowlarrConfig"
+      :load-error="prowlarrLoadError"
       @feedback="feedback = $event"
       @error="error = $event"
     />
@@ -218,6 +265,8 @@ onMounted(() => void loadAll());
       v-else
       :form="searchAuto"
       :saving="savingSearchAuto"
+      :disabled="!automationLoaded"
+      :load-error="automationLoadError"
       @save="handleSaveSearchAuto"
     />
 

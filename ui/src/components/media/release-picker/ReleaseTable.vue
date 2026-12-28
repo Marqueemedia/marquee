@@ -21,6 +21,7 @@ defineProps<{
   grabbingKey: string | null;
   grabStatus: Record<string, GrabStatusEntry>;
   canGrab: boolean;
+  disabledReason?: string;
 }>();
 
 const emit = defineEmits<{
@@ -149,6 +150,7 @@ const emit = defineEmits<{
               :status="grabStatus[releaseKey(rel)]"
               :grabbing-key="grabbingKey"
               :can-grab="canGrab"
+              :disabled-reason="disabledReason"
               @grab="(r, bypass) => emit('grab', r, bypass)"
             />
           </td>

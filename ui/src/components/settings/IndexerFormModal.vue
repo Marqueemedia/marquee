@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   CheckCircle2,
   ChevronDown,
@@ -75,6 +75,17 @@ const discoveredCategories = ref<IndexerCategory[]>([]);
 const catsOpen = ref(false);
 const rulesOpen = ref(false);
 const advancedOpen = ref(false);
+let testController: AbortController | null = null;
+let testSeq = 0;
+
+function abortPendingTest(): void {
+  testSeq += 1;
+  testController?.abort();
+  testController = null;
+  testing.value = false;
+}
+
+onUnmounted(() => abortPendingTest());
 
 const form = reactive({
   name: '',
@@ -162,6 +173,7 @@ function selectPreset(preset: IndexerPreset): void {
 watch(
   () => [props.open, props.editing] as const,
   ([isOpen, i]) => {
+    abortPendingTest();
     if (!isOpen) return;
     error.value = '';
     testNotice.value = '';
@@ -231,27 +243,39 @@ async function runTestAndDiscover(): Promise<void> {
     error.value = 'Base URL is required to test.';
     return;
   }
+  abortPendingTest();
+  const seq = testSeq;
+  const controller = new AbortController();
+  testController = controller;
   testing.value = true;
   error.value = '';
   testNotice.value = '';
   try {
-    const caps = await testIndexerConfig({
-      id: props.editing ? props.editing.id : null,
-      protocol: form.protocol,
-      base_url: form.base_url.trim(),
-      api_path: form.api_path.trim() || '/api',
-      api_key: form.api_key.trim() || null,
-      allow_insecure_tls: form.allow_insecure_tls,
-      additional_params: form.additional_params.trim() || null,
-      use_proxy: form.use_proxy,
-    });
+    const caps = await testIndexerConfig(
+      {
+        id: props.editing ? props.editing.id : null,
+        protocol: form.protocol,
+        base_url: form.base_url.trim(),
+        api_path: form.api_path.trim() || '/api',
+        api_key: form.api_key.trim() || null,
+        allow_insecure_tls: form.allow_insecure_tls,
+        additional_params: form.additional_params.trim() || null,
+        use_proxy: form.use_proxy,
+      },
+      controller.signal,
+    );
+    if (seq !== testSeq || !props.open) return;
     discoveredCategories.value = caps.categories ?? [];
     if (discoveredCategories.value.length > 0) catsOpen.value = true;
     testNotice.value = `Connected — discovered ${discoveredCategories.value.length} categories.`;
   } catch (err) {
+    if (seq !== testSeq || controller.signal.aborted || !props.open) return;
     error.value = err instanceof ApiClientError ? err.message : 'Indexer connection test failed.';
   } finally {
-    testing.value = false;
+    if (seq === testSeq) {
+      testController = null;
+      testing.value = false;
+    }
   }
 }
 
@@ -270,6 +294,7 @@ function parseOptFloat(val: string | number | null | undefined): number | null {
 }
 
 async function submit(): Promise<void> {
+  if (saving.value) return;
   if (!form.name.trim() || !form.base_url.trim()) {
     error.value = 'Name and Base URL are required.';
     return;

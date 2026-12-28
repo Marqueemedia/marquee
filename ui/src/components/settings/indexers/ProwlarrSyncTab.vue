@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, RefreshCw, Save } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import {
@@ -13,6 +13,7 @@ import { formatRelative } from '@/lib/format';
 
 const props = defineProps<{
   config: ProwlarrConfigResponse | null;
+  loadError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -27,6 +28,20 @@ const testing = ref(false);
 const syncing = ref(false);
 const modalError = ref('');
 const modalFeedback = ref('');
+let testController: AbortController | null = null;
+let testSeq = 0;
+
+function abortPendingTest(): void {
+  testSeq += 1;
+  testController?.abort();
+  testController = null;
+  testing.value = false;
+}
+
+watch(modalOpen, (isOpen) => {
+  if (!isOpen) abortPendingTest();
+});
+onUnmounted(() => abortPendingTest());
 
 const form = reactive({
   base_url: 'http://prowlarr:9696',
@@ -59,6 +74,7 @@ function openModal(): void {
 }
 
 async function handleSave(): Promise<void> {
+  if (saving.value) return;
   saving.value = true;
   modalError.value = '';
   modalFeedback.value = '';
@@ -85,6 +101,10 @@ async function handleSave(): Promise<void> {
 }
 
 async function handleTest(useDraft = false): Promise<void> {
+  abortPendingTest();
+  const seq = testSeq;
+  const controller = new AbortController();
+  testController = controller;
   testing.value = true;
   if (useDraft) {
     modalError.value = '';
@@ -98,16 +118,22 @@ async function handleTest(useDraft = false): Promise<void> {
       useDraft
         ? { base_url: form.base_url.trim() || null, api_key: form.api_key.trim() || null }
         : { base_url: props.config?.base_url?.trim() || null, api_key: null },
+      controller.signal,
     );
+    if (seq !== testSeq || (useDraft && !modalOpen.value)) return;
     const msg = `Connected to ${res.app_name || 'Prowlarr'} ${res.version || ''} (${res.indexer_count} indexers, ${res.download_client_count} download clients).`;
     if (useDraft) modalFeedback.value = msg;
     else emit('feedback', msg);
   } catch (err) {
+    if (seq !== testSeq || controller.signal.aborted) return;
     const msg = err instanceof ApiClientError ? err.message : 'Prowlarr connection test failed.';
     if (useDraft) modalError.value = msg;
     else emit('error', msg);
   } finally {
-    testing.value = false;
+    if (seq === testSeq) {
+      testController = null;
+      testing.value = false;
+    }
   }
 }
 
@@ -142,8 +168,11 @@ async function handleSync(): Promise<void> {
       </button>
     </div>
 
+    <p v-if="loadError && !configured" class="alert alert-err text-xs" role="alert">
+      {{ loadError }}
+    </p>
     <div
-      v-if="!configured"
+      v-else-if="!configured"
       class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted"
     >
       No Prowlarr service configured yet.

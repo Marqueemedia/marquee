@@ -2,7 +2,7 @@
 /**
  * Interactive indexer release search, filtering, and grab modal.
  */
-import { computed, toRef } from 'vue';
+import { computed, nextTick, ref, toRef, watch } from 'vue';
 import { AlertTriangle, Loader2, Search } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import type { EpisodeResponse, MediaType } from '@/api/media';
@@ -11,7 +11,7 @@ import OverrideEpisodePicker from './release-picker/OverrideEpisodePicker.vue';
 import ReleaseCardList from './release-picker/ReleaseCardList.vue';
 import ReleaseTable from './release-picker/ReleaseTable.vue';
 import ReleaseTelemetryBar from './release-picker/ReleaseTelemetryBar.vue';
-import { useInteractiveSearch } from './release-picker/useInteractiveSearch';
+import { releaseKey, useInteractiveSearch } from './release-picker/useInteractiveSearch';
 
 const props = withDefaults(
   defineProps<{
@@ -43,6 +43,12 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
+const effectiveCanGrab = computed(() => props.canGrab && auth.canWrite);
+const grabDisabledReason = computed(() =>
+  !auth.canWrite ? 'Disabled in Read-Only Safe Mode' : 'Requires queue.manage permission',
+);
+const overridePickerRef = ref<HTMLElement | null>(null);
+const confirmOverrideRef = ref<HTMLElement | null>(null);
 
 const {
   loading,
@@ -77,9 +83,27 @@ const {
   episode: toRef(props, 'episode'),
   scopeEpisodeIds: toRef(props, 'scopeEpisodeIds'),
   availableEpisodes: toRef(props, 'availableEpisodes'),
-  canGrab: toRef(props, 'canGrab'),
+  canGrab: effectiveCanGrab,
   canListClients: computed(() => auth.hasPermission('system.settings')),
   onGrabbed: () => emit('grabbed'),
+});
+
+const overrideErrorMessage = computed(() => {
+  if (!overridePrompt.value) return null;
+  const st = grabStatus.value[releaseKey(overridePrompt.value.rel)];
+  return st?.outcome === 'error' ? st.message : null;
+});
+
+watch(overridePrompt, async (val) => {
+  if (!val) return;
+  await nextTick();
+  overridePickerRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+});
+
+watch(confirmRejectedOverride, async (val) => {
+  if (!val) return;
+  await nextTick();
+  confirmOverrideRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
 });
 </script>
 
@@ -105,15 +129,21 @@ const {
         @search="runSearch"
       />
 
-      <OverrideEpisodePicker
+      <div
         v-if="overridePrompt"
-        :prompt="overridePrompt"
-        :available-episodes="availableEpisodes"
-        :grabbing-key="grabbingKey"
-        @cancel="overridePrompt = null"
-        @toggle-episode="toggleOverrideEpisode"
-        @confirm="submitGrab(overridePrompt.rel, overridePrompt.bypassDelay, overridePrompt.selectedIds)"
-      />
+        ref="overridePickerRef"
+        class="sticky top-0 z-10 shadow-sm bg-card rounded-ui"
+      >
+        <OverrideEpisodePicker
+          :prompt="overridePrompt"
+          :available-episodes="availableEpisodes"
+          :grabbing-key="grabbingKey"
+          :error-message="overrideErrorMessage"
+          @cancel="overridePrompt = null"
+          @toggle-episode="toggleOverrideEpisode"
+          @confirm="submitGrab(overridePrompt.rel, overridePrompt.bypassDelay, overridePrompt.selectedIds)"
+        />
+      </div>
 
       <div
         v-if="response && response.indexer_errors.length > 0"
@@ -188,7 +218,7 @@ const {
           </select>
 
           <select
-            v-if="canGrab && visibleDownloadClients.length > 0"
+            v-if="effectiveCanGrab && visibleDownloadClients.length > 0"
             v-model="selectedClientId"
             data-testid="interactive-client-select"
             class="field w-auto max-w-full text-base sm:text-sm"
@@ -218,7 +248,8 @@ const {
       <!-- Rejected Release Override Confirmation -->
       <div
         v-if="confirmRejectedOverride"
-        class="border border-warn/40 bg-warn-soft rounded-ui p-3 space-y-2 text-xs"
+        ref="confirmOverrideRef"
+        class="sticky top-0 z-10 shadow-sm border border-warn/40 bg-warn-soft rounded-ui p-3 space-y-2 text-xs"
         role="alert"
       >
         <div class="font-semibold text-fg break-all">
@@ -269,7 +300,8 @@ const {
           :has-quality-profile="hasQualityProfile"
           :grabbing-key="grabbingKey"
           :grab-status="grabStatus"
-          :can-grab="canGrab"
+          :can-grab="effectiveCanGrab"
+          :disabled-reason="grabDisabledReason"
           @grab="(rel, bypass) => handleGrab(rel, bypass)"
         />
         <ReleaseCardList
@@ -277,7 +309,8 @@ const {
           :has-quality-profile="hasQualityProfile"
           :grabbing-key="grabbingKey"
           :grab-status="grabStatus"
-          :can-grab="canGrab"
+          :can-grab="effectiveCanGrab"
+          :disabled-reason="grabDisabledReason"
           @grab="(rel, bypass) => handleGrab(rel, bypass)"
         />
       </div>

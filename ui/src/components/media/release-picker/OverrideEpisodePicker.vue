@@ -10,6 +10,7 @@ defineProps<{
   prompt: OverridePromptState;
   availableEpisodes: EpisodeResponse[];
   grabbingKey: string | null;
+  errorMessage?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -28,6 +29,7 @@ const emit = defineEmits<{
       </div>
       <button type="button" class="btn btn-sm" @click="emit('cancel')">Cancel</button>
     </div>
+    <p v-if="errorMessage" class="alert alert-err text-xs" role="alert">{{ errorMessage }}</p>
     <div class="max-h-40 overflow-y-auto border border-border rounded-ui bg-bg divide-y divide-border/50">
       <label
         v-for="ep in availableEpisodes"

@@ -10,7 +10,6 @@ export interface SearchAutoForm {
   sweep_batch_size: number;
   sweep_cooldown_hours: number;
   max_auto_grabs_per_hour: number;
-  protocol_preference: string;
   propers_repacks_policy: 'prefer_and_upgrade' | 'do_not_upgrade' | 'do_not_prefer';
   auto_search_on_add: boolean;
   broadcast_pre_air_guard_enabled: boolean;
@@ -19,6 +18,8 @@ export interface SearchAutoForm {
 defineProps<{
   form: SearchAutoForm;
   saving: boolean;
+  disabled?: boolean;
+  loadError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -35,6 +36,7 @@ const emit = defineEmits<{
       <span class="micro-label">RSS SYNC, SWEEP CADENCE &amp; SEARCH RULES</span>
     </header>
     <div class="p-4 space-y-4">
+      <p v-if="loadError" class="alert alert-err text-xs" role="alert">{{ loadError }}</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="block space-y-1">
           <span class="micro-label">RSS Sync Interval (min)</span>
@@ -82,7 +84,7 @@ const emit = defineEmits<{
       </div>
     </div>
     <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
-      <button type="submit" class="btn btn-primary" :disabled="saving">
+      <button type="submit" class="btn btn-primary" :disabled="saving || disabled">
         <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
         <Save v-else class="h-3.5 w-3.5" />
         <span>Save Search Automation</span>

@@ -257,4 +257,103 @@ describe('InteractiveReleasePickerModal B10 fixes', () => {
     ]);
     expect((clientSelect.element as HTMLSelectElement).value).toBe('');
   });
+
+  it('opens OverrideEpisodePicker for season-wide unparsed overrides and surfaces inline grab errors', async () => {
+    const { ApiClientError } = await import('@/lib/api');
+    seedPrincipal(['library.view', 'library.manage', 'queue.manage']);
+    grabReleaseMock.mockRejectedValueOnce(
+      new ApiClientError(409, 'Active download claim exists'),
+    );
+    interactiveSearchMock.mockResolvedValue({
+      version_target_id: '55',
+      query_used: 'Show',
+      has_quality_profile: true,
+      indexers_queried: 1,
+      indexer_errors: [],
+      indexer_telemetry: [],
+      releases: [
+        makeRelease({
+          accepted: false,
+          rejection_reasons: ['Could not match release to any known episode'],
+          matched_episode_ids: [],
+        }),
+      ],
+    });
+
+    const wrapper = mount(InteractiveReleasePickerModal, {
+      props: {
+        open: true,
+        targetId: '55',
+        title: 'Show',
+        mediaType: 'series',
+        season: 1,
+        episode: null,
+        scopeEpisodeIds: ['101', '102'],
+        availableEpisodes: [
+          { id: '101', season_id: '1', season_number: 1, episode_number: 1, title: 'Ep 1' },
+          { id: '102', season_id: '1', season_number: 1, episode_number: 2, title: 'Ep 2' },
+        ] as never[],
+        canGrab: true,
+      },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    await wrapper.findAll('button').find((b) => b.text().trim() === 'Override')!.trigger('click');
+    await flushPromises();
+    await wrapper.findAll('button').find((b) => b.text().trim() === 'Confirm Override')!.trigger('click');
+    await flushPromises();
+
+    expect(grabReleaseMock).not.toHaveBeenCalled();
+    const confirmGrab = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Grab for 2 Episode(s)'));
+    expect(confirmGrab).toBeDefined();
+    await confirmGrab!.trigger('click');
+    await flushPromises();
+
+    expect(grabReleaseMock).toHaveBeenCalledWith(
+      expect.objectContaining({ episode_ids: ['101', '102'], bypass_delay: true }),
+    );
+    expect(wrapper.find('[role="alert"]').text()).toContain('Active download claim exists');
+  });
+
+  it('disables grabbing in Read-Only Safe Mode with an accurate tooltip and hides client override select', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['library.view', 'library.manage', 'queue.manage', 'system.settings'],
+      read_only_mode: true,
+    });
+    interactiveSearchMock.mockResolvedValue({
+      version_target_id: '42',
+      query_used: 'Dune',
+      has_quality_profile: true,
+      indexers_queried: 1,
+      indexer_errors: [],
+      indexer_telemetry: [],
+      releases: [makeRelease({ matched_episode_ids: [] })],
+    });
+
+    const wrapper = mount(InteractiveReleasePickerModal, {
+      props: {
+        open: true,
+        targetId: '42',
+        title: 'Dune',
+        mediaType: 'movie',
+        canGrab: true,
+      },
+      global: { plugins: [i18n], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="interactive-client-select"]').exists()).toBe(false);
+    const grabBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Grab');
+    expect(grabBtn).toBeDefined();
+    expect(grabBtn!.attributes('disabled')).toBeDefined();
+    expect(grabBtn!.attributes('title')).toBe('Disabled in Read-Only Safe Mode');
+  });
 });
