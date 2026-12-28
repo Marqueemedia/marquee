@@ -73,13 +73,20 @@ impl AuthService {
                 Some("name"),
             ));
         }
-        if let Some(exp) = expires_at
-            && exp <= Utc::now()
-        {
-            return Err(CoreError::validation(
-                "expires_at must be in the future",
-                Some("expires_at"),
-            ));
+        if let Some(exp) = expires_at {
+            let now_utc = Utc::now();
+            if exp <= now_utc {
+                return Err(CoreError::validation(
+                    "expires_at must be in the future",
+                    Some("expires_at"),
+                ));
+            }
+            if exp > now_utc + chrono::Duration::days(3650) {
+                return Err(CoreError::validation(
+                    "expires_at must not be more than 10 years in the future",
+                    Some("expires_at"),
+                ));
+            }
         }
 
         let clean_scopes = match scopes {
@@ -283,13 +290,20 @@ impl AuthService {
             }
         };
 
-        if let Some(Some(exp)) = expires_at
-            && exp <= Utc::now()
-        {
-            return Err(CoreError::validation(
-                "expires_at must be in the future",
-                Some("expires_at"),
-            ));
+        if let Some(Some(exp)) = expires_at {
+            let now_utc = Utc::now();
+            if exp <= now_utc {
+                return Err(CoreError::validation(
+                    "expires_at must be in the future",
+                    Some("expires_at"),
+                ));
+            }
+            if exp > now_utc + chrono::Duration::days(3650) {
+                return Err(CoreError::validation(
+                    "expires_at must not be more than 10 years in the future",
+                    Some("expires_at"),
+                ));
+            }
         }
 
         let updated = self

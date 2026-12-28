@@ -4797,3 +4797,470 @@ async fn wave7a_forward_auth_trusted_proxies_lockout_and_external_grant_privileg
         "expected Conflict on self-lockout, got {self_lockout_err:?}"
     );
 }
+
+#[tokio::test]
+async fn wave_7b_lockout_sessions_iam_and_api_key_hardening() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use async_trait::async_trait;
+    use chrono::{Duration, Utc};
+    use marquee_core::{
+        AuthPrincipal, CoreError, CreateUserInput, IamLifecycleHook, SaveRoleInput,
+        UpdateAuthSettingsInput, UserPrivilegeGuard,
+    };
+    use marquee_db::entities::{sessions, settings, user_identities, user_roles};
+    use marquee_domain::{UserIdentityId, permissions::ROLE_ADMIN};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
+
+    struct DenyPostPruneGuard;
+    #[async_trait]
+    impl UserPrivilegeGuard for DenyPostPruneGuard {
+        async fn ensure_actor_can_manage_target_user_tx(
+            &self,
+            tx: &DatabaseTransaction,
+            _live_actor: &AuthPrincipal,
+            target_principal: &AuthPrincipal,
+        ) -> Result<(), CoreError> {
+            let role_count = user_roles::Entity::find()
+                .filter(user_roles::Column::UserId.eq(target_principal.user_id.to_string()))
+                .all(tx)
+                .await?
+                .len();
+            // Reject once the synced OIDC role is pruned (simulated stricter post-pruning check).
+            if role_count == 1 && target_principal.username == "target_prune" {
+                return Err(CoreError::Forbidden(
+                    "post-pruning privilege guard rejected".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct CountingIamHook(Arc<AtomicUsize>);
+    #[async_trait]
+    impl IamLifecycleHook for CountingIamHook {
+        async fn after_user_updated_tx(
+            &self,
+            _tx: &DatabaseTransaction,
+            _user_id: marquee_domain::UserId,
+            _disabled: bool,
+        ) -> Result<(), CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let (runtime, _dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    // 1. Forward-Auth lockout policy requires trusted proxies (DB or env), and corrupt JSON fails closed.
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.local_auth_enabled = false;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.preset = "authelia".to_string();
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.forward_auth.default_role = ROLE_ADMIN.to_string();
+    let err_no_proxy = runtime
+        .settings
+        .update_auth_for_actor_context_with_proxy(
+            UpdateAuthSettingsInput {
+                settings: auth_cfg.clone(),
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+        )
+        .await
+        .expect_err("forward-auth without trusted_proxies must not count as usable admin login");
+    assert!(matches!(err_no_proxy, CoreError::Validation { .. }));
+
+    let _ok_with_env_proxy = runtime
+        .settings
+        .update_auth_for_actor_context_with_proxy(
+            UpdateAuthSettingsInput {
+                settings: auth_cfg.clone(),
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            true,
+        )
+        .await
+        .expect("forward-auth with env trusted_proxies succeeds");
+
+    // Restore local auth for remaining checks, then verify corrupt settings.auth fails closed.
+    auth_cfg.local_auth_enabled = true;
+    auth_cfg.forward_auth.enabled = false;
+    auth_cfg.oidc.enabled = true;
+    auth_cfg.oidc.issuer_url = "https://idp.example.com".to_string();
+    auth_cfg.oidc.client_id = "marquee".to_string();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("restore local auth + enable oidc");
+
+    // 2. Non-Admin with `system.users` cannot list a system Admin's sessions.
+    let mgr_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "SessionInspector".to_string(),
+                description: None,
+                permissions: vec!["system.users".to_string(), "library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create mgr role");
+    let mgr_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "mgr_sessions".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("ManagerPass123!".to_string())),
+                role_ids: vec![mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create mgr user");
+    let (mgr_principal, _) = runtime
+        .auth
+        .login_local("mgr_sessions", "ManagerPass123!", None, None)
+        .await
+        .expect("mgr login");
+    let inspect_err = runtime
+        .iam
+        .list_user_sessions_for_actor(admin.user_id, &mgr_principal)
+        .await
+        .expect_err("non-Admin must not inspect system Admin sessions");
+    assert!(matches!(inspect_err, CoreError::Forbidden(_)));
+
+    // 3. `revoke_user_identity_with_actor_context`: post-pruning guard, self-prune block, hook call.
+    let extra_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "OidcSyncedRole".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create oidc role");
+    let viewer_role = runtime
+        .iam
+        .list_roles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name != ROLE_ADMIN && r.name != "SessionInspector" && r.name != "OidcSyncedRole")
+        .expect("viewer/user role");
+    let target_prune = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "target_prune".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("TargetPass123!".to_string())),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create target_prune");
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let guarded_iam = runtime
+        .iam
+        .clone()
+        .with_user_privilege_guard(Arc::new(DenyPostPruneGuard))
+        .with_iam_lifecycle_hook(Arc::new(CountingIamHook(hook_hits.clone())));
+    let now = Utc::now().fixed_offset();
+    let target_uid_str = target_prune.id.to_string();
+    let extra_role_id = extra_role.id.as_i64();
+    let oidc_ident_id = runtime
+        .db
+        .write_tx(|tx| {
+            let target_uid_str = target_uid_str.clone();
+            Box::pin(async move {
+                let oidc_ident = user_identities::ActiveModel {
+                    user_id: Set(target_uid_str.clone()),
+                    provider: Set("oidc".to_string()),
+                    provider_issuer: Set("https://idp.example.com".to_string()),
+                    provider_subject: Set("oidc-sub-prune".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                user_roles::ActiveModel {
+                    user_id: Set(target_uid_str),
+                    role_id: Set(extra_role_id),
+                    source: Set("oidc".to_string()),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<i64, sea_orm::DbErr>(oidc_ident.id)
+            })
+        })
+        .await
+        .expect("insert oidc identity and role");
+
+    // 3a. Non-Admin self-revocation pruning own synced roles -> Forbidden.
+    let target_principal = AuthPrincipal {
+        user_id: target_prune.id,
+        username: target_prune.username.clone(),
+        email: None,
+        roles: vec![viewer_role.name.clone()],
+        permissions: mgr_principal.permissions.clone(),
+        auth_method: marquee_core::AuthMethod::Session,
+        api_key_id: None,
+        session_token_hash: None,
+        session_provider: Some("local".to_string()),
+        session_subject: None,
+        credential_expires_at: None,
+        auth_epoch: 0,
+    };
+    let self_prune_err = guarded_iam
+        .revoke_user_identity_with_actor_context(
+            target_prune.id,
+            UserIdentityId::new(oidc_ident_id),
+            Some(target_principal.user_id),
+            Some(&target_principal.permissions),
+            false,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin self-revoke that prunes synced roles must be Forbidden");
+    assert!(matches!(self_prune_err, CoreError::Forbidden(_)));
+
+    // 3b. Non-Admin manager triggers post-pruning UserPrivilegeGuard -> Forbidden.
+    let guard_err = guarded_iam
+        .revoke_user_identity_with_actor_context(
+            target_prune.id,
+            UserIdentityId::new(oidc_ident_id),
+            Some(mgr_user.id),
+            Some(&mgr_principal.permissions),
+            false,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("post-pruning guard must reject");
+    assert!(matches!(guard_err, CoreError::Forbidden(_)));
+
+    // 3c. Admin succeeds and invokes IamLifecycleHook::after_user_updated_tx.
+    guarded_iam
+        .revoke_user_identity_with_actor_context(
+            target_prune.id,
+            UserIdentityId::new(oidc_ident_id),
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("admin revoke identity succeeds");
+    assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+
+    // 4. `change_password` must not preserve an already-expired `current_session_token`.
+    let (_, exp_token) = runtime
+        .auth
+        .login_local("target_prune", "TargetPass123!", None, None)
+        .await
+        .expect("target login");
+    let target_uid_for_sess = target_prune.id.to_string();
+    let exp_sid = runtime
+        .db
+        .write_tx(|tx| {
+            let target_uid_for_sess = target_uid_for_sess.clone();
+            Box::pin(async move {
+                let mut sess_model: sessions::ActiveModel = sessions::Entity::find()
+                    .filter(sessions::Column::UserId.eq(&target_uid_for_sess))
+                    .one(tx)
+                    .await?
+                    .unwrap()
+                    .into();
+                let sid = sess_model.id.clone().unwrap();
+                sess_model.expires_at = Set((Utc::now() - Duration::minutes(5)).fixed_offset());
+                sess_model.update(tx).await?;
+                Ok::<String, sea_orm::DbErr>(sid)
+            })
+        })
+        .await
+        .unwrap();
+    runtime
+        .auth
+        .change_password(
+            target_prune.id,
+            Some("TargetPass123!"),
+            "NewTargetPass456!",
+            Some(&exp_token),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("change password with expired token succeeds");
+    let still_exists = sessions::Entity::find_by_id(&exp_sid)
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap();
+    assert!(still_exists.is_none(), "expired session must not be kept alive");
+
+    // 4b. Rotating password change with an expired `current_session_token` must fail Unauthorized.
+    let (_, exp_rot_token) = runtime
+        .auth
+        .login_local("target_prune", "NewTargetPass456!", None, None)
+        .await
+        .expect("target login for rotate");
+    let target_uid_rot = target_prune.id.to_string();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let target_uid_rot = target_uid_rot.clone();
+            Box::pin(async move {
+                let mut sess_model: sessions::ActiveModel = sessions::Entity::find()
+                    .filter(sessions::Column::UserId.eq(&target_uid_rot))
+                    .one(tx)
+                    .await?
+                    .unwrap()
+                    .into();
+                sess_model.expires_at = Set((Utc::now() - Duration::minutes(5)).fixed_offset());
+                sess_model.update(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let rot_err = runtime
+        .auth
+        .change_password_and_rotate(
+            target_prune.id,
+            Some("NewTargetPass456!"),
+            "FinalTargetPass789!",
+            Some(&exp_rot_token),
+            Some(1),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("rotate with expired session must fail Unauthorized");
+    assert!(
+        matches!(rot_err, CoreError::Unauthorized(_)),
+        "expected Unauthorized, got {rot_err:?}"
+    );
+
+    // 5. API key expiry > 3650 days rejected on both create and update.
+    let too_far = Utc::now() + Duration::days(3651);
+    let create_err = runtime
+        .auth
+        .create_api_key_with_options(
+            admin.user_id,
+            "too-far",
+            None,
+            Some(too_far),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("create with +3651d expiry must fail");
+    assert!(matches!(create_err, CoreError::Validation { .. }));
+
+    let (created_key, _) = runtime
+        .auth
+        .create_api_key_with_options(
+            admin.user_id,
+            "ok-key",
+            None,
+            Some(Utc::now() + Duration::days(30)),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create valid key");
+    let update_err = runtime
+        .auth
+        .update_api_key_with_audit(
+            admin.user_id,
+            created_key.id,
+            None,
+            None,
+            Some(Some(too_far)),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("update with +3651d expiry must fail");
+    assert!(matches!(update_err, CoreError::Validation { .. }));
+
+    // 6. Corrupt `settings.auth` JSON fails closed (`CoreError::Internal`) in lockout policy loader.
+    let target_uid_for_ident = target_prune.id.to_string();
+    let corrupt_ident_id = runtime
+        .db
+        .write_tx(|tx| {
+            let target_uid_for_ident = target_uid_for_ident.clone();
+            Box::pin(async move {
+                let mut auth_row: settings::ActiveModel =
+                    settings::Entity::find_by_id("settings.auth")
+                        .one(tx)
+                        .await?
+                        .unwrap()
+                        .into();
+                auth_row.value_text = Set("{not-json".to_string());
+                auth_row.update(tx).await?;
+                let ident = user_identities::ActiveModel {
+                    user_id: Set(target_uid_for_ident),
+                    provider: Set("oidc".to_string()),
+                    provider_issuer: Set("https://idp.example.com".to_string()),
+                    provider_subject: Set("oidc-sub-corrupt".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<i64, sea_orm::DbErr>(ident.id)
+            })
+        })
+        .await
+        .unwrap();
+    runtime.config_store.invalidate_key("settings.auth").await;
+    let corrupt_err = runtime
+        .iam
+        .revoke_user_identity_with_actor_context(
+            target_prune.id,
+            UserIdentityId::new(corrupt_ident_id),
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("corrupt settings.auth must fail closed");
+    assert!(
+        matches!(corrupt_err, CoreError::Internal(_)),
+        "expected Internal on corrupt settings.auth, got {corrupt_err:?}"
+    );
+}

@@ -84,7 +84,7 @@ impl AuthService {
         let ua = ua.map(truncate_user_agent);
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let user_id = user_id.clone();
                 let provider = provider.clone();
                 let ip = ip.clone();
@@ -149,7 +149,7 @@ impl AuthService {
 
         let principal = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let username = username.clone();
                 let email = email.clone();
                 let pw_hash = pw_hash.clone();
@@ -328,9 +328,10 @@ impl AuthService {
         let expires_at = (now + chrono::Duration::days(lifetime_days)).fixed_offset();
         let before_epoch = self.sessions.epoch();
 
+        let env_proxy = self.env_trusted_proxies_configured();
         let tx_res = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let user_id = user.id.clone();
                 let expected_hash = user.password_hash.clone();
                 let token_hash = token_hash.clone();
@@ -338,7 +339,7 @@ impl AuthService {
                 let ip = ip.clone();
                 let ua = ua.clone();
                 Box::pin(async move {
-                    let policy = load_auth_login_policy_tx(tx).await?;
+                    let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
                     if !policy.local_auth_enabled {
                         return Err(CoreError::Forbidden(
                             "Local authentication is disabled".to_string(),
@@ -467,17 +468,30 @@ impl AuthService {
         let ua_capped = audit.user_agent.map(|s| truncate_user_agent(&s));
         let deleted = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let h = hash_clone.clone();
                 let ip = audit.ip_address.clone();
                 let ua = ua_capped.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: lock `users(uid)` FOR UPDATE before deleting
+                    // `sessions` and inserting `audit_logs` (prevents 40P01 with user mutations).
+                    let Some(peek) = sessions::Entity::find()
+                        .filter(sessions::Column::TokenHash.eq(&h))
+                        .one(tx)
+                        .await?
+                    else {
+                        return Ok::<bool, CoreError>(false);
+                    };
+                    let uid = peek.user_id.clone();
+                    let _ = users::Entity::find_by_id(&uid)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?;
                     if let Some(sess) = sessions::Entity::find()
                         .filter(sessions::Column::TokenHash.eq(&h))
                         .one(tx)
                         .await?
                     {
-                        let uid = sess.user_id.clone();
                         sessions::Entity::delete_by_id(&sess.id).exec(tx).await?;
                         record_audit_tx(
                             tx,

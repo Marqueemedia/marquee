@@ -569,9 +569,11 @@ async fn list_user_sessions_admin(
 ) -> Result<Json<Vec<SessionResponse>>, ApiError> {
     principal.require_permission("system.users")?;
     let target_uid = UserId::new(id);
-    // Ensure target user exists before returning sessions.
-    let _ = state.runtime.iam.get_user(target_uid).await?;
-    let rows = state.runtime.iam.list_user_sessions(target_uid).await?;
+    let rows = state
+        .runtime
+        .iam
+        .list_user_sessions_for_actor(target_uid, &principal)
+        .await?;
     let current_sid = if target_uid == principal.user_id {
         match jar.get(SESSION_COOKIE_NAME) {
             Some(cookie) => state

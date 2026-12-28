@@ -20,7 +20,7 @@ use marquee_db::entities::{roles, sessions, user_permission_overrides, user_role
 use marquee_domain::{PermissionEffect, UserId, permissions::ROLE_ADMIN};
 
 use crate::auth::{
-    AuditContext, ensure_not_last_admin, find_user_by_username_ci, load_principal_conn,
+    AuditContext, ensure_not_last_admin_with_proxy, find_user_by_username_ci, load_principal_conn,
     normalize_and_validate_email, record_audit_tx, validate_username,
 };
 use crate::error::{CoreError, is_unique_violation};
@@ -261,6 +261,7 @@ impl IamService {
         let privilege_guards = self.user_privilege_guards.clone();
         let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
         let uid_str = id.to_string();
+        let auth_env_proxy = self.auth.env_trusted_proxies_configured();
 
         let saved = self
             .db
@@ -405,7 +406,12 @@ impl IamService {
                         }
                     }
                     if needs_last_admin_check {
-                        ensure_not_last_admin(tx, id).await?;
+                        ensure_not_last_admin_with_proxy(
+                            tx,
+                            id,
+                            auth_env_proxy,
+                        )
+                        .await?;
                     }
 
                     if let Some(ref uname) = validated_username
@@ -575,6 +581,7 @@ impl IamService {
         let actor_perms_cap = actor_permissions.cloned();
         let privilege_guards = self.user_privilege_guards.clone();
         let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
+        let auth_env_proxy = self.auth.env_trusted_proxies_configured();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
@@ -634,7 +641,7 @@ impl IamService {
                             }
                         }
                     }
-                    ensure_not_last_admin(tx, id).await?;
+                    ensure_not_last_admin_with_proxy(tx, id, auth_env_proxy).await?;
                     for hook in &lifecycle_hooks {
                         hook.before_user_deleted_tx(tx, id).await?;
                     }

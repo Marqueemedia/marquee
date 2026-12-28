@@ -17,7 +17,7 @@ use marquee_db::entities::{roles, sessions, user_identities, user_roles, users};
 use marquee_domain::UserId;
 
 use crate::auth::{
-    AuditContext, ensure_not_last_admin, load_auth_login_policy_tx, load_principal_conn,
+    AuditContext, ensure_not_last_admin_with_proxy, load_auth_login_policy_tx, load_principal_conn,
     record_audit_tx, user_has_usable_login_tx,
 };
 use crate::error::{CoreError, is_unique_violation};
@@ -52,12 +52,13 @@ async fn ensure_not_last_admin_if_sole_identity_tx(
     tx: &DatabaseTransaction,
     user: &users::Model,
     removing_identity_id: i64,
+    env_trusted_proxies_configured: bool,
 ) -> Result<(), CoreError> {
-    let policy = load_auth_login_policy_tx(tx).await?;
+    let policy = load_auth_login_policy_tx(tx, env_trusted_proxies_configured).await?;
     let still_has_login =
         user_has_usable_login_tx(tx, user, &policy, Some(removing_identity_id)).await?;
     if !still_has_login && let Ok(parsed_uid) = user.id.parse::<UserId>() {
-        ensure_not_last_admin(tx, parsed_uid).await?;
+        ensure_not_last_admin_with_proxy(tx, parsed_uid, env_trusted_proxies_configured).await?;
     }
     Ok(())
 }
@@ -99,9 +100,10 @@ impl ExternalAuthService {
         let hooks = self.identity_hooks.clone();
         let privilege_guards = self.user_privilege_guards.clone();
 
+        let env_proxy = self.auth.env_trusted_proxies_configured();
         let (user_id, username, email, role_names, ident_created_at, reassigned_from) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let provider_issuer = provider_issuer.clone();
                 let external_id = external_id.clone();
                 let external_username = external_username.clone();
@@ -313,7 +315,7 @@ impl ExternalAuthService {
                                     }
                                 }
                                 if actor_id.is_some_and(|aid| aid.to_string() == prev_user.id) {
-                                    let policy = load_auth_login_policy_tx(tx).await?;
+                                    let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
                                     if !user_has_usable_login_tx(
                                         tx,
                                         &prev_user,
@@ -331,6 +333,7 @@ impl ExternalAuthService {
                                     tx,
                                     &prev_user,
                                     existing_ident.id,
+                                    env_proxy,
                                 )
                                 .await?;
                             }
@@ -491,9 +494,10 @@ impl ExternalAuthService {
         let actor_str = actor_id.map(|u| u.to_string());
         let hooks = self.identity_hooks.clone();
         let privilege_guards = self.user_privilege_guards.clone();
+        let env_proxy = self.auth.env_trusted_proxies_configured();
         let revoked_uid = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let provider_issuer = provider_issuer.clone();
                 let subject = subject.clone();
                 let actor_str = actor_str.clone();
@@ -562,7 +566,7 @@ impl ExternalAuthService {
                             }
                         }
                         if actor_id.is_some_and(|aid| aid.to_string() == target_user.id) {
-                            let policy = load_auth_login_policy_tx(tx).await?;
+                            let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
                             if !user_has_usable_login_tx(
                                 tx,
                                 &target_user,
@@ -576,8 +580,13 @@ impl ExternalAuthService {
                                 ));
                             }
                         }
-                        ensure_not_last_admin_if_sole_identity_tx(tx, &target_user, existing.id)
-                            .await?;
+                        ensure_not_last_admin_if_sole_identity_tx(
+                            tx,
+                            &target_user,
+                            existing.id,
+                            env_proxy,
+                        )
+                        .await?;
                     }
                     user_identities::Entity::delete_by_id(existing.id)
                         .exec(tx)

@@ -16,7 +16,7 @@ use serde_json::json;
 use marquee_db::entities::{roles, user_roles, users};
 use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 
-use crate::auth::{AuditContext, ensure_not_last_admin, record_audit_tx};
+use crate::auth::{AuditContext, ensure_not_last_admin_with_proxy, record_audit_tx};
 use crate::error::CoreError;
 use crate::iam::anti_escalation::{lock_admin_role_tx, lock_users_sorted_tx};
 
@@ -48,9 +48,10 @@ impl ExternalAuthService {
         let provider_owned = provider.to_string();
         let fallback_owned = fallback_role_names.to_vec();
         let audit_owned = audit.clone();
+        let env_proxy = self.auth.env_trusted_proxies_configured();
         let changed = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
                 let provider = provider_owned.clone();
                 let fallback = fallback_owned.clone();
@@ -87,9 +88,14 @@ impl ExternalAuthService {
                     if let Some(ref ar) = admin_role
                         && provider_ids.contains(&ar.id)
                         && !other_ids.contains(&ar.id)
-                        && ensure_not_last_admin(tx, user_id).await.is_err()
                     {
-                        promoted_manual_admin_id = Some(ar.id);
+                        match ensure_not_last_admin_with_proxy(tx, user_id, env_proxy).await {
+                            Ok(()) => {}
+                            Err(CoreError::Conflict(_)) => {
+                                promoted_manual_admin_id = Some(ar.id);
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
 
                     let to_remove: Vec<i64> = provider_ids.iter().copied().collect();
@@ -200,9 +206,10 @@ impl ExternalAuthService {
         let provider_owned = provider.to_string();
         let desired_names_owned = desired_role_names.to_vec();
         let audit_owned = audit.clone();
+        let env_proxy = self.auth.env_trusted_proxies_configured();
         let changed = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
                 let provider = provider_owned.clone();
                 let desired_names = desired_names_owned.clone();
@@ -258,15 +265,26 @@ impl ExternalAuthService {
                         let has_admin_from_other_source = all_user_links
                             .iter()
                             .any(|ur| ur.role_id == arid && ur.source != provider);
-                        if !has_admin_from_other_source
-                            && ensure_not_last_admin(tx, user_id).await.is_err()
-                        {
-                            tracing::warn!(
-                                provider = %provider,
-                                user_id = %uid_str,
-                                "Promoting Admin role to manual during external auth role sync to prevent last-admin lockout"
-                            );
-                            promoted_manual_admin_id = Some(arid);
+                        if !has_admin_from_other_source {
+                            let is_last_admin = match ensure_not_last_admin_with_proxy(
+                                tx,
+                                user_id,
+                                env_proxy,
+                            )
+                            .await
+                            {
+                                Ok(()) => false,
+                                Err(CoreError::Conflict(_)) => true,
+                                Err(e) => return Err(e),
+                            };
+                            if is_last_admin {
+                                tracing::warn!(
+                                    provider = %provider,
+                                    user_id = %uid_str,
+                                    "Promoting Admin role to manual during external auth role sync to prevent last-admin lockout"
+                                );
+                                promoted_manual_admin_id = Some(arid);
+                            }
                         }
                     }
 

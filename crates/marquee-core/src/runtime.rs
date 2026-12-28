@@ -609,6 +609,12 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Propagates whether `TRUSTED_PROXIES` env fallback is configured on the HTTP server so
+    /// usable-login lockout checks know whether Forward-Auth can accept requests.
+    pub fn set_env_trusted_proxies_configured(&self, configured: bool) {
+        self.auth.set_env_trusted_proxies_configured(configured);
+    }
+
     /// Initiate cooperative shutdown and wait up to `drain_timeout` for background
     /// tasks tracked by `TaskTracker` to finish cleanly, then run SQLite maintenance/checkpoint.
     pub async fn shutdown_gracefully(&self, drain_timeout: Duration) -> bool {

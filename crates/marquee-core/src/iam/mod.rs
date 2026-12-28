@@ -9,6 +9,7 @@
 //! in `Debug`; filters non-login provider tokens out of `UserView.identities`.
 
 pub(crate) mod anti_escalation;
+mod audit_jobs;
 pub(crate) mod contracts;
 mod roles;
 mod roles_auth_refs;
@@ -41,7 +42,7 @@ pub(crate) use self::anti_escalation::{
 pub(crate) use self::contracts::{
     ManageRoleOptions, ManageUserOptions, ProvisionUserSpec, RoleRbacSummary, UserRbacSummary,
 };
-pub use self::sessions_audit::{AuditLogPruningJobHandler, SessionCleanupJobHandler};
+pub use self::audit_jobs::{AuditLogPruningJobHandler, SessionCleanupJobHandler};
 
 pub const JOB_SESSION_CLEANUP: &str = "session_cleanup";
 pub const JOB_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";

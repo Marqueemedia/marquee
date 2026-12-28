@@ -232,6 +232,7 @@ fn build_router_with_concurrency_semaphore(
         proxy.mounted_base_path = proxy.base_path.clone();
     }
     let mounted_base_path = proxy.mounted_base_path.clone();
+    runtime.set_env_trusted_proxies_configured(proxy.has_env_trusted_proxies());
     let proxy_handle = ProxyConfigHandle::new(proxy);
     let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let api_key_failure_limiter = Arc::new(AuthRateLimiter::new(20, 10));

@@ -7,6 +7,7 @@
 //! and users who no longer hold `calendar.view`.
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{user_calendar_tokens, users};
 use marquee_domain::UserId;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::OnConflict};
@@ -52,6 +53,7 @@ impl AuthService {
     }
 
     /// Returns the legacy encrypted instance calendar iCal feed token, generating one on first fetch.
+    #[cfg(test)]
     pub async fn get_or_create_calendar_feed_token(&self) -> Result<String, CoreError> {
         if let Some(existing) = self.get_calendar_feed_token().await? {
             return Ok(existing);
@@ -127,13 +129,19 @@ impl AuthService {
         let uid_str = user_id.to_string();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
                 let token_hash = token_hash.clone();
                 let token_enc = token_enc.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let Some(user) = users::Entity::find_by_id(&uid_str).one(tx).await? else {
+                    // Canonical PG lock order: lock `users(uid)` FOR UPDATE before upserting
+                    // `user_calendar_tokens` and inserting `audit_logs` (prevents 40P01).
+                    let Some(user) = users::Entity::find_by_id(&uid_str)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
                         return Err(CoreError::NotFound("User not found".to_string()));
                     };
                     if user.disabled {

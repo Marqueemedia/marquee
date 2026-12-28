@@ -189,7 +189,7 @@ impl AuthService {
         }
         let deleted = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let provider_owned = provider_owned.clone();
                 Box::pin(async move {
                     let res = sessions::Entity::delete_many()
@@ -221,9 +221,9 @@ impl AuthService {
             if cancel.is_cancelled() {
                 break;
             }
-            let (deleted_count, hashes) = self
+            let (deleted_count, hashes, raw_len) = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
                     Box::pin(async move {
                         let rows = sessions::Entity::find()
                             .filter(sessions::Column::ExpiresAt.lte(now))
@@ -232,8 +232,9 @@ impl AuthService {
                             .all(tx)
                             .await?;
                         if rows.is_empty() {
-                            return Ok::<(u64, Vec<String>), CoreError>((0, Vec::new()));
+                            return Ok::<(u64, Vec<String>, usize), CoreError>((0, Vec::new(), 0));
                         }
+                        let raw_len = rows.len();
                         let ids: Vec<String> = rows.iter().map(|s| s.id.clone()).collect();
                         let hashes: Vec<String> =
                             rows.into_iter().map(|s| s.token_hash).collect();
@@ -241,7 +242,7 @@ impl AuthService {
                             .filter(sessions::Column::Id.is_in(ids))
                             .exec(tx)
                             .await?;
-                        Ok((res.rows_affected, hashes))
+                        Ok((res.rows_affected, hashes, raw_len))
                     })
                 })
                 .await?;
@@ -249,7 +250,7 @@ impl AuthService {
                 self.sessions.invalidate_batch(&hashes, &[]).await;
             }
             total_affected += deleted_count;
-            if deleted_count < CLEANUP_BATCH_SIZE {
+            if raw_len < CLEANUP_BATCH_SIZE as usize {
                 break;
             }
         }
@@ -258,9 +259,9 @@ impl AuthService {
             if cancel.is_cancelled() {
                 break;
             }
-            let (deleted_count, keys) = self
+            let (deleted_count, keys, raw_len) = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
                     Box::pin(async move {
                         let rows = api_keys::Entity::find()
                             .filter(api_keys::Column::ExpiresAt.lte(now))
@@ -269,8 +270,13 @@ impl AuthService {
                             .all(tx)
                             .await?;
                         if rows.is_empty() {
-                            return Ok::<(u64, Vec<(ApiKeyId, UserId)>), CoreError>((0, Vec::new()));
+                            return Ok::<(u64, Vec<(ApiKeyId, UserId)>, usize), CoreError>((
+                                0,
+                                Vec::new(),
+                                0,
+                            ));
                         }
+                        let raw_len = rows.len();
                         let ids: Vec<i64> = rows.iter().map(|k| k.id).collect();
                         let key_meta: Vec<(ApiKeyId, UserId)> = rows
                             .into_iter()
@@ -285,7 +291,7 @@ impl AuthService {
                             .filter(api_keys::Column::Id.is_in(ids))
                             .exec(tx)
                             .await?;
-                        Ok((res.rows_affected, key_meta))
+                        Ok((res.rows_affected, key_meta, raw_len))
                     })
                 })
                 .await?;
@@ -293,7 +299,7 @@ impl AuthService {
                 self.sessions.invalidate_batch(&[], &keys).await;
             }
             total_affected += deleted_count;
-            if deleted_count < CLEANUP_BATCH_SIZE {
+            if raw_len < CLEANUP_BATCH_SIZE as usize {
                 break;
             }
         }
@@ -354,7 +360,7 @@ impl AuthService {
 
         let (result, deleted_prev) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let token_hash = token_hash.clone();
                 let prev_hash = prev_hash.clone();
                 let ip = ip.clone();

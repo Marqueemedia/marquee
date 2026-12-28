@@ -92,6 +92,7 @@ impl AuthService {
             return Err(CoreError::Forbidden("Account is disabled".to_string()));
         }
 
+        let env_proxy = self.env_trusted_proxies_configured();
         if let Some(existing_hash) = non_empty_password_hash(existing.password_hash.as_deref()) {
             let cur = current_password.unwrap_or("");
             if cur.is_empty() || !self.verify_password_offloaded(cur, existing_hash).await? {
@@ -109,7 +110,7 @@ impl AuthService {
                 ));
             }
         } else {
-            let policy = load_auth_login_policy_tx(self.db.read().conn()).await?;
+            let policy = load_auth_login_policy_tx(self.db.read().conn(), env_proxy).await?;
             if !policy.local_auth_enabled {
                 return Err(CoreError::Forbidden(
                     "Local password authentication is disabled".to_string(),
@@ -139,7 +140,7 @@ impl AuthService {
 
         let (revoked_hashes, rotated_cache_entry) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
                 let verified_hash = verified_hash.clone();
                 let new_hash = new_hash.clone();
@@ -162,7 +163,7 @@ impl AuthService {
                         ));
                     }
                     if non_empty_password_hash(row.password_hash.as_deref()).is_none() {
-                        let policy = load_auth_login_policy_tx(tx).await?;
+                        let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
                         if !policy.local_auth_enabled {
                             return Err(CoreError::Forbidden(
                                 "Local password authentication is disabled".to_string(),
@@ -181,13 +182,16 @@ impl AuthService {
                         .await?;
 
                     let mut revoke_hashes = Vec::new();
+                    let mut kept_live = false;
                     let mut current_meta: Option<(Option<String>, Option<String>)> = None;
                     for sess in all_sessions {
                         let is_kept = keep_hash.as_deref() == Some(sess.token_hash.as_str());
-                        if is_kept && !rotate_current_session {
+                        let is_live = sess.expires_at > now_fixed;
+                        if is_kept && is_live && !rotate_current_session {
+                            kept_live = true;
                             continue;
                         }
-                        if is_kept {
+                        if is_kept && is_live {
                             current_meta =
                                 Some((sess.auth_provider.clone(), sess.auth_subject.clone()));
                         }
@@ -198,6 +202,7 @@ impl AuthService {
                     let mut del = sessions::Entity::delete_many()
                         .filter(sessions::Column::UserId.eq(&uid_str));
                     if !rotate_current_session
+                        && kept_live
                         && let Some(ref kh) = keep_hash
                     {
                         del = del.filter(sessions::Column::TokenHash.ne(kh));
@@ -290,7 +295,7 @@ impl AuthService {
 
         let (uid, reenabled_local_auth) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uname = uname.clone();
                 let pw_hash = pw_hash.clone();
                 Box::pin(async move {

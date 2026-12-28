@@ -19,7 +19,7 @@ mod sessions;
 mod validation;
 
 pub use calendar_tokens::CONFIG_KEY_CALENDAR_FEED_TOKEN;
-pub use lockout::ensure_not_last_admin;
+pub use lockout::{ensure_not_last_admin, ensure_not_last_admin_with_proxy};
 pub(crate) use lockout::{
     AuthLoginPolicySnapshot, load_auth_login_policy_tx, user_has_usable_login_tx,
 };
@@ -39,6 +39,7 @@ pub(crate) use validation::{
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -111,6 +112,7 @@ pub struct AuthService {
     task_tracker: Option<TaskTracker>,
     config_store: Option<ConfigStore>,
     calendar_token_lock: Arc<tokio::sync::Mutex<()>>,
+    env_trusted_proxies_configured: Arc<AtomicBool>,
 }
 
 impl AuthService {
@@ -126,7 +128,19 @@ impl AuthService {
             task_tracker: None,
             config_store: None,
             calendar_token_lock: Arc::new(tokio::sync::Mutex::new(())),
+            env_trusted_proxies_configured: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Records whether `TRUSTED_PROXIES` environment fallback is configured on the host server
+    /// so usable-login lockout checks know whether Forward-Auth can actually accept logins.
+    pub fn set_env_trusted_proxies_configured(&self, configured: bool) {
+        self.env_trusted_proxies_configured
+            .store(configured, Ordering::Release);
+    }
+
+    pub fn env_trusted_proxies_configured(&self) -> bool {
+        self.env_trusted_proxies_configured.load(Ordering::Acquire)
     }
 
     pub fn with_task_tracker(mut self, tracker: TaskTracker) -> Self {

@@ -2,7 +2,7 @@
 //!
 //! Owns transactional `audit_logs` insertion (`record_audit_tx`) and chunked deletion
 //! (`prune_audit_logs`).
-//! Does *not* own audit query pagination (that lives in `iam/sessions_audit.rs`).
+//! Does *not* own audit query pagination (that lives in `iam/audit_jobs.rs`).
 //! Invariants: defensively caps `provider` (32 chars), `event_type` (64 chars),
 //! `ip_address` (64 chars), and `user_agent` (512 chars) so PostgreSQL `VARCHAR` limits never
 //! abort security writes; prunes in 500-row batches respecting `CancellationToken`.
@@ -48,15 +48,21 @@ impl AuthService {
         let event_type = event_type.to_string();
         let provider = provider.map(str::to_string);
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
+                let user_id_str = user_id_str.clone();
+                let event_type = event_type.clone();
+                let provider = provider.clone();
+                let ip = ctx.ip_address.clone();
+                let ua = ctx.user_agent.clone();
+                let details = details.clone();
                 Box::pin(async move {
                     record_audit_tx(
                         tx,
                         user_id_str.as_deref(),
                         &event_type,
                         provider.as_deref(),
-                        ctx.ip_address.as_deref(),
-                        ctx.user_agent.as_deref(),
+                        ip.as_deref(),
+                        ua.as_deref(),
                         details,
                     )
                     .await
@@ -89,7 +95,7 @@ impl AuthService {
             }
             let deleted = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
                     Box::pin(async move {
                         let ids: Vec<i64> = audit_logs::Entity::find()
                             .select_only()

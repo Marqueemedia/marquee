@@ -30,12 +30,9 @@ pub(crate) struct AuthLoginPolicySnapshot {
 }
 
 impl AuthLoginPolicySnapshot {
-    pub fn from_auth_settings(cfg: &crate::settings::AuthSettings) -> Self {
-        Self::from_auth_settings_with_proxy(cfg, true)
-    }
-
     /// Builds a usable-login snapshot where Forward-Auth counts as usable only when
-    /// `cfg.forward_auth.enabled && trusted_proxies_configured`.
+    /// `cfg.forward_auth.enabled && trusted_proxies_configured` and the effective user header
+    /// name is non-empty.
     pub fn from_auth_settings_with_proxy(
         cfg: &crate::settings::AuthSettings,
         trusted_proxies_configured: bool,
@@ -63,12 +60,15 @@ impl AuthLoginPolicySnapshot {
         } else {
             None
         };
+        let forward_auth_header_ok = !cfg.forward_auth.effective_headers().0.trim().is_empty();
         Self {
             local_auth_enabled: cfg.local_auth_enabled,
             oidc_issuer,
             plex_usable,
             jellyfin_issuer,
-            forward_auth_enabled: cfg.forward_auth.enabled && trusted_proxies_configured,
+            forward_auth_enabled: cfg.forward_auth.enabled
+                && trusted_proxies_configured
+                && forward_auth_header_ok,
         }
     }
 
@@ -94,20 +94,42 @@ impl AuthLoginPolicySnapshot {
     }
 }
 
+/// Loads the live authentication login policy, failing closed if `settings.auth` JSON is corrupt
+/// and treating Forward-Auth as usable only when `env_trusted_proxies_configured` or
+/// `settings.general.trusted_proxies` is non-empty.
 pub(crate) async fn load_auth_login_policy_tx<C: ConnectionTrait>(
     conn: &C,
+    env_trusted_proxies_configured: bool,
 ) -> Result<AuthLoginPolicySnapshot, CoreError> {
-    let row = settings::Entity::find_by_id(CONFIG_KEY_AUTH)
+    let auth_cfg = match settings::Entity::find_by_id(CONFIG_KEY_AUTH)
         .one(conn)
-        .await?;
-    let Some(row) = row else {
-        return Ok(AuthLoginPolicySnapshot::from_auth_settings(
-            &crate::settings::AuthSettings::default(),
-        ));
+        .await?
+    {
+        None => crate::settings::AuthSettings::default(),
+        Some(row) => serde_json::from_str::<crate::settings::AuthSettings>(&row.value_text)
+            .map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!(
+                    "Corrupt settings.auth JSON prevents evaluating login policy: {e}"
+                ))
+            })?,
     };
-    let parsed = serde_json::from_str::<crate::settings::AuthSettings>(&row.value_text)
-        .unwrap_or_default();
-    Ok(AuthLoginPolicySnapshot::from_auth_settings(&parsed))
+    let trusted_proxies_configured = if env_trusted_proxies_configured {
+        true
+    } else {
+        match settings::Entity::find_by_id(crate::settings::CONFIG_KEY_GENERAL)
+            .one(conn)
+            .await?
+        {
+            None => false,
+            Some(row) => serde_json::from_str::<crate::settings::GeneralSettings>(&row.value_text)
+                .map(|g| g.trusted_proxies.iter().any(|s| !s.trim().is_empty()))
+                .unwrap_or(false),
+        }
+    };
+    Ok(AuthLoginPolicySnapshot::from_auth_settings_with_proxy(
+        &auth_cfg,
+        trusted_proxies_configured,
+    ))
 }
 
 /// Returns `true` when `user` has at least one usable login credential (either a non-empty local
@@ -143,6 +165,16 @@ pub(crate) async fn user_has_usable_login_tx<C: ConnectionTrait>(
 pub async fn ensure_not_last_admin(
     tx: &DatabaseTransaction,
     target_user_id: UserId,
+) -> Result<(), CoreError> {
+    ensure_not_last_admin_with_proxy(tx, target_user_id, false).await
+}
+
+/// Proxy-aware variant of [`ensure_not_last_admin`] that counts Forward-Auth as usable when
+/// `env_trusted_proxies_configured` or `settings.general.trusted_proxies` is non-empty.
+pub async fn ensure_not_last_admin_with_proxy(
+    tx: &DatabaseTransaction,
+    target_user_id: UserId,
+    env_trusted_proxies_configured: bool,
 ) -> Result<(), CoreError> {
     let Some(admin_role) = roles::Entity::find()
         .filter(roles::Column::Name.eq(ROLE_ADMIN))
@@ -193,7 +225,7 @@ pub async fn ensure_not_last_admin(
         ));
     }
 
-    let policy = load_auth_login_policy_tx(tx).await?;
+    let policy = load_auth_login_policy_tx(tx, env_trusted_proxies_configured).await?;
     for chunk in other_admin_ids.chunks(LOCKOUT_IN_CHUNK_SIZE) {
         let other_active_admins = users::Entity::find()
             .filter(users::Column::Id.is_in(chunk.to_vec()))

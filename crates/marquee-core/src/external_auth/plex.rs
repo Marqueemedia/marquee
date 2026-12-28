@@ -408,7 +408,8 @@ impl ExternalAuthService {
             .await?;
 
         let plex_ident = identities.iter().find(|i| i.provider == "plex");
-        let policy = load_auth_login_policy_tx(conn).await?;
+        let policy =
+            load_auth_login_policy_tx(conn, self.auth.env_trusted_proxies_configured()).await?;
         let can_remove_identity = match (&user_row, plex_ident) {
             (Some(u), Some(ident)) => {
                 user_has_usable_login_tx(conn, u, &policy, Some(ident.id)).await?
@@ -706,9 +707,10 @@ impl ExternalAuthService {
     ) -> Result<bool, CoreError> {
         let uid_str = user_id.to_string();
         let hooks = self.identity_hooks.clone();
+        let env_proxy = self.auth.env_trusted_proxies_configured();
         let (changed, identity_removed) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let uid_str = uid_str.clone();
                 let hooks = hooks.clone();
                 let audit = audit.clone();
@@ -728,7 +730,7 @@ impl ExternalAuthService {
                         return Ok::<(bool, bool), CoreError>((false, false));
                     };
 
-                    let policy = load_auth_login_policy_tx(tx).await?;
+                    let policy = load_auth_login_policy_tx(tx, env_proxy).await?;
                     let can_remove_identity = match &user_row {
                         Some(u) => {
                             user_has_usable_login_tx(tx, u, &policy, Some(plex_ident.id)).await?
@@ -763,11 +765,9 @@ impl ExternalAuthService {
                         active.updated_at = Set(now);
                         active.update(tx).await?;
                     }
-
                     for hook in &hooks {
                         hook.on_identity_unlinked_tx(tx, user_id, "plex").await?;
                     }
-
                     record_audit_tx(
                         tx,
                         Some(&uid_str),
@@ -775,13 +775,9 @@ impl ExternalAuthService {
                         Some("plex"),
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(serde_json::json!({
-                            "plex_subject": subject,
-                            "identity_removed": can_remove_identity,
-                        })),
+                        Some(serde_json::json!({ "plex_subject": subject, "identity_removed": can_remove_identity })),
                     )
                     .await?;
-
                     Ok((true, can_remove_identity))
                 })
             })

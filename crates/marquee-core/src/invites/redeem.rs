@@ -115,7 +115,7 @@ impl InviteService {
                 let audit = audit.clone();
                 let config_store = config_store.clone();
                 Box::pin(async move {
-                    let policy = load_auth_login_policy_tx(tx).await?;
+                    let policy = load_auth_login_policy_tx(tx, false).await?;
                     if !policy.local_auth_enabled {
                         return Err(CoreError::Forbidden(
                             "Local password authentication is disabled".into(),
@@ -347,7 +347,7 @@ impl InviteService {
                 let config_store = config_store.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let policy = load_auth_login_policy_tx(tx).await?;
+                    let policy = load_auth_login_policy_tx(tx, false).await?;
                     if !policy.plex_usable {
                         return Err(CoreError::Forbidden(
                             "Plex authentication is disabled".into(),
