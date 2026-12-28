@@ -1715,3 +1715,318 @@ async fn pg_concurrent_backup_restore_and_settings_lock_ordering() {
         assert!(r3.is_ok(), "update_email must not deadlock: {r3:?}");
     }
 }
+
+#[tokio::test]
+async fn pg_concurrent_series_refresh_and_merge_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db, key));
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let show_a = runtime
+        .catalog
+        .upsert_series(marquee_core::UpsertSeriesInput {
+            media_type: marquee_domain::MediaType::Series,
+            title: format!("PG Lock Show A {tag}"),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: Some(format!("https://img.example.com/a-{tag}.jpg")),
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: marquee_domain::SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: marquee_domain::EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(
+                marquee_domain::ExternalIdProvider::TmdbTv,
+                format!("810{}", &tag[..6]),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert show_a");
+    let show_b = runtime
+        .catalog
+        .upsert_series(marquee_core::UpsertSeriesInput {
+            media_type: marquee_domain::MediaType::Series,
+            title: format!("PG Lock Show B {tag}"),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: Some(format!("https://img.example.com/b-{tag}.jpg")),
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: marquee_domain::SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: marquee_domain::EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(
+                marquee_domain::ExternalIdProvider::TmdbTv,
+                format!("820{}", &tag[..6]),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert show_b");
+
+    let mk_seasons = |ep_count: i32, poster_suffix: &str| {
+        vec![marquee_core::UpsertSeasonInput {
+            season_number: 1,
+            name: Some("Season 1".to_string()),
+            overview: None,
+            poster_url: Some(format!("https://img.example.com/s1-{poster_suffix}.jpg")),
+            air_date: Some("2024-01-01".to_string()),
+            episodes: (1..=ep_count)
+                .map(|n| marquee_core::UpsertEpisodeInput {
+                    episode_number: n,
+                    tvdb_id: None,
+                    absolute_number: Some(n),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some(format!("Episode {n}")),
+                    overview: None,
+                    air_date: Some(format!("2024-01-{n:02}")),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                })
+                .collect(),
+        }]
+    };
+
+    for i in 0..4 {
+        let rt1 = runtime.clone();
+        let rt2 = runtime.clone();
+        let rt3 = runtime.clone();
+        let id_a = show_a.id;
+        let id_b = show_b.id;
+        let s1 = mk_seasons(3, &format!("{tag}-{i}-a"));
+        let s2 = mk_seasons(4, &format!("{tag}-{i}-b"));
+        let poster_upd = format!("https://img.example.com/upd-{tag}-{i}.jpg");
+
+        let t1 = tokio::spawn(async move {
+            rt1.catalog
+                .sync_seasons_and_episodes(id_a, s1, Some(&rt1.quality))
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            rt2.catalog
+                .update_media_item(
+                    id_a,
+                    marquee_core::UpdateMediaItemInput {
+                        poster_url: Some(Some(poster_upd)),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        let t3 = tokio::spawn(async move {
+            rt3.catalog
+                .sync_seasons_and_episodes(id_b, s2, Some(&rt3.quality))
+                .await
+        });
+        let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+        assert!(r1.unwrap().is_ok(), "sync_seasons_and_episodes(a) must not deadlock");
+        assert!(r2.unwrap().is_ok(), "update_media_item(a) must not deadlock");
+        assert!(r3.unwrap().is_ok(), "sync_seasons_and_episodes(b) must not deadlock");
+    }
+}
+
+#[tokio::test]
+async fn pg_concurrent_library_delete_and_target_relocate_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db, key));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let root_a = tmp.path().join(format!("lib_a_{tag}"));
+    let root_b = tmp.path().join(format!("lib_b_{tag}"));
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let lib_a = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: format!("PG Lock Lib A {tag}"),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_a.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create lib_a");
+    let lib_b = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: format!("PG Lock Lib B {tag}"),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_b.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create lib_b");
+
+    let movie = runtime
+        .catalog
+        .upsert_movie(marquee_core::UpsertMovieInput {
+            title: format!("PG Lock Movie {tag}"),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(120),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(
+                marquee_domain::ExternalIdProvider::TmdbMovie,
+                format!("830{}", &tag[..6]),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie");
+
+    let target = runtime
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib_a.id,
+            root_folder_id: lib_a.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: format!("PG Lock Movie {tag} (2024)"),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: marquee_domain::MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: marquee_domain::MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: Some(false),
+        })
+        .await
+        .expect("create target");
+
+    // Race library_a update + target relocation to lib_b + lib_a delete concurrently.
+    let rt1 = runtime.clone();
+    let rt2 = runtime.clone();
+    let rt3 = runtime.clone();
+    let lib_a_id = lib_a.id;
+    let lib_b_id = lib_b.id;
+    let rf_b_id = lib_b.root_folders[0].id;
+    let tid = target.summary.id;
+
+    let t1 = tokio::spawn(async move {
+        rt1.targets
+            .move_target(
+                marquee_core::MoveTargetRequest {
+                    version_target_id: tid,
+                    dest_library_id: lib_b_id,
+                    dest_root_folder_id: rf_b_id,
+                    dest_folder_path: None,
+                    new_label: None,
+                    new_edition: None,
+                    new_tag_ids: None,
+                    move_files: false,
+                    collision_action: marquee_core::MoveCollisionAction::Fail,
+                    routing_mode: None,
+                    routed_by_rule_id: None,
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+    });
+    let t2 = tokio::spawn(async move {
+        rt2.libraries
+            .update(
+                lib_a_id,
+                marquee_core::UpdateLibraryInput {
+                    name: Some(format!("PG Lock Lib A Updated {tag}")),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    let t3 = tokio::spawn(async move { rt3.libraries.delete(lib_a_id).await });
+
+    let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+    for (label, res_str) in [
+        ("move_target", format!("{:?}", r1.unwrap())),
+        ("update_library", format!("{:?}", r2.unwrap())),
+        ("delete_library", format!("{:?}", r3.unwrap())),
+    ] {
+        assert!(
+            !res_str.contains("deadlock") && !res_str.contains("40P01"),
+            "{label} must never fail with PG deadlock: {res_str}"
+        );
+    }
+}

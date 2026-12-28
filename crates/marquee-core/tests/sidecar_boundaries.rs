@@ -466,77 +466,80 @@ fn all_non_generated_workspace_rust_modules_have_doc_headers() {
     );
 }
 
-/// Finds the matching closing `}` for the `{` at `open_idx`, skipping Rust string and char
-/// literals so braces inside literals cannot skew nesting depth.
-fn find_matching_brace(code: &str, open_idx: usize) -> Option<usize> {
+/// If `bytes[i..]` starts a Rust string, raw string (`r#*"..."#*`), or char literal (`'a'`, `'\n'`),
+/// returns the index immediately after the closing delimiter.
+fn skip_rust_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    let b = *bytes.get(i)?;
+    if b == b'"' {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(bytes.len());
+    }
+    if b == b'r'
+        && (i == 0 || !is_ident_char(bytes[i - 1]))
+        && i + 1 < bytes.len()
+        && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')
+    {
+        let mut j = i + 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'"' {
+            j += 1;
+            while j < bytes.len() {
+                if bytes[j] == b'"' {
+                    let mut k = 0usize;
+                    while k < hashes && j + 1 + k < bytes.len() && bytes[j + 1 + k] == b'#' {
+                        k += 1;
+                    }
+                    if k == hashes {
+                        return Some(j + 1 + hashes);
+                    }
+                }
+                j += 1;
+            }
+            return Some(bytes.len());
+        }
+    }
+    if b == b'\'' && i + 2 < bytes.len() {
+        if bytes[i + 1] == b'\\' && i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
+            return Some(i + 4);
+        }
+        if bytes[i + 2] == b'\'' {
+            return Some(i + 3);
+        }
+    }
+    None
+}
+
+/// Finds the matching closing delimiter for `open_ch` at `open_idx`, skipping Rust string,
+/// raw-string, and char literals so delimiters inside literals cannot skew nesting depth.
+fn find_matching_delim(code: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
     let bytes = code.as_bytes();
     let mut i = open_idx;
     let mut depth = 0usize;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        // Normal double-quoted string literal (comments are already stripped).
-        if b == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
             continue;
         }
-        // Raw string literal: r#"..."# or r"..."
-        if b == b'r'
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && i + 1 < bytes.len()
-            && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')
-        {
-            let mut j = i + 1;
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
-                while j < bytes.len() {
-                    if bytes[j] == b'"' {
-                        let mut k = 0usize;
-                        while k < hashes && j + 1 + k < bytes.len() && bytes[j + 1 + k] == b'#' {
-                            k += 1;
-                        }
-                        if k == hashes {
-                            j += 1 + hashes;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-        }
-        // Character literal: `'a'`, `'\n'`, `'\''`, `'{'` (avoid matching lifetimes like `'c`).
-        if b == b'\'' && i + 2 < bytes.len() {
-            if bytes[i + 1] == b'\\' && i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
-                i += 4;
-                continue;
-            }
-            if bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-        }
-        if b == b'{' {
+        let b = bytes[i];
+        if b == open_ch {
             depth += 1;
-        } else if b == b'}' {
-            depth -= 1;
+        } else if b == close_ch {
+            depth = depth.saturating_sub(1);
             if depth == 0 {
                 return Some(i);
             }
@@ -546,43 +549,140 @@ fn find_matching_brace(code: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+fn find_matching_brace(code: &str, open_idx: usize) -> Option<usize> {
+    find_matching_delim(code, open_idx, b'{', b'}')
+}
+
 fn find_write_tx_closure_bodies(code: &str) -> Vec<(usize, &str)> {
     let mut bodies = Vec::new();
     let bytes = code.as_bytes();
-    for needle in [".write_tx(", ".write_tx_retry("] {
+    for needle in [".write_tx_retry", ".write_tx"] {
         let mut offset = 0;
         while let Some(pos) = code[offset..].find(needle) {
             let start = offset + pos;
-            offset = start + needle.len();
-            // Skip whitespace after `(` and locate the closure parameter list `|...|`.
-            let mut j = offset;
+            let after = start + needle.len();
+            offset = after;
+            // Ensure `.write_tx` does not double-match `.write_tx_retry` or other suffixes.
+            if after < bytes.len() && is_ident_char(bytes[after]) {
+                continue;
+            }
+            let mut j = after;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j >= bytes.len() || bytes[j] != b'|' {
+            // Optional turbofish `::<...>` before `(`.
+            if j + 2 < bytes.len() && &bytes[j..j + 3] == b"::<" {
+                let Some(close_angle) = find_matching_delim(code, j + 2, b'<', b'>') else {
+                    continue;
+                };
+                j = close_angle + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if j >= bytes.len() || bytes[j] != b'(' {
+                continue;
+            }
+            let open_paren = j;
+            let Some(close_paren) = find_matching_delim(code, open_paren, b'(', b')') else {
+                continue;
+            };
+            j = open_paren + 1;
+            while j < close_paren && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            // Optional `move` keyword before closure parameter list `|...|`.
+            if j + 4 < close_paren
+                && &bytes[j..j + 4] == b"move"
+                && !is_ident_char(bytes[j + 4])
+            {
+                j += 4;
+                while j < close_paren && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if j >= close_paren || bytes[j] != b'|' {
                 continue;
             }
             j += 1;
-            while j < bytes.len() && bytes[j] != b'|' {
+            while j < close_paren && bytes[j] != b'|' {
                 j += 1;
             }
-            if j >= bytes.len() {
+            if j >= close_paren {
                 continue;
             }
             j += 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            while j < close_paren && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j >= bytes.len() || bytes[j] != b'{' {
+            if j >= close_paren {
                 continue;
             }
-            if let Some(close_idx) = find_matching_brace(code, j) {
-                let line = code[..start].bytes().filter(|&b| b == b'\n').count() + 1;
-                bodies.push((line, &code[j..=close_idx]));
+            let line = code[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+            if bytes[j] == b'{' {
+                if let Some(close_idx) = find_matching_brace(code, j) {
+                    bodies.push((line, &code[j..=close_idx]));
+                }
+            } else {
+                // Expression closure body (e.g. `|tx| Box::pin(async move { ... })`).
+                bodies.push((line, &code[j..close_paren]));
             }
         }
     }
     bodies
+}
+
+fn has_looped_advisory_lock_call(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        let matched_kw = ["for", "while", "loop"].iter().find(|&&kw| {
+            let end = i + kw.len();
+            end <= bytes.len()
+                && &bytes[i..end] == kw.as_bytes()
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+                && (end == bytes.len() || !is_ident_char(bytes[end]))
+        });
+        let Some(&kw) = matched_kw else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + kw.len();
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_idx = None;
+        while j < bytes.len() {
+            if let Some(next_j) = skip_rust_literal(bytes, j) {
+                j = next_j;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b';' if paren_depth == 0 && bracket_depth == 0 => break,
+                b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                    brace_idx = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if let Some(open_b) = brace_idx
+            && let Some(close_b) = find_matching_brace(body, open_b)
+            && count_advisory_lock_calls(&body[open_b..=close_b]) > 0
+        {
+            return true;
+        }
+        i += kw.len();
+    }
+    false
 }
 
 fn count_advisory_lock_calls(body: &str) -> usize {
@@ -624,12 +724,17 @@ fn write_tx_never_chains_multiple_advisory_lock_calls() {
                     "{rel}:{line}: write_tx closure calls acquire_tx_advisory_lock* {calls} times — collect all keys up front and call acquire_tx_advisory_locks once"
                 ));
             }
+            if has_looped_advisory_lock_call(body) {
+                violations.push(format!(
+                    "{rel}:{line}: write_tx closure calls acquire_tx_advisory_lock* inside a loop — collect all keys up front and call acquire_tx_advisory_locks once"
+                ));
+            }
         }
     }
 
     assert!(
         violations.is_empty(),
-        "Chained advisory lock calls inside a single write_tx (PostgreSQL deadlock risk):\n{}",
+        "Chained or looped advisory lock calls inside a single write_tx (PostgreSQL deadlock risk):\n{}",
         violations.join("\n")
     );
 }
