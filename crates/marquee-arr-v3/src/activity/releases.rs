@@ -646,6 +646,25 @@ pub async fn push_release(
     let opt_pos_i64 = |key: &str| -> Option<i64> {
         obj.get(key).and_then(Value::as_i64).filter(|&v| v > 0)
     };
+    let parse_optional_zeroable_pos_id = |key: &str| -> Result<Option<i64>, ArrError> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let id = v.as_i64().ok_or_else(|| {
+                    ArrError::bad_request(format!("Invalid '{key}': expected integer"))
+                })?;
+                if id < 0 {
+                    return Err(ArrError::bad_request(format!(
+                        "Invalid '{key}': must be a non-negative integer"
+                    )));
+                }
+                Ok((id > 0).then_some(id))
+            }
+        }
+    };
+    let indexer_id = parse_optional_zeroable_pos_id("indexerId")?.map(IndexerId::new);
+    let download_client_id =
+        parse_optional_zeroable_pos_id("downloadClientId")?.map(DownloadClientId::new);
     let opt_i32 = |key: &str| -> Option<i32> {
         obj.get(key)
             .and_then(Value::as_i64)
@@ -661,8 +680,8 @@ pub async fn push_release(
         info_hash: opt_str("infoHash"),
         size_bytes: obj.get("size").and_then(Value::as_i64).filter(|&s| s >= 0),
         indexer: opt_str("indexer"),
-        indexer_id: opt_pos_i64("indexerId").map(IndexerId::new),
-        download_client_id: opt_pos_i64("downloadClientId").map(DownloadClientId::new),
+        indexer_id,
+        download_client_id,
         info_url: opt_str("infoUrl"),
         magnet_url: opt_str("magnetUrl"),
         seeders: opt_i32("seeders"),

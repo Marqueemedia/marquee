@@ -3894,3 +3894,451 @@ async fn wave2a_finalize_grab_survives_concurrent_target_deletion_without_fk_500
         .unwrap();
     assert!(claims.is_empty(), "claims must be cleaned up even after concurrent target delete");
 }
+
+#[tokio::test]
+async fn wave5c_ongoing_series_rss_and_sweep_include_newly_aired_and_protect_watermarks() {
+    let (dir, rt) = test_runtime().await;
+    let tv_root = dir.path().join("tv_5c");
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            language: "any".to_string(),
+            name: "TV 1080p 5C".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "WEBDL-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                preferred_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV 5C".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(prof.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let item = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "OngoingWave5C".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "995501".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let past_date = (Utc::now() - ChronoDuration::days(1))
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            item.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some(past_date.clone()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        tvdb_id: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some(past_date.clone()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        tvdb_id: None,
+                        title: Some("Ep 2".to_string()),
+                        overview: None,
+                        air_date: Some(past_date.clone()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                ],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "OngoingWave5C (2025)".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Simulate stale rollup (missing_monitored_count=0, cutoff_met=true) with
+    // available_episode_count (1) < monitored_episode_count (2).
+    rt.db
+        .write_tx(|tx| {
+            let tid = target.summary.id.as_i64();
+            Box::pin(async move {
+                let row = version_targets::Entity::find_by_id(tid)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: version_targets::ActiveModel = row.into();
+                am.missing_monitored_count = Set(0);
+                am.cutoff_met = Set(true);
+                am.available_episode_count = Set(1);
+                am.monitored_episode_count = Set(2);
+                am.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Failing download client causes transient grab failure -> RSS must NOT advance watermark.
+    let qbit_srv = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit_srv, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&qbit_srv)
+        .await;
+    let _dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBit 5C".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: None,
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let rss_srv = MockServer::start().await;
+    // Older than the seeded default delay profile's 60-minute fallback delay so grab runs immediately.
+    let pub_rfc = (Utc::now() - ChronoDuration::hours(2)).to_rfc2822();
+    let rss_body = format!(
+        r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>OngoingWave5C.S01E02.1080p.WEB-DL-GRP</title>
+            <guid>guid-5c-ep2</guid>
+            <pubDate>{pub_rfc}</pubDate>
+            <enclosure url="magnet:?xt=urn:btih:5555555555555555555555555555555555555555" length="1500000000" type="application/x-bittorrent" />
+            <torznab:attr name="category" value="5040" />
+            <torznab:attr name="seeders" value="20" />
+          </item>
+        </channel></rss>"#
+    );
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_body))
+        .mount(&rss_srv)
+        .await;
+    let idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "RSS 5C".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: rss_srv.uri(),
+            api_path: Some("/api".to_string()),
+            api_key: None,
+            categories: vec![5040],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. RSS picks up the caught-up ongoing show despite stale rollup, attempts grab, fails transiently,
+    //    and withholds the RSS watermark.
+    let rss_res = rt.acquisition.rss_sync(CancellationToken::new()).await.unwrap();
+    assert!(
+        !rss_res.errors.is_empty(),
+        "expected transient grab error, got {rss_res:?}"
+    );
+    let idx_after = rt.acquisition.get_indexer(idx.id).await.unwrap();
+    assert_eq!(
+        idx_after.last_rss_guid, None,
+        "RSS watermark must not advance past an uncovered transient grab failure"
+    );
+
+    // 2. Missing sweep also picks up the caught-up ongoing show despite stale rollup.
+    let sweep_res = rt
+        .acquisition
+        .missing_upgrade_sweep_scoped(
+            5,
+            marquee_core::acquisition::SweepScope {
+                sweep_mode: marquee_core::acquisition::SweepMode::Missing,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        sweep_res.targets_checked >= 1,
+        "missing sweep must include caught-up ongoing show with available < monitored"
+    );
+}
+
+#[tokio::test]
+async fn wave5c_auto_sweep_paginates_past_pre_air_nulls_and_skips_failed_cooldown_stamp() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_5c");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (lib, _item, prof, released_target) = setup_movie_target(&rt, &movies_root).await;
+
+    // Seed 6 upcoming pre-air movies with last_searched_at = NULL (exceeding fetch_limit=4 for max_targets=1).
+    let future_date = (Utc::now() + ChronoDuration::days(60))
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    for i in 0..6 {
+        let m = rt
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title: format!("FutureMovie5C_{i}"),
+                year: Some(2028),
+                overview: None,
+                status: Some("announced".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(120),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                collection_id: None,
+                in_cinemas_date: Some(future_date.clone()),
+                digital_release_date: Some(future_date.clone()),
+                physical_release_date: None,
+                genres: vec![],
+                external_ids: vec![(ExternalIdProvider::TmdbMovie, format!("{}", 995510 + i))],
+                aliases: vec![],
+                synced_now: true,
+            })
+            .await
+            .unwrap();
+        let _ = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: m.id,
+                library_id: lib.id,
+                root_folder_id: lib.root_folders[0].id,
+                label: "Default".to_string(),
+                folder_path: format!("FutureMovie5C_{i} (2028)"),
+                quality_profile_id: Some(prof.id),
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                monitor_new_items: marquee_domain::MonitorNewItems::All,
+                edition: None,
+                preferred_language: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: true,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+                inherit_library_default_tags: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Indexer returns HTTP 500 so zero indexers succeed -> last_searched_at must stay NULL.
+    let bad_idx_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("indexer down"))
+        .mount(&bad_idx_srv)
+        .await;
+    let _idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Down 5C".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: bad_idx_srv.uri(),
+            api_path: Some("/api".to_string()),
+            api_key: None,
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: false,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Download client needed so target_search queries the indexer.
+    let _dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Dummy qBit 5C".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:19999".to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Put released_target in phase 1 (very old last_searched_at) so it sorts behind all 6 NULL pre-air rows.
+    let old_ts = (Utc::now() - ChronoDuration::days(10)).fixed_offset();
+    rt.db
+        .write_tx(|tx| {
+            let tid = released_target.summary.id.as_i64();
+            Box::pin(async move {
+                let row = version_targets::Entity::find_by_id(tid)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: version_targets::ActiveModel = row.into();
+                am.last_searched_at = Set(Some(old_ts));
+                am.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let sweep = rt
+        .acquisition
+        .missing_upgrade_sweep(1, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep.targets_checked, 1,
+        "sweep must paginate past NULL pre-air movies to reach the released target"
+    );
+    let after = version_targets::Entity::find_by_id(released_target.summary.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.last_searched_at,
+        Some(old_ts),
+        "sweep must not stamp last_searched_at when zero indexers returned ok"
+    );
+}

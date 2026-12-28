@@ -50,6 +50,7 @@ pub(super) struct RssSyncState {
     pub(super) seadex_best_bonus: i32,
     pub(super) seadex_preferred_bonus: i32,
     pub(super) max_auto_grabs_per_hour: usize,
+    pub(super) max_concurrent_downloads: Option<u64>,
     pub(super) initial_hourly_grabs: usize,
 }
 
@@ -79,6 +80,17 @@ impl AcquisitionService {
             .unwrap_or_default();
         let max_auto_grabs_per_hour =
             usize::try_from(auto_cfg.max_auto_grabs_per_hour.max(0)).unwrap_or(0);
+        let max_concurrent_downloads = (auto_cfg.max_concurrent_downloads > 0)
+            .then(|| u64::try_from(auto_cfg.max_concurrent_downloads).unwrap_or(100));
+        if let Some(cap) = max_concurrent_downloads
+            && self.active_download_count().await.unwrap_or(0) >= cap
+        {
+            tracing::info!(
+                cap,
+                "max_concurrent_downloads cap reached; skipping RSS sync without advancing watermarks"
+            );
+            return Ok(None);
+        }
         let broadcast_pre_air_guard_enabled = auto_cfg.broadcast_pre_air_guard_enabled;
         let media_cfg = crate::media_fs::load_media_management_config(&self.config_store)
             .await
@@ -161,7 +173,17 @@ impl AcquisitionService {
                 .filter(
                     Condition::any()
                         .add(version_targets::Column::MissingMonitoredCount.gt(0))
-                        .add(version_targets::Column::CutoffMet.eq(false)),
+                        .add(version_targets::Column::CutoffMet.eq(false))
+                        // Include caught-up ongoing series whose future episodes may have just
+                        // crossed their air date since the last rollup recomputation.
+                        .add(sea_orm::ExprTrait::lt(
+                            sea_orm::sea_query::Expr::col(
+                                version_targets::Column::AvailableEpisodeCount,
+                            ),
+                            sea_orm::sea_query::Expr::col(
+                                version_targets::Column::MonitoredEpisodeCount,
+                            ),
+                        )),
                 )
                 .all(conn)
                 .await?;
@@ -284,6 +306,7 @@ impl AcquisitionService {
             seadex_best_bonus: auto_cfg.seadex_best_bonus,
             seadex_preferred_bonus: auto_cfg.seadex_preferred_bonus,
             max_auto_grabs_per_hour,
+            max_concurrent_downloads,
             initial_hourly_grabs,
         }))
     }

@@ -142,25 +142,27 @@ impl AcquisitionService {
                 .one(conn)
                 .await?
             {
-                Some(c) if c.enabled && c.protocol == req.protocol.as_str() => {
-                    Some(DownloadClientId::new(c.id))
+                Some(c) if !c.enabled => {
+                    return Err(CoreError::validation(
+                        format!("Pinned download client {} is disabled", cid.as_i64()),
+                        Some("download_client_id"),
+                    ));
                 }
-                Some(c) => {
-                    tracing::warn!(
-                        download_client_id = c.id,
-                        client_enabled = c.enabled,
-                        client_protocol = %c.protocol,
-                        release_protocol = %req.protocol,
-                        "Ignoring push release download_client_id override because client is disabled or protocol mismatches"
-                    );
-                    None
+                Some(c) if c.protocol != req.protocol.as_str() => {
+                    return Err(CoreError::validation(
+                        format!(
+                            "Pinned download client protocol '{}' does not match release protocol '{}'",
+                            c.protocol, req.protocol
+                        ),
+                        Some("download_client_id"),
+                    ));
                 }
+                Some(c) => Some(DownloadClientId::new(c.id)),
                 None => {
-                    tracing::warn!(
-                        download_client_id = cid.as_i64(),
-                        "Ignoring unknown push release download_client_id override"
-                    );
-                    None
+                    return Err(CoreError::NotFound(format!(
+                        "Download client {} not found",
+                        cid.as_i64()
+                    )));
                 }
             }
         } else {

@@ -211,6 +211,7 @@ impl AcquisitionService {
 
         let mut covered_movies: HashSet<i64> = HashSet::new();
         let mut covered_target_eps: HashSet<(i64, i64)> = HashSet::new();
+        let mut failed_candidates: Vec<(i64, i64, bool, Vec<i64>)> = Vec::new();
         let mut capped_out = false;
 
         for cand in candidates {
@@ -222,6 +223,16 @@ impl AcquisitionService {
                     hourly_grabs,
                     max_per_hour = state.max_auto_grabs_per_hour,
                     "max_auto_grabs_per_hour cap reached mid-RSS sync; stopping"
+                );
+                capped_out = true;
+                break;
+            }
+            if let Some(cap) = state.max_concurrent_downloads
+                && self.active_download_count().await.unwrap_or(0) >= cap
+            {
+                tracing::info!(
+                    cap,
+                    "max_concurrent_downloads cap reached mid-RSS sync; stopping without advancing watermarks"
                 );
                 capped_out = true;
                 break;
@@ -238,6 +249,7 @@ impl AcquisitionService {
                 continue;
             }
 
+            let idx_id = cand.indexer_id;
             let target_id = cand.target_id;
             let is_movie = cand.is_movie;
             let ep_ids = cand.ep_ids;
@@ -264,15 +276,50 @@ impl AcquisitionService {
                         }
                     }
                 }
-                Err(CoreError::Conflict(_)) => {}
-                Err(e) => summary.errors.push(redact_secrets_in_text(&e.to_string())),
+                Err(CoreError::Forbidden(msg)) => {
+                    summary.errors.push(redact_secrets_in_text(&msg));
+                    capped_out = true;
+                    break;
+                }
+                Err(CoreError::Conflict(msg)) => {
+                    if msg.contains("Maximum concurrent downloads") {
+                        capped_out = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed_candidates.push((idx_id, target_id, is_movie, ep_ids));
+                    summary.errors.push(redact_secrets_in_text(&e.to_string()));
+                }
             }
         }
 
         if !capped_out && !cancel.is_cancelled() {
+            let blocked_indexer_ids: HashSet<i64> = failed_candidates
+                .into_iter()
+                .filter(|(_, tid, is_movie, ep_ids)| {
+                    if *is_movie {
+                        !covered_movies.contains(tid)
+                    } else {
+                        ep_ids.is_empty()
+                            || ep_ids
+                                .iter()
+                                .any(|&eid| !covered_target_eps.contains(&(*tid, eid)))
+                    }
+                })
+                .map(|(idx_id, _, _, _)| idx_id)
+                .collect();
             for (idx_pos, _, top_watermark) in polled_feeds {
+                let indexer_id = state.rss_indexers[idx_pos].id;
+                if blocked_indexer_ids.contains(&indexer_id) {
+                    tracing::debug!(
+                        indexer_id,
+                        "Withholding RSS watermark advance after uncovered grab failure"
+                    );
+                    continue;
+                }
                 if let Some((top_guid, top_pub)) = top_watermark {
-                    self.persist_rss_watermark(state.rss_indexers[idx_pos].id, top_guid, top_pub)
+                    self.persist_rss_watermark(indexer_id, top_guid, top_pub)
                         .await;
                 }
             }

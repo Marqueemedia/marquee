@@ -635,6 +635,114 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
 }
 
 #[tokio::test]
+async fn wave5c_push_release_fails_closed_on_invalid_or_disabled_client_id() {
+    let (_dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("arr_v3_push_pin_5c.sqlite", ProxyConfig::default()).await;
+
+    let disabled_dc = runtime
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Disabled Torrent 5C".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:18080".to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: false,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let usenet_dc = runtime
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Usenet 5C".to_string(),
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: "http://127.0.0.1:18081".to_string(),
+            username: None,
+            secret: Some("sabkey".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let magnet = "magnet:?xt=urn:btih:6666666666666666666666666666666666666666";
+    for (body, expected) in [
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": -1 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": "abc" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "indexerId": -5 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": 999_999_999 }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": disabled_dc.id.as_i64() }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "title": "Movie.2024.1080p.WEB-DL", "downloadUrl": magnet, "protocol": "torrent", "downloadClientId": usenet_dc.id.as_i64() }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/radarr/api/v3/release/push",
+            Some(&admin_key),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(st, expected, "unexpected status for {body}");
+    }
+
+    // Autobrr Go zero-value (0) stays allowed as None (no client pinned -> 200 rejected unknown target).
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/release/push",
+        Some(&admin_key),
+        Some(json!({
+            "title": "UnknownMovie.2024.1080p.WEB-DL",
+            "downloadUrl": magnet,
+            "protocol": "torrent",
+            "downloadClientId": 0,
+            "indexerId": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
     let (dir, runtime, app, admin, admin_key) =
         boot_admin_env("arr_v3_unpackerr_scan.sqlite", ProxyConfig::default()).await;
