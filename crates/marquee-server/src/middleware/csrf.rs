@@ -218,6 +218,7 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/media-servers/plex/pin"
             | "/settings/auth"
             | "/settings/email"
+            | "/settings/requests"
             | "/system/backups/restore-upload"
             | "/system/backups/staged-db-restore"
             | "/system/artwork/cache"
@@ -470,6 +471,8 @@ mod tests {
         assert!(is_session_only_mutation_path(
             "/api/v1/account/lists/providers/trakt/oauth/start"
         ));
+        assert!(is_session_only_mutation_path("/settings/requests"));
+        assert!(is_session_only_mutation_path("/api/v1/settings/requests"));
     }
 
     #[test]

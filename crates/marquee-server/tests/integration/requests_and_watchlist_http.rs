@@ -1227,4 +1227,30 @@ async fn account_lists_and_multi_user_sharing_http_security_and_visibility() {
         StatusCode::BAD_REQUEST,
         "personal custom_json test must be rejected with 400: {raw}"
     );
+
+    // [Wave 6B] PUT /api/v1/settings/requests rejects Admin API keys (interactive session only).
+    let (_, _, raw_key_res, key_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &admin_hdrs,
+        Some(json!({ "name": "wave6b-admin-key" })),
+    )
+    .await;
+    let admin_key = key_json["raw_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected api key in response: {raw_key_res}"));
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/requests",
+        &[("X-Api-Key", admin_key)],
+        Some(json!({ "movie_limit": 0 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected on PUT /api/v1/settings/requests: {raw}"
+    );
 }

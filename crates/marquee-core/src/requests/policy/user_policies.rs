@@ -27,17 +27,17 @@ use serde_json::json;
 
 use super::super::RequestService;
 use super::super::types::{UpdateUserRequestPolicyInput, UserQuotaStatus, UserRequestPolicyView};
-use super::CONFIG_KEY_REQUESTS_SETTINGS;
 use super::evaluation::{
     compute_quota_usage_from_recent, compute_user_quota_conn,
-    ensure_actor_can_grant_policy_privileges, ensure_actor_can_grant_request_policy_conn,
-    is_unlimited_quota, load_request_season_counts, validate_and_dedup_user_overrides,
-    validate_quota_override,
+    ensure_actor_can_grant_policy_privileges, is_unlimited_quota, load_request_season_counts,
+    validate_and_dedup_user_overrides, validate_quota_override,
 };
+use super::privilege_guard::RequestUserPrivilegeGuard;
 use super::role_quota_to_spec;
 use crate::auth::{AuditContext, AuthMethod, AuthPrincipal, record_audit_tx};
 use crate::error::CoreError;
 use crate::external_auth::ExternalAuthService;
+use crate::hooks::UserPrivilegeGuard;
 use crate::iam::{IamService, ManageUserOptions};
 use crate::watchlist::WatchlistService;
 
@@ -369,24 +369,29 @@ impl RequestService {
                         .await?;
                     let live_actor =
                         IamService::resolve_live_principal_tx(tx, &actor_clone).await?;
+                    let privilege_guard = RequestUserPrivilegeGuard::new(config_store.clone());
+                    // Verify actor may manage target user's EXISTING effective request privileges.
+                    privilege_guard
+                        .ensure_actor_can_manage_target_user_tx(tx, &live_actor, &target_principal)
+                        .await?;
 
                     let dedup_overrides = validate_and_dedup_user_overrides(tx, overrides).await?;
-                    let req_settings = config_store
-                        .get_json_tx(tx, CONFIG_KEY_REQUESTS_SETTINGS)
-                        .await?
-                        .unwrap_or_default();
-                    ensure_actor_can_grant_request_policy_conn(
-                        tx,
+                    // Check explicit flag grants against live actor permissions before applying;
+                    // post-write `ensure_actor_can_manage_target_user_tx` then validates the EXACT
+                    // combined effective profile grants & 3-tier quotas across all target roles +
+                    // new overrides + global defaults (rolling back `tx` on `Forbidden`).
+                    ensure_actor_can_grant_policy_privileges(
                         &live_actor,
-                        &req_settings,
-                        None,
-                        &[],
-                        &dedup_overrides,
-                        quota,
-                    )
-                    .await?;
+                        dedup_overrides
+                            .iter()
+                            .any(|o| o.effect == PermissionEffect::Grant && o.auto_approve == Some(true)),
+                        quota.movie_limit == Some(0) || quota.tv_limit == Some(0),
+                    )?;
 
                     Self::apply_user_policy_tx(tx, user_id, &dedup_overrides, quota, now).await?;
+                    privilege_guard
+                        .ensure_actor_can_manage_target_user_tx(tx, &live_actor, &target_principal)
+                        .await?;
 
                     let wl_pair = if auto_movies.is_some() || auto_tv.is_some() {
                         Some(

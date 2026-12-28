@@ -1850,3 +1850,659 @@ async fn audit_hardening_requests_invites_anti_escalation_and_lifecycle() {
     // Silence unused import warnings if PermissionEffect isn't needed.
     let _ = PermissionEffect::Grant;
 }
+
+#[tokio::test]
+async fn wave6b_policy_moderation_settings_and_import_list_fks() {
+    use marquee_core::{
+        ApproveRequestInput, CreateImportListInput, CreateUserInput, SaveRoleInput,
+        UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput,
+        UpdateUserRequestPreferencesInput,
+    };
+    use marquee_domain::{
+        ImportListAction, ImportListMediaFilter, ImportListProviderType, ImportListSyncLevel,
+        LibraryId, QualityProfileId, RootFolderId, TvQuotaMode,
+    };
+
+    let (dir, rt) = test_runtime_without_ffprobe("wave6b_guards.sqlite", false).await;
+    let (admin, _req_user, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let p_1080 = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+    let p_4k = create_simple_profile(&rt, "Movies 4K", VirtualMediaType::Movie).await;
+    let p_tv = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+
+    let root_a = dir.path().join("movies_a");
+    let root_b = dir.path().join("movies_b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let lib_a = create_test_library(
+        &rt,
+        "Movies A",
+        MediaType::Movie,
+        Some(p_1080),
+        vec![root_a.to_string_lossy().to_string()],
+    )
+    .await;
+    let lib_b = create_test_library(
+        &rt,
+        "Movies B",
+        MediaType::Movie,
+        Some(p_1080),
+        vec![root_b.to_string_lossy().to_string()],
+    )
+    .await;
+    let _ = lib_a;
+    let rf_b = rt
+        .libraries
+        .get(lib_b)
+        .await
+        .expect("get lib_b")
+        .root_folders[0]
+        .id;
+
+    // Global defaults unlimited (0) to verify None quota fields cannot escalate capped actors.
+    rt.requests
+        .update_settings(UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(0),
+            movie_window_days: Some(7),
+            tv_limit: Some(0),
+            tv_window_days: Some(7),
+            tv_quota_mode: Some(TvQuotaMode::Season),
+            allow_requester_note: None,
+            auto_search_on_approve: None,
+        })
+        .await
+        .unwrap();
+
+    // Restricted moderator (no library.manage, no requests.unlimited) with p_1080(auto=false) + p_tv(auto=false), 2/7d movies, 1/7d TV.
+    let mod_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6BMod".to_string(),
+                description: None,
+                permissions: vec![
+                    "requests.create".to_string(),
+                    "requests.manage".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            mod_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p_1080,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Series,
+                        quality_profile_id: p_tv,
+                        auto_approve: Some(false),
+                    },
+                ],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(7),
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _mod_u = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6b_mod".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("ModPass123456!".to_string())),
+                role_ids: vec![mod_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (mod_p, _) = rt
+        .auth
+        .login_local("w6b_mod", "ModPass123456!", None, None)
+        .await
+        .unwrap();
+
+    // Custom role VIP with 4K + auto_approve=true + unlimited.
+    let vip_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6BVip".to_string(),
+                description: None,
+                permissions: vec![
+                    "requests.create".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            vip_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_4k,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    ..Default::default()
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Custom role CappedAuto with p_1080(auto=None) + requests.auto_approve + finite quota.
+    let capped_auto_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6BCappedAuto".to_string(),
+                description: None,
+                permissions: vec![
+                    "requests.create".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // 1. put_role_policy_for_actor blocks wiping VIP role's existing elevated policy.
+    let err = rt
+        .requests
+        .put_role_policy_for_actor(
+            &mod_p,
+            vip_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(1),
+                    movie_window_days: Some(30),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(30),
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("wiping elevated VIP role policy must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 2. put_role_policy_for_actor blocks omitting quota fields (inheriting global unlimited 0).
+    let err = rt
+        .requests
+        .put_role_policy_for_actor(
+            &mod_p,
+            capped_auto_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("omitting quota fields under unlimited global default must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 3. put_role_policy_for_actor blocks auto_approve: None on a role holding requests.auto_approve.
+    let err = rt
+        .requests
+        .put_role_policy_for_actor(
+            &mod_p,
+            capped_auto_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: None,
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(7),
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("auto_approve: None on requests.auto_approve role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 4. put_user_policy_for_actor blocks clearing restrictive overrides on VIP user (empty-override wipe).
+    let restricted_vip = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6b_rvip".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("VipPass123456!".to_string())),
+                role_ids: vec![vip_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_user_policy_for_actor(
+            &admin,
+            restricted_vip.id,
+            UpdateUserRequestPolicyInput {
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_4k,
+                    effect: PermissionEffect::Deny,
+                    auto_approve: None,
+                }],
+                quota_override: QuotaOverrideSpec {
+                    movie_limit: Some(1),
+                    movie_window_days: Some(30),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(30),
+                },
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let err = rt
+        .requests
+        .put_user_policy_for_actor(
+            &mod_p,
+            restricted_vip.id,
+            UpdateUserRequestPolicyInput {
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("clearing restrictive overrides to escalate VIP user must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Positive control: mod_p (2/7d) CAN update a peer user whose role caps quota at 2/7d
+    // with empty quota_override even when global defaults are 0 (unlimited).
+    let capped_peer_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6BCappedPeer".to_string(),
+                description: None,
+                permissions: vec!["requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            capped_peer_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(7),
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let capped_peer = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6b_peer".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("PeerPass123456!".to_string())),
+                role_ids: vec![capped_peer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_user_policy_for_actor(
+            &mod_p,
+            capped_peer.id,
+            UpdateUserRequestPolicyInput {
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect("updating capped peer with empty quota_override must succeed");
+
+    // 5. WatchlistService::put_user_preferences_for_actor blocks cross-user tampering on elevated user.
+    let true_vip = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6b_tvip".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("VipPass123456!".to_string())),
+                role_ids: vec![vip_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let err = rt
+        .watchlist
+        .put_user_preferences_for_actor(
+            &mod_p,
+            true_vip.id,
+            UpdateUserRequestPreferencesInput {
+                plex_auto_request_movies: Some(true),
+                plex_auto_request_tv: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("cross-user watchlist auto-request edit on VIP must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 6. approve_request blocks unheld profile override (p_4k) and self-season-quota delta escalation.
+    let pending_movie = rt
+        .requests
+        .create_request(
+            &mod_p,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: p_1080,
+                target_library_id: None,
+                seasons: vec![],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    let err = rt
+        .requests
+        .approve_request(
+            &mod_p,
+            pending_movie.id,
+            ApproveRequestInput {
+                quality_profile_id: Some(p_4k),
+                target_library_id: None,
+                seasons: None,
+                monitor_future_seasons: None,
+            },
+        )
+        .await
+        .expect_err("restricted mod approving with unheld p_4k must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    let pending_tv = rt
+        .requests
+        .create_request(
+            &mod_p,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 1396,
+                tvdb_id: Some(81189),
+                imdb_id: None,
+                title: Some("Breaking Bad".to_string()),
+                year: Some(2008),
+                poster_url: None,
+                quality_profile_id: p_tv,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    let err = rt
+        .requests
+        .approve_request(
+            &mod_p,
+            pending_tv.id,
+            ApproveRequestInput {
+                quality_profile_id: None,
+                target_library_id: None,
+                seasons: Some(vec![1, 2, 3]),
+                monitor_future_seasons: None,
+            },
+        )
+        .await
+        .expect_err("restricted mod expanding own seasons beyond quota must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 7. update_settings_for_actor blocks non-Admin system.settings holder from widening quotas.
+    let sysops_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6BSysOps".to_string(),
+                description: None,
+                permissions: vec!["system.settings".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _sysops_u = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6b_sysops".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("SysOpsPass123!".to_string())),
+                role_ids: vec![sysops_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (sysops_p, _) = rt
+        .auth
+        .login_local("w6b_sysops", "SysOpsPass123!", None, None)
+        .await
+        .unwrap();
+    let err = rt
+        .requests
+        .update_settings_for_actor(
+            &sysops_p,
+            UpdateRequestSettingsInput {
+                enabled: None,
+                movie_limit: Some(50),
+                movie_window_days: None,
+                tv_limit: None,
+                tv_window_days: None,
+                tv_quota_mode: None,
+                allow_requester_note: None,
+                auto_search_on_approve: None,
+            },
+        )
+        .await
+        .expect_err("non-Admin system.settings changing quotas must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Non-Admin system.settings + requests.manage (without requests.unlimited) cannot widen
+    // tv_quota_mode from Season to Series either.
+    let sysmod_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6BSysMod".to_string(),
+                description: None,
+                permissions: vec![
+                    "system.settings".to_string(),
+                    "requests.manage".to_string(),
+                    "requests.create".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.requests
+        .put_role_policy_for_actor(
+            &admin,
+            sysmod_role.id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(5),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(5),
+                    tv_window_days: Some(7),
+                },
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let _sysmod_u = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6b_sysmod".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("SysModPass123!".to_string())),
+                role_ids: vec![sysmod_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (sysmod_p, _) = rt
+        .auth
+        .login_local("w6b_sysmod", "SysModPass123!", None, None)
+        .await
+        .unwrap();
+    let err = rt
+        .requests
+        .update_settings_for_actor(
+            &sysmod_p,
+            UpdateRequestSettingsInput {
+                enabled: None,
+                movie_limit: None,
+                movie_window_days: None,
+                tv_limit: None,
+                tv_window_days: None,
+                tv_quota_mode: Some(TvQuotaMode::Series),
+                allow_requester_note: None,
+                auto_search_on_approve: None,
+            },
+        )
+        .await
+        .expect_err("non-unlimited switching tv_quota_mode Season->Series must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 8. ImportListService FK validation returns 400 Validation (never 500 Internal).
+    let base_input = |lid: Option<LibraryId>,
+                      pid: Option<QualityProfileId>,
+                      rfid: Option<RootFolderId>| CreateImportListInput {
+        name: "FK Check".to_string(),
+        provider: ImportListProviderType::Tmdb,
+        enabled: false,
+        action: ImportListAction::AddToLibrary,
+        media_filter: ImportListMediaFilter::Movie,
+        config: serde_json::json!({ "list_kind": "popular" }),
+        secret_override: None,
+        trakt_oauth_grant_id: None,
+        oauth_grant_id: None,
+        show_on_discover: false,
+        discover_sort_order: 0,
+        shared_with_users: false,
+        sync_level: ImportListSyncLevel::Disabled,
+        target_library_id: lid,
+        quality_profile_id: pid,
+        root_folder_id: rfid,
+        monitored: false,
+        search_on_add: false,
+        min_rating: None,
+        min_year: None,
+        max_items_per_sync: 10,
+        sync_interval_minutes: 60,
+        request_user_id: None,
+        tag_ids: vec![],
+    };
+    for (lid, pid, rfid) in [
+        (Some(LibraryId::new(999_999_999)), None, None),
+        (None, Some(QualityProfileId::new(999_999_999)), None),
+        (None, None, Some(RootFolderId::new(999_999_999))),
+        (Some(lib_a), None, Some(rf_b)),
+    ] {
+        let err = rt
+            .import_lists
+            .create_for_actor(base_input(lid, pid, rfid), Some(&admin))
+            .await
+            .expect_err("invalid/cross-library import list FK must return Validation");
+        assert!(matches!(err, marquee_core::CoreError::Validation { .. }), "got {err:?}");
+    }
+}

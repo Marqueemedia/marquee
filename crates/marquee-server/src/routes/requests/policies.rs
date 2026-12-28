@@ -29,7 +29,7 @@ use super::{
 };
 use crate::extractors::JsonObject;
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, RequireSystemSettings, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionSystemSettings};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -57,7 +57,7 @@ pub(super) async fn get_request_settings(
     path = "/settings/requests",
     tag = "Settings",
     request_body = UpdateRequestSettingsBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Updated global requests & watchlist settings", body = RequestSettingsResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
@@ -67,7 +67,7 @@ pub(super) async fn get_request_settings(
 pub(super) async fn update_request_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    RequireSystemSettings(principal): RequireSystemSettings,
+    SessionSystemSettings(principal): SessionSystemSettings,
     JsonObject(body): JsonObject<UpdateRequestSettingsBody>,
 ) -> Result<Json<RequestSettingsResponse>, ApiError> {
     let interval_i32 = match body.plex_watchlist_sync_interval_secs {
@@ -85,16 +85,19 @@ pub(super) async fn update_request_settings(
     let updated = state
         .runtime
         .requests
-        .update_settings(UpdateRequestSettingsInput {
-            enabled: body.enabled,
-            movie_limit: body.movie_limit,
-            movie_window_days: body.movie_window_days,
-            tv_limit: body.tv_limit,
-            tv_window_days: body.tv_window_days,
-            tv_quota_mode: body.tv_quota_mode,
-            allow_requester_note: body.allow_requester_note,
-            auto_search_on_approve: body.auto_search_on_approve,
-        })
+        .update_settings_for_actor(
+            &principal,
+            UpdateRequestSettingsInput {
+                enabled: body.enabled,
+                movie_limit: body.movie_limit,
+                movie_window_days: body.movie_window_days,
+                tv_limit: body.tv_limit,
+                tv_window_days: body.tv_window_days,
+                tv_quota_mode: body.tv_quota_mode,
+                allow_requester_note: body.allow_requester_note,
+                auto_search_on_approve: body.auto_search_on_approve,
+            },
+        )
         .await?;
     let updated_wl = if body.plex_watchlist_sync_enabled.is_some() || interval_i32.is_some() {
         state

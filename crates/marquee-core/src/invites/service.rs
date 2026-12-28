@@ -188,6 +188,7 @@ impl InviteService {
                     actor,
                     &req_settings,
                     Some(row.role_id),
+                    role.is_some_and(|r| r.effective_permissions.contains("requests.auto_approve")),
                     &[],
                     &profile_overrides,
                     quota_override,
@@ -481,6 +482,9 @@ impl InviteService {
                         &live_actor,
                         &req_settings,
                         Some(target_role.id),
+                        target_role
+                            .effective_permissions
+                            .contains("requests.auto_approve"),
                         &[],
                         &dedup_overrides,
                         quota_override,
@@ -689,6 +693,7 @@ impl InviteService {
                             &live_actor,
                             &req_settings,
                             Some(row.role_id),
+                            false,
                             &[],
                             &profile_overrides,
                             quota_override,

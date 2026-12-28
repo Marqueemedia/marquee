@@ -20,9 +20,12 @@ use marquee_domain::UserId;
 
 use crate::auth::{AuditContext, AuthMethod, AuthPrincipal, record_audit_tx};
 use crate::error::CoreError;
+use crate::hooks::UserPrivilegeGuard;
 use crate::iam::{IamService, ManageUserOptions};
 use crate::jobs::JobEngine;
-use crate::requests::{UpdateUserRequestPreferencesInput, UserRequestPreferencesView};
+use crate::requests::{
+    RequestUserPrivilegeGuard, UpdateUserRequestPreferencesInput, UserRequestPreferencesView,
+};
 
 use super::{JOB_PLEX_WATCHLIST_SYNC, WatchlistService};
 
@@ -174,11 +177,13 @@ impl WatchlistService {
         actor.require_session()?;
         let actor_clone = actor.clone();
         let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
+        let config_store = self.config_store.clone();
         let (movies, tv) = self
             .db
             .write_tx(|tx| {
                 let actor_clone = actor_clone.clone();
                 let audit = audit.clone();
+                let config_store = config_store.clone();
                 Box::pin(async move {
                     if actor_clone.user_id == target_user_id {
                         let live =
@@ -191,18 +196,30 @@ impl WatchlistService {
                             ));
                         }
                     } else {
-                        IamService::ensure_actor_can_manage_user_tx(
-                            tx,
-                            Some(actor_clone.user_id),
-                            Some(&actor_clone.permissions),
-                            actor_is_scoped_key,
-                            target_user_id,
-                            ManageUserOptions {
-                                required_any_perms: &["system.users", "requests.manage"],
-                                forbid_self: false,
-                            },
-                        )
-                        .await?;
+                        let (_actor_ctx, target_principal) =
+                            IamService::ensure_actor_can_manage_user_tx(
+                                tx,
+                                Some(actor_clone.user_id),
+                                Some(&actor_clone.permissions),
+                                actor_is_scoped_key,
+                                target_user_id,
+                                ManageUserOptions {
+                                    required_any_perms: &["system.users", "requests.manage"],
+                                    forbid_self: false,
+                                },
+                            )
+                            .await?;
+                        if let Some(ref cs) = config_store {
+                            let live_actor =
+                                IamService::resolve_live_principal_tx(tx, &actor_clone).await?;
+                            RequestUserPrivilegeGuard::new(cs.clone())
+                                .ensure_actor_can_manage_target_user_tx(
+                                    tx,
+                                    &live_actor,
+                                    &target_principal,
+                                )
+                                .await?;
+                        }
                     }
                     let (next_movies, next_tv) = Self::update_user_preferences_partial_tx(
                         tx,

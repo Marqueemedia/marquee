@@ -23,8 +23,8 @@ use super::ImportListService;
 use super::types::{CreateImportListInput, ImportListView, UpdateImportListInput, model_to_view};
 use super::validation::{
     ensure_saved_secret_reuse_safe, import_list_secret_aad, validate_common_fields,
-    validate_import_list_actor_and_target_tx, validate_oauth_handle, validate_provider_config,
-    validate_provider_secret, validate_tag_ids,
+    validate_import_list_actor_and_target_tx, validate_import_list_target_fks_tx,
+    validate_oauth_handle, validate_provider_config, validate_provider_secret, validate_tag_ids,
 };
 use crate::auth::{AuthMethod, AuthPrincipal};
 use crate::error::CoreError;
@@ -247,6 +247,13 @@ impl ImportListService {
                         input.request_user_id,
                     )
                     .await?;
+                    validate_import_list_target_fks_tx(
+                        tx,
+                        input.target_library_id,
+                        input.quality_profile_id,
+                        input.root_folder_id,
+                    )
+                    .await?;
                     let am = import_lists::ActiveModel {
                         name: Set(name),
                         provider: Set(input.provider.as_str().to_string()),
@@ -439,6 +446,13 @@ impl ImportListService {
                         effective_sync_level,
                         input.search_on_add,
                         input.request_user_id,
+                    )
+                    .await?;
+                    validate_import_list_target_fks_tx(
+                        tx,
+                        input.target_library_id,
+                        input.quality_profile_id,
+                        input.root_folder_id,
                     )
                     .await?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())

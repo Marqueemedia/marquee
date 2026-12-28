@@ -24,8 +24,10 @@ use super::evaluation::{
     ensure_actor_can_grant_policy_privileges, ensure_actor_can_grant_request_policy_conn,
     validate_and_dedup_role_grants, validate_quota_override,
 };
+use super::privilege_guard::RequestUserPrivilegeGuard;
 use crate::auth::{AuditContext, AuthMethod, AuthPrincipal, record_audit_tx};
 use crate::error::CoreError;
+use crate::hooks::UserPrivilegeGuard;
 use crate::iam::{IamService, ManageRoleOptions};
 
 pub(crate) fn role_quota_to_spec(q: &role_request_quotas::Model) -> QuotaOverrideSpec {
@@ -182,6 +184,16 @@ impl RequestService {
                     let live_actor =
                         IamService::resolve_live_principal_tx(tx, &actor_clone).await?;
 
+                    // Verify actor may manage the target role's existing non-RBAC request policy.
+                    RequestUserPrivilegeGuard::new(config_store.clone())
+                        .ensure_actor_can_manage_role_policy_tx(
+                            tx,
+                            &live_actor,
+                            role_id.as_i64(),
+                            &role.effective_permissions,
+                        )
+                        .await?;
+
                     let dedup_grants = validate_and_dedup_role_grants(tx, grants).await?;
                     let req_settings = config_store
                         .get_json_tx(tx, CONFIG_KEY_REQUESTS_SETTINGS)
@@ -192,6 +204,7 @@ impl RequestService {
                         &live_actor,
                         &req_settings,
                         None,
+                        role.effective_permissions.contains("requests.auto_approve"),
                         &dedup_grants,
                         &[],
                         quota,

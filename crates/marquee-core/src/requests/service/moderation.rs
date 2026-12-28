@@ -11,13 +11,17 @@ use std::str::FromStr;
 use chrono::Utc;
 use marquee_db::entities::{media_request_seasons, media_requests};
 use marquee_domain::{
-    MediaRequestId, MediaType, QualityProfileId, RequestStatus, UserId,
+    MediaRequestId, MediaType, QualityProfileId, RequestStatus, TvQuotaMode, UserId,
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 use serde_json::json;
 
 use super::super::RequestService;
-use super::super::types::{ApproveRequestInput, DeclineRequestInput, MediaRequestView};
+use super::super::policy::{
+    CONFIG_KEY_REQUESTS_SETTINGS, compute_user_quota_conn, is_unlimited_quota,
+    is_unrestricted_manager, resolve_principal_profile_grants_conn,
+};
+use super::super::types::{ApproveRequestInput, DeclineRequestInput, MediaRequestView, RequestSettings};
 use super::{
     MAX_DECLINE_REASON_CHARS, clean_opt_multiline, ensure_no_conflict_or_already_available_tx,
     normalize_seasons, request_target_lock_key, resolve_existing_media_item_id_conn,
@@ -67,11 +71,13 @@ impl RequestService {
         };
         let (peek_mt, peek_tmdb) = self.peek_request_target(id).await?;
         let principal_clone = principal.clone();
+        let config_store = self.config_store.clone();
 
         self.db
             .write_tx(|tx| {
                 let principal_clone = principal_clone.clone();
                 let override_seasons = override_seasons.clone();
+                let config_store = config_store.clone();
                 Box::pin(async move {
                     let target_lock = request_target_lock_key(peek_mt, peek_tmdb);
                     let req_lock = format!("marquee:req:id:{}", id.as_i64());
@@ -108,10 +114,36 @@ impl RequestService {
                             "Request target changed concurrently; please retry".to_string(),
                         ));
                     }
+                    if !is_unrestricted_manager(&live_principal) {
+                        let (actor_grants, _) =
+                            resolve_principal_profile_grants_conn(tx, &live_principal, media_type)
+                                .await?;
+                        let pid = QualityProfileId::new(row.quality_profile_id);
+                        if !actor_grants.iter().any(|g| g.quality_profile_id == pid) {
+                            return Err(CoreError::Forbidden(
+                                "Cannot retry a request for a quality profile you do not hold"
+                                    .to_string(),
+                            ));
+                        }
+                    }
 
                     let effective_profile_id = input
                         .quality_profile_id
                         .unwrap_or_else(|| QualityProfileId::new(row.quality_profile_id));
+                    if !is_unrestricted_manager(&live_principal) {
+                        let (actor_grants, _) =
+                            resolve_principal_profile_grants_conn(tx, &live_principal, media_type)
+                                .await?;
+                        if !actor_grants
+                            .iter()
+                            .any(|g| g.quality_profile_id == effective_profile_id)
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Cannot approve a request for a quality profile you do not hold"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                     if let Some(pid) = input.quality_profile_id {
                         validate_quality_profile_tx(tx, pid, media_type).await?;
                     }
@@ -127,6 +159,42 @@ impl RequestService {
                                 "At least one season must be selected",
                                 Some("seasons"),
                             ));
+                        }
+                        if row.user_id == live_principal.user_id.to_string()
+                            && !is_unlimited_quota(&live_principal)
+                        {
+                            let req_settings: RequestSettings = config_store
+                                .get_json_tx(tx, CONFIG_KEY_REQUESTS_SETTINGS)
+                                .await?
+                                .unwrap_or_default();
+                            if req_settings.tv_quota_mode == TvQuotaMode::Season {
+                                let orig_count = media_request_seasons::Entity::find()
+                                    .select_only()
+                                    .column(media_request_seasons::Column::SeasonNumber)
+                                    .filter(media_request_seasons::Column::RequestId.eq(id.as_i64()))
+                                    .into_tuple::<i32>()
+                                    .all(tx)
+                                    .await?
+                                    .len() as i32;
+                                let delta = (new_s.len() as i32) - orig_count;
+                                if delta > 0 {
+                                    let quota = compute_user_quota_conn(
+                                        tx,
+                                        &live_principal,
+                                        &req_settings,
+                                        now.with_timezone(&Utc),
+                                    )
+                                    .await?;
+                                    if !quota.tv.unlimited
+                                        && quota.tv.remaining.is_some_and(|rem| delta > rem)
+                                    {
+                                        return Err(CoreError::Forbidden(
+                                            "Adding these seasons would exceed your rolling TV request quota"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         new_s.clone()
                     } else {
@@ -401,6 +469,16 @@ impl RequestService {
                     let status = RequestStatus::from_str(&row.status)?;
 
                     if can_manage {
+                        if owner == principal_uid_str
+                            && !is_unlimited_quota(&live_principal)
+                            && status.counts_toward_quota()
+                            && status != RequestStatus::Pending
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Cannot delete your own approved or fulfilled request without 'requests.unlimited' permission"
+                                    .to_string(),
+                            ));
+                        }
                         media_requests::Entity::delete_by_id(id.as_i64())
                             .exec(tx)
                             .await?;
@@ -498,6 +576,18 @@ impl RequestService {
                         return Err(CoreError::Conflict(
                             "Request target changed concurrently; please retry".to_string(),
                         ));
+                    }
+                    if !is_unrestricted_manager(&live_principal) {
+                        let (actor_grants, _) =
+                            resolve_principal_profile_grants_conn(tx, &live_principal, media_type)
+                                .await?;
+                        let pid = QualityProfileId::new(row.quality_profile_id);
+                        if !actor_grants.iter().any(|g| g.quality_profile_id == pid) {
+                            return Err(CoreError::Forbidden(
+                                "Cannot retry a request for a quality profile you do not hold"
+                                    .to_string(),
+                            ));
+                        }
                     }
 
                     let seasons = if media_type == MediaType::Movie {

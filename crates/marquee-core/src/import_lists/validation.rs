@@ -8,9 +8,10 @@
 
 use std::collections::BTreeSet;
 
-use marquee_db::entities::import_lists;
+use marquee_db::entities::{import_lists, libraries, quality_profiles, root_folders};
 use marquee_domain::{
-    ImportListAction, ImportListProviderType, ImportListSyncLevel, TagId, UserId,
+    ImportListAction, ImportListProviderType, ImportListSyncLevel, LibraryId, QualityProfileId,
+    RootFolderId, TagId, UserId,
 };
 use marquee_integrations::http::{redact_secrets_in_text, same_url_origin};
 use marquee_integrations::lists::http_fetch::scrub_secret_text;
@@ -19,7 +20,7 @@ use marquee_integrations::lists::{
     import_list_capabilities, validate_custom_auth_header_value, validate_plex_rss_url,
     validate_provider_config as validate_integration_provider_config,
 };
-use sea_orm::DatabaseTransaction;
+use sea_orm::{DatabaseTransaction, EntityTrait};
 use secrecy::SecretString;
 use serde_json::Value;
 
@@ -393,5 +394,62 @@ pub(super) async fn validate_import_list_actor_and_target_tx(
         }
     }
 
+    Ok(())
+}
+
+/// Validates optional `target_library_id`, `quality_profile_id`, and `root_folder_id` foreign keys
+/// (including verifying `root_folder.library_id == target_library_id` when both are provided) so
+/// invalid or cross-library IDs return `400` instead of raw DB foreign-key `500` errors.
+pub(super) async fn validate_import_list_target_fks_tx(
+    tx: &DatabaseTransaction,
+    target_library_id: Option<LibraryId>,
+    quality_profile_id: Option<QualityProfileId>,
+    root_folder_id: Option<RootFolderId>,
+) -> Result<(), CoreError> {
+    if let Some(lid) = target_library_id
+        && libraries::Entity::find_by_id(lid.as_i64())
+            .one(tx)
+            .await?
+            .is_none()
+    {
+        return Err(CoreError::validation(
+            format!("Target library {} not found", lid.as_i64()),
+            Some("target_library_id"),
+        ));
+    }
+    if let Some(pid) = quality_profile_id
+        && quality_profiles::Entity::find_by_id(pid.as_i64())
+            .one(tx)
+            .await?
+            .is_none()
+    {
+        return Err(CoreError::validation(
+            format!("Quality profile {} not found", pid.as_i64()),
+            Some("quality_profile_id"),
+        ));
+    }
+    if let Some(rfid) = root_folder_id {
+        let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
+            .one(tx)
+            .await?
+        else {
+            return Err(CoreError::validation(
+                format!("Root folder {} not found", rfid.as_i64()),
+                Some("root_folder_id"),
+            ));
+        };
+        if let Some(lid) = target_library_id
+            && rf.library_id != lid.as_i64()
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Root folder {} does not belong to target library {}",
+                    rfid.as_i64(),
+                    lid.as_i64()
+                ),
+                Some("root_folder_id"),
+            ));
+        }
+    }
     Ok(())
 }
