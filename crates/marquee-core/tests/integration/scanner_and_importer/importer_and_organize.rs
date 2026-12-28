@@ -2084,3 +2084,173 @@ async fn importing_single_episodes_over_combined_multi_ep_unlinks_then_retires_f
     assert!(e1_res.destination_path.exists());
     assert!(e2_res.destination_path.exists());
 }
+
+#[tokio::test]
+async fn pg_concurrent_commit_import_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let rt = std::sync::Arc::new(marquee_core::AppRuntime::new(
+        db.clone(),
+        std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    ));
+
+    let original_cfg = rt
+        .importer
+        .get_media_management_config()
+        .await
+        .expect("load original media management config");
+    let mut cfg = original_cfg.clone();
+    cfg.use_ffprobe = false;
+    cfg.use_hardlinks = false;
+    rt.importer
+        .update_media_management_config(cfg)
+        .await
+        .expect("update media management config");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let movies_root = dir.path().join("movies");
+    let downloads_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: format!("PgImportLock-{suffix}"),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create pg temp library");
+
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: format!("PgLockMovie-{suffix}"),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(
+                ExternalIdProvider::TmdbMovie,
+                format!("99{}", u32::from_str_radix(&suffix[..6], 16).unwrap_or(123456)),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("create pg temp movie");
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: format!("PgLockMovie-{suffix} (2025)"),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .expect("create pg temp target");
+
+    let src_file = downloads_dir.join(format!("PgLockMovie-{suffix}.2025.1080p.WEB-DL.mkv"));
+    std::fs::write(&src_file, b"pg-lock-import-payload").unwrap();
+
+    for round in 0..8u32 {
+        let rt_imp = rt.clone();
+        let rt_mon = rt.clone();
+        let vt_id = vt.summary.id;
+        let src_path = src_file.clone();
+        let toggle = round % 2 == 0;
+
+        let (r_import, r_monitor) = tokio::join!(
+            rt_imp.importer.import_file(ImportFileRequest {
+                source_path: src_path,
+                version_target_id: vt_id,
+                episode_ids: vec![],
+                mode: ImportMode::Copy,
+                replace_existing: true,
+                tracked_download_id: None,
+                source_title: Some(format!("PgLockMovie-{suffix}.2025.1080p.WEB-DL")),
+                protocol: Some(DownloadProtocol::Torrent),
+                indexer_name: None,
+                download_client_name: None,
+            }),
+            rt_mon.targets.set_target_monitored(vt_id, toggle),
+        );
+
+        assert!(
+            r_import.is_ok(),
+            "round {round} import_file failed (possible PG deadlock): {r_import:?}"
+        );
+        assert!(
+            r_monitor.is_ok(),
+            "round {round} set_target_monitored failed (possible PG deadlock): {r_monitor:?}"
+        );
+    }
+
+    // Cleanup temporary PG fixtures and restore global media management config.
+    let _ = rt.targets.delete_target(vt.summary.id, false, false).await;
+    let mid = movie.id.as_i64();
+    let _ = db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::media_items::Entity::delete_by_id(mid)
+                    .exec(tx)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await;
+    let _ = rt.libraries.delete(lib.id).await;
+    rt.importer
+        .update_media_management_config(original_cfg)
+        .await
+        .expect("restore original media management config");
+}

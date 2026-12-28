@@ -4,11 +4,13 @@
 //! and `ImportService::publish_import_events`. Does *not* own blocking disk transfers
 //! (`importer::transfer`) or source validation (`import_flow::validation`).
 //! Invariants: runs `media_files`, `media_file_episodes`, relocation updates, rollup recompute,
-//! `activity_history`, outbox events, and `TargetLifecycleHook`s in one `write_tx`.
+//! `activity_history`, outbox events, and `TargetLifecycleHook`s in one `write_tx_retry`, locking
+//! `version_targets` upfront in canonical ascending ID order (`lock_exclusive_pg`).
 
 use std::sync::Arc;
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{activity_history, media_file_episodes, media_files, version_targets};
 use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
@@ -16,7 +18,7 @@ use marquee_domain::{
     ActivityEventType, ActivityHistoryId, LibraryId, MediaItemId, TrackedDownloadId,
     VersionTargetId,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
 
 use super::super::ImportService;
@@ -29,6 +31,7 @@ use crate::media_fs::{
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
+#[derive(Clone)]
 pub(super) struct ImportCommitInput {
     pub(super) target_id: i64,
     pub(super) media_item_id: i64,
@@ -71,9 +74,33 @@ impl ImportService {
         let now = Utc::now().fixed_offset();
         let target_hooks = self.target_hooks.clone();
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
+                let input = input.clone();
                 let target_hooks = target_hooks.clone();
                 Box::pin(async move {
+                    let mut lock_target_ids = vec![input.target_id];
+                    if let Some((_, _, _, _, _, Some(rep_id))) = input.reloc_tx_info {
+                        lock_target_ids.push(rep_id);
+                    }
+                    lock_target_ids.sort_unstable();
+                    lock_target_ids.dedup();
+                    let locked_targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::Id.is_in(lock_target_ids))
+                        .order_by_asc(version_targets::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .all(tx)
+                        .await?;
+                    if !locked_targets.iter().any(|t| t.id == input.target_id) {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            input.target_id
+                        )));
+                    }
+
+                    let mut sorted_ep_ids = input.ep_ids_raw;
+                    sorted_ep_ids.sort_unstable();
+                    sorted_ep_ids.dedup();
+
                     let existing_same = media_files::Entity::find()
                         .filter(media_files::Column::VersionTargetId.eq(input.target_id))
                         .filter(media_files::Column::RelativePath.eq(&input.final_rel_path))
@@ -112,7 +139,7 @@ impl ImportService {
                         .filter(media_file_episodes::Column::MediaFileId.eq(saved.id))
                         .exec(tx)
                         .await?;
-                    for eid in &input.ep_ids_raw {
+                    for eid in &sorted_ep_ids {
                         media_file_episodes::ActiveModel {
                             media_file_id: Set(saved.id),
                             episode_id: Set(*eid),
@@ -121,7 +148,7 @@ impl ImportService {
                         .await?;
                     }
 
-                    if input.replace_existing && !input.ep_ids_raw.is_empty() {
+                    if input.replace_existing && !sorted_ep_ids.is_empty() {
                         let other_file_ids: Vec<i64> = media_files::Entity::find()
                             .filter(media_files::Column::VersionTargetId.eq(input.target_id))
                             .filter(media_files::Column::Id.ne(saved.id))
@@ -131,7 +158,7 @@ impl ImportService {
                             .map(|f| f.id)
                             .collect();
                         for f_chunk in other_file_ids.chunks(500) {
-                            for ep_chunk in input.ep_ids_raw.chunks(500) {
+                            for ep_chunk in sorted_ep_ids.chunks(500) {
                                 media_file_episodes::Entity::delete_many()
                                     .filter(
                                         media_file_episodes::Column::MediaFileId
@@ -147,11 +174,13 @@ impl ImportService {
                         }
                     }
 
-                    let delete_ids: Vec<i64> = input
+                    let mut delete_ids: Vec<i64> = input
                         .superseded_ids
                         .into_iter()
                         .filter(|&id| id != saved.id)
                         .collect();
+                    delete_ids.sort_unstable();
+                    delete_ids.dedup();
                     if !delete_ids.is_empty() {
                         media_files::Entity::delete_many()
                             .filter(media_files::Column::Id.is_in(delete_ids))
@@ -280,7 +309,7 @@ impl ImportService {
                     crate::acquisition::history::episodes::record_activity_history_episodes_tx(
                         tx,
                         history_row.id,
-                        &input.ep_ids_raw,
+                        &sorted_ep_ids,
                     )
                     .await?;
 

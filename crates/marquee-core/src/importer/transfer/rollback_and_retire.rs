@@ -16,7 +16,7 @@ use super::DiskTransferResult;
 use super::sidecars::sidecar_belongs_to_sibling_video;
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, TransferOutcome, atomic_transfer_file, ensure_within_root,
+    TransferOutcome, atomic_move_noreplace_with_group_fallback, ensure_within_root,
     is_case_only_same_file, move_to_recycle_bin, move_to_recycle_bin_as, prune_empty_dirs_up_to,
 };
 
@@ -63,11 +63,16 @@ fn rollback_disk_transfer_sync(
 ) -> Vec<String> {
     let mut failures = Vec::new();
     for extra in disk_transfer.extras.into_iter().rev() {
+        let mut vacated = true;
         match extra.outcome {
             TransferOutcome::Moved => {
-                if let Err(e) =
-                    atomic_transfer_file(&extra.dest_abs, &extra.src_abs, TransferMode::Move, None)
-                {
+                if let Err(e) = atomic_move_noreplace_with_group_fallback(
+                    &extra.dest_abs,
+                    &extra.src_abs,
+                    None,
+                    None,
+                ) {
+                    vacated = false;
                     tracing::error!(
                         source_path = %extra.dest_abs.display(),
                         dest_path = %extra.src_abs.display(),
@@ -85,6 +90,7 @@ fn rollback_disk_transfer_sync(
                 if let Err(e) = std::fs::remove_file(&extra.dest_abs)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
+                    vacated = false;
                     tracing::error!(
                         source_path = %extra.src_abs.display(),
                         dest_path = %extra.dest_abs.display(),
@@ -97,28 +103,49 @@ fn rollback_disk_transfer_sync(
                     ));
                 }
             }
-            TransferOutcome::AlreadyInPlace => {}
+            TransferOutcome::AlreadyInPlace => {
+                vacated = false;
+            }
         }
         if let Some((bak, orig)) = extra.overwritten_backup
             && bak.exists()
-            && let Err(e) = atomic_transfer_file(&bak, &orig, TransferMode::Move, None)
         {
-            tracing::error!(
-                source_path = %bak.display(),
-                dest_path = %orig.display(),
-                error = %e,
-                "Failed restoring overwritten sidecar backup during rollback"
-            );
-            failures.push(format!(
-                "restore sidecar backup '{}' -> '{}': {e}",
-                bak.display(),
-                orig.display()
-            ));
+            if vacated && std::fs::symlink_metadata(&orig).is_err() {
+                if let Err(e) = atomic_move_noreplace_with_group_fallback(&bak, &orig, None, None) {
+                    tracing::error!(
+                        source_path = %bak.display(),
+                        dest_path = %orig.display(),
+                        error = %e,
+                        "Failed restoring overwritten sidecar backup during rollback"
+                    );
+                    failures.push(format!(
+                        "restore sidecar backup '{}' -> '{}': {e}",
+                        bak.display(),
+                        orig.display()
+                    ));
+                }
+            } else {
+                tracing::error!(
+                    backup_path = %bak.display(),
+                    dest_path = %orig.display(),
+                    vacated,
+                    "Preserving sidecar backup during rollback to avoid overwriting surviving file"
+                );
+                failures.push(format!(
+                    "preserve sidecar backup '{}' because '{}' was not vacated",
+                    bak.display(),
+                    orig.display()
+                ));
+            }
         }
     }
+    let mut primary_vacated = true;
     match disk_transfer.outcome {
         TransferOutcome::Moved => {
-            if let Err(e) = atomic_transfer_file(dest_abs, source_path, TransferMode::Move, None) {
+            if let Err(e) =
+                atomic_move_noreplace_with_group_fallback(dest_abs, source_path, None, None)
+            {
+                primary_vacated = false;
                 tracing::error!(
                     source_path = %dest_abs.display(),
                     dest_path = %source_path.display(),
@@ -136,6 +163,7 @@ fn rollback_disk_transfer_sync(
             if let Err(e) = std::fs::remove_file(dest_abs)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
+                primary_vacated = false;
                 tracing::error!(
                     source_path = %source_path.display(),
                     dest_path = %dest_abs.display(),
@@ -145,23 +173,40 @@ fn rollback_disk_transfer_sync(
                 failures.push(format!("remove primary '{}': {e}", dest_abs.display()));
             }
         }
-        TransferOutcome::AlreadyInPlace => {}
+        TransferOutcome::AlreadyInPlace => {
+            primary_vacated = false;
+        }
     }
     if let Some((bak, orig)) = disk_transfer.same_path_backup
         && bak.exists()
-        && let Err(e) = atomic_transfer_file(&bak, &orig, TransferMode::Move, None)
     {
-        tracing::error!(
-            source_path = %bak.display(),
-            dest_path = %orig.display(),
-            error = %e,
-            "Failed restoring overwritten primary backup during rollback"
-        );
-        failures.push(format!(
-            "restore primary backup '{}' -> '{}': {e}",
-            bak.display(),
-            orig.display()
-        ));
+        if primary_vacated && std::fs::symlink_metadata(&orig).is_err() {
+            if let Err(e) = atomic_move_noreplace_with_group_fallback(&bak, &orig, None, None) {
+                tracing::error!(
+                    source_path = %bak.display(),
+                    dest_path = %orig.display(),
+                    error = %e,
+                    "Failed restoring overwritten primary backup during rollback"
+                );
+                failures.push(format!(
+                    "restore primary backup '{}' -> '{}': {e}",
+                    bak.display(),
+                    orig.display()
+                ));
+            }
+        } else {
+            tracing::error!(
+                backup_path = %bak.display(),
+                dest_path = %orig.display(),
+                vacated = primary_vacated,
+                "Preserving primary backup during rollback to avoid overwriting surviving file"
+            );
+            failures.push(format!(
+                "preserve primary backup '{}' because '{}' was not vacated",
+                bak.display(),
+                orig.display()
+            ));
+        }
     }
     failures
 }
@@ -527,6 +572,102 @@ mod tests {
 
         let err = append_rollback_warning(CoreError::Conflict("DB commit failed".into()), &failures);
         assert!(err.to_string().contains("partial disk rollback failed"));
+    }
+
+    #[test]
+    fn rollback_disk_transfer_sync_move_failure_preserves_primary_sidecar_and_backups() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocker = tmp.path().join("blocker-file");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+
+        let src_primary = blocker.join("src.mkv");
+        let src_sidecar = blocker.join("src.en.srt");
+        let dest_primary = tmp.path().join("dest.mkv");
+        let bak_primary = tmp.path().join(".marquee-bak-primary");
+        let dest_sidecar = tmp.path().join("dest.en.srt");
+        let bak_sidecar = tmp.path().join(".marquee-bak-sidecar");
+
+        std::fs::write(&dest_primary, b"new-primary").unwrap();
+        std::fs::write(&bak_primary, b"old-primary").unwrap();
+        std::fs::write(&dest_sidecar, b"new-sub").unwrap();
+        std::fs::write(&bak_sidecar, b"old-sub").unwrap();
+
+        let failures = rollback_disk_transfer_sync(
+            &src_primary,
+            &dest_primary,
+            DiskTransferResult {
+                outcome: TransferOutcome::Moved,
+                actual_dest_abs: dest_primary.clone(),
+                extra_rel_paths: vec!["dest.en.srt".to_string()],
+                extras: vec![super::super::TransferredExtra {
+                    src_abs: src_sidecar,
+                    dest_abs: dest_sidecar.clone(),
+                    outcome: TransferOutcome::Moved,
+                    overwritten_backup: Some((bak_sidecar.clone(), dest_sidecar.clone())),
+                }],
+                same_path_backup: Some((bak_primary.clone(), dest_primary.clone())),
+            },
+        );
+
+        assert_eq!(failures.len(), 4, "expected move-back + preserve-backup failures: {failures:?}");
+        assert!(failures.iter().any(|f| f.contains("restore sidecar")));
+        assert!(failures.iter().any(|f| f.contains("preserve sidecar backup")));
+        assert!(failures.iter().any(|f| f.contains("restore primary")));
+        assert!(failures.iter().any(|f| f.contains("preserve primary backup")));
+        assert_eq!(std::fs::read(&dest_primary).unwrap(), b"new-primary");
+        assert_eq!(std::fs::read(&bak_primary).unwrap(), b"old-primary");
+        assert_eq!(std::fs::read(&dest_sidecar).unwrap(), b"new-sub");
+        assert_eq!(std::fs::read(&bak_sidecar).unwrap(), b"old-sub");
+    }
+
+    #[test]
+    fn rollback_disk_transfer_sync_move_and_copy_success_restores_backups() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Move rollback succeeds and restores overwritten backup.
+        let src_move = tmp.path().join("src-move.mkv");
+        let dest_move = tmp.path().join("dest-move.mkv");
+        let bak_move = tmp.path().join(".marquee-bak-move");
+        std::fs::write(&dest_move, b"new-move").unwrap();
+        std::fs::write(&bak_move, b"old-move").unwrap();
+        let move_failures = rollback_disk_transfer_sync(
+            &src_move,
+            &dest_move,
+            DiskTransferResult {
+                outcome: TransferOutcome::Moved,
+                actual_dest_abs: dest_move.clone(),
+                extra_rel_paths: Vec::new(),
+                extras: Vec::new(),
+                same_path_backup: Some((bak_move.clone(), dest_move.clone())),
+            },
+        );
+        assert!(move_failures.is_empty(), "unexpected failures: {move_failures:?}");
+        assert_eq!(std::fs::read(&src_move).unwrap(), b"new-move");
+        assert_eq!(std::fs::read(&dest_move).unwrap(), b"old-move");
+        assert!(!bak_move.exists());
+
+        // 2. Copy rollback removes destination copy and restores overwritten backup.
+        let src_copy = tmp.path().join("src-copy.mkv");
+        let dest_copy = tmp.path().join("dest-copy.mkv");
+        let bak_copy = tmp.path().join(".marquee-bak-copy");
+        std::fs::write(&src_copy, b"new-copy").unwrap();
+        std::fs::write(&dest_copy, b"new-copy").unwrap();
+        std::fs::write(&bak_copy, b"old-copy").unwrap();
+        let copy_failures = rollback_disk_transfer_sync(
+            &src_copy,
+            &dest_copy,
+            DiskTransferResult {
+                outcome: TransferOutcome::Copied,
+                actual_dest_abs: dest_copy.clone(),
+                extra_rel_paths: Vec::new(),
+                extras: Vec::new(),
+                same_path_backup: Some((bak_copy.clone(), dest_copy.clone())),
+            },
+        );
+        assert!(copy_failures.is_empty(), "unexpected failures: {copy_failures:?}");
+        assert_eq!(std::fs::read(&src_copy).unwrap(), b"new-copy");
+        assert_eq!(std::fs::read(&dest_copy).unwrap(), b"old-copy");
+        assert!(!bak_copy.exists());
     }
 
     #[tokio::test]
