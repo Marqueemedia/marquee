@@ -1,9 +1,9 @@
 //! Core-to-Sidecar lifecycle hook contracts.
 //!
-//! Owns narrow, one-way trait interfaces (`RoleDeleteGuard`, `IdentityLifecycleHook`,
-//! `TargetLifecycleHook`) so Core Kernel modules (`iam`, `external_auth`, `catalog`, `targets`,
-//! `scanner`, `importer`) never import sidecar modules or sidecar SeaORM entities (`requests`,
-//! `invites`, `watchlist`, `import_lists`).
+//! Owns narrow, one-way trait interfaces (`RoleDeleteGuard`, `UserPrivilegeGuard`,
+//! `IdentityLifecycleHook`, `TargetLifecycleHook`) so Core Kernel modules (`iam`, `external_auth`,
+//! `catalog`, `targets`, `scanner`, `importer`) never import sidecar modules or sidecar SeaORM
+//! entities (`requests`, `invites`, `watchlist`, `import_lists`).
 //! Does *not* own any concrete sidecar implementations (those live inside each sidecar and are
 //! wired during `AppRuntime` bootstrap).
 //! Invariants: all hooks execute inside the caller's existing `DatabaseTransaction` — hooks must
@@ -15,6 +15,7 @@ use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
 use marquee_domain::{LibraryId, MediaItemId, UserId, VersionTargetId};
 
+use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 
@@ -30,6 +31,34 @@ pub trait RoleDeleteGuard: Send + Sync {
         tx: &DatabaseTransaction,
         role_id: i64,
     ) -> Result<(), CoreError>;
+}
+
+/// Hook invoked by Core IAM (`create_user`, `update_user`, `delete_user`,
+/// `set_user_permission_overrides`) inside the write transaction so sidecars (such as
+/// `requests`) can enforce non-RBAC capability anti-escalation (e.g. request profile
+/// grants, auto-approve, and quotas) without Core `iam/` importing sidecar entities.
+#[async_trait]
+pub trait UserPrivilegeGuard: Send + Sync {
+    /// Verify that `live_actor` may assign `role_ids` to a user.
+    async fn ensure_actor_can_assign_roles_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _live_actor: &AuthPrincipal,
+        _role_ids: &[i64],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Verify that `live_actor` may mutate, take over credentials for, override, delete,
+    /// or delegate automated actions to `target_principal`.
+    async fn ensure_actor_can_manage_target_user_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _live_actor: &AuthPrincipal,
+        _target_principal: &AuthPrincipal,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Hook invoked by `ExternalAuthService` when a login identity is unlinked or reassigned.

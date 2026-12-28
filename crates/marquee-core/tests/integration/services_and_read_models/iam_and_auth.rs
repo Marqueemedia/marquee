@@ -2789,3 +2789,871 @@ async fn public_backchannel_ssrf_guard_blocks_loopback_and_private_ips() {
         assert!(err.is::<marquee_integrations::http::SsrfBlockedError>());
     }
 }
+
+#[tokio::test]
+async fn iam_user_privilege_guard_blocks_request_policy_escalation_and_delegation() {
+    use marquee_domain::{
+        ImportListAction, ImportListMediaFilter, ImportListProviderType, ImportListSyncLevel,
+        MediaType, PermissionEffect, QualityProfileId, QuotaOverrideSpec, RoleProfileGrantSpec,
+        UserProfileGrantOverrideSpec,
+    };
+
+    let (runtime, _dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    // Pick two movie quality profiles (standard vs restricted).
+    let movie_profiles: Vec<_> = runtime
+        .quality
+        .list_profiles()
+        .await
+        .expect("list profiles")
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.media_type,
+                marquee_domain::VirtualMediaType::Movie | marquee_domain::VirtualMediaType::Any
+            )
+        })
+        .collect();
+    assert!(
+        movie_profiles.len() >= 2,
+        "expected at least 2 seeded movie/any quality profiles"
+    );
+    let basic_profile_id = movie_profiles[0].id;
+    let restricted_profile_id = movie_profiles[1].id;
+
+    // Tighten global default request quotas to finite caps (movie=2/7d, tv=2/7d).
+    runtime
+        .requests
+        .update_settings(marquee_core::UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(2),
+            movie_window_days: Some(7),
+            tv_limit: Some(2),
+            tv_window_days: Some(7),
+            tv_quota_mode: None,
+            allow_requester_note: None,
+            auto_search_on_approve: None,
+        })
+        .await
+        .expect("update request settings");
+
+    // Create delegated UserMgr role (NO auto_approve, NO unlimited, NO library.manage, NO requests.manage).
+    let user_mgr_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "UserMgr".to_string(),
+                description: None,
+                permissions: vec![
+                    "system.users".to_string(),
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create UserMgr role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            user_mgr_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_profile_id,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set UserMgr request policy");
+
+    // Create non-system VIP role with identical narrow RBAC perms, but elevated request policies.
+    let vip_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "VIP".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create VIP role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            vip_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: restricted_profile_id,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(0),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set VIP request policy");
+
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let requester_role_id = roles
+        .iter()
+        .find(|r| r.name == "Requester")
+        .expect("Requester role")
+        .id;
+
+    // Create delegated manager `alice`.
+    let alice = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "alice_mgr".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("AlicePass123!".to_string())),
+                role_ids: vec![user_mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create alice");
+
+    // Create `victim` with basic Requester RBAC role + Admin-granted elevated per-user request policies.
+    let victim = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "victim_vip".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("VictimPass123!".to_string())),
+                role_ids: vec![requester_role_id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create victim");
+    runtime
+        .requests
+        .put_user_policy_for_actor(
+            &admin,
+            victim.id,
+            marquee_core::UpdateUserRequestPolicyInput {
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: restricted_profile_id,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(true),
+                }],
+                quota_override: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: None,
+                    tv_limit: None,
+                    tv_window_days: None,
+                },
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("grant victim elevated per-user request policy");
+
+    // Create regular `peer` holding only UserMgr-compatible request privileges (no elevated grants).
+    let peer_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "BasicPeer".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create BasicPeer role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            peer_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_profile_id,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(1),
+                    movie_window_days: Some(14),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(14),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set BasicPeer policy");
+
+    // Path A: non-Admin cannot modify their own role assignments (even to assign VIP or any role).
+    let err = runtime
+        .iam
+        .update_user(
+            alice.id,
+            marquee_core::UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: Some(vec![user_mgr_role.id, vip_role.id]),
+                disabled: None,
+            },
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("Path A: non-Admin self role edit must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Path B: non-Admin cannot create a sockpuppet assigned the VIP role.
+    let err = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "alt_vip".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("AltPass123!".to_string())),
+                role_ids: vec![vip_role.id],
+                disabled: false,
+            },
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("Path B: sockpuppet with VIP role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Path C: non-Admin cannot reset password, override, or delete a user with elevated request policies.
+    let err = runtime
+        .iam
+        .update_user(
+            victim.id,
+            marquee_core::UpdateUserInput {
+                username: None,
+                email: None,
+                password: Some(secrecy::SecretString::from("Hijacked123!".to_string())),
+                role_ids: None,
+                disabled: None,
+            },
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("Path C1: password reset of elevated user must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    let err = runtime
+        .iam
+        .set_user_permission_overrides(
+            victim.id,
+            vec![marquee_core::PermissionOverrideInput {
+                permission: "library.view".to_string(),
+                effect: PermissionEffect::Deny,
+            }],
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("Path C2: override edit on elevated user must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    let err = runtime
+        .iam
+        .delete_user(
+            victim.id,
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("Path C3: deleting elevated user must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Path D: even a non-Admin with system.settings + system.users + requests.manage
+    // (lacking requests.auto_approve / requests.unlimited) cannot delegate an import list to victim.
+    let list_mgr_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "ListDelegator".to_string(),
+                description: None,
+                permissions: vec![
+                    "system.settings".to_string(),
+                    "system.users".to_string(),
+                    "requests.manage".to_string(),
+                    "requests.create".to_string(),
+                    "library.view".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create ListDelegator role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            list_mgr_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_profile_id,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set ListDelegator policy");
+    let list_mgr = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "list_mgr".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("ListMgr123!".to_string())),
+                role_ids: vec![list_mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create list_mgr");
+    let (_, list_mgr_tok) = runtime
+        .auth
+        .login_local(
+            "list_mgr",
+            "ListMgr123!",
+            None,
+            None,
+        )
+        .await
+        .expect("login list_mgr");
+    let list_mgr_principal = runtime
+        .auth
+        .authenticate_session(&list_mgr_tok)
+        .await
+        .expect("auth list_mgr");
+    let err = runtime
+        .import_lists
+        .create_for_actor(
+            marquee_core::CreateImportListInput {
+                name: "Delegation Escalation".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: json!({ "list_kind": "popular" }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 0,
+                shared_with_users: false,
+                sync_level: ImportListSyncLevel::Disabled,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: false,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                request_user_id: Some(victim.id),
+                tag_ids: vec![],
+            },
+            Some(&list_mgr_principal),
+        )
+        .await
+        .expect_err("Path D: delegating import list to elevated victim must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Regression E: global default quota escalation via empty `role_ids: []` (create & update).
+    runtime
+        .requests
+        .update_settings(marquee_core::UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(0), // unlimited global default > alice's 2/7d cap
+            movie_window_days: Some(7),
+            tv_limit: Some(0),
+            tv_window_days: Some(7),
+            tv_quota_mode: None,
+            allow_requester_note: None,
+            auto_search_on_approve: None,
+        })
+        .await
+        .expect("widen global defaults to unlimited");
+    let err = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "empty_role_escalation".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("EmptyEsc123!".to_string())),
+                role_ids: vec![],
+                disabled: false,
+            },
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("empty role_ids inheriting unlimited global default must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Restore tight global defaults (2/7d) so subsequent peer controls stay within alice's cap.
+    runtime
+        .requests
+        .update_settings(marquee_core::UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(2),
+            movie_window_days: Some(7),
+            tv_limit: Some(2),
+            tv_window_days: Some(7),
+            tv_quota_mode: None,
+            allow_requester_note: None,
+            auto_search_on_approve: None,
+        })
+        .await
+        .expect("restore tight global defaults");
+
+    // Regression F: per-profile `auto_approve: Some(true)` escalation even when actor holds
+    // global `requests.auto_approve` but has explicit `auto_approve: Some(false)` on that profile.
+    let auto_mgr_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "AutoDeniedOnBasic".to_string(),
+                description: None,
+                permissions: vec![
+                    "system.users".to_string(),
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create AutoDeniedOnBasic role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            auto_mgr_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_profile_id,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set AutoDeniedOnBasic policy");
+    let auto_true_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "AutoAllowedOnBasic".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create AutoAllowedOnBasic role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            auto_true_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_profile_id,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set AutoAllowedOnBasic policy");
+    let auto_mgr = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "auto_mgr".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("AutoMgr123!".to_string())),
+                role_ids: vec![auto_mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create auto_mgr");
+    let err = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "auto_esc_user".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("AutoEsc123!".to_string())),
+                role_ids: vec![auto_true_role.id],
+                disabled: false,
+            },
+            Some(auto_mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("per-profile auto_approve escalation must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // Positive control 1: UserMgr CAN create, update, and delete a peer whose request privileges <= UserMgr's own.
+    let peer = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "basic_peer".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("PeerPass123!".to_string())),
+                role_ids: vec![peer_role.id],
+                disabled: false,
+            },
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("UserMgr must be allowed to create lower-privilege peer");
+    let _ = runtime
+        .iam
+        .update_user(
+            peer.id,
+            marquee_core::UpdateUserInput {
+                username: None,
+                email: Some(Some("peer@example.com".to_string())),
+                password: None,
+                role_ids: None,
+                disabled: None,
+            },
+            Some(alice.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("UserMgr must be allowed to update lower-privilege peer");
+    runtime
+        .iam
+        .delete_user(peer.id, Some(alice.id), marquee_core::AuditContext::default())
+        .await
+        .expect("UserMgr must be allowed to delete lower-privilege peer");
+
+    // Positive control 2: System Admin CAN update victim and assign VIP role.
+    let _ = runtime
+        .iam
+        .update_user(
+            victim.id,
+            marquee_core::UpdateUserInput {
+                username: None,
+                email: Some(Some("victim_admin_ok@example.com".to_string())),
+                password: None,
+                role_ids: Some(vec![requester_role_id, vip_role.id]),
+                disabled: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("Admin must succeed on all IAM mutations");
+
+    // Positive control 3: list_mgr can create an import list targeting self (no elevation).
+    let _ = runtime
+        .import_lists
+        .create_for_actor(
+            marquee_core::CreateImportListInput {
+                name: "Self Delegation OK".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: json!({ "list_kind": "popular" }),
+                secret_override: None,
+                trakt_oauth_grant_id: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 0,
+                shared_with_users: false,
+                sync_level: ImportListSyncLevel::Disabled,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: false,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+                request_user_id: Some(list_mgr.id),
+                tag_ids: vec![],
+            },
+            Some(&list_mgr_principal),
+        )
+        .await
+        .expect("list_mgr self-delegation must succeed");
+
+    // Sanity check unused profile id import not needed.
+    let _ = QualityProfileId::new(basic_profile_id.as_i64());
+}
+
+#[tokio::test]
+async fn pg_concurrent_iam_user_role_and_auth_settings_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db.clone(), key));
+
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let admin_role_id = runtime
+        .iam
+        .list_roles()
+        .await
+        .expect("list roles")
+        .into_iter()
+        .find(|r| r.name == "Admin" && r.is_system)
+        .expect("system Admin role")
+        .id;
+
+    let user_a = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: format!("pg_lock_a_{suffix}"),
+                email: None,
+                password: Some(secrecy::SecretString::from("PgLockPass123!".to_string())),
+                role_ids: vec![admin_role_id],
+                disabled: false,
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create pg temp admin A");
+    let user_b = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: format!("pg_lock_b_{suffix}"),
+                email: None,
+                password: Some(secrecy::SecretString::from("PgLockPass123!".to_string())),
+                role_ids: vec![admin_role_id],
+                disabled: false,
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create pg temp admin B");
+
+    let role_name_1 = format!("PgLockRoleA_{suffix}");
+    let role_name_2 = format!("PgLockRoleB_{suffix}");
+    let temp_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: role_name_1.clone(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create pg temp role");
+
+    let original_auth = runtime
+        .settings
+        .get_auth_public()
+        .await
+        .expect("save original settings.auth");
+
+    for round in 0..10u32 {
+        let next_email = Some(Some(format!("pg_lock_a_{suffix}_{round}@example.com")));
+        let next_role_name = if round % 2 == 0 {
+            role_name_2.clone()
+        } else {
+            role_name_1.clone()
+        };
+        let mut next_auth = original_auth.clone();
+        next_auth.session_lifetime_days = if round % 2 == 0 { 30 } else { 31 };
+
+        let rt1 = runtime.clone();
+        let rt2 = runtime.clone();
+        let rt3 = runtime.clone();
+        let uid_a = user_a.id;
+        let uid_b = user_b.id;
+        let rid = temp_role.id;
+
+        let (r_user, r_role, r_auth) = tokio::join!(
+            rt1.iam.update_user(
+                uid_a,
+                marquee_core::UpdateUserInput {
+                    username: None,
+                    email: next_email,
+                    password: None,
+                    role_ids: None,
+                    disabled: None,
+                },
+                Some(uid_b),
+                marquee_core::AuditContext::default(),
+            ),
+            rt2.iam.update_role(
+                rid,
+                marquee_core::SaveRoleInput {
+                    name: next_role_name,
+                    description: None,
+                    permissions: vec!["library.view".to_string()],
+                },
+                Some(uid_b),
+                marquee_core::AuditContext::default(),
+            ),
+            rt3.settings.update_auth_for_actor_context(
+                marquee_core::UpdateAuthSettingsInput {
+                    settings: next_auth,
+                    oidc_client_secret: None,
+                },
+                Some(uid_b),
+                None,
+            ),
+        );
+
+        assert!(
+            r_user.is_ok(),
+            "round {round} update_user failed (possible PG deadlock): {r_user:?}"
+        );
+        assert!(
+            r_role.is_ok(),
+            "round {round} update_role failed (possible PG deadlock): {r_role:?}"
+        );
+        assert!(
+            r_auth.is_ok(),
+            "round {round} update_auth failed (possible PG deadlock): {r_auth:?}"
+        );
+    }
+
+    // Restore settings.auth and remove temporary fixtures cleanly.
+    runtime
+        .settings
+        .update_auth_for_actor_context(
+            marquee_core::UpdateAuthSettingsInput {
+                settings: original_auth,
+                oidc_client_secret: None,
+            },
+            Some(user_b.id),
+            None,
+        )
+        .await
+        .expect("restore original settings.auth");
+    runtime
+        .iam
+        .delete_role(temp_role.id, None, marquee_core::AuditContext::default())
+        .await
+        .expect("delete pg temp role");
+    runtime
+        .iam
+        .delete_user(user_a.id, None, marquee_core::AuditContext::default())
+        .await
+        .expect("delete pg temp admin A");
+    // Delete temp admin B directly so this test cleans up even on an empty DB with no other Admin.
+    db.write_tx(|tx| {
+        let uid = user_b.id.to_string();
+        Box::pin(async move {
+            use sea_orm::EntityTrait;
+            marquee_db::entities::users::Entity::delete_by_id(uid)
+                .exec(tx)
+                .await
+                .map(|_| ())
+        })
+    })
+    .await
+    .expect("cleanup pg temp admin B");
+}

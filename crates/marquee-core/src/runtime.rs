@@ -66,7 +66,7 @@ use crate::quality::{
     RecomputeProfileCutoffsHandler,
 };
 use crate::read_models::ReadModelService;
-use crate::requests::{RequestService, RequestTargetLifecycleHook};
+use crate::requests::{RequestService, RequestTargetLifecycleHook, RequestUserPrivilegeGuard};
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
@@ -307,6 +307,9 @@ impl AppRuntime {
         let iam = IamService::new(db.clone(), auth.clone())
             .with_config_store(config_store.clone())
             .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
+            .with_user_privilege_guard(Arc::new(RequestUserPrivilegeGuard::new(
+                config_store.clone(),
+            )))
             .with_identity_hook(watchlist_identity_hook.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),

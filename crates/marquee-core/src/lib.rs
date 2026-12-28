@@ -100,7 +100,7 @@ pub use external_auth::{
     MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
-pub use hooks::{IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook};
+pub use hooks::{IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook, UserPrivilegeGuard};
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
     JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, MAX_PREFERENCES_JSON_BYTES,

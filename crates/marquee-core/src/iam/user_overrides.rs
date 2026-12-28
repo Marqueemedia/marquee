@@ -72,11 +72,13 @@ impl IamService {
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let privilege_guards = self.user_privilege_guards.clone();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let privilege_guards = privilege_guards.clone();
                 let overrides = overrides.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
@@ -119,6 +121,19 @@ impl IamService {
                             &target_principal.permissions,
                             "Cannot modify permission overrides for a user who holds permissions you do not hold",
                         )?;
+                        if actor_id != Some(id)
+                            && let Some(ref live_principal) = actor_ctx.principal
+                        {
+                            for guard in &privilege_guards {
+                                guard
+                                    .ensure_actor_can_manage_target_user_tx(
+                                        tx,
+                                        live_principal,
+                                        &target_principal,
+                                    )
+                                    .await?;
+                            }
+                        }
                         for ov in &overrides {
                             if ov.effect == PermissionEffect::Grant
                                 && !actor_ctx.permissions.contains(&ov.permission)

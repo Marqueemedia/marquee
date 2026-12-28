@@ -10,6 +10,7 @@ mod evaluation;
 mod role_policies;
 mod user_policies;
 
+pub use evaluation::RequestUserPrivilegeGuard;
 pub(crate) use evaluation::{
     compute_user_quota_conn, ensure_actor_can_grant_policy_privileges,
     ensure_actor_can_grant_request_policy_conn, is_unrestricted_manager,

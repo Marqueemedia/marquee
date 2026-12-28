@@ -4,9 +4,9 @@
 //! admin session/identity revocation, and audit log querying.
 //! Does *not* own external IdP protocol handshakes (`external_auth/`), password/API-key auth
 //! (`auth/`), or sidecar tables (`invites/`, `requests/`, `watchlist/`).
-//! Invariants: delegates sidecar role-delete and identity-unlink cleanup through `RoleDeleteGuard`
-//! and `IdentityLifecycleHook` traits; redacts passwords in `Debug`; filters non-login provider
-//! tokens out of `UserView.identities`.
+//! Invariants: delegates sidecar role-delete, user-privilege, and identity-unlink hooks through
+//! `RoleDeleteGuard`, `UserPrivilegeGuard`, and `IdentityLifecycleHook` traits; redacts passwords
+//! in `Debug`; filters non-login provider tokens out of `UserView.identities`.
 
 pub(crate) mod anti_escalation;
 pub(crate) mod contracts;
@@ -32,7 +32,7 @@ use marquee_domain::{
 
 use crate::auth::AuthService;
 use crate::config_store::ConfigStore;
-use crate::hooks::{IdentityLifecycleHook, RoleDeleteGuard};
+use crate::hooks::{IdentityLifecycleHook, RoleDeleteGuard, UserPrivilegeGuard};
 
 pub(crate) use self::anti_escalation::{
     ensure_perms_subset, load_roles_effective_permissions_conn, resolve_actor_context_tx,
@@ -194,6 +194,7 @@ pub struct IamService {
     auth: AuthService,
     config_store: Option<ConfigStore>,
     role_delete_guards: Vec<Arc<dyn RoleDeleteGuard>>,
+    user_privilege_guards: Vec<Arc<dyn UserPrivilegeGuard>>,
     identity_hooks: Vec<Arc<dyn IdentityLifecycleHook>>,
 }
 
@@ -204,6 +205,7 @@ impl IamService {
             auth,
             config_store: None,
             role_delete_guards: Vec::new(),
+            user_privilege_guards: Vec::new(),
             identity_hooks: Vec::new(),
         }
     }
@@ -215,6 +217,11 @@ impl IamService {
 
     pub fn with_role_delete_guard(mut self, guard: Arc<dyn RoleDeleteGuard>) -> Self {
         self.role_delete_guards.push(guard);
+        self
+    }
+
+    pub fn with_user_privilege_guard(mut self, guard: Arc<dyn UserPrivilegeGuard>) -> Self {
+        self.user_privilege_guards.push(guard);
         self
     }
 

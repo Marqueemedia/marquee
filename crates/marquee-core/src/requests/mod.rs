@@ -14,7 +14,7 @@ pub(crate) mod reconcile;
 mod service;
 mod types;
 
-pub use policy::CONFIG_KEY_REQUESTS_SETTINGS;
+pub use policy::{CONFIG_KEY_REQUESTS_SETTINGS, RequestUserPrivilegeGuard};
 pub use reconcile::RequestTargetLifecycleHook;
 pub(crate) use policy::{
     ensure_actor_can_grant_policy_privileges, ensure_actor_can_grant_request_policy_conn,

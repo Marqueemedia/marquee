@@ -229,12 +229,15 @@ impl ImportListService {
             ImportListSyncLevel::Disabled
         };
 
+        let config_store = self.settings.config_store();
         let created_id = match self
             .db
             .write_tx(|tx| {
+                let config_store = config_store.clone();
                 Box::pin(async move {
                     validate_import_list_actor_and_target_tx(
                         tx,
+                        &config_store,
                         actor_id,
                         actor_perms.as_ref(),
                         actor_is_scoped_key,
@@ -420,12 +423,15 @@ impl ImportListService {
             ImportListSyncLevel::Disabled
         };
 
+        let config_store = self.settings.config_store();
         if let Err(err) = self
             .db
             .write_tx(|tx| {
+                let config_store = config_store.clone();
                 Box::pin(async move {
                     validate_import_list_actor_and_target_tx(
                         tx,
+                        &config_store,
                         actor_id,
                         actor_perms.as_ref(),
                         actor_is_scoped_key,

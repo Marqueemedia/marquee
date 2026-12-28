@@ -1500,3 +1500,327 @@ async fn plex_pin_cookie_binds_cryptographic_nonce_for_login_and_invite_poll() {
     assert_eq!(parsed["authorized"], false);
 }
 
+#[tokio::test]
+async fn iam_http_blocks_request_policy_escalation_and_validates_role_ids_array() {
+    use marquee_domain::{
+        MediaType, PermissionEffect, QuotaOverrideSpec, RoleProfileGrantSpec,
+        UserProfileGrantOverrideSpec,
+    };
+
+    let (_dir, runtime, app, admin, _api_key) = boot_env().await;
+
+    // Interactive Admin session.
+    let (st, admin_cookie, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "admin", "password": "StrongPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie.unwrap();
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let profiles: Vec<_> = runtime
+        .quality
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.media_type,
+                marquee_domain::VirtualMediaType::Movie | marquee_domain::VirtualMediaType::Any
+            )
+        })
+        .collect();
+    assert!(profiles.len() >= 2);
+    let basic_pid = profiles[0].id;
+    let vip_pid = profiles[1].id;
+
+    // Tighten global request defaults to match HttpUserMgr so `role_ids: []` does not inherit
+    // unlimited global defaults above the delegated manager's own cap.
+    runtime
+        .requests
+        .update_settings(marquee_core::UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(2),
+            movie_window_days: Some(7),
+            tv_limit: Some(2),
+            tv_window_days: Some(7),
+            tv_quota_mode: None,
+            allow_requester_note: None,
+            auto_search_on_approve: None,
+        })
+        .await
+        .unwrap();
+
+    // Create UserMgr (narrow request grants) and VIP (elevated request grants, same narrow RBAC).
+    let (st, _, mgr_role_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        &admin_headers,
+        Some(json!({
+            "name": "HttpUserMgr",
+            "permissions": ["system.users", "library.view", "requests.create"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mgr_role_id: i64 = mgr_role_json["id"].as_str().unwrap().parse().unwrap();
+
+    let (st, _, vip_role_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        &admin_headers,
+        Some(json!({
+            "name": "HttpVIP",
+            "permissions": ["library.view", "requests.create"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let vip_role_id: i64 = vip_role_json["id"].as_str().unwrap().parse().unwrap();
+
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            marquee_domain::RoleId::new(mgr_role_id),
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_pid,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            marquee_domain::RoleId::new(vip_role_id),
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: vip_pid,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(0),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Create delegated manager `http_mgr` and elevated `http_victim`.
+    let (st, _, mgr_user) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_headers,
+        Some(json!({
+            "username": "http_mgr",
+            "password": "MgrPassword123!",
+            "role_ids": [mgr_role_id.to_string()],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mgr_uid = mgr_user["id"].as_str().unwrap();
+
+    let (st, _, victim_user) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_headers,
+        Some(json!({
+            "username": "http_victim",
+            "password": "VictimPassword123!",
+            "role_ids": [],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let victim_uid_str = victim_user["id"].as_str().unwrap();
+    let victim_uid: marquee_domain::UserId = victim_uid_str.parse().unwrap();
+    runtime
+        .requests
+        .put_user_policy_for_actor(
+            &admin,
+            victim_uid,
+            marquee_core::UpdateUserRequestPolicyInput {
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: vip_pid,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(true),
+                }],
+                quota_override: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: None,
+                    tv_limit: None,
+                    tv_window_days: None,
+                },
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Log in as `http_mgr`.
+    let (st, mgr_cookie, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "http_mgr", "password": "MgrPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mgr_cookie = mgr_cookie.unwrap();
+    let mgr_headers = [
+        ("Cookie", mgr_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Path A: Self-role assignment -> 403.
+    let (st, _, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/iam/users/{mgr_uid}"),
+        &mgr_headers,
+        Some(json!({ "role_ids": [mgr_role_id.to_string(), vip_role_id.to_string()] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Path B: Creating sockpuppet with VIP role -> 403.
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &mgr_headers,
+        Some(json!({
+            "username": "http_sockpuppet",
+            "password": "SockPassword123!",
+            "role_ids": [vip_role_id.to_string()],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Path C: Resetting password / overrides / deleting victim -> 403.
+    let (st, _, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/iam/users/{victim_uid_str}"),
+        &mgr_headers,
+        Some(json!({ "password": "TakeoverPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/iam/users/{victim_uid_str}/overrides"),
+        &mgr_headers,
+        Some(json!({ "overrides": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/iam/users/{victim_uid_str}"),
+        &mgr_headers,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Negative + idempotency API array checks on `role_ids`:
+    // 1. Non-existent ID -> 400 (never 500)
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &mgr_headers,
+        Some(json!({
+            "username": "bad_role_user",
+            "password": "BadPassword123!",
+            "role_ids": ["999999999"],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Empty array -> 201 Created
+    let (st, _, empty_user) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &mgr_headers,
+        Some(json!({
+            "username": "empty_role_user",
+            "password": "EmptyPassword123!",
+            "role_ids": [],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let empty_uid = empty_user["id"].as_str().unwrap();
+
+    // 3. Invalid ID on PATCH -> 400 (never 500)
+    let (st, _, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/iam/users/{empty_uid}"),
+        &mgr_headers,
+        Some(json!({ "role_ids": ["999999999"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Duplicate valid role IDs -> idempotent dedupe 200 OK
+    let (st, _, dup_user) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/iam/users/{empty_uid}"),
+        &mgr_headers,
+        Some(json!({ "role_ids": [mgr_role_id.to_string(), mgr_role_id.to_string()] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dup_user["roles"].as_array().unwrap().len(), 1);
+}
+

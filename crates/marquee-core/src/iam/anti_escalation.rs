@@ -19,7 +19,7 @@ use marquee_db::entities::{role_permissions, roles, settings, users};
 use marquee_domain::UserId;
 use marquee_domain::permissions::{ROLE_ADMIN, RolePolicy, compute_effective_permissions};
 
-use crate::auth::{AuthPrincipal, load_principal_conn};
+use crate::auth::{AuthMethod, AuthPrincipal, load_principal_conn};
 use crate::error::CoreError;
 use crate::settings::CONFIG_KEY_AUTH;
 
@@ -29,6 +29,7 @@ pub(crate) const MANUAL_ROLE_SOURCES: [&str; 3] = ["manual", "local", "invite"];
 pub(crate) struct ResolvedActor {
     pub permissions: BTreeSet<String>,
     pub is_effective_admin: bool,
+    pub principal: Option<AuthPrincipal>,
 }
 
 /// Canonical lock step 1: exclusive row lock on the system `Admin` role on PostgreSQL.
@@ -135,7 +136,7 @@ pub(crate) async fn resolve_actor_context_tx(
             }
             let principal = load_principal_conn(tx, &actor_user).await?;
             let holds_admin_role = principal.roles.iter().any(|r| r == ROLE_ADMIN);
-            let mut perms = principal.permissions;
+            let mut perms = principal.permissions.clone();
             let mut capped_narrower = false;
             if let Some(cap) = actor_permissions_cap {
                 let before_len = perms.len();
@@ -144,14 +145,23 @@ pub(crate) async fn resolve_actor_context_tx(
                     capped_narrower = true;
                 }
             }
+            let mut live_principal = principal;
+            live_principal.permissions = perms.clone();
+            live_principal.auth_method = if actor_is_scoped_key || capped_narrower {
+                AuthMethod::ApiKey { scoped: true }
+            } else {
+                AuthMethod::Session
+            };
             Ok(Some(ResolvedActor {
                 permissions: perms,
                 is_effective_admin: holds_admin_role && !capped_narrower && !actor_is_scoped_key,
+                principal: Some(live_principal),
             }))
         }
         None => Ok(actor_permissions_cap.map(|cap| ResolvedActor {
             permissions: cap.clone(),
             is_effective_admin: false,
+            principal: None,
         })),
     }
 }

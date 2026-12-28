@@ -23,8 +23,11 @@ use sea_orm::DatabaseTransaction;
 use secrecy::SecretString;
 use serde_json::Value;
 
+use crate::config_store::ConfigStore;
 use crate::error::CoreError;
+use crate::hooks::UserPrivilegeGuard;
 use crate::iam::{IamService, resolve_actor_context_tx};
+use crate::requests::RequestUserPrivilegeGuard;
 
 const MAX_OAUTH_OR_API_KEY_SECRET_BYTES: usize = 8192;
 pub(super) const MAX_SYNC_INTERVAL_MINUTES: i32 = 43_200; // 30 days
@@ -314,6 +317,7 @@ pub(super) fn validate_common_fields(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn validate_import_list_actor_and_target_tx(
     tx: &DatabaseTransaction,
+    config_store: &ConfigStore,
     actor_id: Option<UserId>,
     actor_perms_cap: Option<&std::collections::BTreeSet<String>>,
     actor_is_scoped_key: bool,
@@ -369,7 +373,7 @@ pub(super) async fn validate_import_list_actor_and_target_tx(
         } else {
             &[]
         };
-        IamService::validate_actor_delegates_to_user_tx(
+        let target_principal = IamService::validate_actor_delegates_to_user_tx(
             tx,
             actor_id,
             actor_perms_cap,
@@ -380,6 +384,13 @@ pub(super) async fn validate_import_list_actor_and_target_tx(
             &["system.users", "requests.manage"],
         )
         .await?;
+        if let Some(ref actor) = resolved_actor
+            && let Some(ref live_principal) = actor.principal
+        {
+            RequestUserPrivilegeGuard::new(config_store.clone())
+                .ensure_actor_can_manage_target_user_tx(tx, live_principal, &target_principal)
+                .await?;
+        }
     }
 
     Ok(())

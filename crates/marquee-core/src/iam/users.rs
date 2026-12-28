@@ -71,6 +71,7 @@ impl IamService {
             .collect();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let privilege_guards = self.user_privilege_guards.clone();
 
         let saved = self
             .db
@@ -81,6 +82,7 @@ impl IamService {
                 let role_ids = role_ids.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> target roles sorted -> actor user.
@@ -112,6 +114,13 @@ impl IamService {
                             &assigned_perms,
                             "Cannot assign roles granting permissions you do not hold",
                         )?;
+                        if let Some(ref live_principal) = actor.principal {
+                            for guard in &privilege_guards {
+                                guard
+                                    .ensure_actor_can_assign_roles_tx(tx, live_principal, &role_ids)
+                                    .await?;
+                            }
+                        }
                     }
 
                     if !username.is_ascii()
@@ -229,6 +238,7 @@ impl IamService {
         let now = Utc::now().fixed_offset();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let privilege_guards = self.user_privilege_guards.clone();
         let uid_str = id.to_string();
 
         let saved = self
@@ -242,6 +252,7 @@ impl IamService {
                 let new_pw_hash = new_pw_hash.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let privilege_guards = privilege_guards.clone();
                 let uid_str = uid_str.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> target roles sorted -> users sorted.
@@ -258,12 +269,20 @@ impl IamService {
                     let actor =
                         resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref(), false)
                             .await?;
-                    if let Some(ref actor_ctx) = actor
-                        && !actor_ctx.permissions.contains("system.users")
-                    {
-                        return Err(CoreError::Forbidden(
-                            "Missing required permission 'system.users'".to_string(),
-                        ));
+                    if let Some(ref actor_ctx) = actor {
+                        if !actor_ctx.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
+                        if actor_id == Some(id)
+                            && deduped_role_ids.is_some()
+                            && !actor_ctx.is_effective_admin
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Cannot modify your own role assignments".to_string(),
+                            ));
+                        }
                     }
 
                     let existing = users::Entity::find_by_id(&uid_str)
@@ -285,6 +304,19 @@ impl IamService {
                             &target_principal.permissions,
                             "Cannot modify a user who holds permissions you do not hold",
                         )?;
+                        if actor_id != Some(id)
+                            && let Some(ref live_principal) = actor_ctx.principal
+                        {
+                            for guard in &privilege_guards {
+                                guard
+                                    .ensure_actor_can_manage_target_user_tx(
+                                        tx,
+                                        live_principal,
+                                        &target_principal,
+                                    )
+                                    .await?;
+                            }
+                        }
                     }
 
                     let mut promoted_to_admin = false;
@@ -310,6 +342,17 @@ impl IamService {
                                 &assigned_perms,
                                 "Cannot assign roles granting permissions you do not hold",
                             )?;
+                            if let Some(ref live_principal) = actor_ctx.principal {
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_assign_roles_tx(
+                                            tx,
+                                            live_principal,
+                                            new_roles,
+                                        )
+                                        .await?;
+                                }
+                            }
                         }
                         // Collect IdP-synced roles that will be preserved across manual updates (IAM-02).
                         let existing_links = user_roles::Entity::find()
@@ -483,11 +526,13 @@ impl IamService {
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let privilege_guards = self.user_privilege_guards.clone();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> target/actor users sorted by id.
@@ -528,6 +573,17 @@ impl IamService {
                             &target_principal.permissions,
                             "Cannot delete a user who holds permissions you do not hold",
                         )?;
+                        if let Some(ref live_principal) = actor_ctx.principal {
+                            for guard in &privilege_guards {
+                                guard
+                                    .ensure_actor_can_manage_target_user_tx(
+                                        tx,
+                                        live_principal,
+                                        &target_principal,
+                                    )
+                                    .await?;
+                            }
+                        }
                     }
                     ensure_not_last_admin(tx, id).await?;
                     let res = users::Entity::delete_by_id(&uid_str).exec(tx).await?;
