@@ -587,7 +587,51 @@ impl AcquisitionService {
             .await
         {
             Ok(resolved_payload) => {
+                // On automatic grabs (including due delayed grabs), re-check the blocklist using
+                // the prefetched .torrent hash so renamed uploads cannot slip past hash blocklists.
+                // Capture errors into `last_err` so Step C always cleans up the `submitting` row.
+                let mut blocked_after_prefetch = false;
+                if (!req.bypass_delay || source_pending_grab_id.is_some())
+                    && let Some(ref extracted_hash) = resolved_payload.extracted_hash
+                {
+                    match self
+                        .is_release_blocklisted_for_item(
+                            item.id,
+                            req.protocol,
+                            &release_title,
+                            Some(extracted_hash),
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            blocked_after_prefetch = true;
+                            last_err = Some(CoreError::Conflict(
+                                "Release is on the download blocklist".to_string(),
+                            ));
+                            if let Some(src_id) = source_pending_grab_id {
+                                let _ = self
+                                    .mark_delayed_grab_terminal(
+                                        marquee_domain::PendingDelayedGrabId::new(src_id),
+                                        DelayedGrabState::Cancelled,
+                                        Some(
+                                            "Cancelled: release is on the download blocklist"
+                                                .to_string(),
+                                        ),
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            blocked_after_prefetch = true;
+                            last_err = Some(err);
+                        }
+                    }
+                }
                 for (idx, cand) in eligible_clients.iter().enumerate() {
+                    if blocked_after_prefetch {
+                        break;
+                    }
                     let live_cand = if idx == 0 {
                         live_primary_client.clone()
                     } else {

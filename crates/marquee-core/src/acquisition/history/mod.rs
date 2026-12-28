@@ -35,7 +35,7 @@ use crate::error::CoreError;
 use super::AcquisitionService;
 use super::types::{ActivityHistoryFilter, ActivityHistoryView, MarkFailedResult, QueueStatusView};
 use super::validation::{SQL_IN_CHUNK_SIZE, model_to_history_view};
-pub(in crate::acquisition) use blocklist::find_existing_blocklist_id_tx;
+pub(in crate::acquisition) use blocklist::{BlocklistMatcher, find_existing_blocklist_id_tx};
 use episodes::{
     load_activity_history_episode_ids_tx, load_activity_history_episodes_map,
     load_tracked_download_episode_ids_tx, record_activity_history_episodes_tx,
@@ -111,7 +111,7 @@ impl AcquisitionService {
                 .from(tracked_downloads::Entity)
                 .and_where(
                     Expr::expr(Func::lower(Expr::col(tracked_downloads::Column::ExternalId)))
-                        .eq(download_id.to_ascii_lowercase()),
+                        .eq(Func::lower(Expr::val(download_id))),
                 )
                 .to_owned();
             let mut dl_cond =

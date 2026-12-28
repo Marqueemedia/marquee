@@ -658,6 +658,7 @@ pub async fn push_release(
         protocol,
         publish_date,
         guid: opt_str("guid"),
+        info_hash: opt_str("infoHash"),
         size_bytes: obj.get("size").and_then(Value::as_i64).filter(|&s| s >= 0),
         indexer: opt_str("indexer"),
         indexer_id: opt_pos_i64("indexerId").map(IndexerId::new),

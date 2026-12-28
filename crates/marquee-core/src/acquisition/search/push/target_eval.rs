@@ -49,9 +49,12 @@ impl AcquisitionService {
             .get(&target.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let is_blocklisted = eval_state
-            .blocklist
-            .is_blocked(item.id, &ctx.title_lower, ctx.hash_lower.as_deref());
+        let is_blocklisted = eval_state.blocklist.is_blocked(
+            item.id,
+            ctx.protocol,
+            &ctx.title,
+            ctx.info_hash.as_deref(),
+        );
 
         let (indexer_min_seeders, indexer_freeleech_mode) =
             if let Some(ref idx_row) = ctx.matched_indexer {

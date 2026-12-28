@@ -93,6 +93,7 @@ impl ReadModelService {
 
         let recent_rows = activity_history::Entity::find()
             .order_by_desc(activity_history::Column::CreatedAt)
+            .order_by_desc(activity_history::Column::Id)
             .limit(10)
             .all(conn)
             .await?;

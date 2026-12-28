@@ -15,7 +15,7 @@ use marquee_db::entities::{indexers, media_items, version_targets};
 use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::{MatchedFormat, resolve_quality_name};
 use marquee_domain::{DownloadClientId, DownloadProtocol, EpisodeId, IndexerId, LibraryId, MediaType, TagId, VersionTargetId};
-use marquee_integrations::downloads::extract_magnet_infohash;
+use marquee_integrations::downloads::{extract_magnet_infohash, normalize_infohash};
 use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url};
 use marquee_integrations::indexers::RawRelease;
 use serde::Serialize;
@@ -37,6 +37,7 @@ pub struct PushReleaseRequest {
     pub protocol: DownloadProtocol,
     pub publish_date: Option<DateTime<Utc>>,
     pub guid: Option<String>,
+    pub info_hash: Option<String>,
     pub size_bytes: Option<i64>,
     pub indexer: Option<String>,
     pub indexer_id: Option<IndexerId>,
@@ -107,7 +108,6 @@ pub struct PushReleaseOutcome {
 pub(super) struct PushReleaseContext {
     pub(super) now: DateTime<Utc>,
     pub(super) title: String,
-    pub(super) title_lower: String,
     pub(super) download_url: String,
     pub(super) download_url_redacted: String,
     pub(super) info_url_redacted: Option<String>,
@@ -120,7 +120,6 @@ pub(super) struct PushReleaseContext {
     pub(super) leechers: Option<i32>,
     pub(super) age_hours: Option<f64>,
     pub(super) info_hash: Option<String>,
-    pub(super) hash_lower: Option<String>,
     pub(super) flags: Vec<String>,
     pub(super) is_freeleech: bool,
     pub(super) parsed: ParsedRelease,
@@ -303,7 +302,11 @@ impl AcquisitionService {
         let guid = clean_opt(req.guid.clone(), 512)
             .map(|g| redact_url_secrets(&g))
             .unwrap_or_else(|| download_url_redacted.clone());
-        let info_hash = extract_magnet_infohash(&download_url)
+        let info_hash = req
+            .info_hash
+            .as_deref()
+            .and_then(normalize_infohash)
+            .or_else(|| extract_magnet_infohash(&download_url))
             .or_else(|| magnet_url.as_deref().and_then(extract_magnet_infohash));
         let size_u64 = req
             .size_bytes
@@ -367,12 +370,9 @@ impl AcquisitionService {
             .or_else(|| scope.matched_indexer.as_ref().map(|i| i.name.clone()))
             .unwrap_or_default();
 
-        let title_lower = title.to_ascii_lowercase();
-        let hash_lower = info_hash.as_deref().map(|h| h.trim().to_ascii_lowercase());
         let ctx = PushReleaseContext {
             now,
             title,
-            title_lower,
             download_url,
             download_url_redacted,
             info_url_redacted,
@@ -385,7 +385,6 @@ impl AcquisitionService {
             leechers: req.leechers,
             age_hours,
             info_hash,
-            hash_lower,
             flags,
             is_freeleech,
             parsed,

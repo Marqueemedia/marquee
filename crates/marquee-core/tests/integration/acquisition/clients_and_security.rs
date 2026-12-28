@@ -2069,3 +2069,309 @@ async fn pg_concurrent_history_and_failure_lock_ordering() {
         .await;
     let _ = rt.libraries.delete(lib.id).await;
 }
+
+#[tokio::test]
+async fn wave3b_blocklist_episode_scoping_and_push_hash_and_prefetch_hash() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w3b");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (lib, item, _prof, target) = setup_movie_target(&rt, &movies_root).await;
+
+    // Create two series to verify add_blocklist_entry rejects cross-show episode_ids
+    // and auto-associates single-show episode_ids with their media_item_id.
+    let tv_root = dir.path().join("tv_w3b");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV W3B".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let make_show = |title: &str, tvdb: &str| {
+        let rt_c = rt.catalog.clone();
+        let rt_q = rt.quality.clone();
+        let title = title.to_string();
+        let tvdb = tvdb.to_string();
+        async move {
+            let s = rt_c
+                .upsert_series(marquee_core::UpsertSeriesInput {
+                    media_type: MediaType::Series,
+                    title,
+                    year: Some(2025),
+                    overview: None,
+                    status: Some("continuing".into()),
+                    series_type: marquee_domain::SeriesType::Standard,
+                    broadcast_type: None,
+                    network_name: None,
+                    episode_ordering: marquee_domain::EpisodeOrdering::TmdbAired,
+                    tmdb_episode_group_id: None,
+                    poster_url: None,
+                    backdrop_url: None,
+                    runtime_mins: Some(45),
+                    content_rating: None,
+                    original_language: Some("en".into()),
+                    external_ids: vec![(ExternalIdProvider::Tvdb, tvdb)],
+                    aliases: vec![],
+                    genres: vec![],
+                    synced_now: true,
+                })
+                .await
+                .unwrap();
+            rt_c.sync_seasons_and_episodes(
+                s.id,
+                vec![marquee_core::UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".into()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![marquee_core::UpsertEpisodeInput {
+                        episode_number: 1,
+                        tvdb_id: None,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Pilot".into()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                }],
+                Some(&rt_q),
+            )
+            .await
+            .unwrap();
+            let detail = rt_c.get_item(s.id).await.unwrap();
+            (s.id, detail.seasons[0].episodes[0].id)
+        }
+    };
+    let (show_a_id, ep_a_id) = make_show("Show A W3B", "910001").await;
+    let (_show_b_id, ep_b_id) = make_show("Show B W3B", "910002").await;
+    let _ = tv_lib;
+
+    // Cross-show episode_ids with media_item_id: None MUST be rejected (400 Validation).
+    let cross_err = rt
+        .acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: None,
+            episode_ids: vec![ep_a_id, ep_b_id],
+            indexer_name: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Cross.Show.S01E01".to_string(),
+            download_id: None,
+            reason: "test".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(cross_err, CoreError::Validation { .. }), "got {cross_err:?}");
+
+    // Single-show episode_ids with media_item_id: None auto-sets media_item_id and normalizes Base32 hash.
+    let single_bl = rt
+        .acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: None,
+            episode_ids: vec![ep_a_id],
+            indexer_name: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Show.A.S01E01.1080p".to_string(),
+            download_id: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()),
+            reason: "bad".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(single_bl.media_item_id, Some(show_a_id));
+    assert_eq!(
+        single_bl.download_id.as_deref(),
+        Some("0000000000000000000000000000000000000000")
+    );
+
+    // /release/push info_hash rejects matching blocklisted torrent even with HTTP .torrent URL and renamed title.
+    rt.acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: Some(item.id),
+            episode_ids: vec![],
+            indexer_name: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Original.Push.Bad.2010".to_string(),
+            download_id: Some("0000000000000000000000000000000000000000".to_string()),
+            reason: "corrupt".to_string(),
+        })
+        .await
+        .unwrap();
+    let push_res = rt
+        .acquisition
+        .evaluate_and_push_release(marquee_core::PushReleaseRequest {
+            title: "Inception.2010.1080p.BluRay.x264-RENAMED".to_string(),
+            download_url: "https://example.com/renamed.torrent".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            publish_date: Some(Utc::now()),
+            guid: Some("push-w3b-1".to_string()),
+            info_hash: Some("0000000000000000000000000000000000000000".to_string()),
+            size_bytes: Some(2_000_000_000),
+            indexer: Some("TestIdx".to_string()),
+            indexer_id: None,
+            download_client_id: None,
+            info_url: None,
+            magnet_url: None,
+            seeders: Some(10),
+            leechers: Some(0),
+            indexer_flags: None,
+            imdb_id: None,
+            tmdb_id: Some(27205),
+            tvdb_id: None,
+            media_type_filter: None,
+            library_id_filter: Some(lib.id),
+        })
+        .await
+        .unwrap();
+    assert_eq!(push_res.len(), 1);
+    assert!(push_res[0].rejected);
+    assert!(
+        push_res[0]
+            .rejections
+            .iter()
+            .any(|r| r.contains("blocklist")),
+        "expected blocklist rejection via push info_hash, got {:?}",
+        push_res[0].rejections
+    );
+
+    // Blocklist entry for Inception movie hash blocks delayed magnet grab with info_hash: None.
+    let hash_hex = "9999999999999999999999999999999999999999";
+    rt.acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: Some(item.id),
+            episode_ids: vec![],
+            indexer_name: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Original.Bad.Title.2010".to_string(),
+            download_id: Some(hash_hex.to_string()),
+            reason: "corrupt".to_string(),
+        })
+        .await
+        .unwrap();
+    let default_dp = rt
+        .quality
+        .list_delay_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.is_default)
+        .unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            marquee_core::SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: marquee_core::PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 60,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: false,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let held = match rt
+        .acquisition
+        .hold_or_grab_release(marquee_core::GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Different.Title.Magnet.2010.1080p.BluRay-GRP".to_string(),
+            download_url: format!("magnet:?xt=urn:btih:{hash_hex}"),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap()
+    {
+        marquee_core::GrabOutcome::Delayed(d) => d,
+        marquee_core::GrabOutcome::Grabbed(_) => panic!("expected delayed hold"),
+    };
+    let err = rt.acquisition.grab_delayed_now(held.id).await.unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn postgres_parity_blocklist_unicode_lookup() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    let rt = AppRuntime::new(
+        db.clone(),
+        std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    );
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let title_upper = format!("AMÉLIE.2001.1080p-{suffix}");
+    let title_lower = format!("amélie.2001.1080p-{suffix}");
+    let bl = rt
+        .acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: None,
+            episode_ids: vec![],
+            indexer_name: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: title_upper.clone(),
+            download_id: None,
+            reason: "unicode-parity".to_string(),
+        })
+        .await
+        .unwrap();
+    let hit_lower = rt
+        .acquisition
+        .is_release_blocklisted(&title_lower, None)
+        .await
+        .unwrap();
+    let hit_upper = rt
+        .acquisition
+        .is_release_blocklisted(&title_upper, None)
+        .await
+        .unwrap();
+    let _ = rt.acquisition.delete_blocklist_entry(bl.id).await;
+    assert!(hit_lower, "PG LOWER() parity must match lowercase Unicode query");
+    assert!(hit_upper, "PG LOWER() parity must match uppercase Unicode query");
+}

@@ -158,12 +158,8 @@ impl AcquisitionService {
         env: &TargetEvalEnv<'_>,
     ) -> EvaluatedReleaseView {
         let is_blocklisted = env
-            .block_titles
-            .contains(&rel.title.trim().to_ascii_lowercase())
-            || rel
-                .info_hash
-                .as_deref()
-                .is_some_and(|h| env.block_hashes.contains(&h.trim().to_ascii_lowercase()));
+            .blocklist
+            .is_blocked(rel.protocol, &rel.title, rel.info_hash.as_deref());
 
         let pre_parsed = parse_release_name(&rel.title);
         let (matched_eps, is_season_pack, mut ep_reasons) = if env.ctx.item.media_type == "movie" {

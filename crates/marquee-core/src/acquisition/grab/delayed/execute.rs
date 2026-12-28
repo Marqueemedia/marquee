@@ -19,6 +19,7 @@ use marquee_domain::{
     DelayedGrabState, DownloadClientId, DownloadProtocol, EpisodeId, IndexerId,
     PendingDelayedGrabId, QualityProfileId, VersionTargetId,
 };
+use marquee_integrations::downloads::{extract_magnet_infohash, normalize_infohash};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -107,20 +108,16 @@ impl AcquisitionService {
                 )
                 .all(conn)
                 .await?;
-            let title_lower = row.release_title.trim().to_ascii_lowercase();
-            let hash_lower = row
+            let effective_hash = row
                 .info_hash
                 .as_deref()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty());
-            let is_blocklisted = block_rows.iter().any(|b| {
-                b.release_title.trim().to_ascii_lowercase() == title_lower
-                    || hash_lower.as_deref().is_some_and(|h| {
-                        b.download_id
-                            .as_deref()
-                            .is_some_and(|bh| bh.trim().to_ascii_lowercase() == h)
-                    })
-            });
+                .and_then(normalize_infohash)
+                .or_else(|| extract_magnet_infohash(&url))
+                .or_else(|| row.info_hash.clone());
+            let is_blocklisted = crate::acquisition::history::BlocklistMatcher::from_rows(
+                &block_rows,
+            )
+            .is_blocked(protocol, &row.release_title, effective_hash.as_deref());
             if is_blocklisted {
                 let reason_msg = "Cancelled: release is on the download blocklist".to_string();
                 let _ = self
@@ -235,7 +232,7 @@ impl AcquisitionService {
         .await
     }
 
-    async fn mark_delayed_grab_terminal(
+    pub(in crate::acquisition::grab) async fn mark_delayed_grab_terminal(
         &self,
         id: PendingDelayedGrabId,
         target_state: DelayedGrabState,

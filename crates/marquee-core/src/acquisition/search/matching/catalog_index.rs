@@ -373,11 +373,10 @@ impl CatalogMatchIndex {
     }
 }
 
-/// Shared global + per-item download blocklist lookup table (`rss_sync` and `push`).
+/// Shared global + per-item protocol-aware download blocklist lookup table (`rss_sync` and `push`).
 #[derive(Default)]
 pub(in crate::acquisition::search) struct BlocklistLookup {
-    titles: HashMap<Option<i64>, HashSet<String>>,
-    hashes: HashMap<Option<i64>, HashSet<String>>,
+    matchers: HashMap<Option<i64>, crate::acquisition::history::BlocklistMatcher>,
 }
 
 impl BlocklistLookup {
@@ -397,38 +396,31 @@ impl BlocklistLookup {
                     .await?,
             );
         }
-        let mut titles: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
-        let mut hashes: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
+        let mut matchers: HashMap<Option<i64>, crate::acquisition::history::BlocklistMatcher> =
+            HashMap::new();
         for b in rows {
-            titles
+            let Ok(proto) = b.protocol.parse::<marquee_domain::DownloadProtocol>() else {
+                continue;
+            };
+            matchers
                 .entry(b.media_item_id)
                 .or_default()
-                .insert(b.release_title.trim().to_ascii_lowercase());
-            if let Some(h) = b.download_id.as_deref() {
-                let h_norm = h.trim().to_ascii_lowercase();
-                if !h_norm.is_empty() {
-                    hashes.entry(b.media_item_id).or_default().insert(h_norm);
-                }
-            }
+                .insert(proto, &b.release_title, b.download_id.as_deref());
         }
-        Ok(Self { titles, hashes })
+        Ok(Self { matchers })
     }
 
     pub(in crate::acquisition::search) fn is_blocked(
         &self,
         item_id: i64,
-        title_lower: &str,
-        hash_lower: Option<&str>,
+        protocol: marquee_domain::DownloadProtocol,
+        release_title: &str,
+        download_id: Option<&str>,
     ) -> bool {
         [None, Some(item_id)].into_iter().any(|scope| {
-            self.titles
+            self.matchers
                 .get(&scope)
-                .is_some_and(|set| set.contains(title_lower))
-                || hash_lower.is_some_and(|h| {
-                    self.hashes
-                        .get(&scope)
-                        .is_some_and(|set| set.contains(h))
-                })
+                .is_some_and(|m| m.is_blocked(protocol, release_title, download_id))
         })
     }
 }

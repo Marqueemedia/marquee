@@ -23,6 +23,7 @@ use marquee_domain::{
     DelayedGrabState, DownloadClientId, DownloadProtocol, DownloadState, EpisodeId, IndexerId,
     MediaItemId, MediaType, PendingDelayedGrabId, QualityProfileId, TagId,
 };
+use marquee_integrations::downloads::{extract_magnet_infohash, normalize_infohash};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -298,7 +299,12 @@ impl AcquisitionService {
 
         let dp_id = dp.id.as_i64();
         let now_fixed = now.fixed_offset();
-        let info_hash_opt = clean_opt(req.info_hash.clone(), 128);
+        let info_hash_opt = req
+            .info_hash
+            .as_deref()
+            .and_then(normalize_infohash)
+            .or_else(|| extract_magnet_infohash(&url_plain))
+            .or_else(|| clean_opt(req.info_hash.clone(), 128));
         let claim_keys = build_claim_keys(target.id, &item.media_type, &ep_ids_raw);
         let fallback_triggered = req.fallback_triggered;
         let preferred_client_id = req.download_client_id.map(DownloadClientId::as_i64);

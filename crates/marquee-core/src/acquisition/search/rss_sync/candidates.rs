@@ -73,11 +73,6 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        let title_lower = rel.title.trim().to_ascii_lowercase();
-        let hash_lower = rel
-            .info_hash
-            .as_deref()
-            .map(|h| h.trim().to_ascii_lowercase());
         let idx_tags = state
             .tags_by_indexer
             .get(&idx_row.id)
@@ -104,7 +99,7 @@ impl AcquisitionService {
             }
             if state
                 .blocklist
-                .is_blocked(item.id, &title_lower, hash_lower.as_deref())
+                .is_blocked(item.id, rel.protocol, &rel.title, rel.info_hash.as_deref())
             {
                 continue;
             }

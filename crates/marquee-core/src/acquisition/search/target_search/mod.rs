@@ -48,8 +48,7 @@ pub(super) struct TargetEvalEnv<'a> {
     pub(super) profile: Option<&'a QualityProfile>,
     pub(super) ruleset: &'a CompiledRuleset,
     pub(super) item_ext_ids: ItemExternalIds,
-    pub(super) block_titles: HashSet<String>,
-    pub(super) block_hashes: HashSet<String>,
+    pub(super) blocklist: crate::acquisition::history::BlocklistMatcher,
     pub(super) ep_by_id: HashMap<i64, &'a episodes::Model>,
     pub(super) ep_runtime_by_id: HashMap<i64, i32>,
     pub(super) prefer_freeleech_map: HashMap<i64, FreeleechMode>,
@@ -269,17 +268,7 @@ impl AcquisitionService {
             profile: profile.as_ref(),
             ruleset: &ruleset,
             item_ext_ids: ItemExternalIds::from_rows(&ctx.ext_ids),
-            block_titles: ctx
-                .blocklist_rows
-                .iter()
-                .map(|b| b.release_title.trim().to_ascii_lowercase())
-                .collect(),
-            block_hashes: ctx
-                .blocklist_rows
-                .iter()
-                .filter_map(|b| b.download_id.as_deref())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect(),
+            blocklist: crate::acquisition::history::BlocklistMatcher::from_rows(&ctx.blocklist_rows),
             ep_by_id: ctx.item_episodes.iter().map(|e| (e.id, e)).collect(),
             ep_runtime_by_id: ctx
                 .item_episodes
