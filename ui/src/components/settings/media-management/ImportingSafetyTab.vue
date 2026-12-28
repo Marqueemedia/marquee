@@ -21,6 +21,7 @@ defineProps<{
   warnOnCopyFallback: boolean;
   ffprobeAvailable: boolean;
   readOnlyEnvLocked: boolean;
+  isDraftReadOnly: boolean;
   isReadOnlyEffective: boolean;
   hasRecycleBin: boolean;
   isDirty: boolean;
@@ -158,21 +159,21 @@ const showRecycleBrowser = ref(false);
         <label
           class="flex items-start gap-2.5 border rounded-ui p-3.5 sm:col-span-2 transition-colors"
           :class="[
-            isReadOnlyEffective
+            isDraftReadOnly
               ? 'border-warn/50 border-l-2 border-l-[var(--warn)] bg-warn-soft'
               : 'border-border bg-bg hover:border-warn/50',
             readOnlyEnvLocked ? 'cursor-not-allowed' : 'cursor-pointer',
           ]"
         >
           <input
-            :checked="isReadOnlyEffective"
+            :checked="isDraftReadOnly"
             type="checkbox"
             :disabled="readOnlyEnvLocked"
             class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--warn)]"
             @change="config.read_only_mode = ($event.target as HTMLInputElement).checked"
           />
           <div class="min-w-0 space-y-0.5">
-            <div class="flex flex-wrap items-center gap-2 text-xs font-semibold" :class="isReadOnlyEffective ? 'text-warn' : 'text-fg'">
+            <div class="flex flex-wrap items-center gap-2 text-xs font-semibold" :class="isDraftReadOnly ? 'text-warn' : 'text-fg'">
               <ShieldAlert class="h-4 w-4 shrink-0 text-warn" />
               <span>Read-Only Safe Mode</span>
               <span

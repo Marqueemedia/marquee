@@ -2,7 +2,7 @@
 /**
  * Settings tab managing TMDB/TVDB import exclusions to prevent excluded titles from being re-added by lists or searches.
  */
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { Plus, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -12,6 +12,10 @@ import {
   type ImportExclusionResponse,
 } from '@/api/mediaManagement';
 import { ApiClientError } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
+
+const auth = useAuthStore();
+const canManageLibrary = computed(() => auth.hasPermission('library.manage'));
 
 const props = defineProps<{
   exclusions: ImportExclusionResponse[];
@@ -47,6 +51,7 @@ function formatExclusionIds(ex: ImportExclusionResponse): string {
 }
 
 async function handleAdd(): Promise<void> {
+  if (adding.value || !canManageLibrary.value) return;
   const tmdbStr = String(form.tmdb_id ?? '').trim();
   const tvdbStr = String(form.tvdb_id ?? '').trim();
   const tmdbNum = tmdbStr ? Number(tmdbStr) : null;
@@ -86,6 +91,7 @@ async function handleAdd(): Promise<void> {
 }
 
 function requestRemove(ex: ImportExclusionResponse): void {
+  if (!canManageLibrary.value) return;
   removeError.value = null;
   removeTarget.value = ex;
 }
@@ -97,7 +103,7 @@ function closeRemoveModal(): void {
 }
 
 async function confirmRemove(): Promise<void> {
-  if (!removeTarget.value || removing.value) return;
+  if (!removeTarget.value || removing.value || !canManageLibrary.value) return;
   const target = removeTarget.value;
   const id = String(target.id);
   removing.value = true;
@@ -123,7 +129,12 @@ async function confirmRemove(): Promise<void> {
   <section class="border border-border bg-card rounded-ui overflow-hidden">
     <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
       <span class="micro-label">IMPORT EXCLUSIONS ({{ exclusions.length }})</span>
-      <button type="button" class="btn btn-sm btn-primary" @click="modalError = ''; addOpen = true">
+      <button
+        v-if="canManageLibrary"
+        type="button"
+        class="btn btn-sm btn-primary"
+        @click="modalError = ''; addOpen = true"
+      >
         <Plus class="h-3.5 w-3.5" />
         <span>Add Exclusion</span>
       </button>
@@ -143,6 +154,7 @@ async function confirmRemove(): Promise<void> {
           <span class="font-mono text-[10px] uppercase text-muted ml-2">{{ ex.media_type }} · {{ formatExclusionIds(ex) }}</span>
         </div>
         <button
+          v-if="canManageLibrary"
           type="button"
           class="btn btn-sm text-err"
           :aria-label="`Remove exclusion for ${ex.title}`"

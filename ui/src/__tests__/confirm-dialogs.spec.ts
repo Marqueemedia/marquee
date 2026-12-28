@@ -367,6 +367,18 @@ describe('Confirmation dialog safeguards', () => {
 
   it('ImportExclusionsTab confirms before deleting an exclusion', async () => {
     vi.mocked(mmApi.removeImportExclusion).mockResolvedValue(undefined as never);
+    const { useAuthStore } = await import('@/stores/auth');
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
 
     const wrapper = mount(ImportExclusionsTab, {
       props: {

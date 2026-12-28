@@ -458,6 +458,17 @@ describe('Settings — Media, Quality & Tags', () => {
   });
 
   it('renders MediaManagementSettingsView naming templates, presets, and expandable all-tokens reference', async () => {
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('NAMING TEMPLATES');
@@ -527,6 +538,17 @@ describe('Settings — Media, Quality & Tags', () => {
     const mmApi = await import('@/api/mediaManagement');
     vi.mocked(mmApi.putMediaManagementConfig).mockClear();
 
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
 
@@ -580,6 +602,17 @@ describe('Settings — Media, Quality & Tags', () => {
     vi.mocked(mmApi.putMediaManagementConfig).mockClear();
     vi.mocked(sysApi.triggerArtworkSync).mockClear();
 
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
 
@@ -646,6 +679,17 @@ describe('Settings — Media, Quality & Tags', () => {
     vi.mocked(mmApi.applyOrganizeBulk).mockClear();
     vi.mocked(sysApi.cancelJob).mockClear();
 
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: '1',
+        username: 'admin',
+        email: null,
+        permissions: ['system.settings', 'library.manage'],
+        roles: ['Admin'],
+        read_only_mode: false,
+      },
+    });
     const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
 
