@@ -234,12 +234,49 @@ pub struct BlocklistEntryView {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default)]
+use crate::read_models::SortDirection;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityHistorySortKey {
+    #[default]
+    Date,
+    SourceTitle,
+    EventType,
+    DownloadId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlocklistSortKey {
+    #[default]
+    Date,
+    SourceTitle,
+    Indexer,
+    Protocol,
+}
+
+#[derive(Debug, Clone)]
 pub struct BlocklistFilter {
     pub media_item_id: Option<MediaItemId>,
     pub library_id: Option<LibraryId>,
     pub media_types: Option<Vec<MediaType>>,
     pub protocols: Option<Vec<DownloadProtocol>>,
+    pub sort_key: BlocklistSortKey,
+    pub sort_direction: SortDirection,
+}
+
+impl Default for BlocklistFilter {
+    fn default() -> Self {
+        Self {
+            media_item_id: None,
+            library_id: None,
+            media_types: None,
+            protocols: None,
+            sort_key: BlocklistSortKey::Date,
+            sort_direction: SortDirection::Desc,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -253,12 +290,20 @@ pub struct AddBlocklistInput {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+fn default_sort_desc() -> SortDirection {
+    SortDirection::Desc
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ActivityHistoryFilter {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub episode_id: Option<EpisodeId>,
+    #[serde(default)]
+    pub episode_ids: Option<Vec<EpisodeId>>,
     pub event_type: Option<ActivityEventType>,
+    #[serde(default)]
+    pub event_types: Option<Vec<ActivityEventType>>,
     pub download_id: Option<String>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
@@ -266,6 +311,30 @@ pub struct ActivityHistoryFilter {
     pub library_id: Option<LibraryId>,
     #[serde(default)]
     pub media_types: Option<Vec<MediaType>>,
+    #[serde(default)]
+    pub sort_key: ActivityHistorySortKey,
+    #[serde(default = "default_sort_desc")]
+    pub sort_direction: SortDirection,
+}
+
+impl Default for ActivityHistoryFilter {
+    fn default() -> Self {
+        Self {
+            media_item_id: None,
+            version_target_id: None,
+            episode_id: None,
+            episode_ids: None,
+            event_type: None,
+            event_types: None,
+            download_id: None,
+            since: None,
+            until: None,
+            library_id: None,
+            media_types: None,
+            sort_key: ActivityHistorySortKey::Date,
+            sort_direction: SortDirection::Desc,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]

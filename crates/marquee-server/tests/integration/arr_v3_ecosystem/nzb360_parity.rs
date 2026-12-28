@@ -1129,7 +1129,33 @@ async fn m0032_arr_v3_metadata_grabbed_cfs_and_episode_joins() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(eps_after[0]["grabbed"], false);
 
-    // 3. Mark failed -> populates download_blocklist_episodes & activity_history_episodes.
+    // 3. Wave 3A FSM: imported_seeding cannot be marked failed; reset to downloading to test
+    //    episode join population on mark_tracked_download_failed.
+    assert!(matches!(
+        runtime
+            .acquisition
+            .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(td_id), true)
+            .await,
+        Err(marquee_core::CoreError::Conflict(_))
+    ));
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let mut td: tracked_downloads::ActiveModel =
+                    tracked_downloads::Entity::find_by_id(td_id)
+                        .one(tx)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into();
+                td.state = Set("downloading".to_string());
+                td.update(tx).await.unwrap();
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
     let _ = runtime
         .acquisition
         .mark_tracked_download_failed(marquee_domain::TrackedDownloadId::new(td_id), true)

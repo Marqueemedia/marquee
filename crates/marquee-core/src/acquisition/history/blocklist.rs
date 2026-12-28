@@ -14,7 +14,7 @@ use marquee_db::entities::{download_blocklist, episodes, media_items, version_ta
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{BlocklistId, DownloadProtocol, EpisodeId, MediaItemId, MediaType};
 use marquee_integrations::downloads::normalize_infohash;
-use sea_orm::sea_query::{Expr, ExprTrait, Func, JoinType, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseTransaction, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
@@ -22,7 +22,10 @@ use sea_orm::{
 
 use super::episodes::{load_blocklist_episodes_map, record_blocklist_episodes_tx};
 use crate::acquisition::AcquisitionService;
-use crate::acquisition::types::{AddBlocklistInput, BlocklistEntryView, BlocklistFilter};
+use crate::acquisition::types::{
+    AddBlocklistInput, BlocklistEntryView, BlocklistFilter, BlocklistSortKey,
+};
+use crate::read_models::SortDirection;
 use crate::acquisition::validation::{
     SQL_IN_CHUNK_SIZE, clean_opt, model_to_blocklist_view, validate_required_name,
 };
@@ -293,6 +296,38 @@ impl AcquisitionService {
         Ok(Some(view))
     }
 
+    /// Batch-loads blocklist entries (with episode links) by IDs using chunked `ReadDb` queries.
+    pub async fn get_blocklist_entries_by_ids(
+        &self,
+        ids: &[BlocklistId],
+    ) -> Result<Vec<BlocklistEntryView>, CoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut raw_ids: Vec<i64> = ids.iter().map(|id| id.as_i64()).collect();
+        raw_ids.sort_unstable();
+        raw_ids.dedup();
+        let conn = self.db.read().conn();
+        let mut items = Vec::with_capacity(raw_ids.len());
+        for chunk in raw_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let rows = download_blocklist::Entity::find()
+                .filter(download_blocklist::Column::Id.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?;
+            items.extend(rows.into_iter().map(model_to_blocklist_view));
+        }
+        let bl_ids: Vec<i64> = items.iter().map(|i| i.id.as_i64()).collect();
+        if !bl_ids.is_empty() {
+            let mut eps_map = load_blocklist_episodes_map(conn, &bl_ids).await?;
+            for item in &mut items {
+                if let Some(eps) = eps_map.remove(&item.id.as_i64()) {
+                    item.episode_ids = eps;
+                }
+            }
+        }
+        Ok(items)
+    }
+
     pub async fn list_blocklist(
         &self,
         media_item_id: Option<MediaItemId>,
@@ -320,10 +355,34 @@ impl AcquisitionService {
             .filter(cond.clone())
             .count(conn)
             .await?;
-        let rows = download_blocklist::Entity::find()
-            .filter(cond)
-            .order_by_desc(download_blocklist::Column::CreatedAt)
-            .order_by_desc(download_blocklist::Column::Id)
+        let order = match filter.sort_direction {
+            SortDirection::Asc => Order::Asc,
+            SortDirection::Desc => Order::Desc,
+        };
+        let mut query = download_blocklist::Entity::find().filter(cond);
+        query = match filter.sort_key {
+            BlocklistSortKey::Date => {
+                query.order_by(download_blocklist::Column::CreatedAt, order.clone())
+            }
+            BlocklistSortKey::SourceTitle => query.order_by(
+                Expr::expr(Func::lower(Expr::col(
+                    download_blocklist::Column::ReleaseTitle,
+                ))),
+                order.clone(),
+            ),
+            BlocklistSortKey::Indexer => query.order_by(
+                Expr::expr(Func::lower(Func::coalesce([
+                    Expr::col(download_blocklist::Column::IndexerName),
+                    Expr::val(""),
+                ]))),
+                order.clone(),
+            ),
+            BlocklistSortKey::Protocol => {
+                query.order_by(download_blocklist::Column::Protocol, order.clone())
+            }
+        };
+        let rows = query
+            .order_by(download_blocklist::Column::Id, order)
             .offset(norm.offset)
             .limit(norm.page_size)
             .all(conn)

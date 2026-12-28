@@ -12,7 +12,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, BlocklistEntryView, BlocklistFilter, PageRequest, TargetListFilter};
+use marquee_core::{
+    AppRuntime, BlocklistEntryView, BlocklistFilter, BlocklistSortKey, PageRequest, SortDirection,
+    TargetListFilter,
+};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{ScoreContext, resolve_quality_name};
 use marquee_domain::{BlocklistId, DownloadProtocol, LibraryId, MediaItemId, MediaType, VersionTargetId};
@@ -40,6 +43,7 @@ async fn scope_blocklist_filter(
         library_id: scope.library_id(),
         media_types: resolve_scope_media_types(runtime, scope).await?,
         protocols,
+        ..Default::default()
     })
 }
 
@@ -134,58 +138,70 @@ fn blocklist_entry_to_arr(
     obj
 }
 
-fn sort_blocklist_records(records: &mut [Value], q: &ArrQuery) {
-    let key = q
+async fn is_blocklist_entry_visible(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    media_item_id: Option<MediaItemId>,
+    lib_media_types: &HashMap<LibraryId, MediaType>,
+    cache: &mut HashMap<MediaItemId, bool>,
+) -> Result<bool, ArrError> {
+    if scope == ArrScope::Unified {
+        return Ok(true);
+    }
+    let Some(mid) = media_item_id else {
+        return Ok(false);
+    };
+    if let Some(&cached) = cache.get(&mid) {
+        return Ok(cached);
+    }
+    let visible = if scope.library_id().is_none() {
+        // Radarr / Sonarr scopes match list_blocklist SQL on media_items.media_type directly,
+        // so orphaned media items with 0 version_targets remain deletable.
+        match runtime.catalog.get_item(mid).await {
+            Ok(item) => scope.allows_media_type(item.media_type),
+            Err(marquee_core::CoreError::NotFound(_)) => false,
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        let summaries = list_targets_with_filter(
+            runtime,
+            TargetListFilter {
+                library_id: scope.library_id(),
+                media_item_id: Some(mid),
+                ..Default::default()
+            },
+        )
+        .await?;
+        summaries.into_iter().any(|s| {
+            lib_media_types
+                .get(&s.library_id)
+                .is_some_and(|&mt| scope.allows_library(s.library_id, mt))
+        })
+    };
+    cache.insert(mid, visible);
+    Ok(visible)
+}
+
+fn parse_blocklist_sort(q: &ArrQuery) -> (BlocklistSortKey, SortDirection) {
+    let sort_key = match q
         .sort_key()
         .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if key.is_empty() {
-        return;
-    }
-    let asc = matches!(
-        q.sort_direction()
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("ascending" | "asc")
-    );
-    records.sort_by(|a, b| {
-        let ord = match key.as_str() {
-            "date" => a
-                .get("date")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(b.get("date").and_then(Value::as_str).unwrap_or("")),
-            "sourcetitle" => a
-                .get("sourceTitle")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(
-                    &b.get("sourceTitle")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                ),
-            "indexer" => a
-                .get("indexer")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(
-                    &b.get("indexer")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                ),
-            "protocol" => a
-                .get("protocol")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(b.get("protocol").and_then(Value::as_str).unwrap_or("")),
-            _ => std::cmp::Ordering::Equal,
-        };
-        if asc { ord } else { ord.reverse() }
-    });
+        .as_deref()
+    {
+        Some("sourcetitle") => BlocklistSortKey::SourceTitle,
+        Some("indexer") => BlocklistSortKey::Indexer,
+        Some("protocol") => BlocklistSortKey::Protocol,
+        _ => BlocklistSortKey::Date,
+    };
+    let sort_direction = match q
+        .sort_direction()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ascending" | "asc") => SortDirection::Asc,
+        _ => SortDirection::Desc,
+    };
+    (sort_key, sort_direction)
 }
 
 pub async fn list_blocklist(
@@ -195,20 +211,38 @@ pub async fn list_blocklist(
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.view")?;
-    let proto_filters: Vec<DownloadProtocol> = q
+    let can_view_library = principal.has_permission("library.view");
+    let raw_protos: Vec<String> = q
         .get_strings("protocols")
         .into_iter()
         .chain(q.get_strings("protocol"))
-        .filter_map(|p| match p.to_ascii_lowercase().as_str() {
+        .collect();
+    let proto_filters: Vec<DownloadProtocol> = raw_protos
+        .iter()
+        .filter_map(|p| match p.trim().to_ascii_lowercase().as_str() {
             "1" | "usenet" => Some(DownloadProtocol::Usenet),
             "2" | "torrent" => Some(DownloadProtocol::Torrent),
             _ => None,
         })
         .collect();
-    let protocols = (!proto_filters.is_empty()).then_some(proto_filters);
-    let filter = scope_blocklist_filter(&runtime, scope, protocols).await?;
     let page_num = q.page().unwrap_or(1).max(1);
     let page_size = q.page_size().unwrap_or(20).clamp(1, 200);
+    if !raw_protos.is_empty() && proto_filters.is_empty() {
+        return Ok(Json(arr_page_response(
+            &q,
+            page_num,
+            page_size,
+            "date",
+            "descending",
+            0,
+            Vec::new(),
+        )));
+    }
+    let protocols = (!proto_filters.is_empty()).then_some(proto_filters);
+    let (sort_key, sort_direction) = parse_blocklist_sort(&q);
+    let mut filter = scope_blocklist_filter(&runtime, scope, protocols).await?;
+    filter.sort_key = sort_key;
+    filter.sort_direction = sort_direction;
     let page = runtime
         .acquisition
         .list_blocklist_filtered(
@@ -220,12 +254,16 @@ pub async fn list_blocklist(
         )
         .await?;
     let target_map = resolve_blocklist_targets(&runtime, scope, &page.items).await?;
-    let target_ids = target_map
-        .values()
-        .filter_map(|v| v.map(|(tid, _)| VersionTargetId::new(tid)));
-    let (detail_map, rf_map) = load_target_detail_and_item_map(&runtime, target_ids).await?;
+    let (detail_map, rf_map) = if can_view_library {
+        let target_ids = target_map
+            .values()
+            .filter_map(|v| v.map(|(tid, _)| VersionTargetId::new(tid)));
+        load_target_detail_and_item_map(&runtime, target_ids).await?
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
-    let mut records: Vec<Value> = page
+    let records: Vec<Value> = page
         .items
         .iter()
         .map(|entry| {
@@ -236,7 +274,6 @@ pub async fn list_blocklist(
             blocklist_entry_to_arr(entry, tid, mt, &detail_map, &rf_map, &cover_ctx)
         })
         .collect();
-    sort_blocklist_records(&mut records, &q);
     Ok(Json(arr_page_response(
         &q,
         page.page,
@@ -261,27 +298,27 @@ pub async fn delete_blocklist_item(
         .await?
         .ok_or_else(|| ArrError::not_found(format!("Blocklist item {id} not found")))?;
     if scope != ArrScope::Unified {
-        let Some(mid) = entry.media_item_id else {
-            return Err(ArrError::not_found(format!("Blocklist item {id} not found")));
+        let lib_media_types: HashMap<LibraryId, MediaType> = if scope.library_id().is_some() {
+            runtime
+                .libraries
+                .list()
+                .await?
+                .into_iter()
+                .map(|l| (l.id, l.media_type))
+                .collect()
+        } else {
+            HashMap::new()
         };
-        let libs = runtime.libraries.list().await?;
-        let lib_media_types: HashMap<LibraryId, MediaType> =
-            libs.into_iter().map(|l| (l.id, l.media_type)).collect();
-        let summaries = list_targets_with_filter(
+        let mut cache = HashMap::new();
+        if !is_blocklist_entry_visible(
             &runtime,
-            TargetListFilter {
-                library_id: scope.library_id(),
-                media_item_id: Some(mid),
-                ..Default::default()
-            },
+            scope,
+            entry.media_item_id,
+            &lib_media_types,
+            &mut cache,
         )
-        .await?;
-        let visible = summaries.into_iter().any(|s| {
-            lib_media_types
-                .get(&s.library_id)
-                .is_some_and(|&mt| scope.allows_library(s.library_id, mt))
-        });
-        if !visible {
+        .await?
+        {
             return Err(ArrError::not_found(format!("Blocklist item {id} not found")));
         }
     }
@@ -309,78 +346,81 @@ pub async fn delete_blocklist_bulk(
     ArrRequireQueueManage(principal): ArrRequireQueueManage,
     Json(body): Json<ArrQueueBulkDeleteBody>,
 ) -> Result<StatusCode, ArrError> {
+    if body.ids.is_empty() {
+        return Err(ArrError::bad_request("ids must not be empty"));
+    }
     if body.ids.len() > 200 {
         return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
     }
+    if body.ids.iter().any(|&id| id <= 0) {
+        return Err(ArrError::bad_request("ids entries must be positive integers"));
+    }
     let mut seen = HashSet::with_capacity(body.ids.len());
-    let unique_ids: Vec<i64> = body
+    let unique_ids: Vec<BlocklistId> = body
         .ids
         .into_iter()
-        .filter(|&id| id > 0 && seen.insert(id))
+        .filter(|&id| seen.insert(id))
+        .map(BlocklistId::new)
         .collect();
-    if unique_ids.is_empty() {
-        return Ok(StatusCode::OK);
-    }
 
-    let to_delete: Vec<BlocklistId> = if scope == ArrScope::Unified {
-        unique_ids.into_iter().map(BlocklistId::new).collect()
+    let entries = runtime
+        .acquisition
+        .get_blocklist_entries_by_ids(&unique_ids)
+        .await?;
+    let entry_by_id: HashMap<i64, BlocklistEntryView> = entries
+        .into_iter()
+        .map(|e| (e.id.as_i64(), e))
+        .collect();
+    let lib_media_types: HashMap<LibraryId, MediaType> = if scope.library_id().is_some() {
+        runtime
+            .libraries
+            .list()
+            .await?
+            .into_iter()
+            .map(|l| (l.id, l.media_type))
+            .collect()
     } else {
-        let libs = runtime.libraries.list().await?;
-        let lib_media_types: HashMap<LibraryId, MediaType> =
-            libs.into_iter().map(|l| (l.id, l.media_type)).collect();
-        let mut item_visible: HashMap<MediaItemId, bool> = HashMap::new();
-        let mut allowed = Vec::new();
-        for id in unique_ids {
-            let Some(entry) = runtime
-                .acquisition
-                .get_blocklist_entry(BlocklistId::new(id))
-                .await?
-            else {
-                continue;
-            };
-            let Some(mid) = entry.media_item_id else {
-                continue;
-            };
-            let visible = if let Some(&cached) = item_visible.get(&mid) {
-                cached
-            } else {
-                let summaries = list_targets_with_filter(
-                    &runtime,
-                    TargetListFilter {
-                        library_id: scope.library_id(),
-                        media_item_id: Some(mid),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                let ok = summaries.into_iter().any(|s| {
-                    lib_media_types
-                        .get(&s.library_id)
-                        .is_some_and(|&mt| scope.allows_library(s.library_id, mt))
-                });
-                item_visible.insert(mid, ok);
-                ok
-            };
-            if visible {
-                allowed.push(BlocklistId::new(id));
-            }
-        }
-        allowed
+        HashMap::new()
     };
+    let mut item_visible_cache: HashMap<MediaItemId, bool> = HashMap::new();
+    for &bid in &unique_ids {
+        let Some(entry) = entry_by_id.get(&bid.as_i64()) else {
+            return Err(ArrError::not_found(format!(
+                "Blocklist item {} not found",
+                bid.as_i64()
+            )));
+        };
+        if !is_blocklist_entry_visible(
+            &runtime,
+            scope,
+            entry.media_item_id,
+            &lib_media_types,
+            &mut item_visible_cache,
+        )
+        .await?
+        {
+            return Err(ArrError::not_found(format!(
+                "Blocklist item {} not found",
+                bid.as_i64()
+            )));
+        }
+    }
 
     let deleted = runtime
         .acquisition
-        .delete_blocklist_entries(&to_delete)
+        .delete_blocklist_entries(&unique_ids)
         .await?;
-    let _ = runtime
-        .auth
-        .record_audit(
-            Some(principal.user_id),
-            "downloads.blocklist_bulk_deleted",
-            None,
-            audit_ctx,
-            Some(json!({ "deleted": deleted, "via": "arr_v3", "scope": scope.scope_tag() })),
-        )
-        .await;
+    if deleted > 0 {
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "downloads.blocklist_bulk_deleted",
+                None,
+                audit_ctx,
+                Some(json!({ "deleted": deleted, "via": "arr_v3", "scope": scope.scope_tag() })),
+            )
+            .await;
+    }
     Ok(StatusCode::OK)
 }

@@ -1963,3 +1963,391 @@ async fn arr_v3_slice2c_release_strict_ids_indexer_cache_bulk_queue_and_audit() 
         marquee_domain::DelayedGrabState::Cancelled
     );
 }
+
+#[tokio::test]
+async fn arr_v3_slice3c_rbac_embed_bulk_blocklist_sort_and_radarr_events() {
+    use chrono::{Duration, Utc};
+    use marquee_db::entities::activity_history;
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, Set};
+    use marquee_domain::DownloadProtocol;
+
+    let (dir, runtime, app, admin, admin_key) =
+        boot_admin_env("arr_v3_slice3c.sqlite", ProxyConfig::default()).await;
+    let (_, queue_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "Slice3CQueueOnly",
+            Some(vec!["queue.view".into()]),
+        )
+        .await
+        .unwrap();
+
+    let movies_lib = create_test_lib(&dir, &runtime, "Movies3C", "movies_3c", MediaType::Movie).await;
+    let tv_lib = create_test_lib(&dir, &runtime, "TV3C", "tv_3c", MediaType::Series).await;
+    let movie_item = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Slice3C Movie".into(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".into()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "330001".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let movie_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_item.id,
+            library_id: movies_lib.id,
+            root_folder_id: movies_lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "Slice3C Movie (2025)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let show_item = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Slice3C Show".into(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".into()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".into()),
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "330002".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let _show_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show_item.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "Slice3C Show (2025)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let bl_alpha = runtime
+        .acquisition
+        .add_blocklist_entry(marquee_core::AddBlocklistInput {
+            media_item_id: Some(movie_item.id),
+            episode_ids: vec![],
+            indexer_name: Some("IdxB".into()),
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Alpha.Movie.2025.1080p".into(),
+            download_id: None,
+            reason: "bad alpha".into(),
+        })
+        .await
+        .unwrap();
+    let bl_zeta = runtime
+        .acquisition
+        .add_blocklist_entry(marquee_core::AddBlocklistInput {
+            media_item_id: Some(movie_item.id),
+            episode_ids: vec![],
+            indexer_name: Some("IdxA".into()),
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Zeta.Movie.2025.1080p".into(),
+            download_id: None,
+            reason: "bad zeta".into(),
+        })
+        .await
+        .unwrap();
+    let bl_show = runtime
+        .acquisition
+        .add_blocklist_entry(marquee_core::AddBlocklistInput {
+            media_item_id: Some(show_item.id),
+            episode_ids: vec![],
+            indexer_name: Some("IdxC".into()),
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Show.S01E01.1080p".into(),
+            download_id: None,
+            reason: "bad show".into(),
+        })
+        .await
+        .unwrap();
+
+    let t0 = Utc::now().fixed_offset() - Duration::hours(3);
+    let t1 = t0 + Duration::hours(1);
+    let t2 = t0 + Duration::hours(2);
+    runtime
+        .db
+        .write_tx(|tx| {
+            let mid = movie_item.id.as_i64();
+            let tid = movie_target.summary.id.as_i64();
+            Box::pin(async move {
+                activity_history::ActiveModel {
+                    event_type: Set("deleted".into()),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(tid)),
+                    source_title: Set("Hist.Deleted.2025".into()),
+                    details_json: Set("{}".into()),
+                    created_at: Set(t0),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history::ActiveModel {
+                    event_type: Set("imported".into()),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(tid)),
+                    source_title: Set("Hist.Imported.2025".into()),
+                    details_json: Set("{}".into()),
+                    created_at: Set(t1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history::ActiveModel {
+                    event_type: Set("relocated".into()),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(tid)),
+                    source_title: Set("Hist.Relocated.2025".into()),
+                    details_json: Set("{}".into()),
+                    created_at: Set(t2),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. queue.view-only caller does NOT receive embedded movie/host path payloads;
+    //    admin (queue.view + library.view) DOES.
+    let (st, bl_qo) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/blocklist",
+        Some(&queue_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(bl_qo["records"][0].get("movie").is_none());
+    let (st, bl_admin) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/blocklist",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(bl_admin["records"][0].get("movie").is_some());
+
+    let (st, hist_qo) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/history?includeMovie=true",
+        Some(&queue_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hist_qo["pageSize"], 20);
+    assert!(hist_qo["records"][0].get("movie").is_none());
+
+    // 2. Invalid protocols filter returns empty page (never drops filter).
+    let (st, bl_invalid) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/blocklist?protocols=bogus",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bl_invalid["totalRecords"], 0);
+
+    // 3. Cross-page SQL sorting on /blocklist and /history.
+    let (st, bl_p1) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/blocklist?sortKey=sourceTitle&sortDirection=ascending&page=1&pageSize=1",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bl_p1["records"][0]["sourceTitle"], "Alpha.Movie.2025.1080p");
+    let (st, bl_p2) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/blocklist?sortKey=sourceTitle&sortDirection=ascending&page=2&pageSize=1",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bl_p2["records"][0]["sourceTitle"], "Zeta.Movie.2025.1080p");
+
+    let (st, h_asc_p1) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/history?sortKey=date&sortDirection=ascending&page=1&pageSize=1",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_asc_p1["records"][0]["sourceTitle"], "Hist.Deleted.2025");
+
+    // 4. Radarr numeric eventType mapping (6=Deleted, 7=Imported, 8=Relocated) + /history/since validation.
+    for (evt, expected) in [
+        ("6", "Hist.Deleted.2025"),
+        ("7", "Hist.Imported.2025"),
+        ("8", "Hist.Relocated.2025"),
+    ] {
+        let (st, resp) = arr_req(
+            &app,
+            Method::GET,
+            &format!("/radarr/api/v3/history?eventType={evt}"),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["totalRecords"], 1, "eventType={evt}: {resp}");
+        assert_eq!(resp["records"][0]["sourceTitle"], expected);
+    }
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/history/since?date=2026-05-01garbage",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let naive_dt = (t1 + Duration::minutes(1)).naive_utc().format("%Y-%m-%dT%H:%M:%S");
+    let (st, since_ok) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/history/since?date={naive_dt}"),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(since_ok.as_array().unwrap().len(), 1);
+    assert_eq!(since_ok[0]["sourceTitle"], "Hist.Relocated.2025");
+
+    // 5. Strict 4-case DELETE /radarr/api/v3/blocklist/bulk contract.
+    for bad in [
+        json!({ "ids": [] }),
+        json!({ "ids": [-1] }),
+        json!({ "ids": [bl_alpha.id.as_i64(), -1] }),
+    ] {
+        let (st, _) = arr_req(
+            &app,
+            Method::DELETE,
+            "/radarr/api/v3/blocklist/bulk",
+            Some(&admin_key),
+            Some(bad),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/blocklist/bulk",
+        Some(&admin_key),
+        Some(json!({ "ids": [999_999_999] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // Foreign series ID mixed with valid movie ID -> atomic 404 (movie entry survives!).
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/blocklist/bulk",
+        Some(&admin_key),
+        Some(json!({ "ids": [bl_alpha.id.as_i64(), bl_show.id.as_i64()] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(
+        runtime
+            .acquisition
+            .get_blocklist_entry(bl_alpha.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "valid entry must NOT be deleted on atomic 404"
+    );
+    // Duplicate valid IDs deduplicate and delete cleanly.
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/blocklist/bulk",
+        Some(&admin_key),
+        Some(json!({ "ids": [bl_alpha.id.as_i64(), bl_alpha.id.as_i64(), bl_zeta.id.as_i64()] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        runtime
+            .acquisition
+            .get_blocklist_entry(bl_alpha.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

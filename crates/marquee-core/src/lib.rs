@@ -48,20 +48,18 @@ pub use marquee_integrations::http::{
 };
 pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
-    AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
-    AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, CachedSearchRelease, CdhCycleSummary,
-    CdhFallbackSearchSpec,
-    DelayedProcessSummary, DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView,
-    GrabOutcome, GrabReleaseRequest,
-    IndexerSearchTelemetry, IndexerView,
-    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
-    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView,
-    ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult, PushReleaseOutcome,
-    PushReleaseRequest, QueueEntryView, QueueStatusView,
-    RemotePathMappingView, RssSyncSummary,
+    AcquisitionService, ActivityHistoryFilter, ActivityHistorySortKey, ActivityHistoryView,
+    AddBlocklistInput, AutoSearchOutcome, BlocklistEntryView, BlocklistFilter, BlocklistSortKey,
+    CachedSearchRelease, CdhCycleSummary, CdhFallbackSearchSpec, DelayedProcessSummary,
+    DownloadClientView, DownloadedPathScanRequest, EvaluatedReleaseView, GrabOutcome,
+    GrabReleaseRequest, IndexerSearchTelemetry, IndexerView, JOB_COMPLETED_DOWNLOAD_HANDLING,
+    JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
+    JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView, ProwlarrConfigView,
+    ProwlarrSyncSummary, ProwlarrTestResult, PushReleaseOutcome, PushReleaseRequest,
+    QueueEntryView, QueueStatusView, RemotePathMappingView, RssSyncSummary,
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
-    SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler, TargetSearchResult,
-    TrackedDownloadView,
+    SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler,
+    TargetSearchResult, TrackedDownloadView,
 };
 pub use artwork::{
     ArtworkCacheStats, ArtworkService, ArtworkSyncJobHandler, JOB_ARTWORK_SYNC, MediaArtworkRevs,

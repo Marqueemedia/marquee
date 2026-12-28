@@ -62,6 +62,14 @@ impl EmbedOptions {
         }
     }
 
+    pub(super) fn gated(self, allow_library_embed: bool) -> Self {
+        if allow_library_embed {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
     pub(super) fn any(self) -> bool {
         self.include_movie || self.include_series || self.include_episode
     }

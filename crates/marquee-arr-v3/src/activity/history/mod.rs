@@ -17,11 +17,11 @@ use serde_json::{Value, json};
 
 use marquee_core::jobs::target_search_scoped_dedup_key;
 use marquee_core::{
-    ActivityHistoryFilter, ActivityHistoryView, AppRuntime, EnqueueJobRequest, JOB_TARGET_SEARCH,
-    PageRequest,
+    ActivityHistoryFilter, ActivityHistorySortKey, ActivityHistoryView, AppRuntime,
+    EnqueueJobRequest, JOB_TARGET_SEARCH, PageRequest, SortDirection,
 };
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, EpisodeId, MediaType, QueueClass, VersionTargetId,
+    ActivityHistoryId, EpisodeId, MediaType, QueueClass, VersionTargetId,
 };
 
 use crate::media::load_scoped_target_and_item;
@@ -38,11 +38,39 @@ use mapping::{
 
 const MAX_HISTORY_FILTER_SCAN_PAGES: u64 = 20;
 
+async fn scope_is_movie(runtime: &AppRuntime, scope: ArrScope) -> Result<Option<bool>, ArrError> {
+    match scope {
+        ArrScope::Radarr => Ok(Some(true)),
+        ArrScope::Sonarr => Ok(Some(false)),
+        ArrScope::Library(lib_id) => {
+            let lib = runtime.libraries.get(lib_id).await?;
+            Ok(Some(lib.media_type == MediaType::Movie))
+        }
+        ArrScope::Unified => Ok(None),
+    }
+}
+
+fn parse_history_sort(q: &ArrQuery) -> (ActivityHistorySortKey, SortDirection) {
+    let sort_key = match q.sort_key().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("sourcetitle") => ActivityHistorySortKey::SourceTitle,
+        Some("eventtype") => ActivityHistorySortKey::EventType,
+        Some("downloadid") => ActivityHistorySortKey::DownloadId,
+        _ => ActivityHistorySortKey::Date,
+    };
+    let sort_direction = match q
+        .sort_direction()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ascending" | "asc") => SortDirection::Asc,
+        _ => SortDirection::Desc,
+    };
+    (sort_key, sort_direction)
+}
+
 async fn fetch_filtered_history(
     runtime: &AppRuntime,
     base_filter: ActivityHistoryFilter,
-    episode_ids: Option<&HashSet<i64>>,
-    event_types: &HashSet<ActivityEventType>,
     download_id: Option<&str>,
     since: Option<DateTime<Utc>>,
 ) -> Result<Vec<ActivityHistoryView>, ArrError> {
@@ -65,16 +93,6 @@ async fn fetch_filtered_history(
             {
                 stop_older = true;
                 break;
-            }
-            if let Some(allow_eps) = episode_ids
-                && !(h.episode_ids.iter().any(|e| allow_eps.contains(&e.as_i64()))
-                    || h.episode_id
-                        .is_some_and(|e| allow_eps.contains(&e.as_i64())))
-            {
-                continue;
-            }
-            if !event_types.is_empty() && !event_types.contains(&h.event_type) {
-                continue;
             }
             if let Some(dl_id) = download_id
                 && !flatten_arr_history_data(&h).1.eq_ignore_ascii_case(dl_id)
@@ -99,18 +117,26 @@ async fn paginate_filtered_history_response(
     page_size: u64,
     filtered: Vec<ActivityHistoryView>,
     embed: EmbedOptions,
+    allow_paths: bool,
     queried_episode_ids: Option<&HashSet<i64>>,
 ) -> Result<Json<Value>, ArrError> {
     let total = filtered.len() as u64;
+    let mut records = format_history_records(
+        runtime,
+        scope,
+        filtered,
+        embed,
+        allow_paths,
+        queried_episode_ids,
+    )
+    .await?;
+    sort_history_records(&mut records, q);
     let offset = usize::try_from((page_num - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let slice: Vec<ActivityHistoryView> = filtered
+    let page_records: Vec<Value> = records
         .into_iter()
         .skip(offset)
         .take(page_size as usize)
         .collect();
-    let mut records =
-        format_history_records(runtime, scope, slice, embed, queried_episode_ids).await?;
-    sort_history_records(&mut records, q);
     Ok(Json(arr_page_response(
         q,
         page_num,
@@ -118,7 +144,7 @@ async fn paginate_filtered_history_response(
         "date",
         "descending",
         total,
-        records,
+        page_records,
     )))
 }
 
@@ -136,8 +162,15 @@ pub async fn list_history(
     if let Some(eid) = q.get_i64("episodeId").filter(|v| *v > 0) {
         episode_ids.get_or_insert_with(HashSet::new).insert(eid);
     }
+    let is_movie_scope = if movie_id.is_some() {
+        Some(true)
+    } else if series_id.is_some() || episode_ids.is_some() {
+        Some(false)
+    } else {
+        scope_is_movie(&runtime, scope).await?
+    };
     let raw_events = q.get_strings("eventType");
-    let event_types = parse_event_type_filters(&raw_events);
+    let event_types = parse_event_type_filters(&raw_events, is_movie_scope);
 
     let page_num = q.page().unwrap_or(1).max(1);
     let page_size = q.page_size().unwrap_or(20).clamp(1, 200);
@@ -153,6 +186,10 @@ pub async fn list_history(
         )))
     };
 
+    if !raw_events.is_empty() && event_types.is_empty() {
+        return empty_page();
+    }
+
     let version_target_id = movie_id.or(series_id).map(VersionTargetId::new);
     let mut media_types = scope_media_types(scope);
     if movie_id.is_some() {
@@ -167,113 +204,82 @@ pub async fn list_history(
         media_types = Some(vec![MediaType::Series, MediaType::Anime]);
     }
 
+    let (sort_key, sort_direction) = parse_history_sort(&q);
     let base_filter = ActivityHistoryFilter {
         version_target_id,
-        episode_id: episode_ids
+        episode_ids: episode_ids
             .as_ref()
-            .filter(|s| s.len() == 1)
-            .and_then(|s| s.iter().next().copied())
-            .map(EpisodeId::new),
-        event_type: (event_types.len() == 1).then(|| *event_types.iter().next().unwrap()),
+            .map(|s| s.iter().copied().map(EpisodeId::new).collect()),
+        event_types: (!event_types.is_empty()).then(|| event_types.iter().copied().collect()),
         download_id: download_id.clone(),
         library_id: scope.library_id(),
         media_types,
+        sort_key,
+        sort_direction,
         ..Default::default()
     };
 
-    let embed = EmbedOptions::from_query(&q);
-    let needs_in_memory_filter = episode_ids.as_ref().is_some_and(|s| s.len() > 1)
-        || event_types.len() > 1
-        || (!raw_events.is_empty() && event_types.is_empty());
-
-    if !needs_in_memory_filter {
-        let page = runtime
-            .acquisition
-            .list_activity_history(
-                base_filter.clone(),
-                PageRequest {
-                    page: q.page(),
-                    page_size: q.page_size(),
-                },
-            )
-            .await?;
-        if page.total == 0
-            && let Some(ref dl_id) = download_id
-        {
-            // Fall back to bounded scan for historical/pruned rows whose tracked_download_id
-            // became NULL while external_id remained inside details_json.
-            let filtered = fetch_filtered_history(
-                &runtime,
-                ActivityHistoryFilter {
-                    download_id: None,
-                    ..base_filter
-                },
-                episode_ids.as_ref(),
-                &event_types,
-                Some(dl_id.as_str()),
-                None,
-            )
-            .await?;
-            return paginate_filtered_history_response(
-                &runtime,
-                scope,
-                &q,
-                page_num,
-                page_size,
-                filtered,
-                embed,
-                episode_ids.as_ref(),
-            )
-            .await;
-        }
-        let mut records = format_history_records(
-            &runtime,
-            scope,
-            page.items,
-            embed,
-            episode_ids.as_ref(),
+    let can_view_library = principal.has_permission("library.view");
+    let embed = EmbedOptions::from_query(&q).gated(can_view_library);
+    let page = runtime
+        .acquisition
+        .list_activity_history(
+            base_filter.clone(),
+            PageRequest {
+                page: Some(page_num),
+                page_size: Some(page_size),
+            },
         )
         .await?;
-        sort_history_records(&mut records, &q);
-        return Ok(Json(arr_page_response(
+    if page.total == 0
+        && let Some(ref dl_id) = download_id
+    {
+        // Fall back to bounded scan for historical/pruned rows whose tracked_download_id
+        // became NULL while external_id remained inside details_json. Always scan newest-first
+        // so caller sortKey/sortDirection cannot skip recent pruned rows.
+        let filtered = fetch_filtered_history(
+            &runtime,
+            ActivityHistoryFilter {
+                download_id: None,
+                sort_key: ActivityHistorySortKey::Date,
+                sort_direction: SortDirection::Desc,
+                ..base_filter
+            },
+            Some(dl_id.as_str()),
+            None,
+        )
+        .await?;
+        return paginate_filtered_history_response(
+            &runtime,
+            scope,
             &q,
-            page.page,
-            page.page_size,
-            "date",
-            "descending",
-            page.total,
-            records,
-        )));
+            page_num,
+            page_size,
+            filtered,
+            embed,
+            can_view_library,
+            episode_ids.as_ref(),
+        )
+        .await;
     }
-
-    if !raw_events.is_empty() && event_types.is_empty() {
-        return empty_page();
-    }
-
-    let filtered = fetch_filtered_history(
-        &runtime,
-        ActivityHistoryFilter {
-            event_type: None,
-            download_id: None,
-            ..base_filter
-        },
-        episode_ids.as_ref(),
-        &event_types,
-        download_id.as_deref(),
-        None,
-    )
-    .await?;
-    paginate_filtered_history_response(
+    let records = format_history_records(
         &runtime,
         scope,
-        &q,
-        page_num,
-        page_size,
-        filtered,
+        page.items,
         embed,
+        can_view_library,
         episode_ids.as_ref(),
     )
-    .await
+    .await?;
+    Ok(Json(arr_page_response(
+        &q,
+        page.page,
+        page.page_size,
+        "date",
+        "descending",
+        page.total,
+        records,
+    )))
 }
 
 pub async fn list_history_since(
@@ -287,8 +293,9 @@ pub async fn list_history_since(
         Some(raw) => parse_since_datetime(raw)?,
         None => Utc::now() - Duration::days(1),
     };
+    let is_movie_scope = scope_is_movie(&runtime, scope).await?;
     let raw_events = q.get_strings("eventType");
-    let event_types = parse_event_type_filters(&raw_events);
+    let event_types = parse_event_type_filters(&raw_events, is_movie_scope);
     if !raw_events.is_empty() && event_types.is_empty() {
         return Ok(Json(Value::Array(Vec::new())));
     }
@@ -297,18 +304,18 @@ pub async fn list_history_since(
         ActivityHistoryFilter {
             library_id: scope.library_id(),
             media_types: scope_media_types(scope),
+            event_types: (!event_types.is_empty()).then(|| event_types.iter().copied().collect()),
             since: Some(since),
             ..Default::default()
         },
         None,
-        &event_types,
-        None,
         Some(since),
     )
     .await?;
+    let can_view_library = principal.has_permission("library.view");
+    let embed = EmbedOptions::from_query(&q).gated(can_view_library);
     let records =
-        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q), None)
-            .await?;
+        format_history_records(&runtime, scope, filtered, embed, can_view_library, None).await?;
     Ok(Json(Value::Array(records)))
 }
 
@@ -332,7 +339,7 @@ pub async fn list_history_movie(
     )
     .await?;
     let raw_events = q.get_strings("eventType");
-    let event_types = parse_event_type_filters(&raw_events);
+    let event_types = parse_event_type_filters(&raw_events, Some(true));
     if !raw_events.is_empty() && event_types.is_empty() {
         return Ok(Json(Value::Array(Vec::new())));
     }
@@ -342,17 +349,17 @@ pub async fn list_history_movie(
             version_target_id: Some(detail.summary.id),
             library_id: Some(detail.summary.library_id),
             media_types: Some(vec![MediaType::Movie]),
+            event_types: (!event_types.is_empty()).then(|| event_types.iter().copied().collect()),
             ..Default::default()
         },
-        None,
-        &event_types,
         None,
         None,
     )
     .await?;
+    let can_view_library = principal.has_permission("library.view");
+    let embed = EmbedOptions::from_query(&q).gated(can_view_library);
     let records =
-        format_history_records(&runtime, scope, filtered, EmbedOptions::from_query(&q), None)
-            .await?;
+        format_history_records(&runtime, scope, filtered, embed, can_view_library, None).await?;
     Ok(Json(Value::Array(records)))
 }
 
@@ -383,8 +390,11 @@ pub async fn list_history_series(
             .map(|e| e.episode_id.as_i64())
             .collect()
     });
+    if season_ep_filter.as_ref().is_some_and(HashSet::is_empty) {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
     let raw_events = q.get_strings("eventType");
-    let event_types = parse_event_type_filters(&raw_events);
+    let event_types = parse_event_type_filters(&raw_events, Some(false));
     if !raw_events.is_empty() && event_types.is_empty() {
         return Ok(Json(Value::Array(Vec::new())));
     }
@@ -394,19 +404,24 @@ pub async fn list_history_series(
             version_target_id: Some(detail.summary.id),
             library_id: Some(detail.summary.library_id),
             media_types: Some(vec![MediaType::Series, MediaType::Anime]),
+            episode_ids: season_ep_filter
+                .as_ref()
+                .map(|s| s.iter().copied().map(EpisodeId::new).collect()),
+            event_types: (!event_types.is_empty()).then(|| event_types.iter().copied().collect()),
             ..Default::default()
         },
-        season_ep_filter.as_ref(),
-        &event_types,
         None,
         None,
     )
     .await?;
+    let can_view_library = principal.has_permission("library.view");
+    let embed = EmbedOptions::from_query(&q).gated(can_view_library);
     let records = format_history_records(
         &runtime,
         scope,
         filtered,
-        EmbedOptions::from_query(&q),
+        embed,
+        can_view_library,
         season_ep_filter.as_ref(),
     )
     .await?;
@@ -512,6 +527,7 @@ pub async fn mark_history_failed(
 mod tests {
     use super::mapping::history_event_type_to_arr;
     use super::*;
+    use marquee_domain::ActivityEventType;
 
     #[test]
     fn history_event_types_emit_exact_arr_camel_case() {
@@ -550,11 +566,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_event_type_filters_accepts_arr_strings_and_integers() {
-        let s = parse_event_type_filters(&["1".to_string(), "downloadFolderImported".to_string()]);
+    fn parse_event_type_filters_accepts_arr_strings_and_scope_aware_integers() {
+        let s = parse_event_type_filters(
+            &["1".to_string(), "downloadFolderImported".to_string()],
+            Some(false),
+        );
         assert!(s.contains(&ActivityEventType::Grabbed));
         assert!(s.contains(&ActivityEventType::Imported));
         assert!(s.contains(&ActivityEventType::Upgraded));
         assert!(!s.contains(&ActivityEventType::Deleted));
+
+        // Radarr integer mapping: 6=MovieFileDeleted, 7=MovieFolderImported, 8=MovieFileRenamed.
+        let r6 = parse_event_type_filters(&["6".to_string()], Some(true));
+        assert_eq!(r6, HashSet::from([ActivityEventType::Deleted]));
+        let r7 = parse_event_type_filters(&["7".to_string()], Some(true));
+        assert_eq!(
+            r7,
+            HashSet::from([ActivityEventType::Imported, ActivityEventType::Upgraded])
+        );
+        let r8 = parse_event_type_filters(&["8".to_string()], Some(true));
+        assert_eq!(r8, HashSet::from([ActivityEventType::Relocated]));
+
+        // Sonarr integer mapping: 5=EpisodeFileDeleted, 6=EpisodeFileRenamed.
+        let s5 = parse_event_type_filters(&["5".to_string()], Some(false));
+        assert_eq!(s5, HashSet::from([ActivityEventType::Deleted]));
+        let s6 = parse_event_type_filters(&["6".to_string()], Some(false));
+        assert_eq!(s6, HashSet::from([ActivityEventType::Relocated]));
     }
 }

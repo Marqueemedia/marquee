@@ -121,7 +121,8 @@ pub async fn list_queue(
     );
     sort_scoped_queue_rows(&mut rows, &q);
 
-    let embed = EmbedOptions::from_query(&q);
+    let can_view_library = principal.has_permission("library.view");
+    let embed = EmbedOptions::from_query(&q).gated(can_view_library);
     let total = rows.len() as u64;
     let page = q.page().unwrap_or(1).max(1);
     let page_size = q.page_size().unwrap_or(20).clamp(1, 200);
@@ -146,13 +147,21 @@ pub async fn list_queue(
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let records: Vec<Value> = page_slice
         .into_iter()
-        .map(|row| match row {
-            ScopedQueueRow::Live(entry, mt) => {
-                queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, &cover_ctx)
+        .map(|row| {
+            let mut rec = match row {
+                ScopedQueueRow::Live(entry, mt) => {
+                    queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, &cover_ctx)
+                }
+                ScopedQueueRow::Delayed(d, mt) => {
+                    delayed_grab_to_arr(d, mt, embed, &detail_map, &rf_map, &cover_ctx)
+                }
+            };
+            if !can_view_library
+                && let Some(map) = rec.as_object_mut()
+            {
+                map.remove("outputPath");
             }
-            ScopedQueueRow::Delayed(d, mt) => {
-                delayed_grab_to_arr(d, mt, embed, &detail_map, &rf_map, &cover_ctx)
-            }
+            rec
         })
         .collect();
     Ok(Json(arr_page_response(
@@ -391,7 +400,8 @@ pub async fn queue_details(
             )
             .collect();
     filter_rows_by_query(&mut rows, &movie_ids, &series_ids, &episode_ids, &[]);
-    let embed = EmbedOptions::from_query(&q);
+    let can_view_library = principal.has_permission("library.view");
+    let embed = EmbedOptions::from_query(&q).gated(can_view_library);
     let needs_series_meta = rows.iter().any(|r| match r {
         ScopedQueueRow::Live(_, mt) => matches!(mt, Some(MediaType::Series | MediaType::Anime)),
         ScopedQueueRow::Delayed(_, mt) => matches!(mt, MediaType::Series | MediaType::Anime),
@@ -405,13 +415,21 @@ pub async fn queue_details(
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|row| match row {
-                ScopedQueueRow::Live(entry, mt) => {
-                    queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, &cover_ctx)
+            .map(|row| {
+                let mut rec = match row {
+                    ScopedQueueRow::Live(entry, mt) => {
+                        queue_entry_to_arr(entry, mt, embed, &detail_map, &rf_map, &cover_ctx)
+                    }
+                    ScopedQueueRow::Delayed(d, mt) => {
+                        delayed_grab_to_arr(d, mt, embed, &detail_map, &rf_map, &cover_ctx)
+                    }
+                };
+                if !can_view_library
+                    && let Some(map) = rec.as_object_mut()
+                {
+                    map.remove("outputPath");
                 }
-                ScopedQueueRow::Delayed(d, mt) => {
-                    delayed_grab_to_arr(d, mt, embed, &detail_map, &rf_map, &cover_ctx)
-                }
+                rec
             })
             .collect(),
     )))

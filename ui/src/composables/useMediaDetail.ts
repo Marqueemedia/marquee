@@ -265,13 +265,21 @@ export function useMediaDetail(
       itemHistory.value = [];
       itemHistoryTotal.value = 0;
       itemHistoryHasMore.value = false;
+      loadingMoreHistory.value = false;
       return;
     }
     const numericId = Number(itemId);
+    if (!Number.isInteger(numericId) || numericId <= 0) {
+      itemHistory.value = [];
+      itemHistoryTotal.value = 0;
+      itemHistoryHasMore.value = false;
+      loadingMoreHistory.value = false;
+      return;
+    }
     loadingMoreHistory.value = true;
     try {
       const res = await listHistory({
-        media_item_id: Number.isFinite(numericId) ? numericId : undefined,
+        media_item_id: numericId,
         page,
         page_size: 10,
       });

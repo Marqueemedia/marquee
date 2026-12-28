@@ -31,11 +31,11 @@ pub use search::{
 };
 pub use prowlarr::check_prowlarr_secret_origin_binding;
 pub use types::{
-    ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
-    BlocklistFilter, DownloadClientView, IndexerView, MarkFailedResult, ProwlarrConfigView,
-    ProwlarrSyncSummary, ProwlarrTestResult, QueueStatusView, RemotePathMappingView,
-    SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
-    SaveRemotePathMappingInput,
+    ActivityHistoryFilter, ActivityHistorySortKey, ActivityHistoryView, AddBlocklistInput,
+    BlocklistEntryView, BlocklistFilter, BlocklistSortKey, DownloadClientView, IndexerView,
+    MarkFailedResult, ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult,
+    QueueStatusView, RemotePathMappingView, SaveDownloadClientInput, SaveIndexerInput,
+    SaveProwlarrConfigInput, SaveRemotePathMappingInput,
 };
 
 pub(crate) use validation::{

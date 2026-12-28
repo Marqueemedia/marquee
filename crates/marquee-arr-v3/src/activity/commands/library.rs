@@ -74,6 +74,7 @@ pub(super) async fn handle_clear_blocklist_command(
             library_id: effective_scope.library_id(),
             media_types: crate::resolve_scope_media_types(runtime, effective_scope).await?,
             protocols: None,
+            ..Default::default()
         };
         runtime.acquisition.clear_blocklist_filtered(filter).await?
     };

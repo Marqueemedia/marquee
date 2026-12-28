@@ -23,7 +23,7 @@ use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, DownloadState, EpisodeId,
     MediaItemId, MediaType, TrackedDownloadId, VersionTargetId,
 };
-use sea_orm::sea_query::{Expr, ExprTrait, Func, JoinType, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -33,7 +33,11 @@ use serde_json::json;
 use crate::error::CoreError;
 
 use super::AcquisitionService;
-use super::types::{ActivityHistoryFilter, ActivityHistoryView, MarkFailedResult, QueueStatusView};
+use super::types::{
+    ActivityHistoryFilter, ActivityHistorySortKey, ActivityHistoryView, MarkFailedResult,
+    QueueStatusView,
+};
+use crate::read_models::SortDirection;
 use super::validation::{SQL_IN_CHUNK_SIZE, model_to_history_view};
 pub(in crate::acquisition) use blocklist::{BlocklistMatcher, find_existing_blocklist_id_tx};
 use episodes::{
@@ -79,20 +83,172 @@ impl AcquisitionService {
         if let Some(tid) = filter.version_target_id {
             cond = cond.add(activity_history::Column::VersionTargetId.eq(tid.as_i64()));
         }
-        if let Some(ep_id) = filter.episode_id {
-            let ep_sub = Query::select()
-                .column(activity_history_episodes::Column::ActivityHistoryId)
-                .from(activity_history_episodes::Entity)
-                .and_where(activity_history_episodes::Column::EpisodeId.eq(ep_id.as_i64()))
-                .to_owned();
-            cond = cond.add(
-                Condition::any()
-                    .add(activity_history::Column::EpisodeId.eq(ep_id.as_i64()))
-                    .add(activity_history::Column::Id.in_subquery(ep_sub)),
-            );
+        // Combine episode_id and episode_ids (short-circuiting on explicit empty episode_ids).
+        if filter.episode_id.is_none()
+            && filter
+                .episode_ids
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        {
+            return Ok(Paginated::new(Vec::new(), norm, 0));
         }
+        let mut combined_ep_ids: Vec<i64> = Vec::new();
+        if let Some(ep_id) = filter.episode_id {
+            combined_ep_ids.push(ep_id.as_i64());
+        }
+        if let Some(ref eids) = filter.episode_ids {
+            combined_ep_ids.extend(eids.iter().map(|e| e.as_i64()));
+        }
+        combined_ep_ids.sort_unstable();
+        combined_ep_ids.dedup();
+        if !combined_ep_ids.is_empty() {
+            if combined_ep_ids.len() <= 400 {
+                let ep_sub = Query::select()
+                    .column(activity_history_episodes::Column::ActivityHistoryId)
+                    .from(activity_history_episodes::Entity)
+                    .and_where(
+                        activity_history_episodes::Column::EpisodeId
+                            .is_in(combined_ep_ids.clone()),
+                    )
+                    .to_owned();
+                cond = cond.add(
+                    Condition::any()
+                        .add(activity_history::Column::EpisodeId.is_in(combined_ep_ids))
+                        .add(activity_history::Column::Id.in_subquery(ep_sub)),
+                );
+            } else {
+                // Pre-resolve matching history IDs in separate chunked queries so bind count
+                // stays well under SQLite's 999-parameter cap even for huge episode lists.
+                let mut matched_hids: HashSet<i64> = HashSet::new();
+                for chunk in combined_ep_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                    let c = chunk.to_vec();
+                    let direct: Vec<i64> = activity_history::Entity::find()
+                        .select_only()
+                        .column(activity_history::Column::Id)
+                        .filter(activity_history::Column::EpisodeId.is_in(c.clone()))
+                        .into_tuple()
+                        .all(conn)
+                        .await?;
+                    matched_hids.extend(direct);
+                    let via_join: Vec<i64> = activity_history_episodes::Entity::find()
+                        .select_only()
+                        .column(activity_history_episodes::Column::ActivityHistoryId)
+                        .filter(activity_history_episodes::Column::EpisodeId.is_in(c))
+                        .into_tuple()
+                        .all(conn)
+                        .await?;
+                    matched_hids.extend(via_join);
+                }
+                if matched_hids.is_empty() {
+                    return Ok(Paginated::new(Vec::new(), norm, 0));
+                }
+                let mut sorted_hids: Vec<i64> = matched_hids.into_iter().collect();
+                sorted_hids.sort_unstable();
+                if sorted_hids.len() <= SQL_IN_CHUNK_SIZE {
+                    cond = cond.add(activity_history::Column::Id.is_in(sorted_hids));
+                } else {
+                    // For >500 matching rows, filter in-memory after fetching filtered base cond.
+                    let base_rows = activity_history::Entity::find()
+                        .filter(cond.clone())
+                        .all(conn)
+                        .await?;
+                    let matched_set: HashSet<i64> = sorted_hids.into_iter().collect();
+                    let kept_ids: Vec<i64> = base_rows
+                        .into_iter()
+                        .map(|r| r.id)
+                        .filter(|id| matched_set.contains(id))
+                        .collect();
+                    if kept_ids.is_empty() {
+                        return Ok(Paginated::new(Vec::new(), norm, 0));
+                    }
+                    // Keep only up to SQL_IN_CHUNK_SIZE if still huge; paginate via subquery-free filter.
+                    if kept_ids.len() <= SQL_IN_CHUNK_SIZE {
+                        cond = cond.add(activity_history::Column::Id.is_in(kept_ids));
+                    } else {
+                        let kept_set: HashSet<i64> = kept_ids.into_iter().collect();
+                        let order = match filter.sort_direction {
+                            SortDirection::Asc => Order::Asc,
+                            SortDirection::Desc => Order::Desc,
+                        };
+                        let mut q_all = activity_history::Entity::find().filter(cond);
+                        q_all = match filter.sort_key {
+                            ActivityHistorySortKey::Date => {
+                                q_all.order_by(activity_history::Column::CreatedAt, order.clone())
+                            }
+                            ActivityHistorySortKey::SourceTitle => q_all.order_by(
+                                Expr::expr(Func::lower(Expr::col(
+                                    activity_history::Column::SourceTitle,
+                                ))),
+                                order.clone(),
+                            ),
+                            ActivityHistorySortKey::EventType => {
+                                q_all.order_by(activity_history::Column::EventType, order.clone())
+                            }
+                            ActivityHistorySortKey::DownloadId => q_all.order_by(
+                                Expr::expr(Func::coalesce([
+                                    Expr::col(activity_history::Column::TrackedDownloadId),
+                                    Expr::val(0i64),
+                                ])),
+                                order.clone(),
+                            ),
+                        };
+                        let all_sorted = q_all
+                            .order_by(activity_history::Column::Id, order)
+                            .all(conn)
+                            .await?;
+                        let matching: Vec<_> = all_sorted
+                            .into_iter()
+                            .filter(|r| kept_set.contains(&r.id))
+                            .collect();
+                        let total = matching.len() as u64;
+                        let offset = usize::try_from(norm.offset).unwrap_or(usize::MAX);
+                        let page_rows: Vec<_> = matching
+                            .into_iter()
+                            .skip(offset)
+                            .take(norm.page_size as usize)
+                            .collect();
+                        let mut items: Vec<ActivityHistoryView> =
+                            page_rows.into_iter().map(model_to_history_view).collect();
+                        let h_ids: Vec<i64> = items.iter().map(|v| v.id.as_i64()).collect();
+                        if !h_ids.is_empty() {
+                            let mut ep_map = load_activity_history_episodes_map(conn, &h_ids).await?;
+                            for view in &mut items {
+                                if let Some(eps) = ep_map.remove(&view.id.as_i64())
+                                    && !eps.is_empty()
+                                {
+                                    view.episode_ids = eps;
+                                }
+                            }
+                        }
+                        return Ok(Paginated::new(items, norm, total));
+                    }
+                }
+            }
+        }
+
+        // Combine event_type and event_types (short-circuiting on explicit empty event_types).
+        if filter.event_type.is_none()
+            && filter
+                .event_types
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        {
+            return Ok(Paginated::new(Vec::new(), norm, 0));
+        }
+        let mut combined_event_types: Vec<&str> = Vec::new();
         if let Some(et) = filter.event_type {
-            cond = cond.add(activity_history::Column::EventType.eq(et.as_str()));
+            combined_event_types.push(et.as_str());
+        }
+        if let Some(ref ets) = filter.event_types {
+            for et in ets {
+                let s = et.as_str();
+                if !combined_event_types.contains(&s) {
+                    combined_event_types.push(s);
+                }
+            }
+        }
+        if !combined_event_types.is_empty() {
+            cond = cond.add(activity_history::Column::EventType.is_in(combined_event_types));
         }
         if let Some(since) = filter.since {
             cond = cond.add(activity_history::Column::CreatedAt.gte(since.fixed_offset()));
@@ -165,10 +321,32 @@ impl AcquisitionService {
             .filter(cond.clone())
             .count(conn)
             .await?;
-        let rows = activity_history::Entity::find()
-            .filter(cond)
-            .order_by_desc(activity_history::Column::CreatedAt)
-            .order_by_desc(activity_history::Column::Id)
+        let order = match filter.sort_direction {
+            SortDirection::Asc => Order::Asc,
+            SortDirection::Desc => Order::Desc,
+        };
+        let mut query = activity_history::Entity::find().filter(cond);
+        query = match filter.sort_key {
+            ActivityHistorySortKey::Date => {
+                query.order_by(activity_history::Column::CreatedAt, order.clone())
+            }
+            ActivityHistorySortKey::SourceTitle => query.order_by(
+                Expr::expr(Func::lower(Expr::col(activity_history::Column::SourceTitle))),
+                order.clone(),
+            ),
+            ActivityHistorySortKey::EventType => {
+                query.order_by(activity_history::Column::EventType, order.clone())
+            }
+            ActivityHistorySortKey::DownloadId => query.order_by(
+                Expr::expr(Func::coalesce([
+                    Expr::col(activity_history::Column::TrackedDownloadId),
+                    Expr::val(0i64),
+                ])),
+                order.clone(),
+            ),
+        };
+        let rows = query
+            .order_by(activity_history::Column::Id, order)
             .offset(norm.offset)
             .limit(norm.page_size)
             .all(conn)

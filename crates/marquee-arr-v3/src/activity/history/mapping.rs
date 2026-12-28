@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use marquee_core::{ActivityHistoryView, AppRuntime};
@@ -117,7 +117,10 @@ pub(super) fn history_event_type_to_arr(
     }
 }
 
-pub(super) fn parse_event_type_filters(raw_values: &[String]) -> HashSet<ActivityEventType> {
+pub(super) fn parse_event_type_filters(
+    raw_values: &[String],
+    is_movie_scope: Option<bool>,
+) -> HashSet<ActivityEventType> {
     let mut set = HashSet::new();
     for raw in raw_values {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -139,10 +142,38 @@ pub(super) fn parse_event_type_filters(raw_values: &[String]) -> HashSet<Activit
                 set.insert(ActivityEventType::ImportFailed);
                 set.insert(ActivityEventType::Blocklisted);
             }
-            "5" | "moviefiledeleted" | "episodefiledeleted" | "deleted" => {
+            "5" => {
+                if is_movie_scope != Some(true) {
+                    set.insert(ActivityEventType::Deleted);
+                }
+            }
+            "6" => match is_movie_scope {
+                Some(true) => {
+                    set.insert(ActivityEventType::Deleted);
+                }
+                Some(false) => {
+                    set.insert(ActivityEventType::Relocated);
+                }
+                None => {
+                    set.insert(ActivityEventType::Deleted);
+                    set.insert(ActivityEventType::Relocated);
+                }
+            },
+            "7" => {
+                if is_movie_scope != Some(false) {
+                    set.insert(ActivityEventType::Imported);
+                    set.insert(ActivityEventType::Upgraded);
+                }
+            }
+            "8" => {
+                if is_movie_scope != Some(false) {
+                    set.insert(ActivityEventType::Relocated);
+                }
+            }
+            "moviefiledeleted" | "episodefiledeleted" | "deleted" => {
                 set.insert(ActivityEventType::Deleted);
             }
-            "6" | "moviefilerenamed" | "episodefilerenamed" | "relocated" => {
+            "moviefilerenamed" | "episodefilerenamed" | "relocated" => {
                 set.insert(ActivityEventType::Relocated);
             }
             _ => {}
@@ -156,8 +187,18 @@ pub(super) fn parse_since_datetime(raw: &str) -> Result<DateTime<Utc>, ArrError>
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.with_timezone(&Utc));
     }
-    if let Some(date_part) = trimmed.get(..10)
-        && let Ok(d) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Ok(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    if trimmed.len() == 10
+        && let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
         && let Some(dt) = d.and_hms_opt(0, 0, 0)
     {
         return Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
@@ -172,6 +213,7 @@ pub(super) async fn format_history_records(
     scope: ArrScope,
     items: Vec<ActivityHistoryView>,
     embed: EmbedOptions,
+    allow_paths: bool,
     queried_episode_ids: Option<&HashSet<i64>>,
 ) -> Result<Vec<Value>, ArrError> {
     let fixed_scope_is_movie: Option<bool> = match scope {
@@ -229,7 +271,21 @@ pub(super) async fn format_history_records(
                 .or(h.episode_id)
                 .or_else(|| h.episode_ids.first().copied())
                 .map(|e| e.as_i64());
-            let (data_obj, download_id) = flatten_arr_history_data(&h);
+            let (mut data_obj, download_id) = flatten_arr_history_data(&h);
+            if !allow_paths
+                && let Some(data_map) = data_obj.as_object_mut()
+            {
+                for path_key in [
+                    "destination_path",
+                    "imported_path",
+                    "source_path",
+                    "dropped_path",
+                    "importedPath",
+                    "droppedPath",
+                ] {
+                    data_map.remove(path_key);
+                }
+            }
             let mut obj = json!({
                 "id": h.id.as_i64(),
                 "sourceTitle": h.source_title,
