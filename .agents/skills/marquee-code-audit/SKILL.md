@@ -8,7 +8,10 @@ description: >-
 
 # Marquee v2 — Incremental Code Audit Runbook
 
-Use this runbook whenever the **Code Audit Gate** in `AGENTS.md` triggers (or when explicitly asked to audit recent additions). The goal is to catch architectural drift, security/RBAC regressions, TX boundary leaks, and file bloat **early** (every ~2,500 handwritten lines) so the codebase never accumulates giant-rewrite debt.
+Use this runbook whenever the **Code Audit Gate** in `AGENTS.md` triggers (or when explicitly asked to audit recent additions). The goal is to catch architectural drift, security/RBAC regressions, TX boundary leaks, and file bloat **early** (every ~1,500–2,500 handwritten lines) so the codebase never accumulates giant-rewrite debt.
+
+- For **per-wave pre-commit checks** on a single small uncommitted wave (`>= 3` source files or `>= 200` insertions), use **`marquee-wave-review`** instead.
+- Prefer **vertical flow slices** (~500–2,000 lines, 5–15 files + direct seams; see `docs/CODEBASE_MAP.md` §8) rather than giant subsystem-wide or isolated single-file passes.
 
 ---
 
@@ -67,6 +70,12 @@ Inspect the diff `$BASE..HEAD` across only the touched crates/areas:
    - `ui/openapi.json` and `ui/src/api/schema.d.ts` synced; all API calls go through `ui/src/lib/api.ts`.
    - Views stay thin (state/fetching in `composables/`, modals/cards in `components/`).
    - Mobile-first invariants: `390px` & `768px`, no horizontal overflow, `text-base sm:text-sm` on inputs/selects/textareas, `dvh`, no hover-only actions, timers/polling cleaned up in `onUnmounted`.
+6. **Recurring Critical/High Defect Classes & Core↔Sidecar Seams**
+   - Destructive + alternate FS/import paths (`Move`, `Copy`, `Hardlink`, rollback cleanup).
+   - Migration `down()` with populated FK children (no silent `ON DELETE CASCADE` wipes).
+   - Invalid/foreign/duplicate/empty IDs on every new/changed API array (`400`/`404`, never `500`).
+   - Concurrent `write_tx` lock ordering on PostgreSQL (single `acquire_tx_advisory_locks` call per `write_tx`, sorted+deduped IDs, `pg_concurrent_*` coverage).
+   - Cross-subsystem Core↔Sidecar seams: sidecar capabilities/policies/FKs attached to Core entities (`users`, `roles`, `version_targets`, `libraries`) must enforce invariants on Core mutations through `crates/marquee-core/src/hooks.rs`.
 
 ---
 

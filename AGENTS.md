@@ -73,7 +73,7 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
 4. **Codebase Map, Workspace Skills & Living Architecture Docs:**
    - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, shared helpers, and architectural guard test map.
    - **Keep Living Docs in Sync:** Whenever you add or split a module/submodule, pluggable target/provider, reusable shared helper (Rule of Two), or architectural guard test, update [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) (and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) for new external API endpoints) in the same commit.
-   - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs), and `marquee-code-audit` (incremental code audits & pre-feature audit gate).
+   - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs), `marquee-wave-review` (fast read-only diff review before committing any multi-file wave), and `marquee-code-audit` (incremental code audits & pre-feature audit gate).
    - Reference [`docs/V2_DESIGN.md`](./docs/V2_DESIGN.md) (system architecture & 82-table schema overview) and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) (external API endpoints & **Never Use** rules).
 5. **File/Module Headers (Required & CI-Enforced):**
    - **Rust:** Start every non-generated module (`crates/*/src/**/*.rs`, excluding `entities/` and `migration/`) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks). Enforced by `crates/marquee-core/tests/sidecar_boundaries.rs`.
@@ -118,9 +118,20 @@ cd ui && npm run api:gen && npm run build && npm run i18n:check && npm test
 
 ## 5. Mandatory Code Audit Gate (Before New Features)
 
-Prevent giant rewrites by auditing incrementally **before** adding new features whenever recent additions cross a debt threshold.
+Prevent giant rewrites by keeping every wave small and auditing incrementally **before** adding new features whenever recent additions cross a debt threshold.
 
-- **Baseline:** Measured from the most recent `chore(audit):` commit (`git log -1 --format=%H --grep='^chore(audit):'`), excluding generated files (`ui/openapi.json`, `ui/src/api/schema.d.ts`, `Cargo.lock`, `ui/package-lock.json`).
+### One Vertical Wave per Commit
+- Keep every wave small: target `<= 1,500` handwritten lines (`MARQUEE_WAVE_WARN_LINES=1500` warns, `MARQUEE_WAVE_MAX_LINES=2500` hard-blocks in `.githooks/pre-commit` / `scripts/ci-check.sh`, excluding generated OpenAPI/schema/lockfiles and docs; override only for mechanical splits/renames with `MARQUEE_ALLOW_LARGE_COMMIT=1`).
+- Never stack multiple waves uncommitted: review, test, and commit Wave N before starting Wave N+1.
+- Before committing any multi-file feature or fix wave (`>= 3` source files or `>= 200` insertions), run a fast read-only diff-only review via the `marquee-wave-review` skill.
+- Explicitly test all recurring defect classes on every relevant change:
+  1. **Destructive + alternate paths:** `Move` + `Copy` (+ `Hardlink`) and failure rollback.
+  2. **Migration `down()` with populated FK children:** never delete child rows before calling `Migrator::down()` (use `assert_sqlite_migration_down_up_preserves_tables`).
+  3. **Invalid / foreign / duplicate / empty IDs on every new API array:** `[999_999_999]`, `[other_parent_child_id]`, `[valid, valid]`, `[]` → `400`/`404`, never `500`.
+  4. **Lock ordering across concurrent `write_tx`s on PostgreSQL:** single `acquire_tx_advisory_locks` call per `write_tx`, sorted+deduped IDs, `pg_concurrent_*` tests run by `scripts/ci-check.sh`.
+  5. **Core ↔ Sidecar seams:** any sidecar capability/policy/FK attached to Core entities must hook into every Core mutation path via `hooks.rs`.
+
+- **Baseline:** Measured from the most recent `chore(audit):` commit (`git log -1 --format=%H --grep='^chore(audit):'`), **plus any uncommitted diff (`git diff HEAD` and untracked source files)**, excluding generated files (`ui/openapi.json`, `ui/src/api/schema.d.ts`, `Cargo.lock`, `ui/package-lock.json`).
 - **Thresholds (any single trigger trips the gate):**
   - **Handwritten additions:** `>= 2,500` inserted lines (`+`) since the last audit checkpoint (heads-up warning at `>= 1,500`).
   - **File breadth:** `>= 25` modified/added source files since the last audit checkpoint.

@@ -2310,17 +2310,12 @@ async fn migration_000028_sonarr_radarr_parity_track_a_roundtrip_and_constraints
 
 #[tokio::test]
 async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() {
-    use std::str::FromStr;
-
     use marquee_db::entities::{
         activity_history, activity_history_episodes, download_blocklist,
         download_blocklist_episodes, download_clients, episodes, pending_delayed_grabs, seasons,
         tracked_downloads,
     };
-    use marquee_db::migration::Migrator;
-    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
-    use sea_orm_migration::MigratorTrait;
+    use sea_orm::DatabaseBackend;
 
     let dir = TempDir::new().expect("create temp dir");
     let db_path = dir.path().join("m0032_parity.sqlite");
@@ -2331,7 +2326,7 @@ async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() 
         .expect("connect and migrate");
     let now = Utc::now().fixed_offset();
 
-    let (dc_id, hist_id, bl_id) = pools
+    let (dc_id, hist_id, bl_id, item_id, vt_id, ep_id) = pools
         .write_tx(|tx| {
             Box::pin(async move {
                 let lib = libraries::ActiveModel {
@@ -2506,7 +2501,7 @@ async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() 
                 }
                 .insert(tx)
                 .await?;
-                Ok::<_, sea_orm::DbErr>((dc.id, hist.id, bl.id))
+                Ok::<_, sea_orm::DbErr>((dc.id, hist.id, bl.id, item.id, vt.id, ep.id))
             })
         })
         .await
@@ -2564,56 +2559,70 @@ async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() 
             .unwrap()
             .is_empty()
     );
+
+    // Re-populate both new episode join tables AND keep pending_delayed_grab_episodes populated
+    // before running m0032::down(1) -> up(None) so down() is exercised with populated FK children.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let hist = activity_history::ActiveModel {
+                    event_type: Set("grabbed".to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(vt_id)),
+                    source_title: Set("M0032.S01E01.populated.mkv".to_string()),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                activity_history_episodes::ActiveModel {
+                    activity_history_id: Set(hist.id),
+                    episode_id: Set(ep_id),
+                }
+                .insert(tx)
+                .await?;
+                let bl = download_blocklist::ActiveModel {
+                    media_item_id: Set(Some(item_id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("M0032.S01E01.populated.bad.mkv".to_string()),
+                    reason: Set("manual".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                download_blocklist_episodes::ActiveModel {
+                    blocklist_id: Set(bl.id),
+                    episode_id: Set(ep_id),
+                }
+                .insert(tx)
+                .await?;
+                // Pre-m0032 uq_td_active_client_ext included 'imported_seeding'; transition the
+                // sibling row to terminal before verifying down() restores the legacy unique index.
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE tracked_downloads SET state = 'removed' WHERE release_title = 'M0032.S01E01.regrab.mkv';"
+                        .to_string(),
+                ))
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("re-seed populated FK children before m0032::down");
     pools.close_gracefully().await;
 
-    let opts = SqliteConnectOptions::from_str(&url)
-        .unwrap()
-        .foreign_keys(true);
-    let raw_pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
-
-    // Pre-m0032 uq_td_active_client_ext included 'imported_seeding'; transition the sibling
-    // row to terminal before verifying down() restores the stricter legacy unique index.
-    conn.execute_raw(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "UPDATE tracked_downloads SET state = 'removed' WHERE release_title = 'M0032.S01E01.regrab.mkv';"
-            .to_string(),
-    ))
-    .await
-    .unwrap();
-
-    Migrator::down(&conn, Some(1))
-        .await
-        .expect("m0032::down must succeed cleanly");
-    Migrator::up(&conn, None)
-        .await
-        .expect("m0032::up re-apply must succeed cleanly");
-
-    let fk_rows = conn
-        .query_all_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "PRAGMA foreign_key_check;".to_string(),
-        ))
-        .await
-        .unwrap();
-    assert!(fk_rows.is_empty(), "zero FK violations after m0032 roundtrip");
-
-    let pdge_rows = conn
-        .query_all_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "SELECT COUNT(*) AS cnt FROM pending_delayed_grab_episodes;".to_string(),
-        ))
-        .await
-        .unwrap();
-    let pdge_cnt: i64 = pdge_rows[0].try_get("", "cnt").unwrap();
-    assert_eq!(
-        pdge_cnt, 1,
-        "m0032::down SQLite table rebuild must preserve pending_delayed_grab_episodes rows"
-    );
+    crate::common::assert_sqlite_migration_down_up_preserves_tables(
+        &url,
+        1,
+        &[
+            ("pending_delayed_grab_episodes", 1),
+            ("activity_history", 1),
+            ("download_blocklist", 1),
+        ],
+    )
+    .await;
 }
 
 

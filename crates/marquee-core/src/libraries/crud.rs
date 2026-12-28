@@ -167,15 +167,11 @@ impl LibraryService {
                 let tag_ids = tag_ids.clone();
                 let default_lock_key = default_lock_key.clone();
                 Box::pin(async move {
+                    let mut lock_keys = vec![default_lock_key.as_str()];
                     if !clean_roots.is_empty() {
-                        acquire_tx_advisory_locks(
-                            tx,
-                            &[default_lock_key.as_str(), ROOT_FOLDERS_GLOBAL_LOCK],
-                        )
-                        .await?;
-                    } else {
-                        acquire_tx_advisory_locks(tx, &[default_lock_key.as_str()]).await?;
+                        lock_keys.push(ROOT_FOLDERS_GLOBAL_LOCK);
                     }
+                    acquire_tx_advisory_locks(tx, &lock_keys).await?;
 
                     ensure_quality_profile_exists(
                         tx,

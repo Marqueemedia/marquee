@@ -9,7 +9,9 @@
 //!    (`users`, `roles`, `role_permissions`, `user_roles`, `user_permission_overrides`,
 //!    `user_identities`, `sessions`, `api_keys`, `settings`, `job_schedules`).
 //! 3. `marquee-core` must never depend on or reference `reqwest` directly.
-//! 4. Every non-generated Rust source file under `crates/*/src/` (excluding `entities/` and
+//! 4. No single `.write_tx(...)` or `.write_tx_retry(...)` closure in `marquee-core` may chain
+//!    multiple `acquire_tx_advisory_locks` / `acquire_tx_advisory_lock_key` calls.
+//! 5. Every non-generated Rust source file under `crates/*/src/` (excluding `entities/` and
 //!    `migration/`) must begin with a `//!` module header per `AGENTS.md` Section 3.5.
 //!
 //! Only the composition root (`lib.rs`, `runtime.rs`) and explicitly documented read-only /
@@ -461,5 +463,173 @@ fn all_non_generated_workspace_rust_modules_have_doc_headers() {
         missing.is_empty(),
         "Workspace Rust modules missing a top-of-file `//!` module header (AGENTS.md Section 3.5):\n{}",
         missing.join("\n")
+    );
+}
+
+/// Finds the matching closing `}` for the `{` at `open_idx`, skipping Rust string and char
+/// literals so braces inside literals cannot skew nesting depth.
+fn find_matching_brace(code: &str, open_idx: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut i = open_idx;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Normal double-quoted string literal (comments are already stripped).
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Raw string literal: r#"..."# or r"..."
+        if b == b'r'
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && j + 1 + k < bytes.len() && bytes[j + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Character literal: `'a'`, `'\n'`, `'\''`, `'{'` (avoid matching lifetimes like `'c`).
+        if b == b'\'' && i + 2 < bytes.len() {
+            if bytes[i + 1] == b'\\' && i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+            if bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_write_tx_closure_bodies(code: &str) -> Vec<(usize, &str)> {
+    let mut bodies = Vec::new();
+    let bytes = code.as_bytes();
+    for needle in [".write_tx(", ".write_tx_retry("] {
+        let mut offset = 0;
+        while let Some(pos) = code[offset..].find(needle) {
+            let start = offset + pos;
+            offset = start + needle.len();
+            // Skip whitespace after `(` and locate the closure parameter list `|...|`.
+            let mut j = offset;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b'|' {
+                continue;
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j] != b'|' {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                continue;
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b'{' {
+                continue;
+            }
+            if let Some(close_idx) = find_matching_brace(code, j) {
+                let line = code[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                bodies.push((line, &code[j..=close_idx]));
+            }
+        }
+    }
+    bodies
+}
+
+fn count_advisory_lock_calls(body: &str) -> usize {
+    let mut count = 0usize;
+    for needle in ["acquire_tx_advisory_locks(", "acquire_tx_advisory_lock_key("] {
+        let mut offset = 0;
+        while let Some(pos) = body[offset..].find(needle) {
+            let abs = offset + pos;
+            let before_ok = abs == 0 || !is_ident_char(body.as_bytes()[abs - 1]);
+            offset = abs + needle.len();
+            if before_ok {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn write_tx_never_chains_multiple_advisory_lock_calls() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(&file).expect("read core rust source");
+        let code = strip_comments(&raw);
+        for (line, body) in find_write_tx_closure_bodies(&code) {
+            let calls = count_advisory_lock_calls(body);
+            if calls >= 2 {
+                violations.push(format!(
+                    "{rel}:{line}: write_tx closure calls acquire_tx_advisory_lock* {calls} times — collect all keys up front and call acquire_tx_advisory_locks once"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Chained advisory lock calls inside a single write_tx (PostgreSQL deadlock risk):\n{}",
+        violations.join("\n")
     );
 }

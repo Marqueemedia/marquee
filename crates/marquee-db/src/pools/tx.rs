@@ -182,6 +182,10 @@ pub async fn acquire_tx_advisory_lock_key(
 
 /// Acquires transaction-scoped advisory locks in deterministic sorted order on PostgreSQL.
 ///
+/// Callers **must** collect all advisory lock keys up front and invoke this function at most
+/// once per `write_tx` so global hash sorting prevents cross-transaction deadlocks (enforced
+/// statically by `marquee-core`'s `sidecar_boundaries` guard).
+///
 /// On SQLite this is a no-op because write transactions already serialize through a
 /// single-connection `BEGIN IMMEDIATE` pool.
 pub async fn acquire_tx_advisory_locks(

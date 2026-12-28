@@ -13,8 +13,12 @@
 #   MARQUEE_SKIP_PG=1        Skip local PostgreSQL parity tests
 #   MARQUEE_SKIP_OPENAPI=1   Skip OpenAPI/TypeScript parity check
 #   MARQUEE_SKIP_TRIVY=1     Skip trivy filesystem scan
-#   MARQUEE_BUILD_JOBS=4     Parallel build jobs for cargo nextest (default: 4)
-#   TEST_POSTGRES_URL=...    Use an existing PostgreSQL instance instead of auto-starting an ephemeral local one
+#   MARQUEE_BUILD_JOBS=4          Parallel build jobs for cargo nextest (default: 4)
+#   MARQUEE_WAVE_WARN_LINES=1500  Warn when staged handwritten insertions reach this count
+#   MARQUEE_WAVE_MAX_LINES=2500   Block commit when staged handwritten insertions reach this count
+#   MARQUEE_WAVE_WARN_FILES=20    Warn when staged handwritten source files reach this count
+#   MARQUEE_ALLOW_LARGE_COMMIT=1  Bypass staged wave-size hard block (mechanical splits/renames)
+#   TEST_POSTGRES_URL=...         Use an existing PostgreSQL instance instead of auto-starting an ephemeral local one
 
 set -euo pipefail
 
@@ -200,6 +204,29 @@ run_pre_commit() {
     exit 0
   fi
 
+  local wave_warn_lines="${MARQUEE_WAVE_WARN_LINES:-1500}"
+  local wave_max_lines="${MARQUEE_WAVE_MAX_LINES:-2500}"
+  local wave_warn_files="${MARQUEE_WAVE_WARN_FILES:-20}"
+  local staged_added=0
+  local staged_files=0
+  while IFS=$'\t' read -r added _deleted _path; do
+    [ -z "${added:-}" ] && continue
+    staged_files=$((staged_files + 1))
+    if [ "$added" != "-" ]; then
+      staged_added=$((staged_added + added))
+    fi
+  done < <(
+    git diff --cached --numstat -- . \
+      ':!ui/openapi.json' ':!ui/src/api/schema.d.ts' ':!Cargo.lock' \
+      ':!ui/package-lock.json' ':!docs/*' ':!*.md' ':!changelog.json'
+  )
+
+  if [ "${MARQUEE_ALLOW_LARGE_COMMIT:-0}" != "1" ] && [ "$staged_added" -ge "$wave_max_lines" ]; then
+    fail "Staged wave is too large (+${staged_added} handwritten lines across ${staged_files} files; max ${wave_max_lines}). Split into smaller vertical wave commits (<= 1,500-2,500 lines), or set MARQUEE_ALLOW_LARGE_COMMIT=1 for mechanical splits/renames."
+  elif [ "$staged_added" -ge "$wave_warn_lines" ] || [ "$staged_files" -ge "$wave_warn_files" ]; then
+    warn "Large staged wave (+${staged_added} handwritten lines across ${staged_files} files; warn at ${wave_warn_lines} lines / ${wave_warn_files} files). Ensure you ran a read-only diff review (marquee-wave-review) before committing."
+  fi
+
   if matches_any 'ui/*'; then
     ensure_ui_deps
     step "UI i18n check & TypeScript typecheck"
@@ -329,6 +356,9 @@ run_postgres_parity() {
   TEST_POSTGRES_URL="$pg_url" REQUIRE_POSTGRES_PARITY=true \
     cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace \
       -E 'package(marquee-core) & test(bootstrap_defaults_idempotent_on_postgres)'
+  TEST_POSTGRES_URL="$pg_url" REQUIRE_POSTGRES_PARITY=true \
+    cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --test-threads 1 --workspace \
+      -E 'package(marquee-core) & (test(pg_concurrent_) | test(postgres_parity))' --no-tests=pass
 
   if [ "$started_ephemeral" -eq 1 ]; then
     cleanup_ephemeral_pg

@@ -88,8 +88,9 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 | Invariant Guarded | Test Location |
 | :--- | :--- |
-| Core-vs-Sidecar 1-way boundaries & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
-| Dual SQLite ↔ PostgreSQL 89-table schema & rollup parity (incl. `m0029` / `media_artwork`, `m0030` / `indexers.base_url` TEXT, `m0031` / `media_artwork.state` `'evicted'`, `m0032` / `activity_history_episodes`, `download_blocklist_episodes`, `pending_delayed_grabs.download_client_id`, metadata parity columns) | `crates/marquee-db/tests/schema_and_pools/{migrations,parity,rollups}.rs` |
+| Core-vs-Sidecar 1-way boundaries, single advisory-lock call per `write_tx` & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
+| Dual SQLite ↔ PostgreSQL 89-table schema, populated-FK `down()` preservation & rollup parity (incl. `m0029` / `media_artwork`, `m0030` / `indexers.base_url` TEXT, `m0031` / `media_artwork.state` `'evicted'`, `m0032` / `activity_history_episodes`, `download_blocklist_episodes`, `pending_delayed_grabs.download_client_id`, metadata parity columns) | `crates/marquee-db/tests/schema_and_pools/{common,migrations,parity,rollups}.rs` |
+| PostgreSQL concurrent `write_tx` lock-ordering parity (`pg_concurrent_*`, run by `scripts/ci-check.sh`) | `crates/marquee-core/tests/integration/` (`pg_concurrent_*`, `postgres_parity`) |
 | Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
 | Arr v3 compatibility & RBAC parity (`/api/v3/*`) | `crates/marquee-server/tests/integration/arr_v3_ecosystem/` |
 | OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |
@@ -102,4 +103,21 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 ## 7. Living Reference Docs & Skills
 
 - **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
-- **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-code-audit`
+- **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-wave-review` · `marquee-code-audit`
+
+---
+
+## 8. Vertical Work & Audit Slices (~500–2,000 Lines Each)
+
+Keep work, pre-commit reviews (`marquee-wave-review`), and incremental audits scoped to **one vertical end-to-end flow plus its direct seams** instead of wide subsystem sweeps:
+
+| Slice ID | Scope (End-to-End Flow + Seams) |
+| :--- | :--- |
+| `acquisition:cdh-import` | `cdh/import_exec`, `cdh/manual_import`, `importer/` (`Move`/`Copy`/`Hardlink` + rollback), `ManualImportModal.vue` |
+| `acquisition:grab-and-delay` | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
+| `acquisition:history-and-blocklist` | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
+| `acquisition:search-and-indexers` | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
+| `iam:users-roles-and-policy-seams` | `iam/{users,roles,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`), sidecar policy/invite/delegation callers |
+| `iam:sessions-keys-and-lockout` | `iam/sessions_audit`, `auth/{sessions,api_keys,lockout}`, `routes/security.rs`, `middleware/extractors.rs` |
+| `db:migrations-and-pg-locks` | Latest migration `up()`/`down()` with populated FK children, `sqlite_rebuild.rs`, Postgres lock-order & `pg_concurrent_*` tests |
+| `media:scanner-and-importer` | `scanner/`, `importer/organize/`, `media_fs/`, destructive/alternate file-ops & error-injection tests |
