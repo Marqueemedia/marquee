@@ -2132,7 +2132,7 @@ async fn wave2b_immediate_grab_after_at_yields_to_existing_superior_hold() {
 
 #[tokio::test]
 async fn pg_concurrent_grab_and_delayed_lock_ordering() {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
     let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
         if std::env::var("REQUIRE_POSTGRES_PARITY")
@@ -2266,10 +2266,25 @@ async fn pg_concurrent_grab_and_delayed_lock_ordering() {
         .await
         .unwrap();
 
-    // Save & set max_concurrent_downloads = 1 to verify advisory lock cap enforcement on PG.
+    // Save & set max_concurrent_downloads to baseline + 1 to verify advisory lock cap
+    // enforcement on PG even if prior tests left active rows in a shared database.
+    let baseline_active = marquee_db::entities::tracked_downloads::Entity::find()
+        .filter(marquee_db::entities::tracked_downloads::Column::State.is_in([
+            DownloadState::Submitting.as_str(),
+            DownloadState::Queued.as_str(),
+            DownloadState::Downloading.as_str(),
+        ]))
+        .count(rt.db.read().conn())
+        .await
+        .expect("count baseline active tracked_downloads");
+    assert!(
+        baseline_active < 100,
+        "unexpectedly high baseline active tracked_downloads: {baseline_active}"
+    );
     let orig_auto = rt.settings.get_automation().await.unwrap();
     let mut next_auto = orig_auto.clone();
-    next_auto.max_concurrent_downloads = 1;
+    next_auto.max_concurrent_downloads =
+        i32::try_from(baseline_active + 1).expect("baseline_active + 1 fits i32");
     rt.settings.update_automation(next_auto).await.unwrap();
 
     // Concurrent grabs across 3 distinct targets with cap = 1 MUST allow at most 1 active grab!

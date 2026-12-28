@@ -1680,7 +1680,7 @@ async fn assert_m0032_pipeline_and_metadata_parity(pools: &DbPools) {
     let now = Utc::now().fixed_offset();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
 
-    let (lib_id, item_id, dc_id, pdg_id, hist_id, bl_id) = pools
+    let (lib_id, item_id, dc_id, pdg_id, hist_id, bl_id, td_seeding_id, td_active_id) = pools
         .write_tx(|tx| {
             let suffix = suffix.clone();
             Box::pin(async move {
@@ -1783,7 +1783,7 @@ async fn assert_m0032_pipeline_and_metadata_parity(pools: &DbPools) {
                 .await?;
                 // imported_seeding + active sibling sharing (client_id, external_id) must succeed.
                 let ext = format!("ext-m0032-{suffix}");
-                tracked_downloads::ActiveModel {
+                let td_seeding = tracked_downloads::ActiveModel {
                     client_id: Set(Some(dc.id)),
                     external_id: Set(Some(ext.clone())),
                     protocol: Set("torrent".to_string()),
@@ -1798,7 +1798,7 @@ async fn assert_m0032_pipeline_and_metadata_parity(pools: &DbPools) {
                 }
                 .insert(tx)
                 .await?;
-                tracked_downloads::ActiveModel {
+                let td_active = tracked_downloads::ActiveModel {
                     client_id: Set(Some(dc.id)),
                     external_id: Set(Some(ext)),
                     protocol: Set("torrent".to_string()),
@@ -1846,7 +1846,16 @@ async fn assert_m0032_pipeline_and_metadata_parity(pools: &DbPools) {
                 }
                 .insert(tx)
                 .await?;
-                Ok::<_, sea_orm::DbErr>((lib.id, item.id, dc.id, pdg.id, hist.id, bl.id))
+                Ok::<_, sea_orm::DbErr>((
+                    lib.id,
+                    item.id,
+                    dc.id,
+                    pdg.id,
+                    hist.id,
+                    bl.id,
+                    td_seeding.id,
+                    td_active.id,
+                ))
             })
         })
         .await
@@ -1911,6 +1920,10 @@ async fn assert_m0032_pipeline_and_metadata_parity(pools: &DbPools) {
     pools
         .write_tx(|tx| {
             Box::pin(async move {
+                tracked_downloads::Entity::delete_many()
+                    .filter(tracked_downloads::Column::Id.is_in([td_seeding_id, td_active_id]))
+                    .exec(tx)
+                    .await?;
                 media_items::Entity::delete_by_id(item_id).exec(tx).await?;
                 libraries::Entity::delete_by_id(lib_id).exec(tx).await?;
                 Ok::<_, sea_orm::DbErr>(())
