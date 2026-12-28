@@ -454,11 +454,32 @@ pub(super) async fn reorder_routing_rules(
     state
         .check_interactive_rate_limit("routing.rules_reorder", principal.user_id)
         .await?;
+    if body.rule_ids.is_empty() {
+        return Err(ApiError::validation(
+            "rule_ids",
+            "rule_ids must contain at least one routing rule ID",
+        ));
+    }
     if body.rule_ids.len() > MAX_REORDER_RULES {
         return Err(ApiError::validation(
             "rule_ids",
             format!("rule_ids must contain at most {MAX_REORDER_RULES} entries"),
         ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for rid in &body.rule_ids {
+        if rid.as_i64() <= 0 {
+            return Err(ApiError::validation(
+                "rule_ids",
+                "rule_ids must contain only positive integers",
+            ));
+        }
+        if !seen.insert(rid.as_i64()) {
+            return Err(ApiError::validation(
+                "rule_ids",
+                format!("Duplicate routing rule ID {} in rule_ids", rid.as_i64()),
+            ));
+        }
     }
     let count = body.rule_ids.len();
     let rules = state.runtime.routing.reorder_rules(body.rule_ids).await?;

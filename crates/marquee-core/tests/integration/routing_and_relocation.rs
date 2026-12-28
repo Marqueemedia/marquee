@@ -2986,6 +2986,416 @@ async fn relocation_utf8_label_and_system_auto_job_clears_deleted_rule() {
     assert_eq!(after.summary.routed_by_rule_id, None);
 }
 
+fn make_simple_movie_profile_input(
+    name: &str,
+    media_type: marquee_domain::VirtualMediaType,
+) -> marquee_core::SaveQualityProfileInput {
+    marquee_core::SaveQualityProfileInput {
+        language: "any".to_string(),
+        name: name.to_string(),
+        media_type,
+        mode: marquee_domain::ProfileMode::Advanced,
+        upgrade_allowed: true,
+        cutoff_quality: "Bluray-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities: vec![marquee_domain::quality::QualityTierConfig {
+            name: "Bluray-1080p".to_string(),
+            allowed: true,
+            min_mb_per_min: None,
+            preferred_mb_per_min: None,
+            max_mb_per_min: None,
+            group: None,
+        }],
+        format_scores: std::collections::BTreeMap::new(),
+        simple_config: None,
+    }
+}
+
+#[tokio::test]
+async fn library_delete_blocked_when_referenced_by_routing_rule() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib_a, _rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag = rt.tags.create("rule-guard").await.unwrap();
+    let rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Guard Lib B".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .libraries
+        .delete(lib_b.id)
+        .await
+        .expect_err("library referenced by routing rule must fail delete");
+    assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+
+    rt.routing.delete_rule(rule.id).await.unwrap();
+    rt.libraries.delete(lib_b.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn quality_profile_update_rejects_incompatible_media_type_for_routing_rule() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib_a, _rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let prof = rt
+        .quality
+        .create_profile(make_simple_movie_profile_input(
+            "Movie Rule Prof",
+            marquee_domain::VirtualMediaType::Movie,
+        ))
+        .await
+        .unwrap();
+    rt.routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Prof Rule".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                quality_profile_ids: vec![prof.id],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .quality
+        .update_profile(
+            prof.id,
+            make_simple_movie_profile_input(
+                "Movie Rule Prof",
+                marquee_domain::VirtualMediaType::Series,
+            ),
+        )
+        .await
+        .expect_err("narrowing profile media_type incompatibly with routing rule must conflict");
+    assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+
+    // Widening to Any remains allowed.
+    let updated = rt
+        .quality
+        .update_profile(
+            prof.id,
+            make_simple_movie_profile_input(
+                "Movie Rule Prof",
+                marquee_domain::VirtualMediaType::Any,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.media_type, marquee_domain::VirtualMediaType::Any);
+}
+
+#[tokio::test]
+async fn reorder_rules_rejects_empty_and_duplicate_ids() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib_a, _rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag = rt.tags.create("reorder-tag").await.unwrap();
+    let r1 = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Reorder 1".to_string(),
+            priority: Some(15),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        rt.routing.reorder_rules(vec![]).await.unwrap_err(),
+        CoreError::Validation { .. }
+    ));
+    assert!(matches!(
+        rt.routing.reorder_rules(vec![r1.id, r1.id]).await.unwrap_err(),
+        CoreError::Validation { .. }
+    ));
+    assert_eq!(rt.routing.get_rule(r1.id).await.unwrap().priority, 15);
+}
+
+#[tokio::test]
+async fn pg_concurrent_delete_profile_move_target_and_create_rule() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+    let (iso_url, db_name) = marquee_db::create_isolated_postgres_test_db(&pg_url, "rout_prof")
+        .await
+        .expect("create isolated pg db");
+    let db = marquee_core::connect_migrate_and_bootstrap(&iso_url)
+        .await
+        .expect("connect and migrate pg");
+    let rt = Arc::new(AppRuntime::new(
+        db.clone(),
+        Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let prof = rt
+        .quality
+        .create_profile(make_simple_movie_profile_input(
+            "PG Concurrent Prof",
+            marquee_domain::VirtualMediaType::Movie,
+        ))
+        .await
+        .unwrap();
+    let rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "PG Sole Profile Rule".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                quality_profile_ids: vec![prof.id],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+    let item = create_movie_item(&rt, "PgProfFilm", "66001").await;
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "PgProfFilm (2024)".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (del_res, mv_res, cr_res) = tokio::join!(
+        rt.quality.delete_profile(prof.id),
+        rt.targets.move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: lib_b.id,
+                dest_root_folder_id: rf_b.id,
+                dest_folder_path: Some("PgProfFilm (2024)".to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: Some(Some(rule.id)),
+            },
+            CancellationToken::new(),
+        ),
+        rt.routing.create_rule(CreateRoutingRuleInput {
+            name: "PG Race Rule".to_string(),
+            priority: Some(20),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                quality_profile_ids: vec![prof.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        }),
+    );
+
+    for err_str in [
+        del_res.err().map(|e| e.to_string()),
+        mv_res.err().map(|e| e.to_string()),
+        cr_res.err().map(|e| e.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert!(
+            !err_str.contains("40P01") && !err_str.to_ascii_lowercase().contains("deadlock"),
+            "unexpected PostgreSQL deadlock: {err_str}"
+        );
+    }
+
+    // Invariant: zero enabled routing rules may remain with empty conditions.
+    for r in rt.routing.list_rules().await.unwrap() {
+        if r.enabled {
+            assert!(
+                !r.conditions.is_empty(),
+                "enabled routing rule {} lost all conditions after concurrent profile delete",
+                r.id
+            );
+        }
+    }
+
+    drop(rt);
+    db.close_gracefully().await;
+    marquee_db::drop_isolated_postgres_test_db(&pg_url, &db_name)
+        .await
+        .expect("drop isolated pg db");
+}
+
+#[tokio::test]
+async fn pg_concurrent_delete_rule_and_update_target_lock_order() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+    let (iso_url, db_name) = marquee_db::create_isolated_postgres_test_db(&pg_url, "rout_del")
+        .await
+        .expect("create isolated pg db");
+    let db = marquee_core::connect_migrate_and_bootstrap(&iso_url)
+        .await
+        .expect("connect and migrate pg");
+    let rt = Arc::new(AppRuntime::new(
+        db.clone(),
+        Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag = rt.tags.create("pg-del-rule-tag").await.unwrap();
+    let rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "PG Delete Lock Rule".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+    let item = create_movie_item(&rt, "PgDelRuleFilm", "66002").await;
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "PgDelRuleFilm (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (del_res, upd_res) = tokio::join!(
+        rt.routing.delete_rule(rule.id),
+        rt.targets.update_target(
+            target.summary.id,
+            UpdateVersionTargetInput {
+                routed_by_rule_id: Some(Some(rule.id)),
+                ..Default::default()
+            },
+        ),
+    );
+    for err_str in [
+        del_res.err().map(|e| e.to_string()),
+        upd_res.err().map(|e| e.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert!(
+            !err_str.contains("40P01") && !err_str.to_ascii_lowercase().contains("deadlock"),
+            "unexpected PostgreSQL deadlock: {err_str}"
+        );
+    }
+
+    drop(rt);
+    db.close_gracefully().await;
+    marquee_db::drop_isolated_postgres_test_db(&pg_url, &db_name)
+        .await
+        .expect("drop isolated pg db");
+}
+
 
 
 

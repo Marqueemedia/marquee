@@ -21,13 +21,11 @@ use marquee_domain::{
     GenreId, ImportConflictPolicy, LibraryId, MediaType, QualityProfileId, RootFolderId,
     RoutingConditions, RoutingRuleId, TagId, compile_edition_regex, normalize_resolution_token,
 };
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
-};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
 use super::ROUTING_BATCH_CHUNK_SIZE;
 use super::types::{RoutingRuleView, ScalarConditionsJson};
-use crate::error::CoreError;
+use crate::error::{CoreError, is_foreign_key_violation};
 
 const MAX_RULE_NAME_CHARS: usize = 128;
 const MAX_DEFAULT_LABEL_CHARS: usize = 64;
@@ -316,14 +314,17 @@ pub(super) async fn validate_rule_references_tx(
         let mut raw: Vec<i64> = conditions.genre_ids.iter().map(|id| id.as_i64()).collect();
         raw.sort_unstable();
         raw.dedup();
-        let mut found = 0u64;
+        let mut found = 0usize;
         for chunk in raw.chunks(ROUTING_BATCH_CHUNK_SIZE) {
             found += genres::Entity::find()
                 .filter(genres::Column::Id.is_in(chunk.to_vec()))
-                .count(tx)
-                .await?;
+                .order_by_asc(genres::Column::Id)
+                .lock_shared_pg(tx)
+                .all(tx)
+                .await?
+                .len();
         }
-        if found as usize != raw.len() {
+        if found != raw.len() {
             return Err(CoreError::validation(
                 "One or more referenced genres do not exist",
                 Some("conditions.genre_ids"),
@@ -421,6 +422,11 @@ pub(super) async fn replace_rule_joins_tx<C: ConnectionTrait>(
             .await
         {
             Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) if is_foreign_key_violation(&e) => {
+                return Err(CoreError::Conflict(
+                    "Referenced tag was removed concurrently".to_string(),
+                ));
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -466,6 +472,11 @@ pub(super) async fn replace_rule_joins_tx<C: ConnectionTrait>(
             .await
         {
             Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) if is_foreign_key_violation(&e) => {
+                return Err(CoreError::Conflict(
+                    "Referenced genre was removed concurrently".to_string(),
+                ));
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -518,6 +529,11 @@ pub(super) async fn replace_rule_joins_tx<C: ConnectionTrait>(
             .await
         {
             Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) if is_foreign_key_violation(&e) => {
+                return Err(CoreError::Conflict(
+                    "Referenced quality profile was removed concurrently".to_string(),
+                ));
+            }
             Err(e) => return Err(e.into()),
         }
     }

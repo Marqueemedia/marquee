@@ -149,8 +149,8 @@ pub(super) fn validate_known_setting_json(
             Ok(None)
         }
         CONFIG_KEY_VERSIONS_SETTINGS => {
-            serde_json::from_str::<VersionsSettings>(json_text).map_err(parse_err)?;
-            Ok(None)
+            let parsed = serde_json::from_str::<VersionsSettings>(json_text).map_err(parse_err)?;
+            Ok(Some(serde_json::to_string(&parsed).map_err(ser_err)?))
         }
         KEY_PROWLARR_CONFIG => {
             let mut parsed =

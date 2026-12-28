@@ -13,7 +13,7 @@ use marquee_db::{
     PgLockExt, acquire_tx_advisory_locks,
     entities::{
         library_routing_rule_genres, library_routing_rule_profiles, library_routing_rule_tags,
-        library_routing_rules,
+        library_routing_rules, version_targets,
     },
 };
 use marquee_domain::{
@@ -212,21 +212,26 @@ impl RoutingService {
                         .target_root_folder_id
                         .unwrap_or_else(|| RootFolderId::new(existing_peek.target_root_folder_id));
 
-                    let stored_cond;
-                    let ref_conditions = if let Some(ref c) = conditions {
-                        c
-                    } else if input.enabled == Some(true) || input.media_type.is_some() {
-                        stored_cond = hydrate_existing_conditions_tx(tx, &existing_peek).await?;
-                        if input.enabled == Some(true) && stored_cond.is_empty() {
+                    let stored_cond = if conditions.is_none()
+                        && (input.enabled == Some(true) || input.media_type.is_some())
+                    {
+                        let hydrated = hydrate_existing_conditions_tx(tx, &existing_peek).await?;
+                        if input.enabled == Some(true) && hydrated.is_empty() {
                             return Err(CoreError::validation(
                                 "Cannot enable a routing rule with no remaining conditions",
                                 Some("enabled"),
                             ));
                         }
-                        &stored_cond
+                        Some(hydrated)
                     } else {
-                        stored_cond = RoutingConditions::default();
-                        &stored_cond
+                        None
+                    };
+                    let ref_conditions = if let Some(ref c) = conditions {
+                        c
+                    } else if let Some(ref sc) = stored_cond {
+                        sc
+                    } else {
+                        &RoutingConditions::default()
                     };
 
                     // Canonical PG lock order: lock referenced libraries / root_folders / tags /
@@ -257,6 +262,22 @@ impl RoutingService {
                         return Err(CoreError::Conflict(
                             "Routing rule target changed concurrently; retry".to_string(),
                         ));
+                    }
+                    if let Some(ref sc) = stored_cond {
+                        let live_cond = hydrate_existing_conditions_tx(tx, &existing).await?;
+                        if existing.conditions_json != existing_peek.conditions_json
+                            || &live_cond != sc
+                        {
+                            return Err(CoreError::Conflict(
+                                "Routing rule conditions changed concurrently; retry".to_string(),
+                            ));
+                        }
+                        if input.enabled == Some(true) && live_cond.is_empty() {
+                            return Err(CoreError::validation(
+                                "Cannot enable a routing rule with no remaining conditions",
+                                Some("enabled"),
+                            ));
+                        }
                     }
 
                     let err_name = name.clone().unwrap_or_else(|| existing.name.clone());
@@ -319,6 +340,38 @@ impl RoutingService {
         self.db
             .write_tx_retry(|tx| {
                 Box::pin(async move {
+                    let Some(_existing) = library_routing_rules::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Routing rule {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    // Lock referencing `version_targets` in ascending PK order and detach them
+                    // explicitly before deleting the rule (avoids unordered PG ON DELETE SET NULL
+                    // RI trigger deadlocks against concurrent moves/bulk edits).
+                    let target_ids: Vec<i64> = version_targets::Entity::find()
+                        .select_only()
+                        .column(version_targets::Column::Id)
+                        .filter(version_targets::Column::RoutedByRuleId.eq(id.as_i64()))
+                        .order_by_asc(version_targets::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .into_tuple::<i64>()
+                        .all(tx)
+                        .await?;
+                    for chunk in target_ids.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+                        version_targets::Entity::update_many()
+                            .col_expr(
+                                version_targets::Column::RoutedByRuleId,
+                                Expr::value(Option::<i64>::None),
+                            )
+                            .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                            .exec(tx)
+                            .await?;
+                    }
                     let res = library_routing_rules::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
                         .await?;
@@ -338,6 +391,28 @@ impl RoutingService {
         &self,
         ordered_ids: Vec<RoutingRuleId>,
     ) -> Result<Vec<RoutingRuleView>, CoreError> {
+        if ordered_ids.is_empty() {
+            return Err(CoreError::validation(
+                "rule_ids must contain at least one routing rule ID",
+                Some("rule_ids"),
+            ));
+        }
+        let mut unique_check = BTreeSet::new();
+        for rid in &ordered_ids {
+            let raw = rid.as_i64();
+            if raw <= 0 {
+                return Err(CoreError::validation(
+                    "rule_ids must contain only positive integers",
+                    Some("rule_ids"),
+                ));
+            }
+            if !unique_check.insert(raw) {
+                return Err(CoreError::validation(
+                    format!("Duplicate routing rule ID {raw} in rule_ids"),
+                    Some("rule_ids"),
+                ));
+            }
+        }
         let now = Utc::now().fixed_offset();
         self.db
             .write_tx_retry(|tx| {
@@ -356,21 +431,20 @@ impl RoutingService {
                     let mut next_priority: i32 = 10;
                     for rid in ordered_ids {
                         let raw = rid.as_i64();
-                        if !seen.insert(raw) {
-                            continue;
-                        }
+                        seen.insert(raw);
                         let Some(row) = existing_map.get(&raw).cloned() else {
                             return Err(CoreError::NotFound(format!(
                                 "Routing rule {raw} not found"
                             )));
                         };
-                        if row.priority != next_priority {
+                        let clamped = next_priority.min(MAX_RULE_PRIORITY);
+                        if row.priority != clamped {
                             let mut active: library_routing_rules::ActiveModel = row.into();
-                            active.priority = Set(next_priority);
+                            active.priority = Set(clamped);
                             active.updated_at = Set(now);
                             active.update(tx).await?;
                         }
-                        next_priority = next_priority.saturating_add(10);
+                        next_priority = next_priority.saturating_add(10).min(MAX_RULE_PRIORITY);
                     }
 
                     let mut remaining: Vec<library_routing_rules::Model> = existing_map
@@ -379,13 +453,14 @@ impl RoutingService {
                         .collect();
                     remaining.sort_by_key(|r| (r.priority, r.id));
                     for row in remaining {
-                        if row.priority != next_priority {
+                        let clamped = next_priority.min(MAX_RULE_PRIORITY);
+                        if row.priority != clamped {
                             let mut active: library_routing_rules::ActiveModel = row.into();
-                            active.priority = Set(next_priority);
+                            active.priority = Set(clamped);
                             active.updated_at = Set(now);
                             active.update(tx).await?;
                         }
-                        next_priority = next_priority.saturating_add(10);
+                        next_priority = next_priority.saturating_add(10).min(MAX_RULE_PRIORITY);
                     }
                     Ok::<_, CoreError>(())
                 })
@@ -418,6 +493,7 @@ async fn hydrate_existing_conditions_tx<C: ConnectionTrait>(
         .select_only()
         .column(library_routing_rule_tags::Column::TagId)
         .filter(library_routing_rule_tags::Column::RuleId.eq(existing.id))
+        .order_by_asc(library_routing_rule_tags::Column::TagId)
         .into_tuple::<i64>()
         .all(tx)
         .await?
@@ -428,6 +504,7 @@ async fn hydrate_existing_conditions_tx<C: ConnectionTrait>(
         .select_only()
         .column(library_routing_rule_genres::Column::GenreId)
         .filter(library_routing_rule_genres::Column::RuleId.eq(existing.id))
+        .order_by_asc(library_routing_rule_genres::Column::GenreId)
         .into_tuple::<i64>()
         .all(tx)
         .await?
@@ -438,6 +515,7 @@ async fn hydrate_existing_conditions_tx<C: ConnectionTrait>(
         .select_only()
         .column(library_routing_rule_profiles::Column::QualityProfileId)
         .filter(library_routing_rule_profiles::Column::RuleId.eq(existing.id))
+        .order_by_asc(library_routing_rule_profiles::Column::QualityProfileId)
         .into_tuple::<i64>()
         .all(tx)
         .await?

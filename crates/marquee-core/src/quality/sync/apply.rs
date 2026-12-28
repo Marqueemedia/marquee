@@ -10,8 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    custom_formats, profile_sync_sources, quality_profile_format_scores, quality_profiles,
+    custom_formats, libraries, profile_sync_sources, quality_profile_format_scores,
+    quality_profiles,
 };
 use marquee_domain::{
     CustomFormatId, ProfileMode, ProfileSyncSourceId, QualityProfileId, VirtualMediaType,
@@ -24,7 +26,7 @@ use sea_orm::{
 };
 
 use crate::error::CoreError;
-use crate::quality::profiles::replace_profile_children;
+use crate::quality::profiles::{find_incompatible_profile_ref_tx, replace_profile_children};
 use crate::quality::types::ProfileSyncSourceView;
 use crate::quality::validation::{sanitize_tiers, validate_contiguous_groups};
 
@@ -223,8 +225,22 @@ pub(super) async fn upsert_synced_profiles_in_tx(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<QualityProfileId>, CoreError> {
     let preserve_local_scores = sync_policy.eq_ignore_ascii_case("preserve_local_scores");
+    // Canonical PG lock order: lock referencing `libraries` FOR SHARE before locking
+    // `quality_profiles` FOR UPDATE so `find_incompatible_profile_ref_tx` cannot deadlock
+    // against `delete_profile` / `update_profile` / `create_rule` or race on `media_type`.
+    let _ = libraries::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(libraries::Column::DefaultQualityProfileId.is_not_null())
+                .add(libraries::Column::ScanQualityProfileId.is_not_null()),
+        )
+        .order_by_asc(libraries::Column::Id)
+        .lock_shared_pg(tx)
+        .all(tx)
+        .await?;
     let existing_profiles = quality_profiles::Entity::find()
         .order_by_asc(quality_profiles::Column::Id)
+        .lock_exclusive_pg(tx)
         .all(tx)
         .await?;
     let mut prof_by_source_ext: HashMap<(String, String), quality_profiles::Model> = HashMap::new();
@@ -329,9 +345,29 @@ pub(super) async fn upsert_synced_profiles_in_tx(
                 prof_by_source_name.remove(&(existing.source.clone(), old_name));
             }
             let existing_id = existing.id;
+            let effective_media = if norm_media != VirtualMediaType::Any
+                && norm_media.as_str() != existing.media_type
+            {
+                if let Some(reason) =
+                    find_incompatible_profile_ref_tx(tx, existing_id, norm_media).await?
+                {
+                    tracing::warn!(
+                        profile_id = existing_id,
+                        existing_media_type = %existing.media_type,
+                        requested_media_type = %norm_media.as_str(),
+                        reason = %reason,
+                        "Preserving quality profile media_type during sync due to incompatible references"
+                    );
+                    existing.media_type.clone()
+                } else {
+                    norm_media.as_str().to_string()
+                }
+            } else {
+                norm_media.as_str().to_string()
+            };
             let mut active: quality_profiles::ActiveModel = existing.into();
             active.name = Set(effective_name);
-            active.media_type = Set(norm_media.as_str().to_string());
+            active.media_type = Set(effective_media);
             active.language = Set(language);
             active.mode = Set(ProfileMode::Advanced.as_str().to_string());
             active.upgrade_allowed = Set(prof.upgrade_allowed);

@@ -6,10 +6,12 @@
 //! Invariants: reads use `ReadDb`; writes atomically replace tier/score children in `write_tx`,
 //! invalidate the compiled ruleset cache, and enqueue cutoff recomputation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
+    libraries, library_routing_rule_profiles, library_routing_rules,
     quality_profile_format_scores, quality_profile_items, quality_profiles, version_targets,
 };
 use marquee_db::rollups::recompute_target_rollups;
@@ -159,7 +161,19 @@ impl QualityService {
             .write_tx_retry(|tx| {
                 let clean = clean.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: `libraries -> quality_profiles -> library_routing_rules`.
+                    let _ = libraries::Entity::find()
+                        .filter(
+                            sea_orm::Condition::any()
+                                .add(libraries::Column::DefaultQualityProfileId.eq(id.as_i64()))
+                                .add(libraries::Column::ScanQualityProfileId.eq(id.as_i64())),
+                        )
+                        .order_by_asc(libraries::Column::Id)
+                        .lock_shared_pg(tx)
+                        .all(tx)
+                        .await?;
                     let Some(existing) = quality_profiles::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -168,6 +182,14 @@ impl QualityService {
                             id.as_i64()
                         )));
                     };
+                    if clean.media_type != VirtualMediaType::Any
+                        && clean.media_type.as_str() != existing.media_type
+                        && let Some(reason) =
+                            find_incompatible_profile_ref_tx(tx, id.as_i64(), clean.media_type)
+                                .await?
+                    {
+                        return Err(CoreError::Conflict(reason));
+                    }
                     verify_custom_formats_exist(tx, &clean.format_scores).await?;
                     let simple_json = serialize_simple_config(clean.simple_config.as_ref())?;
 
@@ -213,36 +235,51 @@ impl QualityService {
             .db
             .write_tx_retry(|tx| {
                 Box::pin(async move {
-                    use marquee_db::PgLockExt;
-                    let affected_rule_ids: Vec<i64> =
-                        marquee_db::entities::library_routing_rule_profiles::Entity::find()
-                            .filter(
-                                marquee_db::entities::library_routing_rule_profiles::Column::QualityProfileId
-                                    .eq(id.as_i64()),
-                            )
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|r| r.rule_id)
-                            .collect();
-                    // Canonical PG lock order: lock referencing `libraries` ORDER BY id ASC FOR UPDATE
-                    // before updating/deleting `quality_profiles` (prevents inversion with library ops).
-                    let _ = marquee_db::entities::libraries::Entity::find()
+                    // Canonical PG lock order:
+                    // `libraries -> quality_profiles -> library_routing_rules -> version_targets`.
+                    let _ = libraries::Entity::find()
                         .filter(
                             sea_orm::Condition::any()
-                                .add(
-                                    marquee_db::entities::libraries::Column::DefaultQualityProfileId
-                                        .eq(id.as_i64()),
-                                )
-                                .add(
-                                    marquee_db::entities::libraries::Column::ScanQualityProfileId
-                                        .eq(id.as_i64()),
-                                ),
+                                .add(libraries::Column::DefaultQualityProfileId.eq(id.as_i64()))
+                                .add(libraries::Column::ScanQualityProfileId.eq(id.as_i64())),
                         )
-                        .order_by_asc(marquee_db::entities::libraries::Column::Id)
+                        .order_by_asc(libraries::Column::Id)
                         .lock_exclusive_pg(tx)
                         .all(tx)
                         .await?;
+                    let Some(_existing) = quality_profiles::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Quality profile {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let affected_rule_ids: Vec<i64> =
+                        library_routing_rule_profiles::Entity::find()
+                            .select_only()
+                            .column(library_routing_rule_profiles::Column::RuleId)
+                            .filter(
+                                library_routing_rule_profiles::Column::QualityProfileId
+                                    .eq(id.as_i64()),
+                            )
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                    for chunk in affected_rule_ids.chunks(500) {
+                        let _ = library_routing_rules::Entity::find()
+                            .filter(library_routing_rules::Column::Id.is_in(chunk.to_vec()))
+                            .order_by_asc(library_routing_rules::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .all(tx)
+                            .await?;
+                    }
                     let target_ids: Vec<i64> = version_targets::Entity::find()
                         .select_only()
                         .column(version_targets::Column::Id)
@@ -254,23 +291,17 @@ impl QualityService {
                         .await?;
                     // Reset `libraries` using `explicit` mode before `ON DELETE SET NULL` leaves
                     // them with `scan_quality_profile_mode = 'explicit'` and a NULL profile ID.
-                    marquee_db::entities::libraries::Entity::update_many()
+                    libraries::Entity::update_many()
                         .col_expr(
-                            marquee_db::entities::libraries::Column::ScanQualityProfileMode,
+                            libraries::Column::ScanQualityProfileMode,
                             sea_orm::sea_query::Expr::value("none"),
                         )
                         .col_expr(
-                            marquee_db::entities::libraries::Column::ScanQualityProfileId,
+                            libraries::Column::ScanQualityProfileId,
                             sea_orm::sea_query::Expr::value(Option::<i64>::None),
                         )
-                        .filter(
-                            marquee_db::entities::libraries::Column::ScanQualityProfileId
-                                .eq(id.as_i64()),
-                        )
-                        .filter(
-                            marquee_db::entities::libraries::Column::ScanQualityProfileMode
-                                .eq("explicit"),
-                        )
+                        .filter(libraries::Column::ScanQualityProfileId.eq(id.as_i64()))
+                        .filter(libraries::Column::ScanQualityProfileMode.eq("explicit"))
                         .exec(tx)
                         .await?;
                     let res = quality_profiles::Entity::delete_by_id(id.as_i64())
@@ -320,6 +351,65 @@ impl QualityService {
         }
         Ok(())
     }
+}
+
+/// Check whether narrowing `quality_profiles.media_type` to `new_media` conflicts with any
+/// referencing library or routing rule. Assumes `quality_profiles(profile_id)` is already locked
+/// and referencing `libraries` are locked in canonical order.
+pub(super) async fn find_incompatible_profile_ref_tx(
+    tx: &DatabaseTransaction,
+    profile_id: i64,
+    new_media: VirtualMediaType,
+) -> Result<Option<String>, CoreError> {
+    if new_media == VirtualMediaType::Any {
+        return Ok(None);
+    }
+    let bad_lib = libraries::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(libraries::Column::DefaultQualityProfileId.eq(profile_id))
+                .add(libraries::Column::ScanQualityProfileId.eq(profile_id)),
+        )
+        .filter(libraries::Column::MediaType.ne(new_media.as_str()))
+        .order_by_asc(libraries::Column::Id)
+        .one(tx)
+        .await?;
+    if let Some(lib) = bad_lib {
+        return Ok(Some(format!(
+            "Cannot change quality profile media_type to '{}' while library '{}' ({}) references it",
+            new_media.as_str(),
+            lib.name,
+            lib.media_type
+        )));
+    }
+    let rule_ids: Vec<i64> = library_routing_rule_profiles::Entity::find()
+        .select_only()
+        .column(library_routing_rule_profiles::Column::RuleId)
+        .filter(library_routing_rule_profiles::Column::QualityProfileId.eq(profile_id))
+        .into_tuple::<i64>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for chunk in rule_ids.chunks(500) {
+        let rules = library_routing_rules::Entity::find()
+            .filter(library_routing_rules::Column::Id.is_in(chunk.to_vec()))
+            .order_by_asc(library_routing_rules::Column::Id)
+            .lock_shared_pg(tx)
+            .all(tx)
+            .await?;
+        if let Some(rule) = rules.into_iter().find(|r| r.media_type != new_media.as_str()) {
+            return Ok(Some(format!(
+                "Cannot change quality profile media_type to '{}' while routing rule '{}' ({}) references it",
+                new_media.as_str(),
+                rule.name,
+                rule.media_type
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub fn profile_view_to_domain(view: &QualityProfileView) -> QualityProfile {

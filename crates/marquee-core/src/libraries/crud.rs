@@ -13,8 +13,8 @@ use chrono::Utc;
 use marquee_db::{
     PgLockExt, acquire_tx_advisory_locks,
     entities::{
-        libraries, library_default_tags, media_items, root_folders, tracked_downloads,
-        version_targets,
+        libraries, library_default_tags, library_routing_rules, media_items, root_folders,
+        tracked_downloads, version_targets,
     },
 };
 use marquee_domain::{
@@ -572,6 +572,20 @@ impl LibraryService {
                     };
                     let was_default = existing.is_default;
                     let media_type_str = existing.media_type;
+
+                    // Block deletion when admin-managed routing rules still target this library
+                    // (matches `delete_root_folder`, prevents `library.delete` from bypassing
+                    // `system.settings`, and eliminates unordered PG cascade deadlocks).
+                    use sea_orm::PaginatorTrait;
+                    let routing_rule_refs = library_routing_rules::Entity::find()
+                        .filter(library_routing_rules::Column::TargetLibraryId.eq(id.as_i64()))
+                        .count(tx)
+                        .await?;
+                    if routing_rule_refs > 0 {
+                        return Err(CoreError::Conflict(format!(
+                            "Cannot delete library because it is referenced by {routing_rule_refs} routing rule(s)"
+                        )));
+                    }
 
                     // Canonical PG lock order: lock all affected `version_targets` in ascending
                     // PK order FOR UPDATE before sidecar delete hooks touch `media_requests`.

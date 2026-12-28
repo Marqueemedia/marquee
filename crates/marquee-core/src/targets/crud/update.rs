@@ -16,8 +16,9 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set,
 };
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    root_folders, version_target_tags, version_targets,
+    library_routing_rules, quality_profiles, root_folders, version_target_tags, version_targets,
 };
 use marquee_db::rollups::{
     load_domain_quality_profile_in_tx,
@@ -31,8 +32,8 @@ use crate::targets::types::{
     UpdateVersionTargetInput, VersionTargetDetail,
 };
 use crate::targets::validation::{
-    clean_opt_len, dedup_tag_ids, ensure_folder_within_root,
-    validate_folder_path, validate_label, validate_preferred_language, verify_tags_exist,
+    clean_opt_len, dedup_tag_ids, ensure_folder_within_root, validate_folder_path,
+    validate_label, validate_preferred_language, verify_and_lock_tags_exist_tx,
 };
 
 
@@ -78,7 +79,49 @@ impl TargetService {
                 let preferred_language = validated_preferred_language.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
+                    // Canonical PG lock order:
+                    // `root_folders -> tags -> quality_profiles -> library_routing_rules -> version_targets`.
+                    if let Some(rfid) = input.root_folder_id
+                        && root_folders::Entity::find_by_id(rfid.as_i64())
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?
+                            .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Root folder {} not found",
+                            rfid.as_i64()
+                        )));
+                    }
+                    if let Some(ref tids) = clean_tags {
+                        verify_and_lock_tags_exist_tx(tx, tids).await?;
+                    }
+                    if let Some(Some(pid)) = input.quality_profile_id
+                        && quality_profiles::Entity::find_by_id(pid.as_i64())
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?
+                            .is_none()
+                    {
+                        return Err(CoreError::validation(
+                            "Referenced root folder or quality profile does not exist",
+                            Some("quality_profile_id"),
+                        ));
+                    }
+                    if let Some(Some(rid)) = input.routed_by_rule_id
+                        && library_routing_rules::Entity::find_by_id(rid.as_i64())
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?
+                            .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Routing rule {} not found",
+                            rid.as_i64()
+                        )));
+                    }
                     let Some(existing) = version_targets::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -112,10 +155,6 @@ impl TargetService {
                         .as_deref()
                         .unwrap_or(&existing.folder_path);
                     ensure_folder_within_root(eff_folder_path, &rf.path)?;
-
-                    if let Some(ref tids) = clean_tags {
-                        verify_tags_exist(tx, tids).await?;
-                    }
 
                     let rescore_files =
                         input.quality_profile_id.is_some() || preferred_language.is_some();
