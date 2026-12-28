@@ -17,8 +17,8 @@ use super::compiled::CompiledRuleset;
 use super::{QualityProfile, SeaDexMatch, effective_tier_rank, resolve_quality_name};
 
 pub use super::conditions::{
-    matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,
-    release_matches_profile_language,
+    matches_custom_format, matches_custom_format_with_context, merge_probed_audio_languages,
+    normalize_language_code_or_name, release_matches_profile_language,
 };
 pub use super::upgrade::{
     ProfileMatchFile, UpgradeDecision, is_upgrade, select_best_matching_simple_profile,

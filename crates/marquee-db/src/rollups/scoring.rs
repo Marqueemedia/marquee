@@ -151,7 +151,10 @@ pub fn parse_file_with_metadata(file: &media_files::Model) -> ParsedRelease {
                 .collect()
         };
         if !parsed_langs.is_empty() {
-            parsed.languages = parsed_langs;
+            parsed.languages = marquee_domain::quality::merge_probed_audio_languages(
+                &parsed.languages,
+                &parsed_langs,
+            );
         }
     }
     parsed
@@ -269,6 +272,7 @@ pub(super) fn file_meets_cutoff(
             return false;
         }
         let file_score = if simple_cfg.prefer_seadex
+            && seadex_min_bonus_delta > 0
             && let Some(prev) = file.custom_format_score
             && prev >= computed_score.saturating_add(seadex_min_bonus_delta)
         {

@@ -129,8 +129,11 @@ impl DbPools {
                 },
                 Err(err) => {
                     let _ = tx.rollback().await;
+                    // Use alternate Debug (`{err:#?}`) so `anyhow::Error` / `CoreError` preserves
+                    // inner `DbErr` / `PgDatabaseError { code: ... }` / `SqliteError { code: ... }`
+                    // / `SqlxError(Io(...))` instead of stripping SQLSTATEs through `Display`.
                     if attempt < WRITE_TX_RETRY_BASE_DELAYS_MS.len()
-                        && is_transient_error_text(&format!("{err:?}"))
+                        && is_transient_error_text(&format!("{err:#?}"))
                     {
                         let delay = retry_backoff_delay(attempt);
                         tracing::debug!(
@@ -285,6 +288,41 @@ fn contains_io_error_token(lower: &str) -> bool {
 /// Returns `true` when `err` represents a transient database lock/deadlock/serialization error
 /// that is safe to retry (`SQLITE_BUSY`, `SQLITE_LOCKED`, PostgreSQL `40P01` / `40001`).
 pub fn is_transient_db_err(err: &DbErr) -> bool {
+    let sqlx_err = match err {
+        DbErr::Exec(sea_orm::RuntimeErr::SqlxError(e))
+        | DbErr::Query(sea_orm::RuntimeErr::SqlxError(e))
+        | DbErr::Conn(sea_orm::RuntimeErr::SqlxError(e)) => Some(e),
+        _ => None,
+    };
+    if let Some(e) = sqlx_err {
+        return match e.as_ref() {
+            sea_orm::sqlx::Error::Database(db_err) => {
+                use sea_orm::sqlx::error::ErrorKind;
+                if matches!(
+                    db_err.kind(),
+                    ErrorKind::UniqueViolation
+                        | ErrorKind::ForeignKeyViolation
+                        | ErrorKind::NotNullViolation
+                        | ErrorKind::CheckViolation
+                ) || matches!(
+                    db_err.code().as_deref(),
+                    Some("23505" | "23503" | "23502" | "23514" | "23P01")
+                ) {
+                    return false;
+                }
+                match db_err.code().as_deref() {
+                    Some("40P01" | "40001") => true,
+                    // SQLite primary/extended busy/locked codes (1..4 digits); PG SQLSTATEs are
+                    // always 5 chars (e.g. `42501`, `22021`) so `len() <= 4` prevents collisions.
+                    Some(code_str) if code_str.len() <= 4 => code_str
+                        .parse::<i32>()
+                        .is_ok_and(|c| c > 0 && matches!(c & 0xff, 5 | 6)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+    }
     if let Some(sql_err) = err.sql_err()
         && matches!(
             sql_err,
@@ -294,7 +332,7 @@ pub fn is_transient_db_err(err: &DbErr) -> bool {
     {
         return false;
     }
-    is_transient_error_text(&format!("{err:?}"))
+    is_transient_error_text(&format!("{err:#?}"))
 }
 
 pub(super) fn is_transient_error_text(debug_text: &str) -> bool {
@@ -303,11 +341,15 @@ pub(super) fn is_transient_error_text(debug_text: &str) -> bool {
     if lower.contains("unique constraint")
         || lower.contains("foreign key constraint")
         || lower.contains("not null constraint")
+        || lower.contains("not-null constraint")
         || lower.contains("check constraint")
+        || lower.contains("exclusion constraint")
+        || lower.contains("error communicating with database:")
         || lower.contains("23505")
         || lower.contains("23503")
         || lower.contains("23502")
         || lower.contains("23514")
+        || lower.contains("23p01")
         || lower.contains("validation {")
         || lower.contains("badrequest(")
         || lower.contains("forbidden(")
@@ -322,12 +364,12 @@ pub(super) fn is_transient_error_text(debug_text: &str) -> bool {
 
     // PostgreSQL transient deadlock (40P01) / serialization failure (40001), SQLSTATE-scoped
     if lower.contains("\"40p01\"")
-        || lower.contains("(40p01)")
+        || (lower.contains("(40p01)") && !lower.contains("=(40p01)"))
         || lower.contains("sqlstate 40p01")
         || lower.contains("code: 40p01")
         || lower.contains("deadlock detected")
         || lower.contains("\"40001\"")
-        || lower.contains("(40001)")
+        || (lower.contains("(40001)") && !lower.contains("=(40001)"))
         || lower.contains("sqlstate 40001")
         || lower.contains("code: 40001")
         || lower.contains("could not serialize access")
@@ -341,13 +383,18 @@ pub(super) fn is_transient_error_text(debug_text: &str) -> bool {
         || lower.contains("database is locked")
         || lower.contains("database table is locked")
         || lower.contains("database schema is locked")
-        || lower.contains("code: some(\"5\")")
-        || lower.contains("code: some(\"6\")")
-        || lower.contains("code: some(\"261\")")
-        || lower.contains("code: some(\"262\")")
-        || lower.contains("code: some(\"517\")")
-        || lower.contains("code: some(\"518\")")
-        || lower.contains("code: some(\"773\")")
+        || lower.contains("code: 5,")
+        || lower.contains("code: 6,")
+        || lower.contains("code: 261,")
+        || lower.contains("code: 262,")
+        || lower.contains("code: 517,")
+        || lower.contains("code: 518,")
+        || lower.contains("code: 773,")
         || lower.contains("(code: 5)")
         || lower.contains("(code: 6)")
+        || lower.contains("(code: 261)")
+        || lower.contains("(code: 262)")
+        || lower.contains("(code: 517)")
+        || lower.contains("(code: 518)")
+        || lower.contains("(code: 773)")
 }

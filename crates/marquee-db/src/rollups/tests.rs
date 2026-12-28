@@ -324,3 +324,74 @@ fn multi_episode_file_normalizes_size_for_cutoff_check() {
         DEFAULT_SEADEX_MIN_BONUS_DELTA,
     ));
 }
+
+#[test]
+fn probed_iso639_audio_languages_normalize_for_simple_mode_rules() {
+    use super::{evaluate_file_simple, parse_file_with_metadata};
+    // 1. Probed English ("eng") must pass `english_only` and earn +100 under `english_prefer`.
+    let mut eng_file = make_file("Movie.2024.2160p.Remux.mkv", "Remux-2160p", None);
+    eng_file.audio_languages = Some("eng".to_string());
+
+    let eng_only = SimpleProfileConfig {
+        enabled: true,
+        language: "english_only".to_string(),
+        ..SimpleProfileConfig::default()
+    };
+    let (_score_only, accepted_only) = evaluate_file_simple(&eng_file, Some("en"), &eng_only, &[]);
+    assert!(
+        accepted_only,
+        "probed 'eng' audio must not be rejected under Simple Mode english_only"
+    );
+
+    let eng_prefer = SimpleProfileConfig {
+        enabled: true,
+        language: "english_prefer".to_string(),
+        ..SimpleProfileConfig::default()
+    };
+    let (score_prefer, accepted_prefer) =
+        evaluate_file_simple(&eng_file, Some("en"), &eng_prefer, &[]);
+    let mut unprobed = make_file("Movie.2024.2160p.Remux.mkv", "Remux-2160p", None);
+    unprobed.audio_languages = None;
+    let (score_unprobed, _) = evaluate_file_simple(&unprobed, Some("en"), &eng_prefer, &[]);
+    assert!(accepted_prefer);
+    assert_eq!(
+        score_prefer, score_unprobed,
+        "probed 'eng' must retain the +100 english_prefer bonus matching unprobed candidates"
+    );
+
+    // 2. Probed multi-audio ("eng, jpn") must synthesize "Multi" and earn +150 under `original`.
+    let mut dual_file = make_file("Anime.2024.1080p.BluRay.mkv", "Bluray-1080p", None);
+    dual_file.audio_languages = Some("eng, jpn".to_string());
+    let parsed_dual = parse_file_with_metadata(&dual_file);
+    assert!(
+        parsed_dual.languages.iter().any(|l| l.eq_ignore_ascii_case("English")),
+        "expected canonical English, got {:?}",
+        parsed_dual.languages
+    );
+    assert!(
+        parsed_dual.languages.iter().any(|l| l.eq_ignore_ascii_case("Japanese")),
+        "expected canonical Japanese, got {:?}",
+        parsed_dual.languages
+    );
+    assert!(
+        parsed_dual.languages.iter().any(|l| l.eq_ignore_ascii_case("Multi")),
+        "expected synthesized Multi, got {:?}",
+        parsed_dual.languages
+    );
+    let original_cfg = SimpleProfileConfig {
+        enabled: true,
+        language: "original".to_string(),
+        ..SimpleProfileConfig::default()
+    };
+    let (dual_score, dual_accepted) =
+        evaluate_file_simple(&dual_file, Some("ja"), &original_cfg, &[]);
+    let mut eng_dub_only = make_file("Anime.2024.1080p.BluRay.mkv", "Bluray-1080p", None);
+    eng_dub_only.audio_languages = Some("eng".to_string());
+    let (eng_dub_score, _) = evaluate_file_simple(&eng_dub_only, Some("ja"), &original_cfg, &[]);
+    assert!(dual_accepted);
+    assert_eq!(
+        dual_score - eng_dub_score,
+        150,
+        "probed eng+jpn must earn +150 Dual/Multi Audio bonus under original vs eng-only dub"
+    );
+}

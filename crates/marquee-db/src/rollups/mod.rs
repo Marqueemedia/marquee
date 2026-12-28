@@ -203,6 +203,7 @@ pub async fn recompute_target_rollups_with_policy(
                         &community_bad_groups,
                     );
                     if simple_cfg.prefer_seadex
+                        && seadex_min_bonus_delta > 0
                         && accepted
                         && let Some(prev) = file.custom_format_score
                         && prev >= computed.saturating_add(seadex_min_bonus_delta)
@@ -214,7 +215,9 @@ pub async fn recompute_target_rollups_with_policy(
                     }
                 } else if let Some(rs) = ruleset {
                     let ep_cnt = file_ep_counts.get(&file.id).copied().unwrap_or(1);
-                    let computed = compute_file_cf_score(
+                    // Offline Advanced rescoring always reflects the active profile/ruleset
+                    // (live upgrade checks apply SeaDex dynamically via `score_media_file`).
+                    compute_file_cf_score(
                         file,
                         ep_cnt,
                         runtime_mins,
@@ -222,16 +225,7 @@ pub async fn recompute_target_rollups_with_policy(
                         prof,
                         rs,
                         &community_bad_groups,
-                    );
-                    // Preserve any persisted SeaDex bonus delta on offline Advanced rescoring too.
-                    if let Some(prev) = file.custom_format_score
-                        && prev >= computed.saturating_add(seadex_min_bonus_delta)
-                        && seadex_min_bonus_delta > 0
-                    {
-                        prev
-                    } else {
-                        computed
-                    }
+                    )
                 } else {
                     continue;
                 };

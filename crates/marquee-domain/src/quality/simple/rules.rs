@@ -433,15 +433,21 @@ pub fn evaluate_simple_rules_with_bonuses(
 
     // 6. Language preference
     let is_dual_token = |l: &str| {
+        let norm = crate::quality::normalize_language_code_or_name(l).unwrap_or(l.trim());
         matches!(
-            l.to_ascii_lowercase().as_str(),
+            norm.to_ascii_lowercase().as_str(),
             "english" | "multi" | "dual" | "dual-audio" | "dual audio"
         )
     };
     let has_english = parsed.dual_audio || parsed.languages.iter().any(|l| is_dual_token(l));
     let has_foreign = parsed.languages.iter().any(|l| !is_dual_token(l));
-    let has_dual_or_multi =
-        parsed.dual_audio || parsed.languages.iter().any(|l| l.eq_ignore_ascii_case("Multi"));
+    let has_dual_or_multi = parsed.dual_audio
+        || parsed.languages.iter().any(|l| {
+            matches!(
+                l.trim().to_ascii_lowercase().as_str(),
+                "multi" | "dual" | "dual-audio" | "dual audio"
+            )
+        });
 
     match cfg.language.to_ascii_lowercase().as_str() {
         "english_only" => {

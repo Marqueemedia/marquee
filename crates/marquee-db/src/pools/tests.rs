@@ -261,6 +261,79 @@ fn transient_error_classifier_distinguishes_retryable_from_permanent() {
     assert!(!is_transient_error_text("CoreError::Io(\"database is locked\")"));
     assert!(is_transient_error_text("audio(5) database is locked"));
     assert!(is_transient_error_text("ratio(5) SQLITE_BUSY: database is locked"));
+
+    // Wave 8A: hyphenated PG not-null, detail=(40001), SQLite extended codes, sqlx::Error::Io
+    assert!(!is_transient_error_text(
+        "null value in column \"name\" violates not-null constraint"
+    ));
+    assert!(!is_transient_error_text(
+        "PgDatabaseError { code: \"23P01\", detail: Some(\"Key (id)=(40001) conflicts\") }"
+    ));
+    assert!(!is_transient_error_text(
+        "error communicating with database: connection reset by peer"
+    ));
+    assert!(is_transient_error_text(
+        "SqliteError { code: 261, message: \"database is locked\" }"
+    ));
+    assert!(is_transient_error_text("SQLite error (code: 261)"));
+    assert!(is_transient_error_text(
+        "SqliteError { code: 517, message: \"busy\" }"
+    ));
+    assert!(is_transient_error_text(
+        "PgDatabaseError { code: \"40P01\", message: \"Verklemmung entdeckt\" }"
+    ));
+    assert!(!is_transient_db_err(&DbErr::Exec(
+        sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "database is locked",
+            ))
+            .into(),
+        )
+    )));
+}
+
+#[tokio::test]
+async fn write_tx_retry_preserves_inner_debug_sqlstate_through_anyhow() {
+    #[derive(Debug)]
+    struct MockPgDeadlock {
+        #[allow(dead_code)]
+        code: &'static str,
+        message: &'static str,
+    }
+    impl std::fmt::Display for MockPgDeadlock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Mirrors `PgDatabaseError::Display`: omits SQLSTATE completely.
+            f.write_str(self.message)
+        }
+    }
+    impl std::error::Error for MockPgDeadlock {}
+
+    let pools = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = attempts.clone();
+    // Simulate a non-English PG 40P01 wrapped in `anyhow::Error` where Display omits SQLSTATE
+    // but alternate Debug (`{err:#?}`) preserves `code: "40P01"`.
+    let res: Result<(), anyhow::Error> = pools
+        .write_tx_retry(|_tx| {
+            let attempts_c = attempts_c.clone();
+            Box::pin(async move {
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    Err(anyhow::Error::new(MockPgDeadlock {
+                        code: "40P01",
+                        message: "Verklemmung entdeckt",
+                    })
+                    .context("outer op failed"))
+                } else {
+                    Ok(())
+                }
+            })
+        })
+        .await;
+    assert!(res.is_ok());
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    pools.close_gracefully().await;
 }
 
 #[tokio::test]

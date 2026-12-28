@@ -114,12 +114,14 @@ impl QualityService {
                     crate::settings::CONFIG_KEY_AUTOMATION,
                 )
                 .await
-            && auto.seadex_enabled
         {
-            seadex_min_bonus_delta = auto
-                .seadex_preferred_bonus
-                .min(auto.seadex_best_bonus)
-                .max(1);
+            seadex_min_bonus_delta = if auto.seadex_enabled {
+                auto.seadex_preferred_bonus
+                    .min(auto.seadex_best_bonus)
+                    .max(1)
+            } else {
+                0
+            };
         }
         Ok(RollupPolicy {
             bad_groups,

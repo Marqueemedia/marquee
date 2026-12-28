@@ -154,6 +154,53 @@ pub fn normalize_language_code_or_name(raw: &str) -> Option<&'static str> {
     None
 }
 
+fn is_multi_or_dual_marker(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "multi" | "dual" | "dual-audio" | "dual audio"
+    )
+}
+
+/// Merges probed container audio language tags (e.g. `ffprobe` ISO-639-2 `"eng"`, `"jpn"`) into
+/// canonical parser language names (`"English"`, `"Japanese"`) while preserving filename-parsed
+/// `"Multi"` / `"Dual Audio"` markers and synthesizing `"Multi"` when >= 2 distinct languages exist.
+pub fn merge_probed_audio_languages(
+    existing_parsed: &[String],
+    probed: &[String],
+) -> Vec<String> {
+    let had_dual_or_multi = existing_parsed.iter().any(|l| is_multi_or_dual_marker(l));
+    let mut normalized: Vec<String> = Vec::new();
+    for existing in existing_parsed {
+        if is_multi_or_dual_marker(existing)
+            && !normalized.iter().any(|n| n.eq_ignore_ascii_case(existing))
+        {
+            normalized.push(existing.clone());
+        }
+    }
+    let mut distinct_langs = 0usize;
+    for raw_lang in probed {
+        let canonical =
+            normalize_language_code_or_name(raw_lang).unwrap_or_else(|| raw_lang.trim());
+        if !canonical.is_empty()
+            && !normalized.iter().any(|n| n.eq_ignore_ascii_case(canonical))
+        {
+            if !is_multi_or_dual_marker(canonical) {
+                distinct_langs += 1;
+            }
+            normalized.push(canonical.to_string());
+        }
+    }
+    if distinct_langs >= 2
+        && !had_dual_or_multi
+        && !normalized
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("Multi") || n.eq_ignore_ascii_case("Dual Audio"))
+    {
+        normalized.push("Multi".to_string());
+    }
+    normalized
+}
+
 /// Returns `true` when `parsed` satisfies a required profile-level language filter
 /// (`"any"`, `"original"`, canonical language name, or regional variant).
 pub fn release_matches_profile_language(

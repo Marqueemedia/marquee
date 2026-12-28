@@ -127,47 +127,10 @@ pub fn extract_file_metadata_with_context(
             // Normalize raw ISO 639-2/BCP-47 container tags (e.g. `eng`, `jpn`) into canonical
             // names (`English`, `Japanese`) expected by Simple Profile and CF language rules,
             // while preserving filename-parsed `Multi` / `Dual Audio` markers.
-            let had_dual_or_multi = parsed.languages.iter().any(|l| {
-                matches!(
-                    l.trim().to_ascii_lowercase().as_str(),
-                    "multi" | "dual" | "dual-audio" | "dual audio"
-                )
-            });
-            let mut normalized: Vec<String> = Vec::new();
-            for existing in &parsed.languages {
-                if matches!(
-                    existing.trim().to_ascii_lowercase().as_str(),
-                    "multi" | "dual" | "dual-audio" | "dual audio"
-                ) && !normalized.iter().any(|n| n.eq_ignore_ascii_case(existing))
-                {
-                    normalized.push(existing.clone());
-                }
-            }
-            let mut distinct_langs = 0usize;
-            for raw_lang in &info.audio_languages {
-                let canonical = marquee_domain::quality::normalize_language_code_or_name(raw_lang)
-                    .unwrap_or_else(|| raw_lang.trim());
-                if !canonical.is_empty()
-                    && !normalized.iter().any(|n| n.eq_ignore_ascii_case(canonical))
-                {
-                    if !matches!(
-                        canonical.to_ascii_lowercase().as_str(),
-                        "multi" | "dual" | "dual-audio" | "dual audio"
-                    ) {
-                        distinct_langs += 1;
-                    }
-                    normalized.push(canonical.to_string());
-                }
-            }
-            if distinct_langs >= 2
-                && !had_dual_or_multi
-                && !normalized
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case("Multi") || n.eq_ignore_ascii_case("Dual Audio"))
-            {
-                normalized.push("Multi".to_string());
-            }
-            parsed.languages = normalized;
+            parsed.languages = marquee_domain::quality::merge_probed_audio_languages(
+                &parsed.languages,
+                &info.audio_languages,
+            );
         }
         if !info.subtitle_languages.is_empty() {
             subtitle_languages = info.subtitle_languages.clone();
