@@ -330,10 +330,18 @@ async fn run_schedule_now(
     Path(task_key): Path<String>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    let clean_task_key = task_key.trim();
+    if clean_task_key == marquee_core::JOB_CONFIG_BACKUP {
+        // Scheduled `config_backup` creates full `.sqlite` DB snapshots and prunes retention
+        // buckets, so it must enforce the same interactive Admin + `system.users` gate as
+        // `POST /api/v1/system/backups` for SQLite backups.
+        principal.require_admin_session()?;
+        principal.require_permission("system.users")?;
+    }
     let res = state
         .runtime
         .jobs
-        .trigger_schedule_now(&task_key, Some(principal.user_id))
+        .trigger_schedule_now(clean_task_key, Some(principal.user_id))
         .await?;
     state
         .record_audit(

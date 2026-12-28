@@ -307,16 +307,25 @@ impl ExternalAuthService {
         let audit_owned = audit.clone();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let enc = enc.clone();
                 let machine_id_owned = machine_id_owned.clone();
                 let client_id_owned = client_id_owned.clone();
                 let audit = audit_owned.clone();
                 Box::pin(async move {
-                    // Canonical PG lock order: Admin role -> settings(auth) -> actor user.
+                    // Canonical PG lock order: Admin role -> settings(auth) -> actor user ->
+                    // single upfront sorted batch of all `setting:auth.plex.discovery_*` advisory locks.
                     let _ = lock_admin_role_tx(tx).await?;
                     let _ = lock_settings_auth_tx(tx).await?;
                     lock_users_sorted_tx(tx, &[actor_id]).await?;
+                    let lock_client = format!("setting:{PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY}");
+                    let lock_machine = format!("setting:{PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY}");
+                    let lock_token = format!("setting:{PLEX_DISCOVERY_TOKEN_SETTING_KEY}");
+                    marquee_db::acquire_tx_advisory_locks(
+                        tx,
+                        &[&lock_client, &lock_machine, &lock_token],
+                    )
+                    .await?;
 
                     let actor = resolve_actor_context_tx(tx, Some(actor_id), None, false).await?;
                     if !actor.is_some_and(|a| a.is_effective_admin) {
@@ -325,16 +334,20 @@ impl ExternalAuthService {
                         ));
                     }
 
-                    ConfigStore::upsert_raw_tx(
-                        tx,
-                        PLEX_DISCOVERY_TOKEN_SETTING_KEY,
-                        enc,
-                        true,
-                        1,
-                    )
-                    .await?;
+                    // Write rows in ascending `settings.key` order (matching `key_rotation.rs` /
+                    // `config_restore.rs`): client_id -> machine_id -> token_enc.
+                    if let Some(ref cid) = client_id_owned {
+                        ConfigStore::upsert_raw_unlocked_tx(
+                            tx,
+                            PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY,
+                            cid.clone(),
+                            false,
+                            1,
+                        )
+                        .await?;
+                    }
                     if let Some(ref mid) = machine_id_owned {
-                        ConfigStore::upsert_raw_tx(
+                        ConfigStore::upsert_raw_unlocked_tx(
                             tx,
                             PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY,
                             mid.clone(),
@@ -349,16 +362,14 @@ impl ExternalAuthService {
                         .exec(tx)
                         .await?;
                     }
-                    if let Some(ref cid) = client_id_owned {
-                        ConfigStore::upsert_raw_tx(
-                            tx,
-                            PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY,
-                            cid.clone(),
-                            false,
-                            1,
-                        )
-                        .await?;
-                    }
+                    ConfigStore::upsert_raw_unlocked_tx(
+                        tx,
+                        PLEX_DISCOVERY_TOKEN_SETTING_KEY,
+                        enc,
+                        true,
+                        1,
+                    )
+                    .await?;
 
                     let actor_str = actor_id.to_string();
                     record_audit_tx(

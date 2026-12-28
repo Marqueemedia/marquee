@@ -486,6 +486,18 @@ impl ConfigStore {
         // Serialize concurrent encrypted vs plaintext writes on PostgreSQL ReadCommitted.
         let lock_key = format!("setting:{key}");
         acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+        Self::upsert_raw_unlocked_tx(tx, key, value_text, encrypted, schema_version).await
+    }
+
+    /// Upserts a raw `settings` row assuming the caller already acquired `setting:{key}` in a
+    /// single upfront `acquire_tx_advisory_locks` call.
+    pub(crate) async fn upsert_raw_unlocked_tx(
+        tx: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value_text: String,
+        encrypted: bool,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
 
         if !encrypted
             && let Some(existing) = settings::Entity::find_by_id(key)

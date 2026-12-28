@@ -24,8 +24,9 @@ use super::super::{
 };
 use super::settings_registry::{BackupPolicy, find_setting_descriptor};
 use super::{
-    BackupEntryView, BackupKind, BackupSettingRow, BackupSnapshot, MAX_BACKUP_BYTES,
-    SUPPORTED_BACKUP_SCHEMA_VERSION, backup_kind_from_filename,
+    BackupEntryView, BackupKind, BackupPruneScope, BackupSettingRow, BackupSnapshot,
+    MAX_BACKUP_BYTES, SUPPORTED_BACKUP_SCHEMA_VERSION, backup_kind_from_filename,
+    compute_snapshot_integrity_mac,
 };
 
 fn ensure_non_symlink_backup_dir(dir: &Path) -> Result<(), CoreError> {
@@ -106,7 +107,7 @@ impl SystemService {
     pub async fn create_backup(&self, label: Option<&str>) -> Result<BackupEntryView, CoreError> {
         let setting_rows = settings::Entity::find().all(self.db.read().conn()).await?;
         let now = Utc::now();
-        let snapshot = BackupSnapshot {
+        let mut snapshot = BackupSnapshot {
             schema_version: SUPPORTED_BACKUP_SCHEMA_VERSION,
             created_at: now,
             marquee_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -123,7 +124,12 @@ impl SystemService {
                     encrypted: r.encrypted,
                 })
                 .collect(),
+            integrity_mac: None,
         };
+        snapshot.integrity_mac = Some(compute_snapshot_integrity_mac(
+            self.config.secret_key(),
+            &snapshot,
+        ));
         let bytes = serde_json::to_vec_pretty(&snapshot)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing backup: {e}")))?;
 
@@ -345,6 +351,16 @@ impl SystemService {
     /// Prunes the oldest backup files beyond `max_per_kind` for each backup kind.
     /// Pre-restore safety snapshots (`marquee-db-pre-restore-*.sqlite`) use their own bucket.
     pub async fn prune_old_backups(&self, max_per_kind: usize) -> Result<usize, CoreError> {
+        self.prune_old_backups_with_scope(max_per_kind, BackupPruneScope::All)
+            .await
+    }
+
+    /// Prunes the oldest backup files beyond `max_per_kind` restricted to `scope`.
+    pub async fn prune_old_backups_with_scope(
+        &self,
+        max_per_kind: usize,
+        scope: BackupPruneScope,
+    ) -> Result<usize, CoreError> {
         let backups = self.list_backups().await?;
         let mut config_json = Vec::new();
         let mut sqlite_regular = Vec::new();
@@ -363,8 +379,13 @@ impl SystemService {
             }
         }
 
+        let buckets: Vec<Vec<String>> = match scope {
+            BackupPruneScope::ConfigJson => vec![config_json],
+            BackupPruneScope::SqliteRegular => vec![sqlite_regular],
+            BackupPruneScope::All => vec![config_json, sqlite_regular, sqlite_pre_restore],
+        };
         let mut to_delete = Vec::new();
-        for bucket in [config_json, sqlite_regular, sqlite_pre_restore] {
+        for bucket in buckets {
             if bucket.len() > max_per_kind {
                 to_delete.extend(bucket.into_iter().skip(max_per_kind));
             }

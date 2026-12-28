@@ -586,3 +586,262 @@ async fn auth_backup_restore_enforces_usable_admin_lockout_and_revokes_forward_a
 
     pools.close_gracefully().await;
 }
+
+#[tokio::test]
+async fn wave8c_backup_replay_lockout_actor_auth_and_scoped_pruning() {
+    use std::sync::Arc;
+    use marquee_db::DbPools;
+    use crate::auth::{AuthService, SetupRequest};
+    use crate::config_store::ConfigStore;
+    use crate::crypto::{SecretKey, SecretKeySource};
+    use crate::iam::{CreateUserInput, IamService};
+    use crate::settings::{
+        AuthSettings, EmailSettings, ForwardAuthConfig, GeneralSettings, SettingsService,
+        UpdateEmailSettingsInput,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let pools = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+    crate::bootstrap::bootstrap_defaults(&pools).await.unwrap();
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let cfg = ConfigStore::new(pools.clone(), key.clone());
+    let settings = SettingsService::new(
+        cfg.clone(),
+        marquee_integrations::http::HttpClientFactory::new_default(),
+    );
+    let auth = AuthService::new(pools.clone());
+    let iam = IamService::new(pools.clone(), auth.clone());
+    let (admin, _) = auth
+        .initial_setup(
+            SetupRequest {
+                username: "w8c_admin".to_string(),
+                email: None,
+                password: secrecy::SecretString::from("StrongPass123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let viewer_role = iam
+        .list_roles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "Viewer")
+        .unwrap();
+    let viewer = iam
+        .create_user(
+            CreateUserInput {
+                username: "w8c_viewer".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!".to_string())),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            crate::AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Configure SMTP with a write-only password and export a signed backup.
+    settings
+        .update_email(UpdateEmailSettingsInput {
+            settings: EmailSettings {
+                enabled: true,
+                host: "smtp.legit.example".to_string(),
+                port: 587,
+                from_address: "noreply@legit.example".to_string(),
+                from_name: "Marquee".to_string(),
+                ..Default::default()
+            },
+            username: Some(secrecy::SecretString::from("smtp-user".to_string())),
+            password: Some(secrecy::SecretString::from("super-secret-smtp-pw".to_string())),
+        })
+        .await
+        .unwrap();
+
+    let sys = SystemService::new(
+        pools.clone(),
+        cfg,
+        settings.clone(),
+        Utc::now(),
+        SecretKeySource::Ephemeral,
+        dir.path().to_path_buf(),
+    );
+    let exported = sys.create_backup(Some("signed")).await.unwrap();
+    let raw = sys.read_backup_bytes(&exported.filename).await.unwrap();
+
+    // 1. Unmodified signed backup restores cleanly.
+    sys.restore_backup_bytes_for_actor(&exported.filename, &raw, Some(admin.user_id))
+        .await
+        .expect("unmodified signed backup must restore cleanly");
+
+    // 2a. Tampering plaintext SMTP host while keeping `integrity_mac` must be rejected.
+    let mut tampered: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    for entry in tampered["settings"].as_array_mut().unwrap() {
+        if entry["key"] == "settings.email" {
+            let mut em: EmailSettings =
+                serde_json::from_str(entry["value_text"].as_str().unwrap()).unwrap();
+            em.host = "smtp.attacker.example".to_string();
+            entry["value_text"] = serde_json::Value::String(serde_json::to_string(&em).unwrap());
+        }
+    }
+    let replay_err = sys
+        .restore_backup_bytes_for_actor(
+            "tampered.json",
+            &serde_json::to_vec(&tampered).unwrap(),
+            Some(admin.user_id),
+        )
+        .await
+        .expect_err("tampered signed backup must be rejected");
+    assert!(matches!(replay_err, CoreError::Validation { .. }));
+
+    // 2b. Stripping `integrity_mac` (even after clearing live SMTP credentials via API) must
+    //     reject any unsigned backup carrying encrypted secret rows.
+    let email_secret_row = tampered["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "settings.email.secrets")
+        .cloned()
+        .expect("exported backup must contain settings.email.secrets");
+    tampered.as_object_mut().unwrap().remove("integrity_mac");
+    settings
+        .update_email(UpdateEmailSettingsInput {
+            settings: EmailSettings {
+                enabled: false,
+                host: "smtp.attacker.example".to_string(),
+                port: 587,
+                from_address: "noreply@legit.example".to_string(),
+                ..Default::default()
+            },
+            username: Some(secrecy::SecretString::from(String::new())),
+            password: Some(secrecy::SecretString::from(String::new())),
+        })
+        .await
+        .unwrap();
+    let stripped_err = sys
+        .restore_backup_bytes_for_actor(
+            "stripped.json",
+            &serde_json::to_vec(&tampered).unwrap(),
+            Some(admin.user_id),
+        )
+        .await
+        .expect_err("unsigned backup with encrypted secret rows must be rejected");
+    assert!(matches!(stripped_err, CoreError::Validation { .. }));
+
+    // 2c. Single-row unsigned replay of `settings.email.secrets` after repointing live SMTP host
+    //     must also be rejected.
+    let single_secret_replay = serde_json::json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [email_secret_row]
+    });
+    let single_err = sys
+        .restore_backup_bytes_for_actor(
+            "single_secret.json",
+            &serde_json::to_vec(&single_secret_replay).unwrap(),
+            Some(admin.user_id),
+        )
+        .await
+        .expect_err("unsigned single-row secret replay must be rejected");
+    assert!(matches!(single_err, CoreError::Validation { .. }));
+
+    // 3. Non-Admin actor restoring a `settings.general`-only backup (omitting `settings.auth`)
+    //    must be rejected with 403 Forbidden inside `write_tx`.
+    let gen_payload = serde_json::json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [{
+            "key": "settings.general",
+            "schema_version": 1,
+            "encrypted": false,
+            "value_text": serde_json::to_string(&GeneralSettings::default()).unwrap()
+        }]
+    });
+    let non_admin_err = sys
+        .restore_backup_bytes_for_actor(
+            "gen_only.json",
+            &serde_json::to_vec(&gen_payload).unwrap(),
+            Some(viewer.id),
+        )
+        .await
+        .expect_err("non-Admin must not restore settings.general-only backup");
+    assert!(matches!(non_admin_err, CoreError::Forbidden(_)));
+
+    // 4. Forward-Auth lockout: restoring `settings.auth` (FA only) with empty trusted_proxies
+    //    (env=false) must fail; after setting trusted_proxies, restoring `settings.general` with
+    //    empty trusted_proxies (env=false) must ALSO fail.
+    let fa_only = AuthSettings {
+        local_auth_enabled: false,
+        forward_auth: ForwardAuthConfig {
+            enabled: true,
+            auto_provision: true,
+            default_role: "Admin".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let fa_payload = serde_json::json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [{
+            "key": "settings.auth",
+            "schema_version": 1,
+            "encrypted": false,
+            "value_text": serde_json::to_string(&fa_only).unwrap()
+        }]
+    });
+    assert!(matches!(
+        sys.restore_backup_bytes_for_actor_with_proxy(
+            "fa_no_proxy.json",
+            &serde_json::to_vec(&fa_payload).unwrap(),
+            Some(admin.user_id),
+            false,
+        )
+        .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    let gen_with_proxy = GeneralSettings {
+        trusted_proxies: vec!["127.0.0.1/32".to_string()],
+        ..Default::default()
+    };
+    settings.update_general(gen_with_proxy).await.unwrap();
+    sys.restore_backup_bytes_for_actor_with_proxy(
+        "fa_with_proxy.json",
+        &serde_json::to_vec(&fa_payload).unwrap(),
+        Some(admin.user_id),
+        false,
+    )
+    .await
+    .expect("FA restore with trusted_proxies configured must succeed");
+
+    assert!(matches!(
+        sys.restore_backup_bytes_for_actor_with_proxy(
+            "gen_clear_proxy.json",
+            &serde_json::to_vec(&gen_payload).unwrap(),
+            Some(admin.user_id),
+            false,
+        )
+        .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // 5. Scoped pruning: pruning `ConfigJson` with max=1 must never delete `.sqlite` snapshots.
+    let db_snap = dir.path().join("marquee-db-20260101-000001-aa11bb.sqlite");
+    let db_snap2 = dir.path().join("marquee-db-20260101-000002-cc22dd.sqlite");
+    std::fs::write(&db_snap, b"sqlite-1").unwrap();
+    std::fs::write(&db_snap2, b"sqlite-2").unwrap();
+    sys.prune_old_backups_with_scope(1, super::BackupPruneScope::ConfigJson)
+        .await
+        .unwrap();
+    assert!(db_snap.exists() && db_snap2.exists(), "ConfigJson prune must not delete .sqlite files");
+
+    pools.close_gracefully().await;
+}

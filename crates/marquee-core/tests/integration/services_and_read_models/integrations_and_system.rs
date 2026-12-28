@@ -1638,3 +1638,80 @@ async fn phase0_notification_and_media_server_tag_scoping_and_tag_usages() {
     assert_eq!(t.total_usages, 2);
     assert!(t.has_admin_usages());
 }
+
+#[tokio::test]
+async fn pg_concurrent_backup_restore_and_settings_lock_ordering() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db, key));
+
+    let email_json = serde_json::to_string(&marquee_core::EmailSettings::default()).unwrap();
+    let auto_json = serde_json::to_string(&AutomationSettings::default()).unwrap();
+    let snap_ab = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "created_at": chrono::Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [
+            { "key": "settings.email", "schema_version": 1, "encrypted": false, "value_text": email_json },
+            { "key": "settings.automation", "schema_version": 1, "encrypted": false, "value_text": auto_json }
+        ]
+    }))
+    .unwrap();
+    let snap_ba = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "created_at": chrono::Utc::now(),
+        "marquee_version": env!("CARGO_PKG_VERSION"),
+        "settings": [
+            { "key": "settings.automation", "schema_version": 1, "encrypted": false, "value_text": auto_json },
+            { "key": "settings.email", "schema_version": 1, "encrypted": false, "value_text": email_json }
+        ]
+    }))
+    .unwrap();
+
+    for _ in 0..5 {
+        let rt1 = runtime.clone();
+        let bytes1 = snap_ab.clone();
+        let t1 = tokio::spawn(async move {
+            rt1.system
+                .restore_backup_bytes("ab.json", &bytes1)
+                .await
+        });
+        let rt2 = runtime.clone();
+        let bytes2 = snap_ba.clone();
+        let t2 = tokio::spawn(async move {
+            rt2.system
+                .restore_backup_bytes("ba.json", &bytes2)
+                .await
+        });
+        let rt3 = runtime.clone();
+        let t3 = tokio::spawn(async move {
+            rt3.settings
+                .update_email(marquee_core::UpdateEmailSettingsInput {
+                    settings: marquee_core::EmailSettings::default(),
+                    username: None,
+                    password: None,
+                })
+                .await
+        });
+        let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let r3 = r3.unwrap();
+        assert!(r1.is_ok(), "restore ab must not deadlock: {r1:?}");
+        assert!(r2.is_ok(), "restore ba must not deadlock: {r2:?}");
+        assert!(r3.is_ok(), "update_email must not deadlock: {r3:?}");
+    }
+}

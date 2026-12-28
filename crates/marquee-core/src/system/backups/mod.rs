@@ -8,6 +8,7 @@ mod archive;
 mod config_restore;
 mod db_restore;
 mod key_rotation;
+mod secret_binding;
 mod settings_registry;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::crypto::SecretKey;
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
 
@@ -37,6 +39,15 @@ pub(super) const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const SUPPORTED_BACKUP_SCHEMA_VERSION: i32 = 1;
 pub(super) const MAX_SETTING_KEY_LEN: usize = 128;
 pub(super) const MAX_BACKUP_SETTINGS: usize = 64;
+const BACKUP_SNAPSHOT_MAC_DOMAIN: &[u8] = b"marquee:backup_snapshot:v1";
+
+/// Retention pruning scope so JSON-only backups never evict Admin `.sqlite` snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupPruneScope {
+    ConfigJson,
+    SqliteRegular,
+    All,
+}
 
 /// Artifact type stored inside `backup_dir`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,6 +82,49 @@ pub(super) struct BackupSnapshot {
     pub(super) created_at: DateTime<Utc>,
     pub(super) marquee_version: String,
     pub(super) settings: Vec<BackupSettingRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) integrity_mac: Option<String>,
+}
+
+fn canonical_snapshot_mac_payload(snapshot: &BackupSnapshot) -> Vec<u8> {
+    let mut rows: Vec<&BackupSettingRow> = snapshot.settings.iter().collect();
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&snapshot.schema_version.to_le_bytes());
+    buf.push(0);
+    buf.extend_from_slice(snapshot.created_at.to_rfc3339().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(snapshot.marquee_version.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+    for row in rows {
+        buf.extend_from_slice(&(row.key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(row.key.as_bytes());
+        buf.extend_from_slice(&row.schema_version.to_le_bytes());
+        buf.push(u8::from(row.encrypted));
+        buf.extend_from_slice(&(row.value_text.len() as u64).to_le_bytes());
+        buf.extend_from_slice(row.value_text.as_bytes());
+    }
+    buf
+}
+
+pub(super) fn compute_snapshot_integrity_mac(
+    secret_key: &SecretKey,
+    snapshot: &BackupSnapshot,
+) -> String {
+    let payload = canonical_snapshot_mac_payload(snapshot);
+    secret_key.derive_domain_hmac_hex(BACKUP_SNAPSHOT_MAC_DOMAIN, &payload)
+}
+
+pub(super) fn verify_snapshot_integrity_mac(
+    secret_key: &SecretKey,
+    snapshot: &BackupSnapshot,
+) -> bool {
+    let Some(ref mac) = snapshot.integrity_mac else {
+        return false;
+    };
+    let payload = canonical_snapshot_mac_payload(snapshot);
+    secret_key.verify_domain_hmac_hex(BACKUP_SNAPSHOT_MAC_DOMAIN, &payload, mac, 64)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,24 +163,30 @@ impl JobHandler for ConfigBackupJobHandler {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let result = match kind_raw {
+        let (result, prune_scope) = match kind_raw {
             Some("config_json") => {
                 let entry = ctx.runtime.system.create_backup(label).await?;
-                json!({
-                    "filename": entry.filename,
-                    "kind": entry.kind,
-                    "size_bytes": entry.size_bytes,
-                    "created_at": entry.created_at,
-                })
+                (
+                    json!({
+                        "filename": entry.filename,
+                        "kind": entry.kind,
+                        "size_bytes": entry.size_bytes,
+                        "created_at": entry.created_at,
+                    }),
+                    BackupPruneScope::ConfigJson,
+                )
             }
             Some("sqlite_database") => {
                 let entry = ctx.runtime.system.create_database_backup(label).await?;
-                json!({
-                    "filename": entry.filename,
-                    "kind": entry.kind,
-                    "size_bytes": entry.size_bytes,
-                    "created_at": entry.created_at,
-                })
+                (
+                    json!({
+                        "filename": entry.filename,
+                        "kind": entry.kind,
+                        "size_bytes": entry.size_bytes,
+                        "created_at": entry.created_at,
+                    }),
+                    BackupPruneScope::SqliteRegular,
+                )
             }
             Some("both") | None => {
                 let db_entry = if ctx.runtime.db.engine() == marquee_db::DbEngine::Sqlite {
@@ -138,7 +198,7 @@ impl JobHandler for ConfigBackupJobHandler {
                     anyhow::bail!("Config backup cancelled");
                 }
                 let json_entry = ctx.runtime.system.create_backup(label).await?;
-                if let Some(db) = db_entry {
+                let res = if let Some(db) = db_entry {
                     json!({
                         "filename": json_entry.filename,
                         "kind": json_entry.kind,
@@ -155,7 +215,8 @@ impl JobHandler for ConfigBackupJobHandler {
                         "size_bytes": json_entry.size_bytes,
                         "created_at": json_entry.created_at,
                     })
-                }
+                };
+                (res, BackupPruneScope::All)
             }
             Some(other) => {
                 return Err(CoreError::validation(
@@ -169,7 +230,7 @@ impl JobHandler for ConfigBackupJobHandler {
         if let Err(err) = ctx
             .runtime
             .system
-            .prune_old_backups(DEFAULT_BACKUP_RETENTION_PER_KIND)
+            .prune_old_backups_with_scope(DEFAULT_BACKUP_RETENTION_PER_KIND, prune_scope)
             .await
         {
             tracing::warn!(error = %err, "failed pruning old backups after backup job");

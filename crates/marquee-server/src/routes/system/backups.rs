@@ -254,10 +254,15 @@ pub(super) async fn restore_backup(
         ));
     }
     let _reload_guard = state.general_settings_lock.lock().await;
+    let env_trusted_proxies = state.proxy.snapshot().has_env_trusted_proxies();
     let res = state
         .runtime
         .system
-        .restore_backup_for_actor(&filename, Some(principal.user_id))
+        .restore_backup_for_actor_with_proxy(
+            &filename,
+            Some(principal.user_id),
+            env_trusted_proxies,
+        )
         .await?;
     reload_runtime_after_restore_locked(&state).await;
     drop(_reload_guard);
@@ -376,13 +381,15 @@ pub(super) async fn restore_backup_upload(
     principal.require_permission("system.users")?;
     let size_bytes = body.content.len();
     let _reload_guard = state.general_settings_lock.lock().await;
+    let env_trusted_proxies = state.proxy.snapshot().has_env_trusted_proxies();
     let res = state
         .runtime
         .system
-        .restore_backup_bytes_for_actor(
+        .restore_backup_bytes_for_actor_with_proxy(
             &body.filename,
             body.content.as_bytes(),
             Some(principal.user_id),
+            env_trusted_proxies,
         )
         .await?;
     reload_runtime_after_restore_locked(&state).await;
