@@ -338,6 +338,38 @@ fn evaluate_condition(
         }
         CompiledSpec::Unsupported => false,
         CompiledSpec::Regex => {
+            if matches!(cond.kind, ConditionKind::Source) {
+                let norm_pat = cond.condition.pattern.trim().to_ascii_lowercase();
+                let src = parsed.quality_source.as_deref();
+                let modifier = parsed.quality_modifier.as_deref();
+                let canonical_match = match norm_pat.as_str() {
+                    "television" | "tv" | "hdtv" => {
+                        Some(src.is_some_and(|s| s.eq_ignore_ascii_case("HDTV")))
+                    }
+                    "televisionraw" | "tvraw" | "rawhd" => {
+                        Some(modifier.is_some_and(|m| m.eq_ignore_ascii_case("RAWHD")))
+                    }
+                    "blurayraw" | "brdisk" => {
+                        Some(modifier.is_some_and(|m| m.eq_ignore_ascii_case("BRDISK")))
+                    }
+                    "webdl" | "web-dl" => {
+                        Some(src.is_some_and(|s| s.eq_ignore_ascii_case("WEB-DL")))
+                    }
+                    "webrip" | "web-rip" => {
+                        Some(src.is_some_and(|s| s.eq_ignore_ascii_case("WEBRip")))
+                    }
+                    "bluray" | "blu-ray" => {
+                        Some(src.is_some_and(|s| s.eq_ignore_ascii_case("BluRay")))
+                    }
+                    "dvd" => Some(src.is_some_and(|s| s.eq_ignore_ascii_case("DVD"))),
+                    "cam" => Some(src.is_some_and(|s| s.eq_ignore_ascii_case("CAM"))),
+                    "telesync" => Some(src.is_some_and(|s| s.eq_ignore_ascii_case("Telesync"))),
+                    _ => None,
+                };
+                if let Some(matched) = canonical_match {
+                    return if cond.condition.negate { !matched } else { matched };
+                }
+            }
             if !cond.compiled_pattern.is_valid() {
                 return false;
             }

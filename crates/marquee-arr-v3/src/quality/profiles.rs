@@ -5,7 +5,7 @@
 //! scoring/upgrades (`marquee-domain::quality`) or persistence (`marquee-core::quality`).
 //! Invariant: requires `library.view` for reads, `system.settings` for writes, and infers scope media type safely.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
@@ -139,8 +139,9 @@ fn resolve_arr_quality_name(qobj: &serde_json::Map<String, Value>) -> Option<Str
 fn parse_quality_profile_input(
     body: &Value,
     media_type: VirtualMediaType,
-    existing_qualities: Option<&[QualityTierConfig]>,
+    existing: Option<&QualityProfileView>,
 ) -> Result<SaveQualityProfileInput, ArrError> {
+    let existing_qualities = existing.map(|e| e.qualities.as_slice());
     if !body.is_object() {
         return Err(ArrError::bad_request(
             "Quality profile payload must be a JSON object",
@@ -184,6 +185,7 @@ fn parse_quality_profile_input(
     // Parse items (Arr sends lowest-first; we store highest-first).
     let mut qualities_rev: Vec<QualityTierConfig> = Vec::new();
     let mut group_id_to_first_quality: BTreeMap<i64, String> = BTreeMap::new();
+    let mut quality_id_to_name: BTreeMap<i64, String> = BTreeMap::new();
     let items_present = match body.get("items") {
         None | Some(Value::Null) => false,
         Some(Value::Array(items)) => {
@@ -203,6 +205,11 @@ fn parse_quality_profile_input(
                             return Err(ArrError::bad_request(format!(
                                 "Quality profile cannot exceed {MAX_QUALITIES} quality entries"
                             )));
+                        }
+                        if let Some(qid) = qobj.get("id").and_then(Value::as_i64) {
+                            quality_id_to_name
+                                .entry(qid)
+                                .or_insert_with(|| cname.clone());
                         }
                         let (min_mb, max_mb, pref_mb) = find_existing_limits(&cname);
                         qualities_rev.push(QualityTierConfig {
@@ -236,6 +243,11 @@ fn parse_quality_profile_input(
                                     .entry(gid)
                                     .or_insert_with(|| cname.clone());
                             }
+                            if let Some(qid) = qobj.get("id").and_then(Value::as_i64) {
+                                quality_id_to_name
+                                    .entry(qid)
+                                    .or_insert_with(|| cname.clone());
+                            }
                             let (min_mb, max_mb, pref_mb) = find_existing_limits(&cname);
                             qualities_rev.push(QualityTierConfig {
                                 name: cname,
@@ -259,12 +271,17 @@ fn parse_quality_profile_input(
     };
 
     qualities_rev.reverse();
-    // Deduplicate while preserving rank order
-    let mut seen = HashSet::new();
-    let mut qualities: Vec<QualityTierConfig> = qualities_rev
-        .into_iter()
-        .filter(|q| seen.insert(q.name.clone()))
-        .collect();
+    // Deduplicate while preserving rank order and merging `allowed` across Arr alias tiers.
+    let mut seen_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut qualities: Vec<QualityTierConfig> = Vec::with_capacity(qualities_rev.len());
+    for q in qualities_rev {
+        if let Some(&pos) = seen_idx.get(&q.name) {
+            qualities[pos].allowed |= q.allowed;
+        } else {
+            seen_idx.insert(q.name.clone(), qualities.len());
+            qualities.push(q);
+        }
+    }
     if qualities.is_empty() {
         if items_present {
             return Err(ArrError::bad_request(
@@ -291,12 +308,16 @@ fn parse_quality_profile_input(
         .get("cutoff")
         .and_then(Value::as_i64)
         .and_then(|cid| {
-            group_id_to_first_quality.get(&cid).cloned().or_else(|| {
-                i32::try_from(cid)
-                    .ok()
-                    .and_then(quality_name_from_arr_id)
-                    .map(str::to_string)
-            })
+            group_id_to_first_quality
+                .get(&cid)
+                .cloned()
+                .or_else(|| quality_id_to_name.get(&cid).cloned())
+                .or_else(|| {
+                    i32::try_from(cid)
+                        .ok()
+                        .and_then(quality_name_from_arr_id)
+                        .map(str::to_string)
+                })
         })
         .or_else(|| {
             qualities
@@ -308,7 +329,11 @@ fn parse_quality_profile_input(
 
     let mut format_scores: BTreeMap<CustomFormatId, i32> = BTreeMap::new();
     match body.get("formatItems") {
-        None | Some(Value::Null) => {}
+        None | Some(Value::Null) => {
+            if let Some(ex) = existing {
+                format_scores = ex.format_scores.clone();
+            }
+        }
         Some(Value::Array(fitems)) => {
             if fitems.len() > MAX_FORMAT_SCORES {
                 return Err(ArrError::bad_request(format!(
@@ -351,11 +376,22 @@ fn parse_quality_profile_input(
             v.get("name")
                 .and_then(Value::as_str)
                 .or_else(|| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    v.get("id")
+                        .and_then(Value::as_i64)
+                        .and_then(|id| i32::try_from(id).ok())
+                        .and_then(|id32| {
+                            crate::system::LANGUAGES
+                                .iter()
+                                .find(|(lid, _)| *lid == id32)
+                                .map(|(_, name)| (*name).to_string())
+                        })
+                })
         })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("any")
-        .to_string();
+        .unwrap_or_else(|| "any".to_string());
 
     Ok(SaveQualityProfileInput {
         name,
@@ -553,10 +589,9 @@ pub async fn update_quality_profile(
             "Quality profile {id} not found in scope"
         )));
     }
-    // Preserve the profile's existing media_type and per-tier MB/min overrides so updating via
-    // `/radarr/api/v3/qualityprofile/{id}` does not silently narrow scope or wipe size limits.
-    let mut input =
-        parse_quality_profile_input(&body, existing.media_type, Some(&existing.qualities))?;
+    // Preserve the profile's existing media_type, per-tier MB/min overrides, and omitted
+    // formatItems so updating via `/radarr/api/v3/qualityprofile/{id}` does not silently wipe fields.
+    let mut input = parse_quality_profile_input(&body, existing.media_type, Some(&existing))?;
 
     // Audit 11 P1-2: Protect Simple profiles from silent conversion to Advanced mode.
     if existing.mode == ProfileMode::Simple {

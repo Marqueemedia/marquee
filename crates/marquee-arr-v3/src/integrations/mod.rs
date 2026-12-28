@@ -65,7 +65,13 @@ pub(super) fn find_field<'a>(body: &'a Map<String, Value>, field_name: &str) -> 
                 }
             })
         })
-        .or_else(|| body.get(field_name))
+        .or_else(|| {
+            body.get(field_name).or_else(|| {
+                body.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(field_name))
+                    .map(|(_, v)| v)
+            })
+        })
 }
 
 pub(super) fn field_str(body: &Map<String, Value>, name: &str) -> Option<String> {
@@ -130,22 +136,19 @@ pub(super) fn field_i32_vec(body: &Map<String, Value>, name: &str) -> Vec<i32> {
     Vec::new()
 }
 
-pub(super) fn body_tags(body: &Map<String, Value>) -> Vec<TagId> {
-    body.get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|&id| id > 0)
-                .map(TagId::new)
-                .collect()
-        })
-        .unwrap_or_default()
+pub(super) fn body_tags(body: &Map<String, Value>, max_len: usize) -> Result<Vec<TagId>, ArrError> {
+    match body.get("tags") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => Ok(crate::parse_strict_positive_i64_array(v, "tags", max_len)?
+            .into_iter()
+            .map(TagId::new)
+            .collect()),
+    }
 }
 
-
 pub(super) fn has_arr_field(obj: &serde_json::Map<String, Value>, field_name: &str) -> bool {
-    obj.get("fields")
+    let in_fields = obj
+        .get("fields")
         .and_then(Value::as_array)
         .is_some_and(|arr| {
             arr.iter().any(|f| {
@@ -153,6 +156,7 @@ pub(super) fn has_arr_field(obj: &serde_json::Map<String, Value>, field_name: &s
                     .and_then(Value::as_str)
                     .is_some_and(|n| n.eq_ignore_ascii_case(field_name))
             })
-        })
+        });
+    in_fields || obj.keys().any(|k| k.eq_ignore_ascii_case(field_name))
 }
 

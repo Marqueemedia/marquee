@@ -52,9 +52,8 @@ fn rule_visible_in_scope(
     match rule_scope {
         RuleMediaScope::Any => true,
         RuleMediaScope::Movie => mts.contains(&MediaType::Movie),
-        RuleMediaScope::Series | RuleMediaScope::Anime => {
-            mts.contains(&MediaType::Series) || mts.contains(&MediaType::Anime)
-        }
+        RuleMediaScope::Series => mts.contains(&MediaType::Series),
+        RuleMediaScope::Anime => mts.contains(&MediaType::Anime),
     }
 }
 

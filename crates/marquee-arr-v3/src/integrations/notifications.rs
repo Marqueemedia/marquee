@@ -201,22 +201,7 @@ fn parse_arr_notification_input(body: &Value) -> Result<SaveNotificationChannelI
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let tag_ids: Vec<marquee_domain::TagId> = obj
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .map(marquee_domain::TagId::new)
-                .collect()
-        })
-        .unwrap_or_default();
-    if tag_ids.len() > MAX_TAG_IDS {
-        return Err(ArrError::bad_request(format!(
-            "Too many tags (max {MAX_TAG_IDS})"
-        )));
-    }
+    let tag_ids = body_tags(obj, MAX_TAG_IDS)?;
 
     Ok(SaveNotificationChannelInput {
         name,

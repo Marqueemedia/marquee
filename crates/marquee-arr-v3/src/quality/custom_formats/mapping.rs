@@ -41,7 +41,7 @@ fn arr_source_id_to_name(id: i64, is_sonarr: bool) -> Option<&'static str> {
         match id {
             1 => Some("television"),
             2 => Some("televisionRaw"),
-            3 => Some("web"),
+            3 => Some("webdl"),
             4 => Some("webRip"),
             5 => Some("dvd"),
             6 => Some("bluray"),
@@ -210,29 +210,36 @@ pub(super) fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> 
     };
 
     let fields = if cond.condition_type == "size" {
-        let mut parts = cond.pattern.split("..");
-        let min_val = parts
-            .next()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let max_val = parts
-            .next()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(100.0);
-        json!([
-            { "name": "min", "value": min_val },
-            { "name": "max", "value": max_val },
-        ])
+        if let Some((mn_s, mx_s)) = cond.pattern.split_once("..") {
+            let mut f = Vec::with_capacity(2);
+            if let Ok(min_val) = mn_s.trim().parse::<f64>()
+                && min_val.is_finite()
+            {
+                f.push(json!({ "name": "min", "value": min_val }));
+            }
+            if let Ok(max_val) = mx_s.trim().parse::<f64>()
+                && max_val.is_finite()
+            {
+                f.push(json!({ "name": "max", "value": max_val }));
+            }
+            Value::Array(f)
+        } else if let Ok(v) = cond.pattern.trim().parse::<f64>()
+            && v.is_finite()
+        {
+            json!([{ "name": "min", "value": v }])
+        } else {
+            json!([{ "name": "value", "value": cond.pattern }])
+        }
     } else if cond.condition_type == "year" {
         if let Some((mn_s, mx_s)) = cond.pattern.split_once("..") {
-            let min_val = mn_s.trim().parse::<i64>().unwrap_or(0);
-            let max_val = mx_s.trim().parse::<i64>().unwrap_or(0);
-            json!([
-                { "name": "min", "value": min_val },
-                { "name": "max", "value": max_val },
-            ])
+            let mut f = Vec::with_capacity(2);
+            if let Ok(min_val) = mn_s.trim().parse::<i64>() {
+                f.push(json!({ "name": "min", "value": min_val }));
+            }
+            if let Ok(max_val) = mx_s.trim().parse::<i64>() {
+                f.push(json!({ "name": "max", "value": max_val }));
+            }
+            Value::Array(f)
         } else if let Ok(exact) = cond.pattern.trim().parse::<i64>() {
             json!([
                 { "name": "min", "value": exact },
@@ -283,9 +290,14 @@ pub(super) fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> 
     })
 }
 
-pub(super) fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatCondition> {
+pub(super) fn arr_spec_to_condition(
+    spec: &Value,
+    is_sonarr: bool,
+) -> Result<FormatCondition, ArrError> {
     if !spec.is_object() {
-        return None;
+        return Err(ArrError::bad_request(
+            "Each entry in 'specifications' must be a JSON object",
+        ));
     }
     let name = spec
         .get("name")
@@ -298,7 +310,10 @@ pub(super) fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<For
         .get("implementation")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ArrError::bad_request("Each specification requires a non-empty 'implementation'")
+        })?;
     let (field, is_known) = match impl_name {
         "ReleaseTitleSpecification" => ("release_title".to_string(), true),
         "ReleaseGroupSpecification" => ("release_group".to_string(), true),
@@ -331,12 +346,16 @@ pub(super) fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<For
     };
 
     let pattern = if field == "size" {
-        let min_v = extract_arr_field(spec, "min").map(json_value_to_pattern);
-        let max_v = extract_arr_field(spec, "max").map(json_value_to_pattern);
+        let min_v = extract_arr_field(spec, "min")
+            .map(json_value_to_pattern)
+            .filter(|s| !s.trim().is_empty());
+        let max_v = extract_arr_field(spec, "max")
+            .map(json_value_to_pattern)
+            .filter(|s| !s.trim().is_empty());
         match (min_v, max_v) {
             (Some(mn), Some(mx)) => format!("{mn}..{mx}"),
             (Some(mn), None) => format!("{mn}.."),
-            (None, Some(mx)) => format!("0..{mx}"),
+            (None, Some(mx)) => format!("..{mx}"),
             (None, None) => extract_arr_field(spec, "value")
                 .map(json_value_to_pattern)
                 .unwrap_or_default(),
@@ -412,10 +431,12 @@ pub(super) fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<For
     };
 
     if !is_known && pattern.trim().is_empty() {
-        return None;
+        return Err(ArrError::bad_request(format!(
+            "Specification '{impl_name}' is missing required field values"
+        )));
     }
 
-    Some(FormatCondition {
+    Ok(FormatCondition {
         name,
         condition_type: field,
         pattern,
@@ -482,9 +503,7 @@ pub(super) fn parse_cf_input(
                         "Each entry in 'specifications' must be a JSON object",
                     ));
                 }
-                if let Some(cond) = arr_spec_to_condition(s, is_sonarr) {
-                    parsed.push(cond);
-                }
+                parsed.push(arr_spec_to_condition(s, is_sonarr)?);
             }
             parsed
         }
@@ -507,10 +526,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_object_specs_are_ignored() {
-        assert!(arr_spec_to_condition(&json!(null), false).is_none());
-        assert!(arr_spec_to_condition(&json!(42), false).is_none());
-        assert!(arr_spec_to_condition(&json!("bad"), true).is_none());
+    fn non_object_and_missing_impl_specs_are_rejected() {
+        assert!(arr_spec_to_condition(&json!(null), false).is_err());
+        assert!(arr_spec_to_condition(&json!(42), false).is_err());
+        assert!(arr_spec_to_condition(&json!("bad"), true).is_err());
+        assert!(arr_spec_to_condition(&json!({ "name": "NoImpl" }), true).is_err());
     }
 
     #[test]
@@ -543,7 +563,7 @@ mod tests {
         });
         let s_cond = arr_spec_to_condition(&sonarr_spec, true).unwrap();
         assert_eq!(s_cond.condition_type, "source");
-        assert_eq!(s_cond.pattern, "web");
+        assert_eq!(s_cond.pattern, "webdl");
         let back_sonarr = condition_to_arr_spec(&s_cond, true);
         assert_eq!(back_sonarr["fields"][0]["value"], 3);
         let back_radarr = condition_to_arr_spec(&s_cond, false);

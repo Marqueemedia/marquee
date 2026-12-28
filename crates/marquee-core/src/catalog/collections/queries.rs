@@ -16,8 +16,8 @@ use marquee_domain::{
     QualityProfileId, RootFolderId,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
 use crate::catalog::{CATALOG_BATCH_CHUNK_SIZE, CatalogService};
@@ -73,38 +73,7 @@ impl CatalogService {
         else {
             return Ok(false);
         };
-        if col.library_id == Some(library_id.as_i64()) {
-            return Ok(true);
-        }
-        let part_media_ids: Vec<i64> = collection_parts::Entity::find()
-            .select_only()
-            .column(collection_parts::Column::MediaItemId)
-            .filter(collection_parts::Column::CollectionId.eq(collection_id.as_i64()))
-            .filter(collection_parts::Column::MediaItemId.is_not_null())
-            .into_tuple::<Option<i64>>()
-            .all(conn)
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
-        if part_media_ids.is_empty() {
-            return Ok(false);
-        }
-        for chunk in part_media_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
-            let hit = version_targets::Entity::find()
-                .select_only()
-                .column(version_targets::Column::Id)
-                .filter(version_targets::Column::LibraryId.eq(library_id.as_i64()))
-                .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
-                .limit(1)
-                .into_tuple::<i64>()
-                .one(conn)
-                .await?;
-            if hit.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        collection_visible_in_library_conn(conn, &col, library_id).await
     }
 
     /// Lists all collections visible in `library_id` (or all when `None`), optionally filtered by
@@ -211,122 +180,269 @@ impl CatalogService {
         id: CollectionId,
         input: UpdateCollectionInput,
     ) -> Result<CollectionDetail, CoreError> {
+        self.update_collection_scoped(id, None, input).await
+    }
+
+    /// Updates a single collection, optionally enforcing `required_library_scope` inside the same
+    /// write transaction to prevent scope-check TOCTOU races.
+    pub async fn update_collection_scoped(
+        &self,
+        id: CollectionId,
+        required_library_scope: Option<LibraryId>,
+        input: UpdateCollectionInput,
+    ) -> Result<CollectionDetail, CoreError> {
         let now = Utc::now().fixed_offset();
         self.db
             .write_tx(|tx| {
                 let input = input.clone();
                 Box::pin(async move {
-                    let Some(existing) = collections::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Collection {} not found",
-                            id.as_i64()
-                        )));
-                    };
-                    let eff_lib_id = match input.library_id {
-                        Some(lid_opt) => lid_opt.map(LibraryId::as_i64),
-                        None => existing.library_id,
-                    };
-                    let eff_rf_id = match input.root_folder_id {
-                        Some(rfid_opt) => rfid_opt.map(RootFolderId::as_i64),
-                        None => existing.root_folder_id,
-                    };
-                    let eff_qp_id = match input.quality_profile_id {
-                        Some(qpid_opt) => qpid_opt.map(QualityProfileId::as_i64),
-                        None => existing.quality_profile_id,
-                    };
-                    if let Some(lid) = eff_lib_id {
-                        let Some(lib) = libraries::Entity::find_by_id(lid).one(tx).await? else {
-                            return Err(CoreError::validation(
-                                format!("Referenced library {lid} does not exist"),
-                                Some("library_id"),
-                            ));
-                        };
-                        if lib.media_type != MediaType::Movie.as_str() {
-                            return Err(CoreError::validation(
-                                format!(
-                                    "Collection library must have media_type 'movie', got '{}'",
-                                    lib.media_type
-                                ),
-                                Some("library_id"),
-                            ));
-                        }
-                    }
-                    if let Some(rfid) = eff_rf_id {
-                        let Some(rf) = root_folders::Entity::find_by_id(rfid).one(tx).await?
-                        else {
-                            return Err(CoreError::validation(
-                                format!("Referenced root folder {rfid} does not exist"),
-                                Some("root_folder_id"),
-                            ));
-                        };
-                        match eff_lib_id {
-                            Some(lid) if rf.library_id != lid => {
-                                return Err(CoreError::validation(
-                                    "Collection root_folder_id does not belong to the configured library",
-                                    Some("root_folder_id"),
-                                ));
-                            }
-                            None => {
-                                return Err(CoreError::validation(
-                                    "Collection root_folder_id requires library_id to be set",
-                                    Some("root_folder_id"),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(qpid) = eff_qp_id
-                        && quality_profiles::Entity::find_by_id(qpid)
-                            .one(tx)
-                            .await?
-                            .is_none()
-                    {
-                        return Err(CoreError::validation(
-                            format!("Referenced quality profile {qpid} does not exist"),
-                            Some("quality_profile_id"),
-                        ));
-                    }
-
-                    let mut active: collections::ActiveModel = existing.into();
-                    if let Some(m) = input.monitored {
-                        active.monitored = Set(m);
-                    }
-                    if let Some(lid) = input.library_id {
-                        active.library_id = Set(lid.map(LibraryId::as_i64));
-                    }
-                    if let Some(rfid) = input.root_folder_id {
-                        active.root_folder_id = Set(rfid.map(RootFolderId::as_i64));
-                    }
-                    if let Some(qpid) = input.quality_profile_id {
-                        active.quality_profile_id = Set(qpid.map(QualityProfileId::as_i64));
-                    }
-                    if let Some(avail) = input.minimum_availability {
-                        active.minimum_availability = Set(avail.as_str().to_string());
-                    }
-                    if let Some(s) = input.search_on_add {
-                        active.search_on_add = Set(s);
-                    }
-                    active.updated_at = Set(now);
-                    active.update(tx).await.map_err(|e| {
-                        if is_foreign_key_violation(&e) {
-                            CoreError::validation(
-                                "Referenced library, root folder, or quality profile does not exist",
-                                None::<&str>,
-                            )
-                        } else {
-                            CoreError::from(e)
-                        }
-                    })?;
-                    Ok::<_, CoreError>(())
+                    apply_collection_update_in_tx(tx, id, required_library_scope, &input, now).await
                 })
             })
             .await?;
 
         self.get_collection(id).await
     }
+
+    /// Atomically updates multiple collections in a single write transaction.
+    ///
+    /// Deduplicates `ids` (preserving caller order in the returned vector) and updates rows in
+    /// sorted primary-key order for deterministic PostgreSQL lock ordering. Any missing ID,
+    /// out-of-scope row, or per-row invariant violation rolls back the entire batch.
+    pub async fn bulk_update_collections(
+        &self,
+        ids: &[CollectionId],
+        required_library_scope: Option<LibraryId>,
+        input: UpdateCollectionInput,
+    ) -> Result<Vec<CollectionDetail>, CoreError> {
+        let mut seen = BTreeSet::new();
+        let mut ordered_ids = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if seen.insert(id.as_i64()) {
+                ordered_ids.push(id);
+            }
+        }
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sorted_ids: Vec<i64> = seen.into_iter().collect();
+        let now = Utc::now().fixed_offset();
+        self.db
+            .write_tx(|tx| {
+                let sorted_ids = sorted_ids.clone();
+                let input = input.clone();
+                Box::pin(async move {
+                    for raw_id in sorted_ids {
+                        apply_collection_update_in_tx(
+                            tx,
+                            CollectionId::new(raw_id),
+                            required_library_scope,
+                            &input,
+                            now,
+                        )
+                        .await?;
+                    }
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        let conn = self.db.read().conn();
+        let mut rows = Vec::with_capacity(ordered_ids.len());
+        for chunk in ordered_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            let chunk_ids: Vec<i64> = chunk.iter().map(|id| id.as_i64()).collect();
+            let mut batch = collections::Entity::find()
+                .filter(collections::Column::Id.is_in(chunk_ids))
+                .all(conn)
+                .await?;
+            rows.append(&mut batch);
+        }
+        let col_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let revs_map = crate::artwork::load_collection_artwork_revs_conn(conn, &col_ids)
+            .await
+            .unwrap_or_default();
+        let mut parts_by_col = load_enriched_collection_parts_map(conn, &rows).await?;
+        let mut details_by_id: HashMap<i64, CollectionDetail> = rows
+            .into_iter()
+            .map(|r| {
+                let id = r.id;
+                let parts = parts_by_col.remove(&id).unwrap_or_default();
+                let summary = build_collection_summary(r, parts.clone(), revs_map.get(&id));
+                (id, CollectionDetail { summary, parts })
+            })
+            .collect();
+        Ok(ordered_ids
+            .into_iter()
+            .filter_map(|id| details_by_id.remove(&id.as_i64()))
+            .collect())
+    }
+}
+
+async fn collection_visible_in_library_conn<C: ConnectionTrait>(
+    conn: &C,
+    col: &collections::Model,
+    library_id: LibraryId,
+) -> Result<bool, CoreError> {
+    if col.library_id == Some(library_id.as_i64()) {
+        return Ok(true);
+    }
+    let part_media_ids: Vec<i64> = collection_parts::Entity::find()
+        .select_only()
+        .column(collection_parts::Column::MediaItemId)
+        .filter(collection_parts::Column::CollectionId.eq(col.id))
+        .filter(collection_parts::Column::MediaItemId.is_not_null())
+        .into_tuple::<Option<i64>>()
+        .all(conn)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    if part_media_ids.is_empty() {
+        return Ok(false);
+    }
+    for chunk in part_media_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+        let hit = version_targets::Entity::find()
+            .select_only()
+            .column(version_targets::Column::Id)
+            .filter(version_targets::Column::LibraryId.eq(library_id.as_i64()))
+            .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
+            .limit(1)
+            .into_tuple::<i64>()
+            .one(conn)
+            .await?;
+        if hit.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn apply_collection_update_in_tx(
+    tx: &DatabaseTransaction,
+    id: CollectionId,
+    required_library_scope: Option<LibraryId>,
+    input: &UpdateCollectionInput,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(), CoreError> {
+    let Some(existing) = collections::Entity::find_by_id(id.as_i64())
+        .one(tx)
+        .await?
+    else {
+        return Err(CoreError::NotFound(format!(
+            "Collection {} not found",
+            id.as_i64()
+        )));
+    };
+    if let Some(lib_id) = required_library_scope
+        && !collection_visible_in_library_conn(tx, &existing, lib_id).await?
+    {
+        return Err(CoreError::NotFound(format!(
+            "Collection {} not found",
+            id.as_i64()
+        )));
+    }
+    let eff_lib_id = match input.library_id {
+        Some(lid_opt) => lid_opt.map(LibraryId::as_i64),
+        None => existing.library_id,
+    };
+    let eff_rf_id = match input.root_folder_id {
+        Some(rfid_opt) => rfid_opt.map(RootFolderId::as_i64),
+        None => existing.root_folder_id,
+    };
+    let eff_qp_id = match input.quality_profile_id {
+        Some(qpid_opt) => qpid_opt.map(QualityProfileId::as_i64),
+        None => existing.quality_profile_id,
+    };
+    if let Some(lid) = eff_lib_id {
+        let Some(lib) = libraries::Entity::find_by_id(lid).one(tx).await? else {
+            return Err(CoreError::validation(
+                format!("Referenced library {lid} does not exist"),
+                Some("library_id"),
+            ));
+        };
+        if lib.media_type != MediaType::Movie.as_str() {
+            return Err(CoreError::validation(
+                format!(
+                    "Collection library must have media_type 'movie', got '{}'",
+                    lib.media_type
+                ),
+                Some("library_id"),
+            ));
+        }
+    }
+    if let Some(rfid) = eff_rf_id {
+        let Some(rf) = root_folders::Entity::find_by_id(rfid).one(tx).await? else {
+            return Err(CoreError::validation(
+                format!("Referenced root folder {rfid} does not exist"),
+                Some("root_folder_id"),
+            ));
+        };
+        match eff_lib_id {
+            Some(lid) if rf.library_id != lid => {
+                return Err(CoreError::validation(
+                    "Collection root_folder_id does not belong to the configured library",
+                    Some("root_folder_id"),
+                ));
+            }
+            None => {
+                return Err(CoreError::validation(
+                    "Collection root_folder_id requires library_id to be set",
+                    Some("root_folder_id"),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(qpid) = eff_qp_id {
+        let Some(qp) = quality_profiles::Entity::find_by_id(qpid).one(tx).await? else {
+            return Err(CoreError::validation(
+                format!("Referenced quality profile {qpid} does not exist"),
+                Some("quality_profile_id"),
+            ));
+        };
+        if !matches!(qp.media_type.as_str(), "movie" | "any") {
+            return Err(CoreError::validation(
+                format!(
+                    "Collection quality profile must target 'movie' or 'any', got '{}'",
+                    qp.media_type
+                ),
+                Some("quality_profile_id"),
+            ));
+        }
+    }
+
+    let mut active: collections::ActiveModel = existing.into();
+    if let Some(m) = input.monitored {
+        active.monitored = Set(m);
+    }
+    if let Some(lid) = input.library_id {
+        active.library_id = Set(lid.map(LibraryId::as_i64));
+    }
+    if let Some(rfid) = input.root_folder_id {
+        active.root_folder_id = Set(rfid.map(RootFolderId::as_i64));
+    }
+    if let Some(qpid) = input.quality_profile_id {
+        active.quality_profile_id = Set(qpid.map(QualityProfileId::as_i64));
+    }
+    if let Some(avail) = input.minimum_availability {
+        active.minimum_availability = Set(avail.as_str().to_string());
+    }
+    if let Some(s) = input.search_on_add {
+        active.search_on_add = Set(s);
+    }
+    active.updated_at = Set(now);
+    active.update(tx).await.map_err(|e| {
+        if is_foreign_key_violation(&e) {
+            CoreError::validation(
+                "Referenced library, root folder, or quality profile does not exist",
+                None::<&str>,
+            )
+        } else {
+            CoreError::from(e)
+        }
+    })?;
+    Ok(())
 }
 
 pub(super) async fn load_enriched_collection_parts_map(

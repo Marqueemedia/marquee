@@ -117,12 +117,7 @@ fn parse_arr_indexer_input(body: &Value) -> Result<SaveIndexerInput, ArrError> {
             "Too many categories (max {MAX_INDEXER_CATEGORIES})"
         )));
     }
-    let tag_ids = body_tags(obj);
-    if tag_ids.len() > MAX_TAG_IDS {
-        return Err(ArrError::bad_request(format!(
-            "Too many tags (max {MAX_TAG_IDS})"
-        )));
-    }
+    let tag_ids = body_tags(obj, MAX_TAG_IDS)?;
 
     let enable_rss = obj
         .get("enableRss")
@@ -237,6 +232,9 @@ pub async fn update_indexer(
     input.freeleech_mode = existing.freeleech_mode;
     input.skip_stalled_strikes = existing.skip_stalled_strikes;
     if let Some(obj) = body.as_object() {
+        if !has_arr_field(obj, "apiPath") {
+            input.api_path = Some(existing.api_path);
+        }
         if !has_arr_field(obj, "additionalParameters") {
             input.additional_params = existing.additional_params;
         }

@@ -136,24 +136,42 @@ pub async fn get_import_exclusion(
     Ok(Json(exclusion_to_arr_json(&found, is_sonarr)))
 }
 
+fn parse_optional_non_neg_i32(body: &Value, key: &str) -> Result<Option<i32>, ArrError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_i64()
+                .ok_or_else(|| ArrError::bad_request(format!("'{key}' must be an integer")))?;
+            if raw < 0 {
+                return Err(ArrError::bad_request(format!(
+                    "'{key}' must be a non-negative integer"
+                )));
+            }
+            if raw == 0 {
+                return Ok(None);
+            }
+            let val = i32::try_from(raw)
+                .map_err(|_| ArrError::bad_request(format!("'{key}' is out of range")))?;
+            Ok(Some(val))
+        }
+    }
+}
+
 pub async fn create_import_exclusion(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    crate::ArrRequireLibraryManage(_principal): crate::ArrRequireLibraryManage,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
+    crate::ArrRequireLibraryManage(principal): crate::ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
 
-    let mut tmdb_id = body
-        .get("tmdbId")
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| *v > 0);
-    let tvdb_id = body
-        .get("tvdbId")
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| *v > 0);
+    let mut tmdb_id = parse_optional_non_neg_i32(&body, "tmdbId")?;
+    let tvdb_id = parse_optional_non_neg_i32(&body, "tvdbId")?;
 
     let media_type = match scope {
         ArrScope::Radarr => MediaType::Movie,
@@ -224,6 +242,22 @@ pub async fn create_import_exclusion(
             year,
         })
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "import_exclusion.created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "id": saved.id.as_i64(),
+                "media_type": saved.media_type.as_str(),
+                "tmdb_id": saved.tmdb_id,
+                "tvdb_id": saved.tvdb_id,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
 
     Ok((
         StatusCode::CREATED,
@@ -234,7 +268,8 @@ pub async fn create_import_exclusion(
 pub async fn delete_import_exclusion(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    crate::ArrRequireLibraryManage(_principal): crate::ArrRequireLibraryManage,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
+    crate::ArrRequireLibraryManage(principal): crate::ArrRequireLibraryManage,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     let allowed_mts = crate::resolve_scope_media_types(&runtime, scope).await?;
@@ -252,5 +287,15 @@ pub async fn delete_import_exclusion(
         .targets
         .remove_import_exclusion(ImportExclusionId::new(id))
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "import_exclusion.deleted",
+            None,
+            audit_ctx,
+            Some(json!({ "id": id, "via": "arr_v3" })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }

@@ -211,12 +211,7 @@ fn parse_arr_download_client_input(body: &Value) -> Result<SaveDownloadClientInp
         None
     };
 
-    let tag_ids = body_tags(obj);
-    if tag_ids.len() > MAX_TAG_IDS {
-        return Err(ArrError::bad_request(format!(
-            "Too many tags (max {MAX_TAG_IDS})"
-        )));
-    }
+    let tag_ids = body_tags(obj, MAX_TAG_IDS)?;
 
     let secret = field_str(obj, "password")
         .or_else(|| field_str(obj, "apiKey"))

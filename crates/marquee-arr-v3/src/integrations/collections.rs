@@ -15,7 +15,10 @@ use crate::media::{
     MediaCoverCtx, arr_collection_images_json, arr_lookup_images_json, format_arr_utc_datetime,
     load_mediacover_ctx, resolve_exact_scoped_root_folder, root_folder_path_map,
 };
-use crate::{ArrRequireLibraryManage, ArrRequireLibraryView, ArrScope};
+use crate::{
+    ArrAuditContext, ArrRequireLibraryManage, ArrRequireLibraryView, ArrScope,
+    parse_strict_positive_i64_array,
+};
 
 const MAX_BULK_COLLECTION_IDS: usize = 200;
 
@@ -135,35 +138,100 @@ async fn ensure_collection_scope_movie(
     Ok(true)
 }
 
+fn scoped_rf_map(libs: Vec<marquee_core::LibraryView>, scope: ArrScope) -> HashMap<i64, String> {
+    let filtered: Vec<_> = libs
+        .into_iter()
+        .filter(|l| scope.allows_library(l.id, l.media_type))
+        .collect();
+    root_folder_path_map(&filtered)
+}
+
 async fn parse_collection_update_input(
     runtime: &AppRuntime,
     scope: ArrScope,
     obj: &Map<String, Value>,
 ) -> Result<UpdateCollectionInput, ArrError> {
-    let min_avail = obj
-        .get("minimumAvailability")
-        .and_then(Value::as_str)
-        .and_then(parse_arr_min_availability);
-    let quality_profile_id = obj
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .map(|pid| (pid > 0).then(|| QualityProfileId::new(pid)));
-    let mut library_id = obj
-        .get("libraryId")
-        .and_then(Value::as_i64)
-        .map(|lid| (lid > 0).then(|| LibraryId::new(lid)));
-    if let ArrScope::Library(scoped_lib_id) = scope
-        && let Some(Some(req_lib_id)) = library_id
-        && req_lib_id != scoped_lib_id
-    {
-        return Err(ArrError::bad_request(
-            "Requested libraryId does not match this library-scoped Arr endpoint",
-        ));
-    }
-    let mut root_folder_id = obj
-        .get("rootFolderId")
-        .and_then(Value::as_i64)
-        .map(|rfid| (rfid > 0).then(|| RootFolderId::new(rfid)));
+    let min_avail = match obj.get("minimumAvailability") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                ArrError::bad_request("'minimumAvailability' must be a string")
+            })?;
+            Some(parse_arr_min_availability(raw).ok_or_else(|| {
+                ArrError::bad_request(format!("Invalid 'minimumAvailability' value '{raw}'"))
+            })?)
+        }
+    };
+    let quality_profile_id = match obj.get("qualityProfileId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let pid = v.as_i64().ok_or_else(|| {
+                ArrError::bad_request("'qualityProfileId' must be an integer")
+            })?;
+            if pid < 0 {
+                return Err(ArrError::bad_request(
+                    "'qualityProfileId' must be a non-negative integer",
+                ));
+            }
+            Some((pid > 0).then(|| QualityProfileId::new(pid)))
+        }
+    };
+    let mut library_id = match obj.get("libraryId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let lid = v
+                .as_i64()
+                .ok_or_else(|| ArrError::bad_request("'libraryId' must be an integer"))?;
+            if lid < 0 {
+                return Err(ArrError::bad_request(
+                    "'libraryId' must be a non-negative integer",
+                ));
+            }
+            if let ArrScope::Library(scoped_lib_id) = scope
+                && lid != scoped_lib_id.as_i64()
+            {
+                return Err(ArrError::bad_request(
+                    "Requested libraryId does not match this library-scoped Arr endpoint",
+                ));
+            }
+            if lid > 0 {
+                let lib = runtime.libraries.get(LibraryId::new(lid)).await?;
+                if !scope.allows_library(lib.id, lib.media_type) || lib.media_type != MediaType::Movie {
+                    return Err(ArrError::bad_request(
+                        "Requested libraryId is outside this movie Arr scope",
+                    ));
+                }
+            }
+            Some((lid > 0).then(|| LibraryId::new(lid)))
+        }
+    };
+    let mut root_folder_id = match obj.get("rootFolderId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let rfid = v
+                .as_i64()
+                .ok_or_else(|| ArrError::bad_request("'rootFolderId' must be an integer"))?;
+            if rfid < 0 {
+                return Err(ArrError::bad_request(
+                    "'rootFolderId' must be a non-negative integer",
+                ));
+            }
+            if rfid > 0 {
+                let libs = runtime.libraries.list().await?;
+                let matched_lib = libs.into_iter().find(|l| {
+                    scope.allows_library(l.id, l.media_type)
+                        && l.media_type == MediaType::Movie
+                        && l.root_folders.iter().any(|rf| rf.id.as_i64() == rfid)
+                });
+                if matched_lib.is_none() {
+                    return Err(ArrError::bad_request(format!(
+                        "Root folder {rfid} does not exist in this movie Arr scope"
+                    )));
+                }
+            }
+            Some((rfid > 0).then(|| RootFolderId::new(rfid)))
+        }
+    };
 
     if let Some(rf_path) = obj
         .get("rootFolderPath")
@@ -206,7 +274,7 @@ pub async fn list_collections(
     let tmdb_filter = query.get_i32("tmdbId").map(i64::from);
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let libs = runtime.libraries.list().await?;
-    let rf_map = root_folder_path_map(&libs);
+    let rf_map = scoped_rf_map(libs, scope);
     let rows = runtime
         .catalog
         .list_collections_for_library(scope.library_id(), tmdb_filter)
@@ -235,7 +303,7 @@ pub async fn get_collection(
     }
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let libs = runtime.libraries.list().await?;
-    let rf_map = root_folder_path_map(&libs);
+    let rf_map = scoped_rf_map(libs, scope);
     let detail = runtime.catalog.get_collection(cid).await?;
     Ok(Json(collection_detail_to_arr_json(
         &runtime, &detail, &rf_map, &cover_ctx,
@@ -245,7 +313,8 @@ pub async fn get_collection(
 pub async fn update_collection(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -253,19 +322,27 @@ pub async fn update_collection(
         return Err(ArrError::not_found(format!("Collection {id} not found")));
     }
     let cid = CollectionId::new(id);
-    if let ArrScope::Library(lib_id) = scope
-        && !runtime.catalog.collection_visible_in_library(cid, lib_id).await?
-    {
-        return Err(ArrError::not_found(format!("Collection {id} not found")));
-    }
     let obj = body
         .as_object()
         .ok_or_else(|| ArrError::bad_request("Expected JSON object"))?;
     let input = parse_collection_update_input(&runtime, scope, obj).await?;
-    let updated = runtime.catalog.update_collection(cid, input).await?;
+    let updated = runtime
+        .catalog
+        .update_collection_scoped(cid, scope.library_id(), input)
+        .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "collection.updated",
+            None,
+            audit_ctx,
+            Some(json!({ "collection_id": id, "via": "arr_v3" })),
+        )
+        .await;
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let libs = runtime.libraries.list().await?;
-    let rf_map = root_folder_path_map(&libs);
+    let rf_map = scoped_rf_map(libs, scope);
     Ok(Json(collection_detail_to_arr_json(
         &runtime, &updated, &rf_map, &cover_ctx,
     )))
@@ -275,7 +352,8 @@ pub async fn update_collection(
 pub async fn bulk_update_collections(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     if !ensure_collection_scope_movie(&runtime, scope).await? {
@@ -286,47 +364,37 @@ pub async fn bulk_update_collections(
     let obj = body
         .as_object()
         .ok_or_else(|| ArrError::bad_request("Expected JSON object"))?;
-    let ids: Vec<i64> = obj
+    let raw_ids = obj
         .get("collectionIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|&v| v > 0)
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| ArrError::bad_request("collectionIds must be a non-empty array"))?;
+    let ids = parse_strict_positive_i64_array(raw_ids, "collectionIds", MAX_BULK_COLLECTION_IDS)?;
     if ids.is_empty() {
         return Err(ArrError::bad_request(
             "collectionIds must be a non-empty array",
         ));
     }
-    if ids.len() > MAX_BULK_COLLECTION_IDS {
-        return Err(ArrError::bad_request(format!(
-            "collectionIds cannot exceed {MAX_BULK_COLLECTION_IDS} entries"
-        )));
-    }
     let template = parse_collection_update_input(&runtime, scope, obj).await?;
-    for &id in &ids {
-        let cid = CollectionId::new(id);
-        if let ArrScope::Library(lib_id) = scope
-            && !runtime.catalog.collection_visible_in_library(cid, lib_id).await?
-        {
-            return Err(ArrError::not_found(format!("Collection {id} not found")));
-        }
-    }
+    let cids: Vec<CollectionId> = ids.iter().copied().map(CollectionId::new).collect();
+    let updated_rows = runtime
+        .catalog
+        .bulk_update_collections(&cids, scope.library_id(), template)
+        .await?;
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let libs = runtime.libraries.list().await?;
-    let rf_map = root_folder_path_map(&libs);
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        let updated = runtime
-            .catalog
-            .update_collection(CollectionId::new(id), template.clone())
-            .await?;
-        out.push(collection_detail_to_arr_json(
-            &runtime, &updated, &rf_map, &cover_ctx,
-        ));
-    }
+    let rf_map = scoped_rf_map(libs, scope);
+    let out: Vec<Value> = updated_rows
+        .iter()
+        .map(|updated| collection_detail_to_arr_json(&runtime, updated, &rf_map, &cover_ctx))
+        .collect();
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "collection.bulk_updated",
+            None,
+            audit_ctx,
+            Some(json!({ "collection_ids": ids, "via": "arr_v3" })),
+        )
+        .await;
     Ok(Json(Value::Array(out)))
 }

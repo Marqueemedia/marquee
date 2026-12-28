@@ -42,9 +42,8 @@ fn rule_scope_visible(
     match rule_scope {
         marquee_domain::RuleMediaScope::Any => true,
         marquee_domain::RuleMediaScope::Movie => mts.contains(&MediaType::Movie),
-        marquee_domain::RuleMediaScope::Series | marquee_domain::RuleMediaScope::Anime => {
-            mts.contains(&MediaType::Series) || mts.contains(&MediaType::Anime)
-        }
+        marquee_domain::RuleMediaScope::Series => mts.contains(&MediaType::Series),
+        marquee_domain::RuleMediaScope::Anime => mts.contains(&MediaType::Anime),
     }
 }
 
@@ -169,18 +168,31 @@ pub async fn get_tag(
 
 pub async fn create_tag(
     State(runtime): State<Arc<AppRuntime>>,
-    crate::ArrRequireLibraryManage(_principal): crate::ArrRequireLibraryManage,
+    crate::ArrRequireLibraryManage(principal): crate::ArrRequireLibraryManage,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     Json(body): Json<ArrTagBody>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let label = marquee_core::tags::normalize_tag_name(&body.label)?;
     match runtime.tags.create(&label).await {
-        Ok(created) => Ok((
-            StatusCode::CREATED,
-            Json(json!({
-                "id": created.id.as_i64(),
-                "label": created.name,
-            })),
-        )),
+        Ok(created) => {
+            let _ = runtime
+                .auth
+                .record_audit(
+                    Some(principal.user_id),
+                    "tag.created",
+                    None,
+                    audit_ctx,
+                    Some(json!({ "tag_id": created.id.as_i64(), "label": created.name, "via": "arr_v3" })),
+                )
+                .await;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": created.id.as_i64(),
+                    "label": created.name,
+                })),
+            ))
+        }
         // Radarr/Sonarr treat POST /tag idempotently if label already exists.
         Err(CoreError::Conflict(_)) => {
             if let Some((id, name)) = runtime.tags.find_by_name(&label).await? {
@@ -201,6 +213,7 @@ pub async fn create_tag(
 pub async fn update_tag(
     State(runtime): State<Arc<AppRuntime>>,
     crate::ArrRequireLibraryManage(principal): crate::ArrRequireLibraryManage,
+    crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     ArrId(id): ArrId,
     Json(body): Json<ArrTagBody>,
 ) -> Result<Json<Value>, ArrError> {
@@ -212,6 +225,16 @@ pub async fn update_tag(
             principal.has_permission("system.settings"),
         )
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "tag.renamed",
+            None,
+            audit_ctx,
+            Some(json!({ "tag_id": updated.id.as_i64(), "label": updated.name, "via": "arr_v3" })),
+        )
+        .await;
     Ok(Json(json!({
         "id": updated.id.as_i64(),
         "label": updated.name,
