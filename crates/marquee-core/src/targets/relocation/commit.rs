@@ -22,7 +22,7 @@ use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_ro
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, hash_dedup_key, resolve_target_dir,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, hash_dedup_key, resolve_target_dir_async,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use super::disk::DiskTransferOutcome;
@@ -52,10 +52,12 @@ impl TargetService {
             .clone()
             .unwrap_or_else(|| plan.dest_folder_path.clone());
         let old_abs_dir_str = plan.old_target_dir.to_string_lossy().to_string();
-        let new_abs_dir_str = resolve_target_dir(&plan.dest_root_path, &dest_folder_path)
-            .unwrap_or_else(|_| plan.dest_target_dir.clone())
-            .to_string_lossy()
-            .to_string();
+        let new_abs_dir_str =
+            resolve_target_dir_async(plan.dest_root_path.clone(), dest_folder_path.clone())
+                .await
+                .unwrap_or_else(|_| plan.dest_target_dir.clone())
+                .to_string_lossy()
+                .to_string();
 
         let dest_lib_id = plan.dest_library_id;
         let dest_rf_id = plan.dest_root_folder_id;

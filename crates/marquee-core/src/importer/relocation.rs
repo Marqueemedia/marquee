@@ -113,23 +113,29 @@ impl ImportService {
         }
 
         let remapped_folder = if Path::new(old_folder_path).is_absolute() {
-            let old_p = Path::new(old_folder_path);
-            let old_root_canon = std::fs::canonicalize(old_root_path).ok();
-            old_p
-                .strip_prefix(old_root_path)
-                .ok()
-                .or_else(|| {
-                    old_root_canon
-                        .as_deref()
-                        .and_then(|c| old_p.strip_prefix(c).ok())
-                })
-                .map(|rel| {
-                    Path::new(&dest_rf_path)
-                        .join(rel)
-                        .to_string_lossy()
-                        .to_string()
-                })
-                .unwrap_or_else(|| old_folder_path.to_string())
+            let old_p = PathBuf::from(old_folder_path);
+            let old_root_owned = PathBuf::from(old_root_path);
+            let dest_rf_owned = dest_rf_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let old_root_canon = std::fs::canonicalize(&old_root_owned).ok();
+                old_p
+                    .strip_prefix(&old_root_owned)
+                    .ok()
+                    .or_else(|| {
+                        old_root_canon
+                            .as_deref()
+                            .and_then(|c| old_p.strip_prefix(c).ok())
+                    })
+                    .map(|rel| {
+                        Path::new(&dest_rf_owned)
+                            .join(rel)
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| old_p.to_string_lossy().to_string())
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("relocation remap panicked: {e}")))?
         } else {
             old_folder_path.to_string()
         };

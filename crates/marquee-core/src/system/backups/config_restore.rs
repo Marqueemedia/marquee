@@ -229,11 +229,30 @@ impl SystemService {
                             Some("filename"),
                         )
                     })?;
-                let normalized = validate_known_setting_json(key, decrypted.expose_secret())?;
+                let decrypted_val = decrypted.expose_secret().to_string();
+                let key_owned = key.to_string();
+                let normalized = tokio::task::spawn_blocking(move || {
+                    validate_known_setting_json(&key_owned, &decrypted_val)
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("setting validation panicked: {e}"))
+                })??;
                 let plain_to_encrypt = normalized.as_deref().unwrap_or(decrypted.expose_secret());
                 row.value_text = self.config.encrypt_setting_value(key, plain_to_encrypt)?;
-            } else if let Some(normalized) = validate_known_setting_json(key, &row.value_text)? {
-                row.value_text = normalized;
+            } else {
+                let key_owned = key.to_string();
+                let val_owned = row.value_text.clone();
+                let normalized = tokio::task::spawn_blocking(move || {
+                    validate_known_setting_json(&key_owned, &val_owned)
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("setting validation panicked: {e}"))
+                })??;
+                if let Some(normalized) = normalized {
+                    row.value_text = normalized;
+                }
             }
 
             if key == CONFIG_KEY_GENERAL {

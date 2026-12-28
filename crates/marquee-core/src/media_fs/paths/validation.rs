@@ -127,6 +127,15 @@ pub fn reject_ancestor_symlinks_for_field(path: &Path, field: &str) -> Result<()
     Ok(())
 }
 
+/// Async wrapper around [`is_forbidden_system_path`] executed on `spawn_blocking`.
+pub async fn is_forbidden_system_path_async(path: PathBuf) -> Result<bool, CoreError> {
+    tokio::task::spawn_blocking(move || is_forbidden_system_path(&path))
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("is_forbidden_system_path panicked: {e}"))
+        })
+}
+
 /// Returns `true` if `candidate` equals or lies inside `data_dir`.
 pub fn is_within_data_dir(candidate: &Path, data_dir: &Path) -> bool {
     if !candidate.is_absolute() {
@@ -135,18 +144,7 @@ pub fn is_within_data_dir(candidate: &Path, data_dir: &Path) -> bool {
     let Some(dd_norm) = normalize_absolute_or_cwd(data_dir) else {
         return false;
     };
-    let c_norm = lexical_normalize_abs(candidate);
-    if c_norm == dd_norm || c_norm.starts_with(&dd_norm) {
-        return true;
-    }
-    if let (Some(c_canon), Some(dd_canon)) = (
-        canonicalize_best_effort(&c_norm),
-        canonicalize_best_effort(&dd_norm),
-    ) && (c_canon == dd_canon || c_canon.starts_with(&dd_canon))
-    {
-        return true;
-    }
-    false
+    super::disjoint::is_same_or_ancestor_path(&dd_norm, candidate)
 }
 
 /// Returns `true` if `candidate` equals, lies inside, or is an ancestor of `data_dir`.
@@ -157,18 +155,8 @@ pub fn overlaps_data_dir(candidate: &Path, data_dir: &Path) -> bool {
     let Some(dd_norm) = normalize_absolute_or_cwd(data_dir) else {
         return false;
     };
-    let c_norm = lexical_normalize_abs(candidate);
-    if c_norm == dd_norm || c_norm.starts_with(&dd_norm) || dd_norm.starts_with(&c_norm) {
-        return true;
-    }
-    if let (Some(c_canon), Some(dd_canon)) = (
-        canonicalize_best_effort(&c_norm),
-        canonicalize_best_effort(&dd_norm),
-    ) && (c_canon == dd_canon || c_canon.starts_with(&dd_canon) || dd_canon.starts_with(&c_canon))
-    {
-        return true;
-    }
-    false
+    super::disjoint::is_same_or_ancestor_path(&dd_norm, candidate)
+        || super::disjoint::is_same_or_ancestor_path(candidate, &dd_norm)
 }
 
 fn is_windows_drive_abs(s: &str) -> bool {
@@ -325,8 +313,14 @@ fn is_forbidden_system_recycle_root(norm: &Path) -> bool {
     )
 }
 
-fn validate_recycle_bin_path_syntax(bin_path: &Path) -> Result<(), CoreError> {
+fn validate_recycle_bin_path_lexical(bin_path: &Path) -> Result<PathBuf, CoreError> {
     let raw = bin_path.to_string_lossy();
+    if raw.chars().count() > 4096 {
+        return Err(CoreError::validation(
+            "recycle_bin_path must be at most 4096 characters",
+            Some("recycle_bin_path"),
+        ));
+    }
     if raw.chars().any(char::is_control) {
         return Err(CoreError::validation(
             "recycle_bin_path must not contain control characters or NUL bytes",
@@ -349,7 +343,7 @@ fn validate_recycle_bin_path_syntax(bin_path: &Path) -> Result<(), CoreError> {
         ));
     }
     let norm = lexical_normalize_abs(bin_path);
-    if is_forbidden_system_recycle_root(&norm) || is_forbidden_system_path(&norm) {
+    if is_forbidden_system_recycle_root(&norm) || matches_forbidden_system_prefix(&norm) {
         return Err(CoreError::validation(
             format!(
                 "recycle_bin_path '{}' cannot be a top-level system, protected, or mount directory; use a dedicated subdirectory",
@@ -358,30 +352,60 @@ fn validate_recycle_bin_path_syntax(bin_path: &Path) -> Result<(), CoreError> {
             Some("recycle_bin_path"),
         ));
     }
-    Ok(())
+    Ok(norm)
 }
 
-fn check_recycle_bin_disjoint_pair(
-    bin_norm: &Path,
-    root_norm: &Path,
-    bin_canon: Option<&Path>,
-    root_canon: Option<&Path>,
-    field: &str,
+fn validate_recycle_bin_path_blocking(
+    norm: &Path,
+    raw_display: &Path,
+    data_dir: Option<&Path>,
 ) -> Result<(), CoreError> {
-    let lexical_conflict = bin_norm == root_norm || root_norm.starts_with(bin_norm);
-    let canon_conflict = matches!(
-        (bin_canon, root_canon),
-        (Some(bc), Some(rc)) if bc == rc || rc.starts_with(bc)
-    );
-    if lexical_conflict || canon_conflict {
+    if is_forbidden_system_path(norm) {
         return Err(CoreError::validation(
             format!(
-                "recycle_bin_path '{}' cannot equal or be an ancestor of library root folder '{}'",
-                bin_norm.display(),
-                root_norm.display()
+                "recycle_bin_path '{}' cannot be a top-level system, protected, or mount directory; use a dedicated subdirectory",
+                raw_display.display()
             ),
-            Some(field),
+            Some("recycle_bin_path"),
         ));
+    }
+    reject_ancestor_symlinks_for_field(norm, "recycle_bin_path")?;
+    if let Some(dd) = data_dir
+        && overlaps_data_dir(norm, dd)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "recycle_bin_path '{}' cannot equal, be inside, or be an ancestor of Marquee's data directory",
+                raw_display.display()
+            ),
+            Some("recycle_bin_path"),
+        ));
+    }
+    match std::fs::symlink_metadata(norm) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::validation(
+                    "recycle_bin_path must not be a symlink",
+                    Some("recycle_bin_path"),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(CoreError::validation(
+                    "recycle_bin_path must point to a directory",
+                    Some("recycle_bin_path"),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(CoreError::validation(
+                format!(
+                    "recycle_bin_path '{}' cannot be inspected as a directory: {e}",
+                    raw_display.display()
+                ),
+                Some("recycle_bin_path"),
+            ));
+        }
     }
     Ok(())
 }
@@ -394,15 +418,17 @@ pub fn ensure_recycle_bin_disjoint_from_root(
 ) -> Result<(), CoreError> {
     let bin_norm = lexical_normalize_abs(bin_path);
     let root_norm = lexical_normalize_abs(root_path);
-    let bin_canon = canonicalize_best_effort(bin_path);
-    let root_canon = canonicalize_best_effort(root_path);
-    check_recycle_bin_disjoint_pair(
-        &bin_norm,
-        &root_norm,
-        bin_canon.as_deref(),
-        root_canon.as_deref(),
-        field,
-    )
+    if super::disjoint::is_same_or_ancestor_path(&bin_norm, &root_norm) {
+        return Err(CoreError::validation(
+            format!(
+                "recycle_bin_path '{}' cannot equal or be an ancestor of library root folder '{}'",
+                bin_norm.display(),
+                root_norm.display()
+            ),
+            Some(field),
+        ));
+    }
+    Ok(())
 }
 
 /// Ensures `bin_path` is neither equal to nor an ancestor of `root_path` (async version).
@@ -429,34 +455,8 @@ pub fn validate_recycle_bin_path_with_data_dir(
     bin_path: &Path,
     data_dir: Option<&Path>,
 ) -> Result<(), CoreError> {
-    validate_recycle_bin_path_syntax(bin_path)?;
-    reject_ancestor_symlinks_for_field(bin_path, "recycle_bin_path")?;
-    if let Some(dd) = data_dir
-        && overlaps_data_dir(bin_path, dd)
-    {
-        return Err(CoreError::validation(
-            format!(
-                "recycle_bin_path '{}' cannot equal, be inside, or be an ancestor of Marquee's data directory",
-                bin_path.display()
-            ),
-            Some("recycle_bin_path"),
-        ));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(bin_path) {
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::validation(
-                "recycle_bin_path must not be a symlink",
-                Some("recycle_bin_path"),
-            ));
-        }
-        if !meta.file_type().is_dir() {
-            return Err(CoreError::validation(
-                "recycle_bin_path must point to a directory",
-                Some("recycle_bin_path"),
-            ));
-        }
-    }
-    Ok(())
+    let norm = validate_recycle_bin_path_lexical(bin_path)?;
+    validate_recycle_bin_path_blocking(&norm, bin_path, data_dir)
 }
 
 pub async fn validate_recycle_bin_path_async(bin_path: &Path) -> Result<(), CoreError> {
@@ -467,41 +467,14 @@ pub async fn validate_recycle_bin_path_async_with_data_dir(
     bin_path: &Path,
     data_dir: Option<&Path>,
 ) -> Result<(), CoreError> {
-    validate_recycle_bin_path_syntax(bin_path)?;
-    let check_path = bin_path.to_path_buf();
+    let norm = validate_recycle_bin_path_lexical(bin_path)?;
+    let raw_display = bin_path.to_path_buf();
     let data_dir_owned = data_dir.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-        reject_ancestor_symlinks_for_field(&check_path, "recycle_bin_path")?;
-        if let Some(ref dd) = data_dir_owned
-            && overlaps_data_dir(&check_path, dd)
-        {
-            return Err(CoreError::validation(
-                format!(
-                    "recycle_bin_path '{}' cannot equal, be inside, or be an ancestor of Marquee's data directory",
-                    check_path.display()
-                ),
-                Some("recycle_bin_path"),
-            ));
-        }
-        Ok(())
+        validate_recycle_bin_path_blocking(&norm, &raw_display, data_dir_owned.as_deref())
     })
     .await
-    .map_err(|e| CoreError::Internal(anyhow::anyhow!("recycle_bin symlink check panicked: {e}")))??;
-    if let Ok(meta) = tokio::fs::symlink_metadata(bin_path).await {
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::validation(
-                "recycle_bin_path must not be a symlink",
-                Some("recycle_bin_path"),
-            ));
-        }
-        if !meta.file_type().is_dir() {
-            return Err(CoreError::validation(
-                "recycle_bin_path must point to a directory",
-                Some("recycle_bin_path"),
-            ));
-        }
-    }
-    Ok(())
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("recycle_bin check panicked: {e}")))?
 }
 
 #[cfg(test)]
@@ -646,6 +619,36 @@ mod tests {
                 )
                 .is_err()
             );
+
+            // Dangling symlink with trailing slash must NOT pop past the symlink.
+            let dangling = tmp_media.path().join("dangling_bin");
+            let missing_target = tmp_media.path().join("real_missing_dir");
+            std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+            let dangling_slash = PathBuf::from(format!("{}/", dangling.display()));
+            assert_eq!(
+                super::super::canonicalize_best_effort(&dangling_slash),
+                Some(std::fs::canonicalize(tmp_media.path()).unwrap().join("real_missing_dir"))
+            );
+
+            // `..` after a symlink must expand symlink target first.
+            let real_sub = tmp_media.path().join("target_parent/sub");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            let link_sub = tmp_media.path().join("link_to_sub");
+            std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+            assert_eq!(
+                super::super::canonicalize_best_effort(&link_sub.join("../missing_leaf")),
+                Some(
+                    std::fs::canonicalize(tmp_media.path().join("target_parent"))
+                        .unwrap()
+                        .join("missing_leaf")
+                )
+            );
+
+            // Regular file with trailing slash must be rejected as recycle_bin_path.
+            let regular = movies_dir.join("Movie.mkv");
+            std::fs::write(&regular, b"x").unwrap();
+            let regular_slash = PathBuf::from(format!("{}/", regular.display()));
+            assert!(validate_recycle_bin_path(&regular_slash).is_err());
         }
     }
 }

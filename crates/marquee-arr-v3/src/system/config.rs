@@ -28,7 +28,7 @@ fn validate_template_field(raw: &str, field: &str) -> Result<String, ArrError> {
     Ok(raw.to_string())
 }
 
-fn validate_recycle_bin_path(raw: &str) -> Result<Option<String>, ArrError> {
+async fn validate_recycle_bin_path(raw: &str) -> Result<Option<String>, ArrError> {
     if raw.chars().any(char::is_control) {
         return Err(ArrError::bad_request(
             "recycleBin must not contain control characters",
@@ -63,7 +63,10 @@ fn validate_recycle_bin_path(raw: &str) -> Result<Option<String>, ArrError> {
             "recycleBin must be an absolute path without '..' segments",
         ));
     }
-    if marquee_core::media_fs::is_forbidden_system_path(path) {
+    if marquee_core::media_fs::is_forbidden_system_path_async(path.to_path_buf())
+        .await
+        .map_err(|e| ArrError::internal(format!("Failed checking recycleBin path: {e}")))?
+    {
         return Err(ArrError::bad_request(
             "recycleBin cannot target a forbidden system directory",
         ));
@@ -380,7 +383,7 @@ pub async fn update_media_management_config(
             let s = raw_rb
                 .as_str()
                 .ok_or_else(|| ArrError::bad_request("recycleBin must be a string"))?;
-            cfg.recycle_bin_path = validate_recycle_bin_path(s)?;
+            cfg.recycle_bin_path = validate_recycle_bin_path(s).await?;
         }
     }
     if let Some(raw_days) = body.get("recycleBinCleanupDays") {

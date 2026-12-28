@@ -26,7 +26,7 @@ use marquee_db::entities::{
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::jobs::{JobContext, JobHandler};
-use crate::media_fs::resolve_target_dir;
+use crate::media_fs::resolve_target_dir_async;
 use self::cleanup::post_commit_move_cleanup;
 use self::disk::{
     append_rollback_warning, rollback_transferred_pairs, transfer_target_files_on_disk,
@@ -191,13 +191,14 @@ impl TargetService {
         // `ReplaceExisting` with `move_files == false`), and optionally prune empty dirs only when
         // `move_files == true`. Never touch disk in Read-Only Mode.
         if !plan.cfg.read_only_mode && (req.move_files || plan.replaced_target.is_some()) {
-            let effective_dest_dir = resolve_target_dir(
-                &plan.dest_root_path,
+            let effective_dest_dir = resolve_target_dir_async(
+                plan.dest_root_path.clone(),
                 transfer
                     .updated_standalone_folder_path
-                    .as_deref()
-                    .unwrap_or(&plan.dest_folder_path),
+                    .clone()
+                    .unwrap_or_else(|| plan.dest_folder_path.clone()),
             )
+            .await
             .unwrap_or_else(|_| plan.dest_target_dir.clone());
             let owned_dest_paths: Vec<PathBuf> = plan
                 .owned_files

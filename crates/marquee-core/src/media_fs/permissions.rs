@@ -184,7 +184,7 @@ pub(crate) fn apply_file_permissions(path: &Path, perms: Option<(&str, &str)>) {
         use rustix::fs::{Mode, OFlags, fchmod, open};
         if let Ok(fd) = open(
             path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         ) {
             let file = std::fs::File::from(fd);

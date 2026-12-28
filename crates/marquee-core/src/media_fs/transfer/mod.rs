@@ -212,6 +212,52 @@ fn atomic_transfer_file_inner(
         let tmp = parent.join(format!(".marquee-tmp-{}", Uuid::new_v4().simple()));
         rename_noreplace_with_retry(src, &tmp)
             .map_err(|e| format_rename_error("Failed staging case-only rename", src, &tmp, &e))?;
+        // On a case-sensitive filesystem, two distinct hardlinks with case-differing names both
+        // match `is_case_only_same_file`, so `dest` still exists after staging `src -> tmp` and
+        // POSIX `rename(tmp, dest)` would be a silent no-op leaving `.marquee-tmp-*` orphaned.
+        // Only treat `dest` as that same hardlinked inode when both are regular non-symlink files
+        // sharing `(st_dev, st_ino)` so a concurrent unrelated file at `dest` never causes us to
+        // unlink `tmp` and destroy `src`'s data.
+        let dest_is_same_hardlink = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                matches!(
+                    (std::fs::symlink_metadata(&tmp), std::fs::symlink_metadata(dest)),
+                    (Ok(tm), Ok(dm))
+                        if !tm.file_type().is_symlink()
+                            && !dm.file_type().is_symlink()
+                            && tm.file_type().is_file()
+                            && dm.file_type().is_file()
+                            && tm.dev() == dm.dev()
+                            && tm.ino() == dm.ino()
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if dest_is_same_hardlink {
+            if noreplace {
+                let _ = rename_noreplace_with_retry(&tmp, src);
+                return Err(CoreError::Conflict(format!(
+                    "Destination '{}' already exists",
+                    dest.display()
+                )));
+            }
+            if let Err(e) = std::fs::remove_file(&tmp) {
+                let _ = rename_noreplace_with_retry(&tmp, src);
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "Failed unlinking staged hardlink source '{}': {e}",
+                    tmp.display()
+                )));
+            }
+            let _ = sync_parent_dir(&tmp);
+            apply_file_permissions(dest, perms);
+            apply_group_ownership(dest, chown_group);
+            return Ok((TransferOutcome::Moved, dest.to_path_buf()));
+        }
         let final_dest_res = if noreplace {
             rename_noreplace_with_retry_and_fallback(
                 &tmp,
@@ -531,6 +577,52 @@ mod tests {
             std::fs::read(&dest).unwrap(),
             b"complete-video-payload-1234567890"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_only_move_on_distinct_hardlinks_leaves_no_tmp_orphan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join("movie.mkv");
+        let upper = tmp.path().join("Movie.mkv");
+        std::fs::write(&lower, b"payload").unwrap();
+        std::fs::hard_link(&lower, &upper).unwrap();
+
+        // `noreplace = true` must reject and restore `lower`.
+        let err = atomic_transfer_file_inner(&lower, &upper, TransferMode::Move, None, None, false, true);
+        assert!(matches!(err, Err(CoreError::Conflict(_))));
+        assert!(lower.exists());
+        assert!(upper.exists());
+
+        // `noreplace = false` must unlink `lower` without leaking `.marquee-tmp-*`.
+        let (outcome, actual) =
+            atomic_transfer_file_inner(&lower, &upper, TransferMode::Move, None, None, false, false)
+                .unwrap();
+        assert_eq!(outcome, TransferOutcome::Moved);
+        assert_eq!(actual, upper);
+        assert!(!lower.exists());
+        assert_eq!(std::fs::read(&upper).unwrap(), b"payload");
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["Movie.mkv".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_device_move_failure_preserves_existing_dest_and_missing_src_preserves_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest.mkv");
+        let missing_src = tmp.path().join("nonexistent.mkv");
+        let tmp_copy = tmp.path().join(".marquee-tmp-fail");
+        std::fs::write(&dest, b"existing-movie").unwrap();
+
+        let err = cross_device_copy_and_unlink(&missing_src, &tmp_copy, &dest, true, None, None, false);
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-movie");
+        assert!(!tmp_copy.exists());
     }
 
     #[cfg(unix)]

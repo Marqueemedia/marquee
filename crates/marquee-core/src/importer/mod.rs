@@ -43,7 +43,7 @@ use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::events::EventBus;
 use crate::media_fs::{
-    RecycleBinCleanupSummary, TransferOutcome, cleanup_expired_recycle_bin_with_data_dir,
+    RecycleBinCleanupSummary, TransferOutcome,
     load_hygiene_policy, load_media_management_config, save_hygiene_policy,
     save_media_management_config_with_data_dir,
 };
@@ -326,6 +326,13 @@ impl ImportService {
     }
 
     pub async fn cleanup_recycle_bin(&self) -> Result<RecycleBinCleanupSummary, CoreError> {
+        self.cleanup_recycle_bin_with_cancel(None).await
+    }
+
+    pub async fn cleanup_recycle_bin_with_cancel(
+        &self,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<RecycleBinCleanupSummary, CoreError> {
         let cfg = load_media_management_config(&self.config_store).await?;
         if cfg.read_only_mode {
             return Err(CoreError::Forbidden(
@@ -350,12 +357,17 @@ impl ImportService {
         let cleanup_days = cfg.recycle_bin_cleanup_days;
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
-            cleanup_expired_recycle_bin_with_data_dir(&path_buf, cleanup_days, data_dir.as_deref())
+            crate::media_fs::cleanup_expired_recycle_bin_with_cancel(
+                &path_buf,
+                cleanup_days,
+                data_dir.as_deref(),
+                cancel.as_ref(),
+            )
         })
-            .await
-            .map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Recycle bin cleanup task panicked: {e}"))
-            })?
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Recycle bin cleanup task panicked: {e}"))
+        })?
     }
 
     pub(super) async fn load_target_context(

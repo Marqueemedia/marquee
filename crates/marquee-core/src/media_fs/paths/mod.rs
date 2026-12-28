@@ -1,25 +1,29 @@
 //! Root-confined path checks, target base-dir resolution, and disk-space probing.
 //!
-//! Owns `ensure_within_root`, `normalize_rel_path`, `resolve_target_dir`, `resolve_target_base_dir`,
+//! Owns `ensure_within_root`, `normalize_rel_path`, `resolve_target_dir*`, `resolve_target_base_dir*`,
 //! `probe_disk_usage`, `check_minimum_free_space`, `canonicalize_best_effort`, and `is_within_recycle_bin`,
-//! re-exporting `validation` and `filters`. Does *not* transfer files (`media_fs::transfer`).
+//! re-exporting `validation`, `disjoint`, and `filters`. Does *not* transfer files (`media_fs::transfer`).
 //! Invariants: rejects relative/traversal paths and symlinks inside roots; `canonicalize_best_effort` never pops past dangling symlinks.
 
+mod disjoint;
 mod filters;
 mod validation;
 
+pub use disjoint::is_same_or_ancestor_path;
 pub use filters::{
     is_ignored_dir_name, is_ignored_extra_subdir_name, is_ignored_system_dir_name,
     is_ignored_video_extra_filename, is_probable_sample_filename,
 };
 pub use validation::{
     ensure_recycle_bin_disjoint_from_root, ensure_recycle_bin_disjoint_from_root_async,
-    is_forbidden_system_path, is_within_data_dir, lexical_normalize_abs, overlaps_data_dir,
-    reject_ancestor_symlinks, reject_ancestor_symlinks_for_field, validate_non_root_non_system_path,
+    is_forbidden_system_path, is_forbidden_system_path_async, is_within_data_dir,
+    lexical_normalize_abs, overlaps_data_dir, reject_ancestor_symlinks,
+    reject_ancestor_symlinks_for_field, validate_non_root_non_system_path,
     validate_recycle_bin_path, validate_recycle_bin_path_async,
     validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -347,6 +351,28 @@ pub fn resolve_target_base_dir(
     }
 }
 
+/// Async wrapper around [`resolve_target_dir`] executed on `spawn_blocking`.
+pub async fn resolve_target_dir_async(
+    root_path: PathBuf,
+    folder_path: String,
+) -> Result<PathBuf, CoreError> {
+    tokio::task::spawn_blocking(move || resolve_target_dir(&root_path, &folder_path))
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("resolve_target_dir panicked: {e}")))?
+}
+
+/// Async wrapper around [`resolve_target_base_dir`] executed on `spawn_blocking`.
+pub async fn resolve_target_base_dir_async(
+    root_path: PathBuf,
+    folder_path: String,
+) -> Result<(PathBuf, bool), CoreError> {
+    tokio::task::spawn_blocking(move || resolve_target_base_dir(&root_path, &folder_path))
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("resolve_target_base_dir panicked: {e}"))
+        })?
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskUsage {
     pub total_bytes: u64,
@@ -417,79 +443,114 @@ pub fn check_minimum_free_space(
     Ok(())
 }
 
-/// Canonicalizes `path` using `symlink_metadata` so dangling symlinks are never popped as
-/// non-existent ancestors (instead resolving chained symlink targets up to 40 hops relative to
-/// their canonical parent, returning `None` on symlink cycles).
+/// Canonicalizes `path` component-by-component using `symlink_metadata` so dangling symlinks
+/// (including trailing `/` or `/.`) are never popped as non-existent ancestors and `..` after a
+/// symlink expands the symlink target first. Caps chained symlink expansion at 40 hops and returns
+/// `None` on symlink loops or unexpected OS errors.
 pub fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     const MAX_SYMLINK_HOPS: usize = 40;
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
     }
-    let mut cur = path.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        if let Ok(canon) = std::fs::canonicalize(&cur) {
-            return Some(canon);
+
+    #[derive(Clone)]
+    enum OwnedComp {
+        Prefix(std::ffi::OsString),
+        RootDir,
+        CurDir,
+        ParentDir,
+        Normal(std::ffi::OsString),
+    }
+    fn push_front_components(q: &mut VecDeque<OwnedComp>, p: &Path) {
+        let comps: Vec<OwnedComp> = p
+            .components()
+            .map(|c| match c {
+                Component::Prefix(pr) => OwnedComp::Prefix(pr.as_os_str().to_os_string()),
+                Component::RootDir => OwnedComp::RootDir,
+                Component::CurDir => OwnedComp::CurDir,
+                Component::ParentDir => OwnedComp::ParentDir,
+                Component::Normal(s) => OwnedComp::Normal(s.to_os_string()),
+            })
+            .collect();
+        for c in comps.into_iter().rev() {
+            q.push_front(c);
         }
-        let mut existing = cur.clone();
-        let mut tail = Vec::new();
-        let mut resolved_hop = None;
-        loop {
-            match std::fs::symlink_metadata(&existing) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        let link_target = std::fs::read_link(&existing).ok()?;
-                        let base = if link_target.is_absolute() {
-                            link_target
-                        } else {
-                            let parent = existing.parent()?;
-                            let parent_canon = std::fs::canonicalize(parent).ok()?;
-                            parent_canon.join(link_target)
-                        };
-                        let mut next = validation::lexical_normalize_abs(&base);
-                        for part in tail.drain(..).rev() {
-                            next.push(part);
+    }
+
+    let mut pending: VecDeque<OwnedComp> = VecDeque::new();
+    push_front_components(&mut pending, path);
+
+    let mut resolved = PathBuf::new();
+    let mut missing_depth = 0usize;
+    let mut hops = 0usize;
+
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            OwnedComp::Prefix(pr) => {
+                resolved = PathBuf::from(pr);
+                missing_depth = 0;
+            }
+            OwnedComp::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+                missing_depth = 0;
+            }
+            OwnedComp::CurDir => {}
+            OwnedComp::ParentDir => {
+                // Pop a segment if possible; never pop past filesystem root.
+                if resolved.parent().is_some() {
+                    resolved.pop();
+                    missing_depth = missing_depth.saturating_sub(1);
+                }
+            }
+            OwnedComp::Normal(seg) => {
+                if missing_depth > 0 {
+                    resolved.push(seg);
+                    missing_depth += 1;
+                    continue;
+                }
+                let cand = resolved.join(&seg);
+                match std::fs::symlink_metadata(&cand) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return None;
                         }
-                        resolved_hop = Some(next);
+                        let link_target = std::fs::read_link(&cand).ok()?;
+                        if link_target.is_absolute() {
+                            resolved.clear();
+                            missing_depth = 0;
+                        }
+                        push_front_components(&mut pending, &link_target);
                     }
-                    break;
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    let name = existing.file_name()?.to_os_string();
-                    tail.push(name);
-                    if !existing.pop() {
-                        return None;
+                    Ok(_) => {
+                        if let Ok(canon) = std::fs::canonicalize(&cand) {
+                            resolved = canon;
+                        } else {
+                            resolved = cand;
+                        }
                     }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        missing_depth = 1;
+                        resolved = cand;
+                    }
+                    Err(_) => return None,
                 }
-                Err(_) => return None,
             }
         }
-        if let Some(next_path) = resolved_hop {
-            cur = next_path;
-            continue;
-        }
-        let mut resolved = std::fs::canonicalize(&existing).ok()?;
-        for part in tail.into_iter().rev() {
-            resolved.push(part);
-        }
-        return Some(resolved);
     }
-    None
+
+    if resolved.as_os_str().is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
 }
 
 pub fn is_within_recycle_bin(candidate: &Path, recycle_bin: Option<&Path>) -> bool {
     let Some(bin) = recycle_bin else {
         return false;
     };
-    if candidate == bin {
-        return true;
-    }
-    if let (Some(c_canon), Some(b_canon)) = (
-        canonicalize_best_effort(candidate),
-        canonicalize_best_effort(bin),
-    ) {
-        return c_canon.starts_with(&b_canon);
-    }
-    candidate.starts_with(bin)
+    is_same_or_ancestor_path(bin, candidate)
 }
 
 #[cfg(test)]

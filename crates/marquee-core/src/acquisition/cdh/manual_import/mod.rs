@@ -471,12 +471,13 @@ impl AcquisitionService {
                     let mapped_seed =
                         apply_remote_path_mappings(&c.base_url, &cid_str, &base_seed, &mappings);
                     let mapped_trimmed = mapped_seed.trim();
-                    let mapped_path = Path::new(mapped_trimmed);
+                    let mapped_path = PathBuf::from(mapped_trimmed);
                     if !mapped_trimmed.is_empty()
                         && mapped_path.parent().is_some()
-                        && !crate::media_fs::is_forbidden_system_path(mapped_path)
+                        && !crate::media_fs::is_forbidden_system_path_async(mapped_path.clone())
+                            .await?
                     {
-                        allowed_roots.push(mapped_path.to_path_buf());
+                        allowed_roots.push(mapped_path);
                     }
                 }
             }

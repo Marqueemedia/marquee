@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::error::CoreError;
 use crate::media_fs::{
     apply_file_permissions, apply_group_ownership, ensure_within_root, resolve_chown_group,
-    resolve_target_base_dir, sync_parent_dir,
+    resolve_target_base_dir_async, sync_parent_dir,
 };
 use marquee_db::entities::episodes;
 
@@ -220,7 +220,8 @@ pub(super) async fn write_import_nfo_sidecars(
     } else {
         if cfg.metadata_nfo_series
             && let Ok((target_dir, is_standalone)) =
-                resolve_target_base_dir(root_path, &ctx.target.folder_path)
+                resolve_target_base_dir_async(root_path.to_path_buf(), ctx.target.folder_path.clone())
+                    .await
             && !is_standalone
         {
             let tvshow_nfo = target_dir.join("tvshow.nfo");

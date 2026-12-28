@@ -23,7 +23,7 @@ use marquee_db::entities::{
 use crate::error::CoreError;
 use crate::media_fs::{
     check_minimum_free_space,
-    load_media_management_config, resolve_target_dir,
+    load_media_management_config, resolve_target_dir_async,
 };
 use crate::targets::types::{MoveCollisionAction, MoveTargetRequest};
 use crate::targets::validation::{
@@ -179,8 +179,10 @@ impl TargetService {
             .sum();
         let old_root_path = PathBuf::from(&old_rf.path);
         let dest_root_path = PathBuf::from(&dest_rf.path);
-        let old_target_dir = resolve_target_dir(&old_root_path, &target.folder_path)?;
-        let dest_target_dir = resolve_target_dir(&dest_root_path, &dest_folder_path)?;
+        let old_target_dir =
+            resolve_target_dir_async(old_root_path.clone(), target.folder_path.clone()).await?;
+        let dest_target_dir =
+            resolve_target_dir_async(dest_root_path.clone(), dest_folder_path.clone()).await?;
 
         if req.move_files && total_file_bytes > 0 {
             let check_dir = dest_root_path.clone();

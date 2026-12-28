@@ -25,7 +25,7 @@ use crate::events::DomainEvent;
 use crate::media_fs::{
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, ensure_within_root,
     hash_dedup_key, load_media_management_config, move_to_recycle_bin, prune_empty_dirs_up_to,
-    resolve_target_base_dir,
+    resolve_target_base_dir_async,
 };
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 
@@ -92,8 +92,11 @@ impl TargetService {
             let mut paths = HashMap::new();
             for t in &t_rows {
                 if let Some(root_str) = rf_map.get(&t.root_folder_id)
-                    && let Ok((target_dir, _)) =
-                        resolve_target_base_dir(Path::new(root_str), &t.folder_path)
+                    && let Ok((target_dir, _)) = resolve_target_base_dir_async(
+                        PathBuf::from(root_str),
+                        t.folder_path.clone(),
+                    )
+                    .await
                 {
                     paths.insert(t.id, target_dir.to_string_lossy().to_string());
                 }
@@ -285,7 +288,8 @@ impl TargetService {
                     .one(conn)
                     .await?
             {
-                resolve_target_base_dir(Path::new(&rf.path), &t.folder_path)
+                resolve_target_base_dir_async(PathBuf::from(&rf.path), t.folder_path.clone())
+                    .await
                     .ok()
                     .map(|(dir, _)| dir.to_string_lossy().to_string())
             } else {
@@ -560,7 +564,8 @@ async fn collect_disk_deletions_for_targets(
         if !tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
             continue;
         }
-        let (target_dir, _) = resolve_target_base_dir(&root_path, &t.folder_path)?;
+        let (target_dir, _) =
+            resolve_target_base_dir_async(root_path.clone(), t.folder_path.clone()).await?;
         for rel in files_by_target.remove(&t.id).unwrap_or_default() {
             let file_path = target_dir.join(&rel);
             out.push(DiskFileDeletion {

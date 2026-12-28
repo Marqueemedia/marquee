@@ -6,7 +6,7 @@
 //! Invariants: zero process-global `OnceLock` mutable state; Core services and lifecycle hooks
 //! are wired before sidecars so dependencies remain strictly one-way.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -557,14 +557,16 @@ impl AppRuntime {
                 local_path: m.local_path.clone(),
             })
             .collect();
-        allowed_roots.extend(mappings.into_iter().filter_map(|m| {
+        for m in mappings {
             let trimmed = m.local_path.trim();
-            let p = Path::new(trimmed);
-            (!trimmed.is_empty()
+            let p = PathBuf::from(trimmed);
+            if !trimmed.is_empty()
                 && p.parent().is_some()
-                && !crate::media_fs::is_forbidden_system_path(p))
-            .then(|| p.to_path_buf())
-        }));
+                && !crate::media_fs::is_forbidden_system_path_async(p.clone()).await?
+            {
+                allowed_roots.push(p);
+            }
+        }
         for dc in self.acquisition.list_download_clients().await? {
             if let Some(raw_seed) = dc
                 .seed_relocate_path
@@ -582,12 +584,13 @@ impl AppRuntime {
                         &rpm_rules,
                     );
                     let mapped_trimmed = mapped.trim();
-                    let mapped_path = Path::new(mapped_trimmed);
+                    let mapped_path = PathBuf::from(mapped_trimmed);
                     if !mapped_trimmed.is_empty()
                         && mapped_path.parent().is_some()
-                        && !crate::media_fs::is_forbidden_system_path(mapped_path)
+                        && !crate::media_fs::is_forbidden_system_path_async(mapped_path.clone())
+                            .await?
                     {
-                        allowed_roots.push(mapped_path.to_path_buf());
+                        allowed_roots.push(mapped_path);
                     }
                 }
             }

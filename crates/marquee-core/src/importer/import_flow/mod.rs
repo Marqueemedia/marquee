@@ -33,7 +33,7 @@ use super::{ImportFileRequest, ImportFileResult, ImportService, TargetImportCont
 use crate::error::CoreError;
 use crate::media_fs::{
     TransferMode, TransferOutcome, extract_file_metadata_with_context, hash_dedup_key,
-    load_hygiene_policy, load_media_management_config, resolve_target_base_dir,
+    load_hygiene_policy, load_media_management_config,
 };
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
@@ -274,16 +274,23 @@ impl ImportService {
             .to_string_lossy()
             .to_string();
         let refresh_dedup_key = hash_dedup_key("refresh", &dest_parent_str);
-        let old_refresh_path_str = relocation.as_ref().map(|_| {
-            resolve_target_base_dir(&old_root_path, &old_folder_path)
-                .map(|(d, _)| d.to_string_lossy().to_string())
-                .unwrap_or_else(|_| {
-                    old_root_path
-                        .join(&old_folder_path)
-                        .to_string_lossy()
-                        .to_string()
-                })
-        });
+        let old_refresh_path_str = if relocation.is_some() {
+            let rp = old_root_path.clone();
+            let fp = old_folder_path.clone();
+            Some(
+                crate::media_fs::resolve_target_base_dir_async(rp, fp)
+                    .await
+                    .map(|(d, _)| d.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| {
+                        old_root_path
+                            .join(&old_folder_path)
+                            .to_string_lossy()
+                            .to_string()
+                    }),
+            )
+        } else {
+            None
+        };
         let reloc_tx_info = relocation.as_ref().map(|r| {
             (
                 r.new_library_id,

@@ -34,7 +34,7 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, hash_dedup_key,
-    load_media_management_config, resolve_target_base_dir,
+    load_media_management_config, resolve_target_base_dir_async,
 };
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use super::{MAX_BATCH_INPUT, TargetService};
@@ -373,12 +373,14 @@ impl TargetService {
                     .await?
             {
                 let root_path = PathBuf::from(&rf.path);
-                let resolved_refresh = resolve_target_base_dir(&root_path, &target.folder_path)
-                    .ok()
-                    .map(|(target_dir, _)| {
-                        let file_path = target_dir.join(&row.relative_path);
-                        (target_dir, file_path)
-                    });
+                let resolved_refresh =
+                    resolve_target_base_dir_async(root_path.clone(), target.folder_path.clone())
+                        .await
+                        .ok()
+                        .map(|(target_dir, _)| {
+                            let file_path = target_dir.join(&row.relative_path);
+                            (target_dir, file_path)
+                        });
                 if let Some((target_dir, file_path)) = resolved_refresh {
                     let refresh_str = file_path.to_string_lossy().to_string();
                     let del = if tokio::fs::try_exists(&root_path).await.unwrap_or(false) {

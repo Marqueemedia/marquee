@@ -34,21 +34,22 @@ pub use metadata::{
 pub use paths::{
     DiskUsage, canonicalize_best_effort, check_minimum_free_space,
     ensure_recycle_bin_disjoint_from_root, ensure_recycle_bin_disjoint_from_root_async,
-    ensure_within_root, is_forbidden_system_path, is_ignored_dir_name,
-    is_ignored_extra_subdir_name, is_ignored_system_dir_name, is_ignored_video_extra_filename,
-    is_probable_sample_filename, is_within_data_dir, is_within_recycle_bin, lexical_normalize_abs,
-    normalize_rel_path, overlaps_data_dir, probe_disk_usage, reject_ancestor_symlinks,
-    reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_dir,
-    validate_non_root_non_system_path, validate_recycle_bin_path,
-    validate_recycle_bin_path_async, validate_recycle_bin_path_async_with_data_dir,
-    validate_recycle_bin_path_with_data_dir,
+    ensure_within_root, is_forbidden_system_path, is_forbidden_system_path_async,
+    is_ignored_dir_name, is_ignored_extra_subdir_name, is_ignored_system_dir_name,
+    is_ignored_video_extra_filename, is_probable_sample_filename, is_same_or_ancestor_path,
+    is_within_data_dir, is_within_recycle_bin, lexical_normalize_abs, normalize_rel_path,
+    overlaps_data_dir, probe_disk_usage, reject_ancestor_symlinks,
+    reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_base_dir_async,
+    resolve_target_dir, resolve_target_dir_async, validate_non_root_non_system_path,
+    validate_recycle_bin_path, validate_recycle_bin_path_async,
+    validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
 pub(crate) use os_primitives::{rename_noreplace_with_retry, rename_with_retry};
 pub use os_primitives::{open_regular_file_nofollow, rename_noreplace, sync_parent_dir};
 pub use recycle_bin::{
     RecycleBinCleanupSummary, cleanup_expired_recycle_bin,
-    cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
-    prune_empty_dirs_up_to,
+    cleanup_expired_recycle_bin_with_cancel, cleanup_expired_recycle_bin_with_data_dir,
+    move_to_recycle_bin, move_to_recycle_bin_as, prune_empty_dirs_up_to,
 };
 pub(crate) use permissions::{
     apply_file_permissions, apply_group_ownership, create_dir_all_with_perms,

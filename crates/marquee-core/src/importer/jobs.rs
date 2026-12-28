@@ -24,10 +24,11 @@ impl JobHandler for RecycleBinCleanupJobHandler {
         }
         ctx.report_progress(0, 1, Some("Cleaning up recycle bin".to_string()))
             .await?;
-        let summary = tokio::select! {
-            _ = ctx.cancel.cancelled() => anyhow::bail!("Recycle bin cleanup cancelled"),
-            res = ctx.runtime.importer.cleanup_recycle_bin() => res?,
-        };
+        let summary = ctx
+            .runtime
+            .importer
+            .cleanup_recycle_bin_with_cancel(Some(ctx.cancel.clone()))
+            .await?;
         if ctx.cancel.is_cancelled() {
             anyhow::bail!("Recycle bin cleanup cancelled");
         }

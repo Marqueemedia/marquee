@@ -35,7 +35,13 @@ pub(super) fn format_rename_error(
     dest: &Path,
     err: &std::io::Error,
 ) -> CoreError {
-    if is_transient_rename_lock_error(err) {
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        CoreError::Conflict(format!(
+            "{context} '{}' -> '{}': {err}",
+            src.display(),
+            dest.display()
+        ))
+    } else if is_transient_rename_lock_error(err) {
         CoreError::Internal(anyhow::anyhow!(
             "{context} '{}' -> '{}' failed after retries due to file lock/permission contention (e.g. SMB oplock or active media handle): {err}",
             src.display(),
@@ -290,6 +296,12 @@ pub(super) fn cross_device_copy_and_unlink(
             dest.display()
         )));
     }
+
+    // Copy & fsync into temp BEFORE staging any backup of `dest` so an existing file stays
+    // visible at its real path for the entire duration of a slow cross-device copy and is
+    // untouched if the copy fails or the process crashes mid-copy.
+    copy_to_tmp_verified(src, tmp, true, perms, chown_group)?;
+
     let mut existing_backup: Option<PathBuf> = None;
     if !noreplace
         && let Ok(meta) = std::fs::symlink_metadata(dest)
@@ -298,41 +310,37 @@ pub(super) fn cross_device_copy_and_unlink(
         && let Some(parent) = dest.parent()
     {
         let bak = parent.join(format!(".marquee-xdev-bak-{}", Uuid::new_v4().simple()));
-        super::super::os_primitives::rename_noreplace(dest, &bak).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
+        if let Err(e) = super::super::os_primitives::rename_noreplace(dest, &bak) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(CoreError::Internal(anyhow::anyhow!(
                 "Failed staging backup of existing destination '{}' before cross-device move: {e}",
                 dest.display()
-            ))
-        })?;
+            )));
+        }
         existing_backup = Some(bak);
     }
 
-    let copy_res = if noreplace {
-        copy_to_tmp_verified(src, tmp, true, perms, chown_group).and_then(|_| {
-            rename_noreplace_with_retry_and_fallback(
-                tmp,
-                dest,
-                allow_enametoolong_fallback,
-                "Failed renaming temp",
-            )
-        })
-    } else {
-        copy_to_tmp_and_rename(
-            src,
+    let rename_res = if noreplace {
+        rename_noreplace_with_retry_and_fallback(
             tmp,
             dest,
-            true,
             allow_enametoolong_fallback,
-            perms,
-            chown_group,
+            "Failed renaming temp",
         )
-        .map(|(p, _)| p)
+    } else {
+        rename_with_retry_and_fallback(
+            tmp,
+            dest,
+            allow_enametoolong_fallback,
+            "Failed renaming temp",
+        )
     };
-    let actual_dest = match copy_res {
+    let actual_dest = match rename_res {
         Ok(p) => p,
         Err(err) => {
+            let _ = std::fs::remove_file(tmp);
             if let Some(bak) = existing_backup {
-                let _ = rename_with_retry(&bak, dest);
+                let _ = rename_noreplace_with_retry(&bak, dest);
             }
             return Err(err);
         }
@@ -341,7 +349,7 @@ pub(super) fn cross_device_copy_and_unlink(
     if let Err(e) = sync_parent_dir(&actual_dest) {
         let _ = std::fs::remove_file(&actual_dest);
         if let Some(bak) = existing_backup {
-            let _ = rename_with_retry(&bak, dest);
+            let _ = rename_noreplace_with_retry(&bak, dest);
         }
         return Err(CoreError::Internal(anyhow::anyhow!(
             "Moved file copied to '{}' but failed syncing parent directory before unlinking '{}': {e}",
@@ -350,15 +358,25 @@ pub(super) fn cross_device_copy_and_unlink(
         )));
     }
     if let Err(rm_err) = std::fs::remove_file(src) {
-        let _ = std::fs::remove_file(&actual_dest);
-        if let Some(bak) = existing_backup {
-            let _ = rename_with_retry(&bak, dest);
+        if rm_err.kind() == std::io::ErrorKind::NotFound {
+            // `src` disappeared mid-copy while our fd kept its inode alive: `actual_dest` is now
+            // the only surviving copy, so never delete it.
+            tracing::warn!(
+                src = %src.display(),
+                dest = %actual_dest.display(),
+                "Cross-device move source disappeared before unlink; keeping copied destination"
+            );
+        } else {
+            let _ = std::fs::remove_file(&actual_dest);
+            if let Some(bak) = existing_backup {
+                let _ = rename_noreplace_with_retry(&bak, dest);
+            }
+            return Err(CoreError::Internal(anyhow::anyhow!(
+                "Moved file copied to '{}' but failed removing source '{}': {rm_err}",
+                actual_dest.display(),
+                src.display()
+            )));
         }
-        return Err(CoreError::Internal(anyhow::anyhow!(
-            "Moved file copied to '{}' but failed removing source '{}': {rm_err}",
-            actual_dest.display(),
-            src.display()
-        )));
     }
     if let Some(bak) = existing_backup {
         let _ = std::fs::remove_file(&bak);

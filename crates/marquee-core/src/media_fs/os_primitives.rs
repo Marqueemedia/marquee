@@ -70,16 +70,18 @@ pub(super) fn is_transient_rename_lock_error(err: &std::io::Error) -> bool {
 }
 
 /// Opens an existing regular file for reading without following symbolic links at the leaf
-/// (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC` on Unix), then verifies `fstat` reports a regular file.
+/// (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` on Unix), verifies `fstat` reports a regular
+/// file, then clears `O_NONBLOCK` so callers get standard blocking regular-file semantics without
+/// risking an indefinite hang on a FIFO.
 ///
 /// Eliminates the TOCTOU window between `symlink_metadata` and `File::open`.
 pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, OFlags, open};
+        use rustix::fs::{Mode, OFlags, fcntl_setfl, open};
         let fd = open(
             path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         )
         .map_err(std::io::Error::from)?;
@@ -91,6 +93,7 @@ pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File>
                 format!("'{}' is not a regular file", path.display()),
             ));
         }
+        fcntl_setfl(&file, OFlags::empty()).map_err(std::io::Error::from)?;
         Ok(file)
     }
     #[cfg(not(unix))]
@@ -285,5 +288,22 @@ mod tests {
 
         assert!(open_regular_file_nofollow(tmp.path()).is_err());
         sync_parent_dir(&file_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_and_apply_permissions_do_not_block_on_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe.mkv");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo command should be available on Unix");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let err = open_regular_file_nofollow(&fifo).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // Must return immediately without hanging.
+        super::super::permissions::apply_file_permissions(&fifo, Some(("755", "644")));
     }
 }
