@@ -213,10 +213,9 @@ pub async fn list_languages(
 }
 
 pub async fn get_language(
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let Ok(id32) = i32::try_from(id) else {
         return Err(ArrError::not_found(format!("Language {id} not found")));
     };
@@ -245,10 +244,9 @@ pub async fn list_language_profiles(
 }
 
 pub async fn get_language_profile(
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     if id != 1 {
         return Err(ArrError::not_found(format!(
             "Language profile {id} not found"

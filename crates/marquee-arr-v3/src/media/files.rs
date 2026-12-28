@@ -18,7 +18,10 @@ use super::{
     episode_file_to_arr_json, join_abs_path, list_scoped_targets, load_scoped_target_and_item,
     movie_file_to_arr_json, root_folder_path_map,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrRequireLibraryView,
+    ArrScopeExt,
+};
 
 fn not_found_media_file(id: i64) -> ArrError {
     ArrError::not_found(format!("Media file {id} not found"))
@@ -115,10 +118,9 @@ pub async fn list_movie_files(
 pub async fn get_movie_file(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let file = runtime
         .targets
         .get_media_file(MediaFileId::new(id))
@@ -310,10 +312,9 @@ pub async fn list_episode_files(
 pub async fn get_episode_file(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let file = runtime
         .targets
         .get_media_file(MediaFileId::new(id))

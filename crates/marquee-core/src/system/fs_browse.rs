@@ -16,6 +16,59 @@ use crate::error::CoreError;
 
 const MAX_FS_BROWSE_ENTRIES: usize = 2_000;
 const MAX_FS_SCAN_ENTRIES: usize = 10_000;
+const MAX_FS_PATH_LEN: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsEntryKind {
+    Folder,
+    File,
+}
+
+fn validate_fs_browse_path(raw: &str, max_len: usize) -> Result<PathBuf, CoreError> {
+    if raw.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "Path must not contain control characters",
+            Some("path"),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::validation(
+            "Path must not be empty",
+            Some("path"),
+        ));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(CoreError::validation(
+            format!("Path must not exceed {max_len} characters"),
+            Some("path"),
+        ));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(CoreError::validation(
+            "UNC and device-namespace paths are not permitted",
+            Some("path"),
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(CoreError::validation(
+            "Path must not contain '..' segments",
+            Some("path"),
+        ));
+    }
+    let pb = PathBuf::from(trimmed);
+    if !pb.is_absolute()
+        || pb
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CoreError::validation(
+            "Path must be absolute without '..' segments",
+            Some("path"),
+        ));
+    }
+    Ok(pb)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsEntryView {
@@ -34,6 +87,72 @@ pub struct FsBrowseResult {
 }
 
 impl SystemService {
+    /// Inspects whether `raw_path` refers to a regular file or directory without following
+    /// symlinks, hiding internal `data_dir` files and sanitizing OS errors.
+    pub async fn inspect_fs_type(&self, raw_path: &str) -> Result<FsEntryKind, CoreError> {
+        let parsed = validate_fs_browse_path(raw_path, MAX_FS_PATH_LEN)?;
+        // Trim trailing non-root separators so POSIX `symlink_metadata` does not follow a
+        // trailing symlink (e.g., `/dir/link_to_dir/`).
+        let target = {
+            let s = parsed.to_string_lossy();
+            let trimmed = s.trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                parsed
+            } else {
+                PathBuf::from(trimmed)
+            }
+        };
+        let data_dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let meta = match std::fs::symlink_metadata(&target) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Err(CoreError::NotFound("Path not found".to_string()));
+                }
+                Err(_) => {
+                    return Err(CoreError::validation(
+                        "Cannot access requested path",
+                        Some("path"),
+                    ));
+                }
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                return Err(CoreError::NotFound("Path not found".to_string()));
+            }
+            if !ft.is_dir() {
+                let canonical_data_dir = std::fs::canonicalize(&data_dir).ok();
+                let canonical_parent = target.parent().and_then(|p| std::fs::canonicalize(p).ok());
+                let in_data_dir = target.starts_with(&data_dir)
+                    || canonical_data_dir.as_deref().is_some_and(|dd| {
+                        canonical_parent
+                            .as_deref()
+                            .is_some_and(|cp| cp.starts_with(dd))
+                    });
+                if in_data_dir
+                    && target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_hidden_data_dir_file)
+                {
+                    return Err(CoreError::NotFound("Path not found".to_string()));
+                }
+            }
+            Ok(if ft.is_dir() {
+                FsEntryKind::Folder
+            } else {
+                FsEntryKind::File
+            })
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("inspect_fs_type task join failed: {e}")))?
+    }
+
     pub async fn browse_fs(
         &self,
         path: Option<&str>,
@@ -55,35 +174,7 @@ impl SystemService {
                         PathBuf::from("/")
                     }
                 } else {
-                    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
-                        return Err(CoreError::validation(
-                            "UNC and device-namespace paths are not permitted",
-                            Some("path"),
-                        ));
-                    }
-                    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
-                        return Err(CoreError::validation(
-                            "Path must not contain '..' segments",
-                            Some("path"),
-                        ));
-                    }
-                    let pb = PathBuf::from(trimmed);
-                    if !pb.is_absolute() {
-                        return Err(CoreError::validation(
-                            "Path must be absolute",
-                            Some("path"),
-                        ));
-                    }
-                    if pb
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
-                        return Err(CoreError::validation(
-                            "Path must not contain '..' segments",
-                            Some("path"),
-                        ));
-                    }
-                    pb
+                    validate_fs_browse_path(trimmed, MAX_FS_PATH_LEN)?
                 }
             }
             None => {
@@ -175,6 +266,7 @@ fn is_hidden_data_dir_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with(".secret.key")
         || lower.starts_with(".marquee-db-restore.")
+        || lower.starts_with(".marquee-db-restore-meta.")
         || matches!(
             lower.as_str(),
             "secret.key"

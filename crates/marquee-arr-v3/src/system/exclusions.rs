@@ -122,10 +122,9 @@ pub async fn list_import_exclusions_paged(
 pub async fn get_import_exclusion(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryManage(_principal): crate::ArrRequireLibraryManage,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
     let allowed_mts = crate::resolve_scope_media_types(&runtime, scope).await?;
     let found = runtime

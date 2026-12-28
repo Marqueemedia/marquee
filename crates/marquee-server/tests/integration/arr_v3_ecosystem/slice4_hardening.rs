@@ -507,3 +507,347 @@ async fn wave4a_command_scope_isolation_session_guards_and_strict_ids() {
         "expected jobs.cancelled audit entry"
     );
 }
+
+#[tokio::test]
+async fn wave4b_calendar_rbac_fs_type_confinement_and_pre_arr_id_rbac() {
+    let (dir, runtime, app, admin, admin_key) =
+        boot_admin_env("slice4_wave4b.sqlite", ProxyConfig::default()).await;
+
+    let movie_lib = make_lib(&dir, &runtime, "Movies", "m_4b", MediaType::Movie).await;
+    let tv_lib = make_lib(&dir, &runtime, "TV", "tv_4b", MediaType::Series).await;
+
+    let today = chrono::Utc::now().date_naive();
+    let release_s = today.format("%Y-%m-%d").to_string();
+    let movie = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Calendar Leak Movie".into(),
+            year: Some(2026),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: Some(release_s.clone()),
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "992001".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let _mt = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "Calendar Leak Movie (2026)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let series = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Calendar Leak Show".into(),
+            year: Some(2026),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "882001".into())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".into()),
+                overview: None,
+                poster_url: None,
+                air_date: Some(release_s.clone()),
+                episodes: vec![UpsertEpisodeInput {
+                    tvdb_id: None,
+                    episode_number: 1,
+                    title: Some("Pilot".into()),
+                    overview: None,
+                    air_date: Some(release_s.clone()),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let _st = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: "Calendar Leak Show (2026)".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (_, cal_only_key) = runtime
+        .auth
+        .create_api_key(admin.user_id, "CalOnly4B", Some(vec!["calendar.view".into()]))
+        .await
+        .unwrap();
+    let (_, cal_lib_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "CalLib4B",
+            Some(vec!["calendar.view".into(), "library.view".into()]),
+        )
+        .await
+        .unwrap();
+    let (_, no_lib_key) = runtime
+        .auth
+        .create_api_key(admin.user_id, "NoLib4B", Some(vec!["calendar.view".into()]))
+        .await
+        .unwrap();
+    let (_, view_only_key) = runtime
+        .auth
+        .create_api_key(admin.user_id, "ViewOnly4B", Some(vec!["library.view".into()]))
+        .await
+        .unwrap();
+
+    let end_s = (today + chrono::Duration::days(7))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // 1. calendar.view-only receives minimal payloads with zero host paths/files/profiles.
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/calendar?start={release_s}&end={end_s}&tags=1"),
+        Some(&cal_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    for uri in [
+        format!("/radarr/api/v3/calendar?start={release_s}&end={end_s}"),
+        format!("/arr/library/{}/api/v3/calendar?start={release_s}&end={end_s}", movie_lib.id.as_i64()),
+    ] {
+        let (st, body) = arr_req(&app, Method::GET, &uri, Some(&cal_only_key), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = body.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0].get("path").is_none());
+        assert!(arr[0].get("folderName").is_none());
+        assert!(arr[0].get("rootFolderPath").is_none());
+        assert!(arr[0].get("movieFile").is_none());
+        assert!(arr[0].get("qualityProfileId").is_none());
+        assert!(arr[0].get("sizeOnDisk").is_none());
+        assert!(arr[0].get("statistics").is_none());
+    }
+
+    let (st, s_cal) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/calendar?start={release_s}&end={end_s}&includeEpisodeFile=true"),
+        Some(&cal_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let s_arr = s_cal.as_array().unwrap();
+    assert_eq!(s_arr.len(), 1);
+    assert_eq!(s_arr[0]["grabbed"], false);
+    assert!(s_arr[0].get("episodeFile").is_none());
+    assert!(s_arr[0]["series"].get("path").is_none());
+    assert!(s_arr[0]["series"].get("rootFolderPath").is_none());
+    assert!(s_arr[0]["series"].get("qualityProfileId").is_none());
+    assert!(s_arr[0]["series"].get("statistics").is_none());
+
+    // calendar.view + library.view still receives full path/profile projection.
+    let (st, full_cal) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/calendar?start={release_s}&end={end_s}"),
+        Some(&cal_lib_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(full_cal[0].get("path").is_some());
+    assert!(full_cal[0].get("rootFolderPath").is_some());
+
+    // 2. GET /filesystem/type confines symlinks, hidden data_dir files, UNC, backslash '..'.
+    let regular_file = dir.path().join("sample.txt");
+    std::fs::write(&regular_file, b"ok").unwrap();
+    let link_path = dir.path().join("sample_link.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&regular_file, &link_path).unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let secret_path = data_dir.join("secret.key");
+    std::fs::write(&secret_path, b"hidden").unwrap();
+    let sqlite_path = data_dir.join("marquee.sqlite");
+    if !sqlite_path.exists() {
+        std::fs::write(&sqlite_path, b"hidden").unwrap();
+    }
+    let meta_path = data_dir.join(".marquee-db-restore-meta.json");
+    std::fs::write(&meta_path, b"{}").unwrap();
+
+    let (st, res) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/api/v3/filesystem/type?path={}", regular_file.display()),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["type"], "file");
+
+    let (st, res) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/api/v3/filesystem/type?path={}", dir.path().display()),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["type"], "folder");
+
+    #[cfg(unix)]
+    {
+        let (st, _) = arr_req(
+            &app,
+            Method::GET,
+            &format!("/api/v3/filesystem/type?path={}", link_path.display()),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    for hidden in [&secret_path, &sqlite_path, &meta_path] {
+        let (st, _) = arr_req(
+            &app,
+            Method::GET,
+            &format!("/api/v3/filesystem/type?path={}", hidden.display()),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "hidden data_dir file must return 404: {}", hidden.display());
+    }
+    // Trailing slash on hidden file must not leak existence via ENOTDIR/400.
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/api/v3/filesystem/type?path={}/", secret_path.display()),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    for bad_path in ["//server/share/x", "/tmp\\..\\etc\\passwd", "relative/path"] {
+        let encoded = bad_path.replace('\\', "%5C");
+        let (st, _) = arr_req(
+            &app,
+            Method::GET,
+            &format!("/api/v3/filesystem/type?path={encoded}"),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_path}");
+    }
+
+    // 3. Pre-ArrId RBAC: unauthorized callers receive 403 BEFORE ArrId returns 400 on 'notanid'.
+    for path in [
+        "/radarr/api/v3/movie/notanid",
+        "/sonarr/api/v3/series/notanid",
+        "/sonarr/api/v3/episode/notanid",
+        "/radarr/api/v3/moviefile/notanid",
+        "/sonarr/api/v3/episodefile/notanid",
+        "/radarr/api/v3/collection/notanid",
+        "/radarr/api/v3/tag/notanid",
+        "/radarr/api/v3/rootfolder/notanid",
+        "/radarr/api/v3/language/notanid",
+        "/sonarr/api/v3/languageprofile/notanid",
+    ] {
+        let (st, _) = arr_req(&app, Method::GET, path, Some(&no_lib_key), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 before ArrId on GET {path}");
+    }
+    for path in [
+        "/radarr/api/v3/config/naming/notanid",
+        "/radarr/api/v3/config/mediamanagement/notanid",
+        "/radarr/api/v3/exclusions/notanid",
+    ] {
+        let (st, _) = arr_req(&app, Method::GET, path, Some(&view_only_key), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 before ArrId on GET {path}");
+    }
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/rootfolder/notanid",
+        Some(&view_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

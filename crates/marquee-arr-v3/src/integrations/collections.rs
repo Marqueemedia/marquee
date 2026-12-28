@@ -15,7 +15,7 @@ use crate::media::{
     MediaCoverCtx, arr_collection_images_json, arr_lookup_images_json, format_arr_utc_datetime,
     load_mediacover_ctx, resolve_exact_scoped_root_folder, root_folder_path_map,
 };
-use crate::{ArrRequireLibraryManage, ArrScope};
+use crate::{ArrRequireLibraryManage, ArrRequireLibraryView, ArrScope};
 
 const MAX_BULK_COLLECTION_IDS: usize = 200;
 
@@ -221,10 +221,9 @@ pub async fn list_collections(
 pub async fn get_collection(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     if !ensure_collection_scope_movie(&runtime, scope).await? {
         return Err(ArrError::not_found(format!("Collection {id} not found")));
     }

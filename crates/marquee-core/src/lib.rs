@@ -205,7 +205,8 @@ pub use settings::{
 };
 pub use system::{
     AppliedDbRestoreSummary, BackupEntryView, BackupKind, BackupPolicy, BackupRestoreSummary,
-    ChangelogEntry, DEFAULT_BACKUP_RETENTION_PER_KIND, DiskSpaceView, FsBrowseResult, FsEntryView,
+    ChangelogEntry, DEFAULT_BACKUP_RETENTION_PER_KIND, DiskSpaceView, FsBrowseResult, FsEntryKind,
+    FsEntryView,
     HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, KeyRotationSummary, LogFileView,
     LogTailView, PENDING_DB_RESTORE_FILENAME, PENDING_DB_RESTORE_META_FILENAME, SettingDescriptor,
     StagedDbRestoreView, SystemDiagnosticsView, SystemService, SystemStatusView, UpdateCheckView,

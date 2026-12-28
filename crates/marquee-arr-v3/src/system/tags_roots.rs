@@ -153,10 +153,9 @@ pub async fn list_tag_details(
 
 pub async fn get_tag(
     State(runtime): State<Arc<AppRuntime>>,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let (tag_id, name) = runtime
         .tags
         .get_basic(TagId::new(id))
@@ -366,10 +365,9 @@ pub async fn create_root_folder(
 pub async fn get_root_folder(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    crate::ArrRequireLibraryView(_principal): crate::ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let libs = runtime.libraries.list().await?;
     let disks = runtime.system.diskspace().await.unwrap_or_default();
     let disk_map: HashMap<String, u64> = disks
@@ -402,10 +400,10 @@ pub async fn delete_root_folder(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     crate::ArrRequireSystemSettings(principal): crate::ArrRequireSystemSettings,
+    crate::ArrRequireLibraryDelete(_del): crate::ArrRequireLibraryDelete,
     crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.delete")?;
     let libs = runtime.libraries.list().await?;
     let belongs = libs.iter().any(|l| {
         scope.allows_library(l.id, l.media_type)

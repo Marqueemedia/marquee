@@ -21,7 +21,10 @@ use super::{
     join_abs_path, load_mediacover_ctx, load_scoped_target_and_item, root_folder_path_map,
     series_to_arr_json,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrScopeExt};
+use crate::{
+    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrRequireLibraryView,
+    ArrScopeExt,
+};
 
 const MAX_EPISODE_IDS: usize = 500;
 
@@ -353,11 +356,10 @@ pub async fn list_episodes(
 pub async fn get_episode(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let include_episode_file = q.get_bool("includeEpisodeFile").unwrap_or(false);
     let include_series = q.get_bool("includeSeries").unwrap_or(false);
     let (target, item) = if let Some(sid) = q.get_i64("seriesId").filter(|v| *v > 0) {

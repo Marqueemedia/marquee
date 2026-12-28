@@ -54,7 +54,7 @@ pub use self::backups::{
     setting_descriptors, validate_sqlite_snapshot_file,
 };
 pub use self::changelog::{ChangelogEntry, embedded_changelog};
-pub use self::fs_browse::{FsBrowseResult, FsEntryView};
+pub use self::fs_browse::{FsBrowseResult, FsEntryKind, FsEntryView};
 pub(in crate::system) use self::fs_browse::{
     open_confined_dir, open_confined_regular_file, read_confined_file_bounded,
     remove_confined_regular_file, validate_safe_filename,

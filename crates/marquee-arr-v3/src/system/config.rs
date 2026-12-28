@@ -145,14 +145,13 @@ pub async fn get_naming_config(
 pub async fn get_naming_config_by_id(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    principal: ArrPrincipal,
+    principal: crate::ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.0.require_permission("system.settings")?;
     if id != 1 {
         return Err(ArrError::not_found(format!("Naming config {id} not found")));
     }
-    get_naming_config(state, scope, principal).await
+    get_naming_config(state, scope, ArrPrincipal(principal.0)).await
 }
 
 pub async fn update_naming_config(
@@ -325,16 +324,15 @@ pub async fn get_media_management_config(
 
 pub async fn get_media_management_config_by_id(
     state: State<Arc<AppRuntime>>,
-    principal: ArrPrincipal,
+    principal: crate::ArrRequireSystemSettings,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.0.require_permission("system.settings")?;
     if id != 1 {
         return Err(ArrError::not_found(format!(
             "Media management config {id} not found"
         )));
     }
-    get_media_management_config(state, principal).await
+    get_media_management_config(state, ArrPrincipal(principal.0)).await
 }
 
 pub async fn update_media_management_config(

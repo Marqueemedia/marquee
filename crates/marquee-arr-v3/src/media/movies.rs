@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrRequireLibraryManage,
-    ArrScope, ArrScopeExt,
+    ArrRequireLibraryView, ArrScope, ArrScopeExt,
 };
 
 const MAX_EDITOR_IDS: usize = 200;
@@ -114,10 +114,9 @@ pub async fn list_movies(
 pub async fn get_movie(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
+    ArrRequireLibraryView(_principal): ArrRequireLibraryView,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
     let (detail, item) =
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
             .await?;

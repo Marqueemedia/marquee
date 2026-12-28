@@ -40,11 +40,18 @@ pub async fn list_calendar(
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("calendar.view")?;
+    let can_library = principal.has_permission("library.view");
+    let can_queue = principal.has_permission("queue.view");
+    if !can_library && q.has_key("tags") {
+        return Err(ArrError::forbidden(
+            "Filtering calendar by tags requires library.view permission",
+        ));
+    }
     let today = Utc::now().date_naive();
     let start = parse_arr_date(q.get_str("start"), today);
     let end = parse_arr_date(q.get_str("end"), start + Duration::days(30));
     let unmonitored = q.get_bool("unmonitored").unwrap_or(false);
-    let include_episode_file = q.get_bool("includeEpisodeFile").unwrap_or(false);
+    let include_episode_file = can_library && q.get_bool("includeEpisodeFile").unwrap_or(false);
     if end < start {
         return Ok(Json(Value::Array(Vec::new())));
     }
@@ -62,22 +69,31 @@ pub async fn list_calendar(
         .filter(|e| scope.allows_library(e.library_id, e.media_type))
         .collect();
 
-    let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
-    let (detail_map, rf_map) = load_target_detail_and_item_map(
-        &runtime,
-        entries.iter().map(|e| e.version_target_id),
-    )
-    .await?;
-    let episodic_tids: Vec<_> = entries
-        .iter()
-        .filter(|e| e.media_type != MediaType::Movie)
-        .map(|e| e.version_target_id)
-        .collect();
-    let grabbed_eps = runtime
-        .acquisition
-        .active_grabbed_episodes_for_targets(&episodic_tids)
-        .await
-        .ok();
+    let (cover_ctx, detail_map, rf_map) = if can_library {
+        let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
+        let (detail_map, rf_map) = load_target_detail_and_item_map(
+            &runtime,
+            entries.iter().map(|e| e.version_target_id),
+        )
+        .await?;
+        (Some(cover_ctx), detail_map, rf_map)
+    } else {
+        (None, std::collections::HashMap::new(), std::collections::HashMap::new())
+    };
+    let grabbed_eps = if can_queue {
+        let episodic_tids: Vec<_> = entries
+            .iter()
+            .filter(|e| e.media_type != MediaType::Movie)
+            .map(|e| e.version_target_id)
+            .collect();
+        runtime
+            .acquisition
+            .active_grabbed_episodes_for_targets(&episodic_tids)
+            .await
+            .ok()
+    } else {
+        None
+    };
     let tags_filter = q.get_i64_set("tags");
     let mut seen_movie_targets: HashSet<i64> = HashSet::new();
 
@@ -103,8 +119,10 @@ pub async fn list_calendar(
                 if !seen_movie_targets.insert(tid) {
                     return None;
                 }
-                if let Some((detail, item)) = detail_map.get(&tid) {
-                    let mut movie_json = movie_to_arr_json(detail, item, &rf_map, &cover_ctx);
+                if let (Some(cover_ctx), Some((detail, item))) =
+                    (cover_ctx.as_ref(), detail_map.get(&tid))
+                {
+                    let mut movie_json = movie_to_arr_json(detail, item, &rf_map, cover_ctx);
                     if let Some(map) = movie_json.as_object_mut()
                         && !map.contains_key("digitalRelease")
                         && !map.contains_key("physicalRelease")
@@ -160,7 +178,9 @@ pub async fn list_calendar(
                     })
                 };
                 let (mut ep_json, series_json) =
-                    if let Some((detail, item)) = detail_map.get(&tid) {
+                    if let (Some(cover_ctx), Some((detail, item))) =
+                        (cover_ctx.as_ref(), detail_map.get(&tid))
+                    {
                         let ep = format_single_episode_arr(
                             detail,
                             item,
@@ -171,7 +191,7 @@ pub async fn list_calendar(
                             cover_ctx.ruleset.as_deref(),
                         )
                         .unwrap_or_else(fallback_ep);
-                        (ep, series_to_arr_json(detail, item, &rf_map, &cover_ctx))
+                        (ep, series_to_arr_json(detail, item, &rf_map, cover_ctx))
                     } else {
                         (
                             fallback_ep(),

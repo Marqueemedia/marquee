@@ -6,20 +6,16 @@
 //! Invariant: every handler places `ArrRequireSystemSettings` before path/query extractors so
 //! unauthorized callers receive `403` before parameter parsing.
 
-use std::path::{Component, Path};
-
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::DateTime;
 
-use marquee_core::{JobScheduleView, embedded_changelog};
+use marquee_core::{FsEntryKind, JobScheduleView, embedded_changelog};
 
 use super::*;
 use crate::activity::arr_page_response;
 use crate::media::{arr_scope_prefix_with_base, extract_public_base_path};
 use crate::{ArrFilenamePath, ArrRequireSystemSettings, scope_is_sonarr};
-
-const MAX_FS_TYPE_PATH_LEN: usize = 4096;
 
 fn format_task_duration(ms: Option<i64>) -> String {
     let total_secs = ms.unwrap_or(0).max(0) / 1000;
@@ -444,37 +440,16 @@ pub async fn browse_filesystem(
 
 /// `GET /filesystem/type`
 pub async fn filesystem_type(
+    State(runtime): State<Arc<AppRuntime>>,
     ArrRequireSystemSettings(_principal): ArrRequireSystemSettings,
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     let raw = q
         .get_non_empty_str("path")
         .ok_or_else(|| ArrError::bad_request("Query parameter 'path' is required"))?;
-    if raw.chars().count() > MAX_FS_TYPE_PATH_LEN || raw.chars().any(char::is_control) {
-        return Err(ArrError::bad_request("Invalid 'path' query parameter"));
-    }
-    let path = Path::new(raw);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(ArrError::bad_request(
-            "path must be an absolute path without '..' components",
-        ));
-    }
-    let path_buf = path.to_path_buf();
-    let meta = tokio::task::spawn_blocking(move || std::fs::metadata(&path_buf))
-        .await
-        .map_err(|e| ArrError::internal(format!("filesystem_type join failed: {e}")))?;
-    match meta {
-        Ok(m) => {
-            let kind = if m.is_dir() { "folder" } else { "file" };
-            Ok(Json(json!({ "type": kind })))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err(ArrError::not_found(format!("Path '{raw}' not found")))
-        }
-        Err(err) => Err(ArrError::bad_request(format!("Cannot inspect path: {err}"))),
-    }
+    let kind = match runtime.system.inspect_fs_type(raw).await? {
+        FsEntryKind::Folder => "folder",
+        FsEntryKind::File => "file",
+    };
+    Ok(Json(json!({ "type": kind })))
 }
