@@ -14,18 +14,17 @@ use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use marquee_core::{
-    AppRuntime, AuthPrincipal, BlocklistFilter, EnqueueJobRequest, JOB_LIBRARY_RESCAN,
-    JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
+    AppRuntime, AuthPrincipal, BlocklistFilter, JOB_LIBRARY_RESCAN, JOB_ORGANIZE_APPLY,
+    JOB_ORGANIZE_APPLY_BULK,
 };
 use marquee_domain::{LibraryId, MediaItemId, QueueClass, VersionTargetId};
 
 use crate::media::load_scoped_target_and_item;
-use crate::{ArrError, ArrScope};
+use crate::{ArrError, ArrScope, parse_strict_positive_i64_array};
 
 use super::super::MAX_COMMAND_TARGET_IDS;
 use super::{
-    collect_body_i64_ids, enqueue_arr_command_job, ensure_target_in_scoped_library,
-    job_to_arr_command,
+    collect_strict_body_i64_ids, enqueue_arr_command_job, ensure_target_in_scoped_library,
 };
 
 const METADATA_REFRESH_TIMEOUT_SECS: u64 = 10;
@@ -109,12 +108,27 @@ pub(super) async fn handle_rename_command(
             "Read-Only Safe Mode is enabled; organize renames are blocked".to_string(),
         ));
     }
-    let movie_ids = collect_body_i64_ids(body_obj, "movieId", "movieIds");
-    let series_ids = collect_body_i64_ids(body_obj, "seriesId", "seriesIds");
+    let (movie_ids, movie_explicit) =
+        collect_strict_body_i64_ids(body_obj, "movieId", "movieIds", MAX_COMMAND_TARGET_IDS)?;
+    let (series_ids, series_explicit) =
+        collect_strict_body_i64_ids(body_obj, "seriesId", "seriesIds", MAX_COMMAND_TARGET_IDS)?;
+    let file_ids = match body_obj.get("files") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let parsed = parse_strict_positive_i64_array(v, "files", MAX_COMMAND_TARGET_IDS)?;
+            if parsed.is_empty() {
+                return Err(ArrError::bad_request(
+                    "RenameFiles 'files' must not be empty when provided",
+                ));
+            }
+            Some(parsed)
+        }
+    };
     let is_movie = name == "RenameMovie"
         || (name == "RenameFiles"
             && (!movie_ids.is_empty()
-                || (series_ids.is_empty() && scope == ArrScope::Radarr)));
+                || (series_ids.is_empty()
+                    && (movie_explicit || (!series_explicit && scope == ArrScope::Radarr)))));
     let label = if is_movie { "Movie" } else { "Series" };
     let target_ids = if is_movie { movie_ids } else { series_ids };
     if target_ids.is_empty() {
@@ -127,7 +141,13 @@ pub(super) async fn handle_rename_command(
             "Rename target IDs cannot exceed {MAX_COMMAND_TARGET_IDS} entries"
         )));
     }
+    if file_ids.is_some() && target_ids.len() != 1 {
+        return Err(ArrError::bad_request(
+            "RenameFiles with explicit 'files' requires exactly one target ID",
+        ));
+    }
     let mut validated_ids = Vec::with_capacity(target_ids.len());
+    let mut single_detail_files = None;
     for tid in target_ids {
         let (detail, _) = load_scoped_target_and_item(
             runtime,
@@ -138,22 +158,43 @@ pub(super) async fn handle_rename_command(
         )
         .await?;
         ensure_target_in_scoped_library(detail.summary.library_id, scoped_library_id, label, tid)?;
+        if file_ids.is_some() {
+            single_detail_files = Some(detail.files);
+        }
         validated_ids.push(tid);
+    }
+
+    if let (Some(req_files), Some(target_files)) = (file_ids.as_ref(), single_detail_files.as_ref())
+    {
+        let owned: HashSet<i64> = target_files.iter().map(|f| f.id.as_i64()).collect();
+        for &fid in req_files {
+            if !owned.contains(&fid) {
+                return Err(ArrError::not_found(format!(
+                    "Media file {fid} not found on {label} {}",
+                    validated_ids[0]
+                )));
+            }
+        }
     }
 
     let (kind, dedup_key, mut payload) = if validated_ids.len() == 1 {
         let first_tid = validated_ids[0];
-        (
-            JOB_ORGANIZE_APPLY,
+        let mut p = json!({
+            "target_id": first_tid,
+            "arr_command": name,
+            "arr_scope": scope.scope_tag(),
+        });
+        let dedup = if let Some(req_files) = file_ids {
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("file_ids".to_string(), json!(req_files));
+            }
+            None
+        } else {
             Some(marquee_core::jobs::organize_apply_dedup_key(
                 VersionTargetId::new(first_tid),
-            )),
-            json!({
-                "target_id": first_tid,
-                "arr_command": name,
-                "arr_scope": scope.scope_tag(),
-            }),
-        )
+            ))
+        };
+        (JOB_ORGANIZE_APPLY, dedup, p)
     } else {
         (
             JOB_ORGANIZE_APPLY_BULK,
@@ -170,7 +211,16 @@ pub(super) async fn handle_rename_command(
     {
         obj.insert("library_id".to_string(), json!(lib_id));
     }
-    enqueue_arr_command_job(runtime, principal, kind, QueueClass::DiskIo, dedup_key, payload).await
+    enqueue_arr_command_job(
+        runtime,
+        scope,
+        principal,
+        kind,
+        QueueClass::DiskIo,
+        dedup_key,
+        payload,
+    )
+    .await
 }
 
 pub(super) async fn handle_targeted_refresh_or_rescan(
@@ -182,34 +232,39 @@ pub(super) async fn handle_targeted_refresh_or_rescan(
     base_payload: &Map<String, Value>,
     scoped_library_id: Option<i64>,
 ) -> Result<Option<(StatusCode, Json<Value>)>, ArrError> {
-    let (is_movie, do_refresh, label, target_ids) = match name {
+    let (is_movie, do_refresh, label, (target_ids, was_explicit)) = match name {
         "RefreshMovie" => (
             true,
             true,
             "Movie",
-            collect_body_i64_ids(body_obj, "movieId", "movieIds"),
+            collect_strict_body_i64_ids(body_obj, "movieId", "movieIds", MAX_COMMAND_TARGET_IDS)?,
         ),
         "RescanMovie" => (
             true,
             false,
             "Movie",
-            collect_body_i64_ids(body_obj, "movieId", "movieIds"),
+            collect_strict_body_i64_ids(body_obj, "movieId", "movieIds", MAX_COMMAND_TARGET_IDS)?,
         ),
         "RefreshSeries" => (
             false,
             true,
             "Series",
-            collect_body_i64_ids(body_obj, "seriesId", "seriesIds"),
+            collect_strict_body_i64_ids(body_obj, "seriesId", "seriesIds", MAX_COMMAND_TARGET_IDS)?,
         ),
         "RescanSeries" => (
             false,
             false,
             "Series",
-            collect_body_i64_ids(body_obj, "seriesId", "seriesIds"),
+            collect_strict_body_i64_ids(body_obj, "seriesId", "seriesIds", MAX_COMMAND_TARGET_IDS)?,
         ),
         _ => return Ok(None),
     };
     if target_ids.is_empty() {
+        if was_explicit {
+            return Err(ArrError::bad_request(
+                "Explicit target ID array must not be empty",
+            ));
+        }
         return Ok(None);
     }
     if target_ids.len() > MAX_COMMAND_TARGET_IDS {
@@ -238,7 +293,7 @@ pub(super) async fn handle_targeted_refresh_or_rescan(
             }
         }
     }
-    let mut first_job_id = None;
+    let mut first_resp = None;
     for (detail, _) in validated {
         let tid = detail.summary.id.as_i64();
         let mut p = base_payload.clone();
@@ -250,22 +305,19 @@ pub(super) async fn handle_targeted_refresh_or_rescan(
         if do_refresh {
             p.insert("refresh_metadata".to_string(), json!(true));
         }
-        let enqueued = runtime
-            .jobs
-            .enqueue(EnqueueJobRequest {
-                kind: JOB_LIBRARY_RESCAN.to_string(),
-                queue_class: QueueClass::DiskIo,
-                dedup_key: Some(format!("scan:target:{tid}")),
-                priority: 5,
-                payload: Value::Object(p),
-                max_attempts: 1,
-                created_by_user_id: Some(principal.user_id),
-            })
-            .await?;
-        if first_job_id.is_none() {
-            first_job_id = Some(enqueued.job_id);
+        let resp = enqueue_arr_command_job(
+            runtime,
+            scope,
+            principal,
+            JOB_LIBRARY_RESCAN,
+            QueueClass::DiskIo,
+            Some(format!("scan:target:{tid}")),
+            Value::Object(p),
+        )
+        .await?;
+        if first_resp.is_none() {
+            first_resp = Some(resp);
         }
     }
-    let job = runtime.jobs.get(first_job_id.unwrap()).await?;
-    Ok(Some((StatusCode::CREATED, Json(job_to_arr_command(&job)))))
+    Ok(first_resp)
 }

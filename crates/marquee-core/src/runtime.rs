@@ -513,6 +513,26 @@ impl AppRuntime {
         target_path: &std::path::Path,
         forbidden_message: &str,
     ) -> Result<(), crate::CoreError> {
+        self.ensure_path_within_configured_roots_for_library(
+            principal,
+            None,
+            target_path,
+            forbidden_message,
+        )
+        .await
+    }
+
+    /// Scope-aware variant of [`Self::ensure_path_within_configured_roots`]: when
+    /// `scoped_library_id` is `Some(lib_id)` and `principal` lacks `system.settings`, only that
+    /// library's root folders (plus shared remote path mappings / download client relocate dirs)
+    /// are authorized.
+    pub async fn ensure_path_within_configured_roots_for_library(
+        &self,
+        principal: &crate::AuthPrincipal,
+        scoped_library_id: Option<marquee_domain::LibraryId>,
+        target_path: &std::path::Path,
+        forbidden_message: &str,
+    ) -> Result<(), crate::CoreError> {
         if principal.has_permission("system.settings") {
             return Ok(());
         }
@@ -521,6 +541,7 @@ impl AppRuntime {
             .list()
             .await?
             .into_iter()
+            .filter(|lib| scoped_library_id.is_none_or(|id| lib.id == id))
             .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
             .collect();
         let mappings = self.acquisition.list_remote_path_mappings().await?;

@@ -13,7 +13,7 @@ mod profiles;
 use serde_json::{Value, json};
 
 use marquee_core::MediaFileView;
-use marquee_domain::parser::{ParsedRelease, parse_release_name};
+use marquee_domain::parser::{ParsedRelease, is_suspect_release_group, parse_release_name};
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, CompiledRuleset, MatchedFormat, ScoreContext,
     matches_custom_format_with_context,
@@ -197,6 +197,12 @@ pub(crate) fn arr_custom_formats_for_file(
     }
     if parsed.release_group.is_none()
         && let Some(ref rg) = file.release_group
+        && !is_suspect_release_group(
+            rg,
+            parsed.video_codec.as_deref(),
+            parsed.audio_codec.as_deref(),
+            parsed.resolution.as_deref(),
+        )
     {
         parsed.release_group = Some(rg.clone());
     }

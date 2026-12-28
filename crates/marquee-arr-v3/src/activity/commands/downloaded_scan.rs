@@ -97,7 +97,14 @@ pub(super) async fn handle_downloaded_scan_command(
     };
 
     let scan_path_opt = match body_obj.get("path") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => {
+            if matches!(scope, ArrScope::Library(_)) {
+                return Err(ArrError::bad_request(format!(
+                    "Command '{name}' without 'path' is server-wide and cannot be run on a library-scoped endpoint"
+                )));
+            }
+            None
+        }
         Some(v) => {
             principal.require_permission("library.manage")?;
             principal.require_permission("library.delete")?;
@@ -134,8 +141,9 @@ pub(super) async fn handle_downloaded_scan_command(
                 ));
             }
             runtime
-                .ensure_path_within_configured_roots(
+                .ensure_path_within_configured_roots_for_library(
                     principal,
+                    scoped_library_id.map(LibraryId::new).or_else(|| scope.library_id()),
                     scan_path,
                     "Scanning download paths outside configured library root folders or remote path mappings requires system.settings permission",
                 )
@@ -162,6 +170,7 @@ pub(super) async fn handle_downloaded_scan_command(
 
     enqueue_arr_command_job(
         runtime,
+        scope,
         principal,
         JOB_COMPLETED_DOWNLOAD_HANDLING,
         QueueClass::DiskIo,

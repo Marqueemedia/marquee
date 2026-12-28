@@ -19,6 +19,7 @@ pub use episodes::{extract_bare_episode_number, extract_season_from_folder};
 pub use metadata::{
     extract_languages, find_first_technical_token, is_anime_extra_filename, is_video_file,
 };
+pub use release_group::{is_non_release_group_token, is_suspect_release_group};
 pub use target_match::{
     SUPPORTED_TARGET_LANGUAGES, build_target_search_terms, normalize_target_language,
     release_matches_target_edition, release_matches_target_language,

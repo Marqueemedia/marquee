@@ -10,9 +10,12 @@ use super::*;
 const MAX_TEMPLATE_LEN: usize = 512;
 const MAX_EXTENSIONS: usize = 100;
 const MAX_EXTENSION_LEN: usize = 32;
+const MAX_CUSTOM_COLON_LEN: usize = 32;
+const MAX_RECYCLE_BIN_PATH_LEN: usize = 4096;
+const MAX_RECYCLE_BIN_CLEANUP_DAYS: i64 = 3650;
 
 fn validate_template_field(raw: &str, field: &str) -> Result<String, ArrError> {
-    if raw.len() > MAX_TEMPLATE_LEN {
+    if raw.chars().count() > MAX_TEMPLATE_LEN {
         return Err(ArrError::bad_request(format!(
             "{field} must not exceed {MAX_TEMPLATE_LEN} characters"
         )));
@@ -23,6 +26,49 @@ fn validate_template_field(raw: &str, field: &str) -> Result<String, ArrError> {
         )));
     }
     Ok(raw.to_string())
+}
+
+fn validate_recycle_bin_path(raw: &str) -> Result<Option<String>, ArrError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ArrError::bad_request(
+            "recycleBin must not contain control characters",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_RECYCLE_BIN_PATH_LEN {
+        return Err(ArrError::bad_request(format!(
+            "recycleBin must not exceed {MAX_RECYCLE_BIN_PATH_LEN} characters"
+        )));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(ArrError::bad_request(
+            "UNC and device-namespace paths are not permitted for recycleBin",
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(ArrError::bad_request(
+            "recycleBin must not contain '..' segments",
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ArrError::bad_request(
+            "recycleBin must be an absolute path without '..' segments",
+        ));
+    }
+    if marquee_core::media_fs::is_forbidden_system_path(path) {
+        return Err(ArrError::bad_request(
+            "recycleBin cannot target a forbidden system directory",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn format_colon_replacement(val: ColonReplacement, is_sonarr: bool) -> Value {
@@ -135,7 +181,12 @@ pub async fn update_naming_config(
         cfg.colon_replacement = parsed;
     }
     if let Some(v) = body.get("customColonReplacementFormat").and_then(Value::as_str) {
-        cfg.custom_colon_replacement = validate_template_field(v, "customColonReplacementFormat")?;
+        if v.chars().count() > MAX_CUSTOM_COLON_LEN || v.chars().any(char::is_control) {
+            return Err(ArrError::bad_request(format!(
+                "customColonReplacementFormat must be at most {MAX_CUSTOM_COLON_LEN} characters without control characters"
+            )));
+        }
+        cfg.custom_colon_replacement = v.to_string();
     }
     if let Some(v) = body.get("multiEpisodeStyle") {
         let parsed = parse_multi_episode_style(v)
@@ -288,7 +339,7 @@ pub async fn get_media_management_config_by_id(
 
 pub async fn update_media_management_config(
     State(runtime): State<Arc<AppRuntime>>,
-    crate::ArrRequireSystemSettings(principal): crate::ArrRequireSystemSettings,
+    crate::ArrRequireSessionSystemSettings(principal): crate::ArrRequireSessionSystemSettings,
     crate::ArrAuditContext(audit_ctx): crate::ArrAuditContext,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -309,7 +360,8 @@ pub async fn update_media_management_config(
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.len() > MAX_EXTENSION_LEN || trimmed.chars().any(char::is_control) {
+            if trimmed.chars().count() > MAX_EXTENSION_LEN || trimmed.chars().any(char::is_control)
+            {
                 return Err(ArrError::bad_request(format!(
                     "Each extraFileExtensions entry must be <= {MAX_EXTENSION_LEN} chars without control characters"
                 )));
@@ -323,12 +375,26 @@ pub async fn update_media_management_config(
         }
         cfg.extra_file_extensions = exts;
     }
-    if let Some(v) = body.get("recycleBin").and_then(Value::as_str) {
-        let trimmed = v.trim();
-        cfg.recycle_bin_path = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    if let Some(raw_rb) = body.get("recycleBin") {
+        if raw_rb.is_null() {
+            cfg.recycle_bin_path = None;
+        } else {
+            let s = raw_rb
+                .as_str()
+                .ok_or_else(|| ArrError::bad_request("recycleBin must be a string"))?;
+            cfg.recycle_bin_path = validate_recycle_bin_path(s)?;
+        }
     }
-    if let Some(v) = body.get("recycleBinCleanupDays").and_then(Value::as_i64) {
-        cfg.recycle_bin_cleanup_days = v.clamp(0, 3650) as u32;
+    if let Some(raw_days) = body.get("recycleBinCleanupDays") {
+        let v = raw_days
+            .as_i64()
+            .filter(|&d| (0..=MAX_RECYCLE_BIN_CLEANUP_DAYS).contains(&d))
+            .ok_or_else(|| {
+                ArrError::bad_request(format!(
+                    "recycleBinCleanupDays must be an integer between 0 and {MAX_RECYCLE_BIN_CLEANUP_DAYS}"
+                ))
+            })?;
+        cfg.recycle_bin_cleanup_days = v as u32;
     }
     if let Some(v) = body.get("enableMediaInfo").and_then(Value::as_bool) {
         cfg.use_ffprobe = v;
@@ -359,7 +425,7 @@ pub async fn update_media_management_config(
 
 pub async fn update_media_management_config_by_id(
     state: State<Arc<AppRuntime>>,
-    principal: crate::ArrRequireSystemSettings,
+    principal: crate::ArrRequireSessionSystemSettings,
     audit_ctx: crate::ArrAuditContext,
     ArrId(id): ArrId,
     body: Json<Value>,

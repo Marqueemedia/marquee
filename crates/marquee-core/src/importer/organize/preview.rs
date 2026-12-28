@@ -11,6 +11,7 @@ use std::path::Path;
 
 use marquee_db::entities::episodes;
 use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::parser::is_suspect_release_group;
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{MediaFileId, QualityProfileId, VersionTargetId};
 use marquee_integrations::mediainfo::ProbedMediaInfo;
@@ -95,8 +96,16 @@ pub(super) fn compute_organize_preview_items(
         if meta.quality_source.is_none() {
             meta.quality_source = file.quality_source.clone();
         }
-        if meta.release_group.is_none() {
-            meta.release_group = file.release_group.clone();
+        if meta.release_group.is_none()
+            && let Some(ref rg) = file.release_group
+            && !is_suspect_release_group(
+                rg,
+                meta.video_codec.as_deref(),
+                meta.audio_codec.as_deref(),
+                meta.resolution.as_deref(),
+            )
+        {
+            meta.release_group = Some(rg.clone());
         }
         if meta.edition.is_none() {
             meta.edition = file.edition.clone();

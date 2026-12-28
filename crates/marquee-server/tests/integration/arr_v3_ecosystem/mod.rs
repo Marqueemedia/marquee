@@ -8,6 +8,7 @@ mod autobrr_and_unpackerr;
 mod core_parity;
 mod ecosystem_and_rbac;
 mod nzb360_parity;
+mod slice4_hardening;
 
 use std::sync::Arc;
 

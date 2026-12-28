@@ -228,6 +228,7 @@ pub(crate) async fn path_library_scope_middleware(
         "library.view",
         "library.manage",
         "library.delete",
+        "calendar.view",
         "queue.view",
         "queue.manage",
         "system.settings",

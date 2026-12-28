@@ -649,10 +649,20 @@ async fn history_queue_commands_collections_and_system_ops_parity() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Commands: CheckHealth, CleanUpRecycleBin, Housekeeping, RefreshCollections, RenameFiles + DELETE /command/{id}.
+    // CleanUpRecycleBin requires an interactive session (API keys must receive 403).
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&admin_key),
+        Some(json!({ "name": "CleanUpRecycleBin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Commands: CheckHealth, Housekeeping, RefreshCollections, RenameFiles + DELETE /command/{id}.
     for body in [
         json!({ "name": "CheckHealth" }),
-        json!({ "name": "CleanUpRecycleBin" }),
         json!({ "name": "Housekeeping" }),
         json!({ "name": "RefreshCollections" }),
         json!({ "name": "RenameFiles", "movieIds": [target.summary.id.as_i64()] }),

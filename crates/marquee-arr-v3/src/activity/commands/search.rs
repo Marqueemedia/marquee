@@ -16,10 +16,13 @@ use marquee_core::{AppRuntime, AuthPrincipal, JOB_MISSING_UPGRADE_SWEEP, JOB_TAR
 use marquee_domain::{EpisodeId, LibraryId, MediaType, QueueClass, VersionTargetId};
 
 use crate::media::load_scoped_target_and_item;
-use crate::{ArrError, ArrScope};
+use crate::{ArrError, ArrScope, parse_optional_strict_positive_i64};
 
 use super::super::MAX_COMMAND_TARGET_IDS;
-use super::{collect_body_i64_ids, enqueue_arr_command_job, ensure_target_in_scoped_library};
+use super::{
+    collect_strict_body_i64_ids, enqueue_arr_command_job, ensure_command_media_scope,
+    ensure_target_in_scoped_library,
+};
 
 async fn resolve_scoped_episode_search_targets(
     runtime: &AppRuntime,
@@ -124,16 +127,16 @@ pub(super) async fn handle_targeted_search_command(
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let dedup_key = match name {
         "MoviesSearch" => {
-            let movie_ids = collect_body_i64_ids(body_obj, "movieId", "movieIds");
+            let (movie_ids, _) = collect_strict_body_i64_ids(
+                body_obj,
+                "movieId",
+                "movieIds",
+                MAX_COMMAND_TARGET_IDS,
+            )?;
             if movie_ids.is_empty() {
                 return Err(ArrError::bad_request(
                     "MoviesSearch requires at least one movieId or movieIds entry",
                 ));
-            }
-            if movie_ids.len() > MAX_COMMAND_TARGET_IDS {
-                return Err(ArrError::bad_request(format!(
-                    "movieIds cannot exceed {MAX_COMMAND_TARGET_IDS} entries"
-                )));
             }
             let mut validated = Vec::with_capacity(movie_ids.len());
             for mid in movie_ids {
@@ -229,21 +232,18 @@ pub(super) async fn handle_targeted_search_command(
             Some(format!("target_search:{sid}:s{season_num}"))
         }
         "EpisodeSearch" => {
-            let ep_ids = collect_body_i64_ids(body_obj, "episodeId", "episodeIds");
+            let (ep_ids, _) = collect_strict_body_i64_ids(
+                body_obj,
+                "episodeId",
+                "episodeIds",
+                MAX_COMMAND_TARGET_IDS,
+            )?;
             if ep_ids.is_empty() {
                 return Err(ArrError::bad_request(
                     "EpisodeSearch requires non-empty 'episodeIds'",
                 ));
             }
-            if ep_ids.len() > MAX_COMMAND_TARGET_IDS {
-                return Err(ArrError::bad_request(format!(
-                    "episodeIds cannot exceed {MAX_COMMAND_TARGET_IDS} entries"
-                )));
-            }
-            let req_series_id = body_obj
-                .get("seriesId")
-                .and_then(Value::as_i64)
-                .filter(|v| *v > 0);
+            let req_series_id = parse_optional_strict_positive_i64(body_obj, "seriesId")?;
             let mapped = resolve_scoped_episode_search_targets(
                 runtime,
                 scope,
@@ -286,6 +286,7 @@ pub(super) async fn handle_targeted_search_command(
 
     enqueue_arr_command_job(
         runtime,
+        scope,
         principal,
         JOB_TARGET_SEARCH,
         QueueClass::ExternalApi,
@@ -301,19 +302,11 @@ pub(super) async fn handle_sweep_command(
     principal: &AuthPrincipal,
     name: &str,
     mut base_payload: Map<String, Value>,
+    scoped_library_id: Option<i64>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     let is_movie_cmd = matches!(name, "MissingMoviesSearch" | "CutoffUnmetMoviesSearch");
     let is_cutoff = matches!(name, "CutoffUnmetMoviesSearch" | "CutoffUnmetEpisodeSearch");
-    if is_movie_cmd && !scope.allows_media_type(MediaType::Movie) {
-        return Err(ArrError::bad_request(
-            "Movie search command is not valid for a Sonarr/series scope",
-        ));
-    }
-    if !is_movie_cmd && !scope.allows_media_type(MediaType::Series) {
-        return Err(ArrError::bad_request(
-            "Episode search command is not valid for a Radarr/movie scope",
-        ));
-    }
+    ensure_command_media_scope(runtime, scope, scoped_library_id, is_movie_cmd, name).await?;
     let mts = if is_movie_cmd {
         json!(["movie"])
     } else {
@@ -330,6 +323,7 @@ pub(super) async fn handle_sweep_command(
     ));
     enqueue_arr_command_job(
         runtime,
+        scope,
         principal,
         JOB_MISSING_UPGRADE_SWEEP,
         QueueClass::ExternalApi,

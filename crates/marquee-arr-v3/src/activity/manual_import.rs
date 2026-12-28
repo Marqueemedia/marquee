@@ -123,8 +123,9 @@ pub async fn manual_import_scan(
     })?;
     let folder_path = validate_manual_import_path(&folder)?;
     runtime
-        .ensure_path_within_configured_roots(
+        .ensure_path_within_configured_roots_for_library(
             &principal,
+            scope.library_id(),
             folder_path,
             "Scanning paths outside configured library root folders or remote path mappings requires system.settings permission",
         )
@@ -606,8 +607,9 @@ pub(super) async fn execute_manual_import_batch(
         }
 
         runtime
-            .ensure_path_within_configured_roots(
+            .ensure_path_within_configured_roots_for_library(
                 principal,
+                scope.library_id(),
                 source_path,
                 "Importing files outside configured library root folders or remote path mappings requires system.settings permission",
             )

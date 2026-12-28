@@ -32,7 +32,7 @@ use marquee_domain::UserId;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, MAX_SSE_CONNECTIONS_PER_USER, ServerState};
-use crate::routes::jobs::is_library_job_kind;
+use crate::routes::jobs::{is_library_job_kind, is_queue_job_kind};
 
 struct SseUserGuard {
     counts: Arc<Mutex<HashMap<UserId, usize>>>,
@@ -71,7 +71,9 @@ fn event_allowed_for_principal(
         | DomainEvent::JobProgress { kind, .. }
         | DomainEvent::JobCompleted { kind, .. }
         | DomainEvent::JobFailed { kind, .. } => {
-            (can_view_library && is_library_job_kind(kind)) || can_view_system
+            (can_view_library && is_library_job_kind(kind))
+                || (can_view_queue && is_queue_job_kind(kind))
+                || can_view_system
         }
         DomainEvent::HealthUpdated => can_view_system,
         DomainEvent::QueueUpdated
@@ -113,15 +115,23 @@ fn sse_too_many_requests(message: &str) -> Response {
 fn sanitize_event_for_principal(
     event: &DomainEvent,
     can_manage_library: bool,
+    can_manage_queue: bool,
     can_view_system: bool,
 ) -> Option<DomainEvent> {
-    if can_manage_library || can_view_system {
+    if can_view_system {
         return None;
     }
     match event {
         DomainEvent::JobFailed {
             job_id, kind, ..
-        } if is_library_job_kind(kind) => Some(DomainEvent::JobFailed {
+        } if is_library_job_kind(kind) && !can_manage_library => Some(DomainEvent::JobFailed {
+            job_id: *job_id,
+            kind: kind.clone(),
+            error: "Job failed".to_string(),
+        }),
+        DomainEvent::JobFailed {
+            job_id, kind, ..
+        } if is_queue_job_kind(kind) && !can_manage_queue => Some(DomainEvent::JobFailed {
             job_id: *job_id,
             kind: kind.clone(),
             error: "Job failed".to_string(),
@@ -152,6 +162,7 @@ pub async fn sse_events(
     let can_manage_library = principal.has_permission("library.manage");
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
+    let can_manage_queue = principal.has_permission("queue.manage");
     let can_create_requests = principal.has_permission("requests.create");
     let can_manage_requests = principal.has_permission("requests.manage");
     let can_manage_personal_lists = principal.has_permission("lists.personal");
@@ -323,6 +334,7 @@ pub async fn sse_events(
                             let sanitized = sanitize_event_for_principal(
                                 &event,
                                 can_manage_library,
+                                can_manage_queue,
                                 can_view_system,
                             );
                             let emitted = sanitized.as_ref().unwrap_or(&event);

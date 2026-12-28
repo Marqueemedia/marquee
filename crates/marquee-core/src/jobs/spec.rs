@@ -281,7 +281,7 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_priority: 0,
         schedule_dedup_key: None,
         default_interval_secs: None,
-        visibility: JobVisibility::Library,
+        visibility: JobVisibility::Queue,
     },
     JobSpec {
         kind: "recompute_profile_cutoffs",

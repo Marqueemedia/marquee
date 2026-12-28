@@ -10,14 +10,14 @@ mod bulk;
 mod fs_ops;
 mod preview;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use marquee_db::entities::{activity_history, media_files, version_targets};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{
-    ActivityEventType, LibraryId, MediaItemId, QualityProfileId, VersionTargetId,
+    ActivityEventType, LibraryId, MediaFileId, MediaItemId, QualityProfileId, VersionTargetId,
 };
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde_json::json;
@@ -157,6 +157,15 @@ impl ImportService {
         &self,
         target_id: VersionTargetId,
     ) -> Result<OrganizeApplyReport, CoreError> {
+        self.apply_organize_filtered(target_id, None).await
+    }
+
+    /// Executes organize moves for `target_id`, optionally restricting to `file_ids`.
+    pub async fn apply_organize_filtered(
+        &self,
+        target_id: VersionTargetId,
+        file_ids: Option<&HashSet<MediaFileId>>,
+    ) -> Result<OrganizeApplyReport, CoreError> {
         let cfg = load_media_management_config(&self.config_store).await?;
         if cfg.read_only_mode {
             return Err(CoreError::Forbidden(
@@ -182,8 +191,11 @@ impl ImportService {
             None => None,
         };
         let ruleset = self.quality.compiled_ruleset().await?;
-        let preview =
+        let mut preview =
             compute_organize_preview_items(&preview_cfg, &ctx, profile.as_ref(), ruleset.as_ref());
+        if let Some(allowed) = file_ids {
+            preview.retain(|item| allowed.contains(&item.media_file_id));
+        }
 
         self.apply_organize_locked_target(&ctx, preview, &cfg, true, true)
             .await

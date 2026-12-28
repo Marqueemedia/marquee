@@ -2254,3 +2254,240 @@ async fn pg_concurrent_commit_import_lock_ordering() {
         .await
         .expect("restore original media management config");
 }
+
+#[tokio::test]
+async fn organize_and_scan_clear_polluted_codec_release_group_while_preserving_real_groups() {
+    use marquee_db::entities::media_files;
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let (_dir, rt) = test_runtime().await;
+    let movies_root = _dir.path().join("movies_rg_cleanup");
+    std::fs::create_dir_all(&movies_root).unwrap();
+
+    let mut cfg = marquee_domain::naming::MediaManagementConfig::preset_trash();
+    cfg.use_ffprobe = false;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies RG Cleanup".into(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let root_id = lib.root_folders[0].id;
+
+    let gmd = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "The Great Mouse Detective".into(),
+            year: Some(1986),
+            overview: None,
+            status: Some("released".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(74),
+            content_rating: None,
+            original_language: Some("en".into()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "9994".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let real_grp = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Real Group Movie".into(),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("en".into()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "9995".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let vt_gmd = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: gmd.id,
+            library_id: lib.id,
+            root_folder_id: root_id,
+            folder_path: "The Great Mouse Detective (1986)".into(),
+            label: "Default".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let vt_real = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: real_grp.id,
+            library_id: lib.id,
+            root_folder_id: root_id,
+            folder_path: "Real Group Movie (2024)".into(),
+            label: "Default".into(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let gmd_filename = "The Great Mouse Detective (1986) [480p][MP3 2.0][MPEG4].avi";
+    let gmd_dir = movies_root.join("The Great Mouse Detective (1986)");
+    std::fs::create_dir_all(&gmd_dir).unwrap();
+    std::fs::write(gmd_dir.join(gmd_filename), b"dummy-avi-bytes").unwrap();
+
+    let real_filename = "movie.mkv";
+    let real_dir = movies_root.join("Real Group Movie (2024)");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::write(real_dir.join(real_filename), b"dummy-mkv-bytes").unwrap();
+
+    let gmd_media_info = serde_json::json!({
+        "resolution": "480p",
+        "video_codec": "MPEG4",
+        "audio_codec": "MP3",
+        "audio_channels": "2.0"
+    })
+    .to_string();
+
+    let now = chrono::Utc::now().fixed_offset();
+    let gmd_tid = vt_gmd.summary.id.as_i64();
+    let real_tid = vt_real.summary.id.as_i64();
+    let gmd_file_id = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let gmd_row = media_files::ActiveModel {
+                    version_target_id: Set(gmd_tid),
+                    relative_path: Set(gmd_filename.to_string()),
+                    original_filename: Set(Some(gmd_filename.to_string())),
+                    size_bytes: Set(15),
+                    resolution: Set(Some("480p".to_string())),
+                    video_codec: Set(Some("MPEG4".to_string())),
+                    audio_codec: Set(Some("MP3".to_string())),
+                    audio_channels: Set(Some("2.0".to_string())),
+                    release_group: Set(Some("MPEG4".to_string())),
+                    media_info_json: Set(Some(gmd_media_info)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                media_files::ActiveModel {
+                    version_target_id: Set(real_tid),
+                    relative_path: Set(real_filename.to_string()),
+                    original_filename: Set(Some(real_filename.to_string())),
+                    size_bytes: Set(15),
+                    resolution: Set(Some("2160p".to_string())),
+                    video_codec: Set(Some("HEVC".to_string())),
+                    release_group: Set(Some("HONE-HDR".to_string())),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>(gmd_row.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    // Organize preview must NOT append `-MPEG4`.
+    let gmd_preview = rt
+        .importer
+        .preview_organize(vt_gmd.summary.id)
+        .await
+        .unwrap();
+    assert_eq!(gmd_preview.len(), 1);
+    assert_eq!(gmd_preview[0].proposed_relative_path, gmd_filename);
+    assert!(!gmd_preview[0].changed);
+
+    // Real stored release group (`HONE-HDR`) must still be preserved for minimal filenames.
+    let real_preview = rt
+        .importer
+        .preview_organize(vt_real.summary.id)
+        .await
+        .unwrap();
+    assert_eq!(real_preview.len(), 1);
+    assert!(
+        real_preview[0].proposed_relative_path.contains("-HONE-HDR"),
+        "expected HONE-HDR in proposed path, got {}",
+        real_preview[0].proposed_relative_path
+    );
+
+    // Normal target scan (`force_reprobe: false`) must clear polluted DB `release_group = "MPEG4"`.
+    let _report = rt
+        .scanner
+        .scan_target(
+            vt_gmd.summary.id,
+            ScanOptions {
+                force_reprobe: false,
+                prune_missing: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let refreshed = media_files::Entity::find_by_id(gmd_file_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("media file row should remain");
+    assert_eq!(refreshed.release_group, None);
+}

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use marquee_domain::parser::{ParsedRelease, parse_release_name};
+use marquee_domain::parser::{ParsedRelease, is_suspect_release_group, parse_release_name};
 use marquee_domain::quality::{
     CompiledRuleset, QualityProfile, ScoreContext, resolve_quality_name,
     score_parsed_release_with_context,
@@ -173,6 +173,17 @@ pub fn extract_file_metadata_with_context(
             subtitle_languages = info.subtitle_languages.clone();
         }
         media_info_json = serde_json::to_string(info).ok();
+    }
+
+    if parsed.release_group.as_deref().is_some_and(|rg| {
+        is_suspect_release_group(
+            rg,
+            parsed.video_codec.as_deref(),
+            parsed.audio_codec.as_deref(),
+            parsed.resolution.as_deref(),
+        )
+    }) {
+        parsed.release_group = None;
     }
 
     let quality_tier = Some(resolve_quality_name(&parsed));
@@ -424,5 +435,29 @@ mod tests {
             Some(&rs),
         );
         assert!(meta_multi.parsed.languages.iter().any(|l| l == "Multi"));
+    }
+
+    #[test]
+    fn clears_release_group_matching_unknown_probed_codecs() {
+        let probed = ProbedMediaInfo {
+            resolution: Some("480p".to_string()),
+            video_codec: Some("SVQ3".to_string()),
+            audio_codec: Some("COOK".to_string()),
+            audio_channels: Some("2.0".to_string()),
+            ..Default::default()
+        };
+        let meta = extract_file_metadata(
+            "Old Movie (1995) [480p][COOK 2.0][SVQ3].avi",
+            None,
+            10_000,
+            Some(95),
+            Some("en"),
+            Some(&probed),
+            None,
+            None,
+        );
+        assert_eq!(meta.video_codec.as_deref(), Some("SVQ3"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("COOK"));
+        assert_eq!(meta.release_group, None);
     }
 }

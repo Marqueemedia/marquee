@@ -589,3 +589,83 @@ fn audit_phase1_tech_languages_revisions_and_episodes() {
     assert!(range_pack.is_batch);
     assert_eq!(range_pack.season_end, Some(5));
 }
+
+#[test]
+fn bracketed_mediainfo_codecs_and_chained_brackets_never_become_release_group() {
+    let gmd = parse_release_name("The Great Mouse Detective (1986) [480p][MP3 2.0][MPEG4].avi");
+    assert_eq!(gmd.title, "The Great Mouse Detective");
+    assert_eq!(gmd.year, Some(1986));
+    assert_eq!(gmd.resolution.as_deref(), Some("480p"));
+    assert_eq!(gmd.audio_codec.as_deref(), Some("MP3"));
+    assert_eq!(gmd.audio_channels.as_deref(), Some("2.0"));
+    assert_eq!(gmd.video_codec.as_deref(), Some("MPEG4"));
+    assert_eq!(gmd.release_group, None);
+
+    for no_grp in [
+        "Movie (2024) [1080p][Opus].mkv",
+        "Movie (2024) [1080p][PCM].mkv",
+        "Movie (2024) [480p][MP3].avi",
+        "Movie (2024) [720p][VP8].webm",
+        "Movie (2024) [480p][WMV3].wmv",
+        "Movie (2024) [480p][MPEG1VIDEO].mpg",
+        "Movie (2024) [480p][MSMPEG4V3].avi",
+        "Movie.2024.480p.MPEG-4.avi",
+    ] {
+        assert_eq!(
+            parse_release_name(no_grp).release_group,
+            None,
+            "unexpected release_group for {no_grp}"
+        );
+    }
+
+    let remux =
+        parse_release_name("Movie (2024) [Remux-2160p][IMAX][DV HDR10][TrueHD Atmos 7.1][HEVC].mkv");
+    assert_eq!(remux.release_group, None);
+    assert_eq!(remux.edition.as_deref(), Some("IMAX"));
+    assert_eq!(remux.video_codec.as_deref(), Some("HEVC"));
+
+    let tmdb = parse_release_name("Movie (2024) [tmdbid-12345] [1080p][AAC 2.0][HEVC].mkv");
+    assert_eq!(tmdb.release_group, None);
+    assert_eq!(tmdb.resolution.as_deref(), Some("1080p"));
+    assert_eq!(tmdb.video_codec.as_deref(), Some("HEVC"));
+
+    let custom_cf = parse_release_name("Movie (2024) [1080p][MyCustomCF][AAC 2.0][HEVC].mkv");
+    assert_eq!(custom_cf.release_group, None);
+    assert_eq!(custom_cf.video_codec.as_deref(), Some("HEVC"));
+
+    let ch51 = parse_release_name("Movie (2024) [1080p][5.1].mkv");
+    assert_eq!(ch51.release_group, None);
+    assert_eq!(ch51.audio_channels.as_deref(), Some("5.1"));
+
+    let ch20 = parse_release_name("Movie (2024) [480p][2.0].avi");
+    assert_eq!(ch20.release_group, None);
+    assert_eq!(ch20.audio_channels.as_deref(), Some("2.0"));
+
+    // Positive regressions for legitimate bracketed and hyphenated release groups
+    for (input, expected) in [
+        ("Movie.2024.1080p.BluRay.x265 [QxR].mkv", Some("QxR")),
+        ("Movie.2024.1080p.BluRay.x265 [QxR][A1B2C3D4].mkv", Some("QxR")),
+        ("Movie.2024.1080p.BluRay.x265 [QxR][rartv].mkv", Some("QxR")),
+        ("Movie (2024) [1080p][x265][QxR].mkv", Some("QxR")),
+        ("Movie (2024) [2160p][HEVC][HONE-HDR].mkv", Some("HONE-HDR")),
+        ("Movie.2024.2160p.BluRay.x265-HONE-HDR.mkv", Some("HONE-HDR")),
+        ("Opus.2025.1080p.WEB-DL.x264-GRP.mkv", Some("GRP")),
+        ("Movie.2024.1080p.WEB-DL.x264-DV.mkv", Some("DV")),
+    ] {
+        assert_eq!(
+            parse_release_name(input).release_group.as_deref(),
+            expected,
+            "release_group mismatch for {input}"
+        );
+    }
+
+    assert!(is_suspect_release_group("MPEG4", None, None, None));
+    assert!(is_suspect_release_group("MP3", None, None, None));
+    assert!(is_suspect_release_group("Opus", None, None, None));
+    assert!(is_suspect_release_group("SVQ3", Some("SVQ3"), None, None));
+    assert!(is_suspect_release_group("COOK", None, Some("COOK"), None));
+    assert!(is_suspect_release_group("1080p", None, None, Some("1080p")));
+    assert!(!is_suspect_release_group("FraMeSToR", Some("HEVC"), Some("TrueHD Atmos"), Some("2160p")));
+    assert!(!is_suspect_release_group("HONE-HDR", Some("HEVC"), Some("DDP"), Some("2160p")));
+    assert!(!is_suspect_release_group("DV", Some("H.264"), None, Some("1080p")));
+}

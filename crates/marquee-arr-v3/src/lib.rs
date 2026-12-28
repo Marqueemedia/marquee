@@ -22,9 +22,13 @@ pub use extractors::{
     ArrAuditContext, ArrError, ArrFilenamePath, ArrId, ArrMediaCoverPath, ArrPrincipal,
     ArrProxyCoverPath, ArrQuery, ArrRequireAnyCommandPermission, ArrRequireCommandRead,
     ArrRequireLibraryDelete, ArrRequireLibraryManage, ArrRequireLibraryManageAndSystemSettings,
-    ArrRequireLibraryView, ArrRequireQueueManage, ArrRequireSystemSettings, ArrScope, ArrScopeExt,
+    ArrRequireLibraryView, ArrRequireQueueManage, ArrRequireSessionSystemSettings,
+    ArrRequireSystemSettings, ArrScope, ArrScopeExt,
 };
-pub(crate) use extractors::{resolve_scope_media_types, scope_is_sonarr};
+pub(crate) use extractors::{
+    parse_optional_strict_positive_i64, parse_strict_positive_i64_array, resolve_scope_media_types,
+    scope_is_sonarr,
+};
 pub use media::{
     serve_collection_mediacover, serve_proxy_mediacover, serve_scoped_mediacover,
 };

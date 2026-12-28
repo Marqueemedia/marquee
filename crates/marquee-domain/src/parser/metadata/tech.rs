@@ -64,8 +64,35 @@ pub(in crate::parser) fn is_tech_token(tok: &str) -> bool {
             | "VP9"
             | "VC1"
             | "MPEG2"
+            | "MPEG2VIDEO"
+            | "MPEG4"
+            | "MPEG1"
+            | "MPEG1VIDEO"
+            | "MSMPEG4"
+            | "MSMPEG4V1"
+            | "MSMPEG4V2"
+            | "MSMPEG4V3"
+            | "VP8"
+            | "WMV1"
+            | "WMV2"
+            | "WMV3"
+            | "THEORA"
+            | "H263"
+            | "H263P"
+            | "FLV1"
+            | "PRORES"
+            | "DNXHD"
+            | "DNXHR"
             | "XVID"
             | "DIVX"
+            | "MP3"
+            | "MP2"
+            | "VORBIS"
+            | "WMA"
+            | "WMAV1"
+            | "WMAV2"
+            | "WMAPRO"
+            | "ALAC"
             | "HDR"
             | "HDR10"
             | "HDR10P"
@@ -119,7 +146,7 @@ pub fn find_first_technical_token(upper: &str) -> Option<usize> {
                 return Some(start);
             }
             // Match channel-suffixed audio tags like DDP5, DDP51, DD5, AAC2, AC3, FLAC2, OPUS2
-            for prefix in ["DDPA", "DDP", "EAC3", "LPCM", "TRUEHD", "FLAC", "OPUS", "DD", "AAC", "AC3", "DTS"] {
+            for prefix in ["DDPA", "DDP", "EAC3", "LPCM", "TRUEHD", "FLAC", "OPUS", "DD", "AAC", "AC3", "DTS", "MP3"] {
                 if let Some(rest) = tok.strip_prefix(prefix) {
                     let rb = rest.as_bytes();
                     if (rb.len() == 1
@@ -157,6 +184,10 @@ pub fn find_first_technical_token(upper: &str) -> Option<usize> {
                         | "VC-1"
                         | "MPEG-2"
                         | "MPEG.2"
+                        | "MPEG-4"
+                        | "MPEG.4"
+                        | "MPEG-1"
+                        | "MPEG.1"
                         | "AC-3"
                         | "E-AC3"
                         | "BR-DISK"
@@ -489,6 +520,7 @@ pub(in crate::parser) fn extract_video_codec(
     {
         Some("VC-1".to_string())
     } else if tokens_has_range(tokens, meta_start, meta_end, "MPEG2")
+        || tokens_has_range(tokens, meta_start, meta_end, "MPEG2VIDEO")
         || tokens_has_seq_range(tokens, meta_start, meta_end, &["MPEG", "2"])
     {
         Some("MPEG2".to_string())
@@ -496,6 +528,17 @@ pub(in crate::parser) fn extract_video_codec(
         || tokens_has_range(tokens, meta_start, meta_end, "DIVX")
     {
         Some("XviD".to_string())
+    } else if tokens_has_range(tokens, meta_start, meta_end, "MPEG4")
+        || tokens_has_seq_range(tokens, meta_start, meta_end, &["MPEG", "4"])
+    {
+        Some("MPEG4".to_string())
+    } else if tokens_has_range(tokens, meta_start, meta_end, "MPEG1")
+        || tokens_has_range(tokens, meta_start, meta_end, "MPEG1VIDEO")
+        || tokens_has_seq_range(tokens, meta_start, meta_end, &["MPEG", "1"])
+    {
+        Some("MPEG1".to_string())
+    } else if tokens_has_range(tokens, meta_start, meta_end, "VP8") {
+        Some("VP8".to_string())
     } else {
         None
     }
@@ -625,6 +668,12 @@ pub(in crate::parser) fn extract_audio_codec(
         || tokens_has_chan_range(tokens, meta_start, meta_end, "PCM")
     {
         Some("PCM".to_string())
+    } else if tokens_has_chan_range(tokens, meta_start, meta_end, "MP3") {
+        Some("MP3".to_string())
+    } else if tokens_has_chan_range(tokens, meta_start, meta_end, "MP2") {
+        Some("MP2".to_string())
+    } else if tokens_has_chan_range(tokens, meta_start, meta_end, "VORBIS") {
+        Some("Vorbis".to_string())
     } else {
         None
     }
@@ -679,7 +728,7 @@ pub(in crate::parser) fn extract_audio_channels(
             "2CH" => return Some("2.0".to_string()),
             _ => {}
         }
-        for prefix in ["DDPA", "DDP", "EAC3", "AC3", "DD", "AAC", "DTS", "FLAC", "OPUS", "LPCM", "TRUEHD"] {
+        for prefix in ["DDPA", "DDP", "EAC3", "AC3", "DD", "AAC", "DTS", "FLAC", "OPUS", "LPCM", "TRUEHD", "MP3"] {
             if let Some(rest) = tok.text.strip_prefix(prefix) {
                 match rest {
                     "71" => return Some("7.1".to_string()),

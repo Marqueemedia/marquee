@@ -8,59 +8,115 @@
 use super::metadata::{find_first_technical_token, is_tech_token};
 use super::types::TokenSpan;
 
+fn is_tracker_or_crc_bracket_tag(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    // 8-char hex CRC32 tags like `[A1B2C3D4]`
+    if up.len() == 8 && up.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    matches!(up.as_str(), "REQ" | "TGX" | "EZTV" | "RARTV" | "RARBG")
+}
+
+fn is_tracker_paren(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    matches!(
+        trimmed.to_ascii_uppercase().as_str(),
+        "TGX" | "EZTV" | "RARTV" | "RARBG" | "REQ"
+    )
+}
+
+fn is_id_prefix_tag(up: &str) -> bool {
+    up.starts_with("TMDBID-")
+        || up.starts_with("TMDB-")
+        || up.starts_with("TVDBID-")
+        || up.starts_with("TVDB-")
+        || up.starts_with("IMDBID-")
+        || up.starts_with("IMDB-")
+        || up.starts_with("ANIDB-")
+        || up.starts_with("EDITION-")
+}
+
 fn is_non_group_bracket_tag(grp: &str) -> bool {
     let trimmed = grp.trim();
     if trimmed.is_empty() {
         return true;
     }
+    if KNOWN_HYPHENATED_GROUPS
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
     let up = trimmed.to_ascii_uppercase();
-    // Skip 8-char hex CRC32 tags like `[A1B2C3D4]`
-    if up.len() == 8 && up.bytes().all(|b| b.is_ascii_hexdigit()) {
+    is_tracker_or_crc_bracket_tag(trimmed)
+        || !up.bytes().any(|b| b.is_ascii_alphabetic())
+        || is_id_prefix_tag(&up)
+        || is_excluded_group_token(&up)
+        || COMPOUND_TECH_SUFFIXES.contains(&up.as_str())
+        || matches!(
+            up.as_str(),
+            "4K" | "UHD" | "DUAL AUDIO" | "BATCH" | "RAW" | "JAP" | "JPN" | "SUB" | "DUB" | "HDR10+" | "DV"
+        )
+        || find_first_technical_token(&up).is_some()
+}
+
+/// Returns `true` when `raw` is a known non-group technical, tracker, CRC32, edition, or ID tag
+/// rather than a release group name.
+///
+/// Known hyphenated release groups (e.g. `HONE-HDR`) always return `false`. Intentionally does
+/// not reject `DV` or run substring technical-token scanning so custom/scene group names stay valid.
+pub fn is_non_release_group_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    matches!(
-        up.as_str(),
-        "1080P"
-            | "2160P"
-            | "720P"
-            | "480P"
-            | "576P"
-            | "1080I"
-            | "720I"
-            | "4K"
-            | "UHD"
-            | "REQ"
-            | "TGX"
-            | "EZTV"
-            | "RARTV"
-            | "RARBG"
-            | "MULTI"
-            | "DUAL"
-            | "DUAL AUDIO"
-            | "BATCH"
-            | "WEB"
-            | "HD"
-            | "SD"
-            | "BD"
-            | "DVD"
-            | "RAW"
-            | "ENG"
-            | "ENGLISH"
-            | "JAP"
-            | "JPN"
-            | "SUB"
-            | "DUB"
-            | "X264"
-            | "X265"
-            | "HEVC"
-            | "AV1"
-            | "HDR"
-            | "HDR10"
-            | "HDR10+"
-            | "DV"
-            | "FLAC"
-    ) || up.bytes().all(|b| b.is_ascii_digit())
-        || find_first_technical_token(&up).is_some()
+    if KNOWN_HYPHENATED_GROUPS
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    !up.bytes().any(|b| b.is_ascii_alphabetic())
+        || is_tracker_or_crc_bracket_tag(trimmed)
+        || is_id_prefix_tag(&up)
+        || is_excluded_group_token(&up)
+        || COMPOUND_TECH_SUFFIXES.contains(&up.as_str())
+        || matches!(
+            up.as_str(),
+            "H.264"
+                | "H.265"
+                | "X.264"
+                | "X.265"
+                | "MPEG.2"
+                | "MPEG.4"
+                | "MPEG.1"
+                | "DTS:X"
+                | "HDR10+"
+                | "DUAL AUDIO"
+        )
+}
+
+/// Returns `true` when `rg` should be rejected as a release group because it is empty, matches
+/// [`is_non_release_group_token`], or equals the file's detected/probed `video_codec`,
+/// `audio_codec`, or `resolution` (case-insensitive).
+pub fn is_suspect_release_group(
+    rg: &str,
+    video_codec: Option<&str>,
+    audio_codec: Option<&str>,
+    resolution: Option<&str>,
+) -> bool {
+    let trimmed = rg.trim();
+    if trimmed.is_empty() || is_non_release_group_token(trimmed) {
+        return true;
+    }
+    video_codec.is_some_and(|v| v.trim().eq_ignore_ascii_case(trimmed))
+        || audio_codec.is_some_and(|a| a.trim().eq_ignore_ascii_case(trimmed))
+        || resolution.is_some_and(|r| r.trim().eq_ignore_ascii_case(trimmed))
 }
 
 fn is_tech_or_tracker_paren(inner: &str) -> bool {
@@ -104,7 +160,9 @@ const KNOWN_HYPHENATED_GROUPS: &[&str] = &[
 /// Compound technical tokens ending in `-<suffix>` that must NEVER be split as a `-GROUP`.
 const COMPOUND_TECH_SUFFIXES: &[&str] = &[
     "VC-1",
+    "MPEG-1",
     "MPEG-2",
+    "MPEG-4",
     "AC-3",
     "E-AC-3",
     "E-AC3",
@@ -260,6 +318,27 @@ fn is_excluded_group_token(up: &str) -> bool {
             | "OPUS"
             | "PCM"
             | "LPCM"
+            | "MP3"
+            | "MP2"
+            | "VORBIS"
+            | "WMA"
+            | "WMAV1"
+            | "WMAV2"
+            | "WMAPRO"
+            | "ALAC"
+            | "SDR"
+            | "3D"
+            | "HSBS"
+            | "FSBS"
+            | "SBS"
+            | "HOU"
+            | "UNCUT"
+            | "THEATRICAL"
+            | "REMASTERED"
+            | "REMASTER"
+            | "HYBRID"
+            | "REDUX"
+            | "CRITERION"
             | "DDP"
             | "DD"
             | "TRUEHD"
@@ -325,24 +404,34 @@ pub(super) fn extract_release_group_with_span(
     }
 
     // Strip trailing bracketed tracker tags like `[rartv]`, `[eztv]`, `[TGx]` or `(1080p)`,
-    // remembering a single trailing non-tech bracketed group like `[QxR]` as a fallback.
+    // remembering a single trailing non-tech bracketed group like `[QxR]` as a fallback only
+    // before any non-tracker/non-CRC bracket is seen.
     let mut cleaned = stem.trim();
     let mut trailing_bracket_group: Option<(&str, usize)> = None;
+    let mut seen_non_tracker_bracket = false;
     loop {
         if let Some(open) = cleaned.rfind('[')
             && cleaned.ends_with(']')
             && open > 0
         {
             let inner = cleaned[open + 1..cleaned.len() - 1].trim();
-            if trailing_bracket_group.is_none()
+            if !seen_non_tracker_bracket
+                && trailing_bracket_group.is_none()
                 && !inner.is_empty()
                 && inner.len() <= 24
+                && !inner.starts_with('.')
+                && !inner.ends_with('.')
+                && !inner.contains("..")
                 && inner
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && inner.chars().any(|c| c.is_ascii_alphabetic())
                 && !is_non_group_bracket_tag(inner)
             {
                 trailing_bracket_group = Some((inner, open));
+            }
+            if !is_tracker_or_crc_bracket_tag(inner) {
+                seen_non_tracker_bracket = true;
             }
             cleaned = cleaned[..open].trim_end();
             continue;
@@ -352,6 +441,10 @@ pub(super) fn extract_release_group_with_span(
             && open > 0
             && is_tech_or_tracker_paren(&cleaned[open + 1..cleaned.len() - 1])
         {
+            let inner = &cleaned[open + 1..cleaned.len() - 1];
+            if !is_tracker_paren(inner) {
+                seen_non_tracker_bracket = true;
+            }
             cleaned = cleaned[..open].trim_end();
             continue;
         }

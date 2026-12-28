@@ -19,7 +19,7 @@ use marquee_db::entities::{
 };
 use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::parser::parse_release_name;
+use marquee_domain::parser::{is_suspect_release_group, parse_release_name};
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{EpisodeId, MediaItemId, QualityProfileId, VersionTargetId};
 use marquee_integrations::mediainfo::ProbedMediaInfo;
@@ -503,10 +503,21 @@ impl ScannerService {
                     e.media_info_json.is_none()
                         || should_retry_probe_failed(e.media_info_json.as_deref(), now_unix)
                 });
+            let has_suspect_release_group = existing_opt.is_some_and(|e| {
+                e.release_group.as_deref().is_some_and(|rg| {
+                    is_suspect_release_group(
+                        rg,
+                        e.video_codec.as_deref(),
+                        e.audio_codec.as_deref(),
+                        e.resolution.as_deref(),
+                    )
+                })
+            });
             let unchanged = existing_opt.is_some_and(|e| {
                 e.size_bytes == file.size_bytes
                     && !opts.force_reprobe
                     && !needs_probe
+                    && !has_suspect_release_group
                     && (ctx.media_item.media_type == "movie" || !existing_ep_ids.is_empty())
             });
             if unchanged {

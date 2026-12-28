@@ -130,6 +130,10 @@ pub(crate) fn is_library_job_kind(kind: &str) -> bool {
     marquee_core::jobs::is_library_job_kind(kind)
 }
 
+pub(crate) fn is_queue_job_kind(kind: &str) -> bool {
+    marquee_core::jobs::is_queue_job_kind(kind)
+}
+
 #[utoipa::path(
     get,
     path = "/jobs",
@@ -149,16 +153,21 @@ async fn list_jobs(
 ) -> Result<Json<Paginated<JobResponse>>, ApiError> {
     let has_system = principal.has_permission("system.settings");
     let has_lib = principal.has_permission("library.view");
-    if !has_lib && !has_system {
+    let has_queue = principal.has_permission("queue.view");
+    if !has_lib && !has_queue && !has_system {
         return Err(ApiError::Forbidden(
-            "Requires library.view or system.settings permission".to_string(),
+            "Requires library.view, queue.view, or system.settings permission".to_string(),
         ));
     }
     if !has_system {
         let requested_kind = query.kind.as_deref().map(str::trim).unwrap_or("");
-        if requested_kind.is_empty() || !is_library_job_kind(requested_kind) {
+        let allowed = !requested_kind.is_empty()
+            && ((has_lib && is_library_job_kind(requested_kind))
+                || (has_queue && is_queue_job_kind(requested_kind)));
+        if !allowed {
             return Err(ApiError::Forbidden(
-                "Viewing non-library system jobs requires system.settings permission".to_string(),
+                "Viewing this job kind requires the matching view or system.settings permission"
+                    .to_string(),
             ));
         }
     }
@@ -203,15 +212,20 @@ async fn get_job(
     Path(id): Path<i64>,
 ) -> Result<Json<JobResponse>, ApiError> {
     let has_system = principal.has_permission("system.settings");
-    if !principal.has_permission("library.view") && !has_system {
+    let has_lib = principal.has_permission("library.view");
+    let has_queue = principal.has_permission("queue.view");
+    if !has_lib && !has_queue && !has_system {
         return Err(ApiError::Forbidden(
-            "Requires library.view or system.settings permission".to_string(),
+            "Requires library.view, queue.view, or system.settings permission".to_string(),
         ));
     }
     let job = state.runtime.jobs.get(JobId::new(id)).await?;
-    if !has_system && !is_library_job_kind(&job.kind) {
+    let visible = has_system
+        || (has_lib && is_library_job_kind(&job.kind))
+        || (has_queue && is_queue_job_kind(&job.kind));
+    if !visible {
         return Err(ApiError::Forbidden(
-            "Viewing non-library system jobs requires system.settings permission".to_string(),
+            "Viewing this job requires the matching view or system.settings permission".to_string(),
         ));
     }
     Ok(Json(job.into()))
@@ -237,9 +251,10 @@ async fn cancel_job(
 ) -> Result<Json<JobResponse>, ApiError> {
     let has_system = principal.has_permission("system.settings");
     let has_lib_manage = principal.has_permission("library.manage");
-    if !has_lib_manage && !has_system {
+    let has_queue_manage = principal.has_permission("queue.manage");
+    if !has_lib_manage && !has_queue_manage && !has_system {
         return Err(ApiError::Forbidden(
-            "Requires library.manage or system.settings permission".to_string(),
+            "Requires library.manage, queue.manage, or system.settings permission".to_string(),
         ));
     }
     let existing = state.runtime.jobs.get(JobId::new(id)).await?;
@@ -247,6 +262,12 @@ async fn cancel_job(
         if !has_lib_manage {
             return Err(ApiError::Forbidden(
                 "Cancelling library jobs requires library.manage permission".to_string(),
+            ));
+        }
+    } else if is_queue_job_kind(&existing.kind) {
+        if !has_queue_manage {
+            return Err(ApiError::Forbidden(
+                "Cancelling queue jobs requires queue.manage permission".to_string(),
             ));
         }
     } else if !has_system {

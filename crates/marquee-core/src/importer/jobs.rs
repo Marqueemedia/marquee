@@ -5,8 +5,10 @@
 //! (`importer::organize`) or recycle-bin I/O (`media_fs::transfer`).
 //! Invariant: checks `ctx.cancel` before and during long-running disk operations.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
-use marquee_domain::VersionTargetId;
+use marquee_domain::{MediaFileId, VersionTargetId};
 use serde_json::{Value, json};
 
 use crate::importer::BulkOrganizeApplyRequest;
@@ -62,10 +64,29 @@ impl JobHandler for OrganizeApplyJobHandler {
             .get("target_id")
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
             .ok_or_else(|| anyhow::anyhow!("organize_apply payload missing target_id"))?;
+        let file_filter: Option<HashSet<MediaFileId>> = match ctx.payload.get("file_ids") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) => {
+                let mut set = HashSet::with_capacity(arr.len());
+                for v in arr {
+                    let id = v.as_i64().filter(|&n| n > 0).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "organize_apply file_ids entries must be positive integers"
+                        )
+                    })?;
+                    set.insert(MediaFileId::new(id));
+                }
+                if set.is_empty() {
+                    anyhow::bail!("organize_apply file_ids must not be empty when provided");
+                }
+                Some(set)
+            }
+            Some(_) => anyhow::bail!("organize_apply file_ids must be a JSON array"),
+        };
         let report = ctx
             .runtime
             .importer
-            .apply_organize(VersionTargetId::new(target_id))
+            .apply_organize_filtered(VersionTargetId::new(target_id), file_filter.as_ref())
             .await?;
         Ok(Some(json!({
             "target_id": report.target_id.as_i64(),

@@ -14,10 +14,10 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use url::form_urlencoded;
 
-use marquee_core::{AppRuntime, AuditContext, AuthPrincipal, CoreError};
+use marquee_core::{AppRuntime, AuditContext, AuthMethod, AuthPrincipal, CoreError};
 use marquee_domain::{LibraryId, MediaType};
 
 use crate::auth::ArrClientIp;
@@ -363,6 +363,77 @@ where
         let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
         principal.require_permission("system.settings")?;
         Ok(Self(principal))
+    }
+}
+
+/// Pre-body RBAC extractor requiring `system.settings` and an interactive [`AuthMethod::Session`].
+///
+/// Mirrors `/api/v1` session-only control-plane guards so leaked API keys cannot modify
+/// filesystem-mutating settings (e.g., `recycleBin`).
+pub struct ArrRequireSessionSystemSettings(pub AuthPrincipal);
+
+impl<S> FromRequestParts<S> for ArrRequireSessionSystemSettings
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ArrPrincipal(principal) = ArrPrincipal::from_request_parts(parts, state).await?;
+        principal.require_permission("system.settings")?;
+        if !matches!(principal.auth_method, AuthMethod::Session) {
+            return Err(ArrError::forbidden(
+                "Interactive session authentication is required for this endpoint; use the Marquee web UI",
+            ));
+        }
+        Ok(Self(principal))
+    }
+}
+
+/// Strictly validates a JSON array of positive integer IDs:
+/// rejects non-arrays, checks raw length against `max_len` *before* deduplication, rejects any
+/// element that is not a positive `i64`, and deduplicates preserving insertion order.
+pub(crate) fn parse_strict_positive_i64_array(
+    val: &Value,
+    field: &str,
+    max_len: usize,
+) -> Result<Vec<i64>, ArrError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| ArrError::bad_request(format!("'{field}' must be a JSON array")))?;
+    if arr.len() > max_len {
+        return Err(ArrError::bad_request(format!(
+            "'{field}' cannot exceed {max_len} entries"
+        )));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for entry in arr {
+        let id = entry.as_i64().filter(|&v| v > 0).ok_or_else(|| {
+            ArrError::bad_request(format!(
+                "Each entry in '{field}' must be a positive integer"
+            ))
+        })?;
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses an optional JSON object field as a strictly positive `i64`.
+/// Returns `Ok(None)` when absent or `null`, and `Err(400)` for non-integers or values `<= 0`.
+pub(crate) fn parse_optional_strict_positive_i64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<i64>, ArrError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|&id| id > 0)
+            .map(Some)
+            .ok_or_else(|| ArrError::bad_request(format!("'{key}' must be a positive integer"))),
     }
 }
 
