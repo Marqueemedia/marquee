@@ -205,6 +205,7 @@ async fn update_series_inner(
                 monitor_new_items,
                 use_season_folders,
                 tag_ids,
+                suppress_auto_move: scope.library_id().is_some(),
                 ..Default::default()
             },
         )

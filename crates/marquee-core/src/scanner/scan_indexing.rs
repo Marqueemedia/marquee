@@ -305,6 +305,7 @@ impl ScannerService {
                 target_id,
                 UpdateVersionTargetInput {
                     quality_profile_id: Some(Some(matched_pid)),
+                    suppress_auto_move: true,
                     ..Default::default()
                 },
             )

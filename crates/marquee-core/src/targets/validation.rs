@@ -88,14 +88,14 @@ pub(super) fn validate_folder_path(raw: &str) -> Result<String, CoreError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LexicalRootKind {
+pub(crate) enum LexicalRootKind {
     Posix,
     Drive(String),
     Unc(String, String),
     Relative,
 }
 
-pub(super) fn split_lexical_path(raw: &str) -> Result<(LexicalRootKind, Vec<String>), &'static str> {
+pub(crate) fn split_lexical_path(raw: &str) -> Result<(LexicalRootKind, Vec<String>), &'static str> {
     let norm = raw.trim().replace('\\', "/");
     let stripped = norm.strip_prefix("//?/").unwrap_or(&norm);
     let (kind, rest) = if let Some(after_unc) = stripped.strip_prefix("//") {

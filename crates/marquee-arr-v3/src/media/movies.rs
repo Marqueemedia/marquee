@@ -534,6 +534,7 @@ async fn update_movie_inner(
                 monitored,
                 minimum_availability: min_avail,
                 tag_ids,
+                suppress_auto_move: scope.library_id().is_some(),
                 ..Default::default()
             },
         )
@@ -773,6 +774,7 @@ pub async fn bulk_edit_movies(
                             monitored,
                             minimum_availability,
                             tag_ids: next_tags,
+                            suppress_auto_move: scope.library_id().is_some(),
                             ..Default::default()
                         },
                     )

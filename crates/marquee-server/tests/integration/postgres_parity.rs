@@ -896,3 +896,149 @@ async fn postgres_parity_target_relocation_http_and_replace_existing() {
 
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_parity_routing_rules_and_reconcile_http() {
+    let Some(env) = boot_admin_env_on_postgres_when_configured("rout_http").await else {
+        return;
+    };
+
+    let root_a = env._dir.path().join("rout_a");
+    let root_b = env._dir.path().join("rout_b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let (lib_a, rf_a) =
+        create_library_via_api(&env, "PG Rout A", "movie", &root_a.to_string_lossy()).await;
+    let (lib_b, rf_b) =
+        create_library_via_api(&env, "PG Rout B", "movie", &root_b.to_string_lossy()).await;
+
+    let series = env
+        .runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "PG Routing Series".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: Some("TV-14".to_string()),
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "991001".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert series");
+
+    // 1. Empty and duplicate reorder rejected with 400.
+    let (empty_st, _) = send_json(
+        &env.app,
+        Method::PUT,
+        "/api/v1/routing/rules/reorder",
+        Some(&env.api_key),
+        Some(json!({ "rule_ids": [] })),
+    )
+    .await;
+    assert_eq!(empty_st, StatusCode::BAD_REQUEST);
+
+    // 2. Evaluate media_type mismatch rejected with 400.
+    let (mismatch_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/v1/routing/evaluate",
+        Some(&env.api_key),
+        Some(json!({
+            "stage": "reconcile",
+            "media_type": "movie",
+            "media_item_id": series.id.to_string()
+        })),
+    )
+    .await;
+    assert_eq!(mismatch_st, StatusCode::BAD_REQUEST);
+
+    // 3. Preview unknown library returns 404.
+    let (nf_st, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/api/v1/routing/reconcile/preview?library_id=999999999",
+        Some(&env.api_key),
+        None,
+    )
+    .await;
+    assert_eq!(nf_st, StatusCode::NOT_FOUND);
+
+    // 4. Conflicting replace chain in apply returns 400.
+    let (chain_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/v1/routing/reconcile/apply",
+        Some(&env.api_key),
+        Some(json!({
+            "items": [
+                {
+                    "version_target_id": "1",
+                    "dest_library_id": lib_b.to_string(),
+                    "dest_root_folder_id": rf_b.to_string(),
+                    "collision_action": { "action": "replace_existing", "replace_target_id": "2" },
+                    "move_files": false
+                },
+                {
+                    "version_target_id": "2",
+                    "dest_library_id": lib_a.to_string(),
+                    "dest_root_folder_id": rf_a.to_string(),
+                    "collision_action": { "action": "fail" },
+                    "move_files": false
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(chain_st, StatusCode::BAD_REQUEST);
+
+    // 5. Valid apply queues 202 and duplicate active batch rejects 409.
+    let (ok_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/v1/routing/reconcile/apply",
+        Some(&env.api_key),
+        Some(json!({
+            "items": [{
+                "version_target_id": "1",
+                "dest_library_id": lib_b.to_string(),
+                "dest_root_folder_id": rf_b.to_string(),
+                "collision_action": { "action": "fail" },
+                "move_files": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::ACCEPTED);
+    let (dup_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/v1/routing/reconcile/apply",
+        Some(&env.api_key),
+        Some(json!({
+            "items": [{
+                "version_target_id": "1",
+                "dest_library_id": lib_a.to_string(),
+                "dest_root_folder_id": rf_a.to_string(),
+                "collision_action": { "action": "fail" },
+                "move_files": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(dup_st, StatusCode::CONFLICT);
+
+    env.cleanup().await;
+}

@@ -105,7 +105,15 @@ impl TargetService {
             .collision
             .as_ref()
             .and_then(|c| c.suggested_label.clone())
-            .or_else(|| eval_out.resolved_label.clone());
+            .or_else(|| {
+                let proposed = marquee_domain::resolve_proposed_label(
+                    eval_out.evaluation.default_label.as_deref(),
+                    eval_out.resolved_label.as_deref(),
+                    Some(&detail.summary.label),
+                    true,
+                );
+                (proposed != detail.summary.label).then_some(proposed)
+            });
         let suggested_folder_path = eval_out
             .collision
             .as_ref()
@@ -133,6 +141,7 @@ impl TargetService {
         id: VersionTargetId,
         media_item_id: MediaItemId,
         detail: &VersionTargetDetail,
+        allow_auto_move: bool,
     ) -> Result<Option<RoutingSuggestion>, CoreError> {
         let Some((mut suggestion, auto_move_on_retag)) = self
             .evaluate_routing_suggestion_readonly(id, media_item_id, detail, RoutingStage::Retag)
@@ -142,7 +151,8 @@ impl TargetService {
         };
 
         let cfg = load_media_management_config(&self.config_store).await?;
-        if auto_move_on_retag
+        if allow_auto_move
+            && auto_move_on_retag
             && !cfg.read_only_mode
             && suggestion.collision_level == CollisionLevel::None
             && let Some(ref jobs) = self.jobs
@@ -152,7 +162,7 @@ impl TargetService {
                 dest_library_id: suggestion.dest_library_id,
                 dest_root_folder_id: suggestion.dest_root_folder_id,
                 dest_folder_path: None,
-                new_label: None,
+                new_label: suggestion.suggested_label.clone(),
                 new_edition: None,
                 new_tag_ids: None,
                 move_files: true,
@@ -172,6 +182,7 @@ impl TargetService {
                         created_by_user_id: None,
                     })
                     .await
+                && !enqueued.deduplicated
             {
                 suggestion.auto_move_job_id = Some(enqueued.job_id);
             }

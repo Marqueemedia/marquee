@@ -22,11 +22,40 @@ fn normalize_label(raw: &str) -> String {
     }
 }
 
-fn normalize_folder_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_ascii_lowercase()
+const MAX_LABEL_CHARS: usize = 64;
+const MAX_FOLDER_PATH_CHARS: usize = 512;
+
+fn normalize_folder_path_for_root(raw: &str, root: Option<&str>) -> String {
+    let clean = |input: &str| {
+        let mut parts = Vec::new();
+        let replaced = input.trim().replace('\\', "/");
+        for seg in replaced.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            parts.push(seg);
+        }
+        parts.join("/")
+    };
+    let mut folder_norm = clean(raw);
+    if let Some(root_raw) = root {
+        let root_norm = clean(root_raw);
+        if !root_norm.is_empty() {
+            let root_lc = root_norm.to_ascii_lowercase();
+            let folder_lc = folder_norm.to_ascii_lowercase();
+            if folder_lc == root_lc {
+                folder_norm.clear();
+            } else if let Some(rest) = folder_lc.strip_prefix(&format!("{root_lc}/")) {
+                let start = folder_norm.len() - rest.len();
+                folder_norm = folder_norm[start..].to_string();
+            }
+        }
+    }
+    folder_norm.to_ascii_lowercase()
+}
+
+fn clamp_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect::<String>().trim().to_string()
 }
 
 /// Sanitize a single folder segment (removes control chars and path/OS reserved characters).
@@ -68,34 +97,56 @@ pub fn resolve_proposed_label(
     if preserve_explicit
         && let Some(explicit) = curr_lbl.filter(|l| !l.eq_ignore_ascii_case("default"))
     {
-        return explicit.to_string();
+        return clamp_chars(explicit, MAX_LABEL_CHARS);
     }
 
-    rule_lbl
+    let chosen = rule_lbl
         .or(lib_lbl)
         .or(curr_lbl)
-        .unwrap_or("Default")
-        .to_string()
+        .unwrap_or("Default");
+    let clamped = clamp_chars(chosen, MAX_LABEL_CHARS);
+    if clamped.is_empty() {
+        "Default".to_string()
+    } else {
+        clamped
+    }
 }
 
 fn append_suffix_preserving_extension(base_path: &str, suffix: &str) -> String {
     let lower = base_path.to_ascii_lowercase();
-    for ext in VIDEO_FILE_EXTENSIONS {
-        if lower.ends_with(ext) && base_path.len() > ext.len() {
-            let split_at = base_path.len() - ext.len();
-            let (stem, orig_ext) = base_path.split_at(split_at);
-            return format!("{stem} {suffix}{orig_ext}");
-        }
+    let (stem, orig_ext) = VIDEO_FILE_EXTENSIONS
+        .iter()
+        .find_map(|ext| {
+            if lower.ends_with(ext) && base_path.len() > ext.len() {
+                let split_at = base_path.len() - ext.len();
+                base_path.is_char_boundary(split_at).then(|| base_path.split_at(split_at))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((base_path, ""));
+
+    let ext_chars = orig_ext.chars().count();
+    let suffix_chars = suffix.chars().count();
+    let reserved = 1 + suffix_chars + ext_chars; // leading space + suffix + extension
+    if reserved >= MAX_FOLDER_PATH_CHARS {
+        let max_suffix = MAX_FOLDER_PATH_CHARS.saturating_sub(ext_chars);
+        let clamped_suffix: String = suffix.chars().take(max_suffix).collect();
+        return format!("{clamped_suffix}{orig_ext}");
     }
-    format!("{base_path} {suffix}")
+    let max_stem = MAX_FOLDER_PATH_CHARS - reserved;
+    let clamped_stem: String = stem.chars().take(max_stem).collect::<String>().trim_end().to_string();
+    format!("{clamped_stem} {suffix}{orig_ext}")
 }
 
 /// Classify collisions against existing sibling targets in the destination library and suggest
 /// disambiguated label / folder path values according to `layout`.
+#[allow(clippy::too_many_arguments)]
 pub fn assess_target_collision(
     existing_siblings: &[SiblingTargetInfo],
     moving_target_id: Option<VersionTargetId>,
     dest_root_folder_id: RootFolderId,
+    dest_root_folder_path: Option<&str>,
     proposed_folder_path: &str,
     proposed_label: &str,
     proposed_edition: Option<&str>,
@@ -116,7 +167,7 @@ pub fn assess_target_collision(
     }
 
     let norm_label = normalize_label(proposed_label);
-    let norm_folder = normalize_folder_path(proposed_folder_path);
+    let norm_folder = normalize_folder_path_for_root(proposed_folder_path, dest_root_folder_path);
     let norm_edition = proposed_edition
         .map(str::trim)
         .filter(|e| !e.is_empty())
@@ -126,7 +177,8 @@ pub fn assess_target_collision(
     for sibling in &siblings {
         let same_label = normalize_label(&sibling.label) == norm_label;
         let same_dir = sibling.root_folder_id == dest_root_folder_id
-            && normalize_folder_path(&sibling.folder_path) == norm_folder;
+            && normalize_folder_path_for_root(&sibling.folder_path, dest_root_folder_path)
+                == norm_folder;
         let sibling_edition = sibling
             .edition
             .as_deref()
@@ -170,11 +222,21 @@ pub fn assess_target_collision(
     let empty_proposed_with_edition_collision =
         trimmed_proposed.is_empty() && clean_edition.is_some() && !hard_collisions.is_empty();
 
-    const MAX_LABEL_CHARS: usize = 64;
     let clamp_with_suffix = |base: &str, suffix: &str| -> String {
         let suffix_len = suffix.chars().count();
         if suffix_len >= MAX_LABEL_CHARS {
-            return suffix.chars().take(MAX_LABEL_CHARS).collect::<String>().trim().to_string();
+            // Keep parenthesized suffixes balanced instead of emitting an unclosed `(`.
+            if let Some(inner) = suffix.strip_prefix(" (").and_then(|s| s.strip_suffix(')')) {
+                let inner_max = MAX_LABEL_CHARS.saturating_sub(2);
+                let inner_clamped: String = inner
+                    .chars()
+                    .take(inner_max)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string();
+                return format!("({inner_clamped})");
+            }
+            return clamp_chars(suffix, MAX_LABEL_CHARS);
         }
         let max_base = MAX_LABEL_CHARS - suffix_len;
         let truncated_base: String = base.chars().take(max_base).collect::<String>();
@@ -186,7 +248,7 @@ pub fn assess_target_collision(
         let mut candidate = None;
         if let Some(ed) = clean_edition {
             let ed_cand = if normalize_label(base_label) == "default" {
-                ed.chars().take(MAX_LABEL_CHARS).collect::<String>().trim().to_string()
+                clamp_chars(ed, MAX_LABEL_CHARS)
             } else {
                 clamp_with_suffix(base_label, &format!(" ({ed})"))
             };
@@ -208,7 +270,7 @@ pub fn assess_target_collision(
         }
         candidate
     } else if empty_proposed_with_edition_collision {
-        Some(base_label.chars().take(MAX_LABEL_CHARS).collect::<String>().trim().to_string())
+        Some(clamp_chars(base_label, MAX_LABEL_CHARS))
     } else {
         None
     };
@@ -217,10 +279,11 @@ pub fn assess_target_collision(
         VersionFolderLayout::SharedFolder => None,
         VersionFolderLayout::SeparateFolders => {
             let dir_taken = |candidate: &str| {
-                let norm = normalize_folder_path(candidate);
+                let norm = normalize_folder_path_for_root(candidate, dest_root_folder_path);
                 siblings.iter().any(|s| {
                     s.root_folder_id == dest_root_folder_id
-                        && normalize_folder_path(&s.folder_path) == norm
+                        && normalize_folder_path_for_root(&s.folder_path, dest_root_folder_path)
+                            == norm
                 })
             };
             if dir_taken(proposed_folder_path) {

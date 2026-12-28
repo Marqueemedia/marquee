@@ -161,15 +161,44 @@ fn original_language_matches(actual: &str, expected: &str) -> bool {
     if actual_trimmed.eq_ignore_ascii_case(expected_trimmed) {
         return true;
     }
-    match (
+    // When `expected` carries an explicit regional subtag (e.g. `pt-PT`, `es-ES`), never strip
+    // it to a base language; require an exact normalized regional match instead.
+    if expected_trimmed.contains(['-', '_']) {
+        let actual_norm = actual_trimmed.replace('_', "-");
+        let expected_norm = expected_trimmed.replace('_', "-");
+        return actual_norm.eq_ignore_ascii_case(&expected_norm);
+    }
+    if match (
         crate::quality::normalize_language_code_or_name(actual_trimmed),
         crate::quality::normalize_language_code_or_name(expected_trimmed),
     ) {
-        (Some(a), Some(e)) => a.eq_ignore_ascii_case(e),
+        (Some(a), Some(e)) => {
+            a.eq_ignore_ascii_case(e)
+                || (e.eq_ignore_ascii_case("Portuguese")
+                    && a.eq_ignore_ascii_case("Portuguese (Brazil)"))
+                || (e.eq_ignore_ascii_case("Spanish")
+                    && a.eq_ignore_ascii_case("Spanish (Latino)"))
+        }
         (Some(a), None) => a.eq_ignore_ascii_case(expected_trimmed),
         (None, Some(e)) => actual_trimmed.eq_ignore_ascii_case(e),
         (None, None) => false,
+    } {
+        return true;
     }
+    // Base ISO-639 subtag rule (e.g. "pt", "es", "nl") matches regional variants ("pt-BR",
+    // "es-MX", "nl-BE"), while explicit regional rules stay strict (handled above).
+    if let Some((actual_base, _)) = actual_trimmed.split_once(['-', '_']) {
+        if actual_base.eq_ignore_ascii_case(expected_trimmed) {
+            return true;
+        }
+        if let (Some(a), Some(e)) = (
+            crate::quality::normalize_language_code_or_name(actual_base),
+            crate::quality::normalize_language_code_or_name(expected_trimmed),
+        ) {
+            return a.eq_ignore_ascii_case(e);
+        }
+    }
+    false
 }
 
 struct CompiledRoutingRule {

@@ -263,6 +263,7 @@ fn collision_assessment_respects_shared_vs_separate_folder_layout() {
         std::slice::from_ref(&sibling),
         None,
         RootFolderId::new(10),
+        None,
         "Inception (2010)",
         "4K SDR",
         None,
@@ -276,6 +277,7 @@ fn collision_assessment_respects_shared_vs_separate_folder_layout() {
         std::slice::from_ref(&sibling),
         None,
         RootFolderId::new(10),
+        None,
         "Inception (2010)",
         "4K HDR",
         None,
@@ -289,6 +291,7 @@ fn collision_assessment_respects_shared_vs_separate_folder_layout() {
         std::slice::from_ref(&sibling),
         None,
         RootFolderId::new(10),
+        None,
         "Inception (2010)",
         "4K SDR",
         None,
@@ -307,6 +310,7 @@ fn collision_assessment_respects_shared_vs_separate_folder_layout() {
         &[sibling],
         Some(VersionTargetId::new(100)),
         RootFolderId::new(10),
+        None,
         "Inception (2010)",
         "4K HDR",
         None,
@@ -329,6 +333,7 @@ fn collision_disambiguation_inserts_suffix_before_standalone_video_extension() {
         &[sibling],
         None,
         RootFolderId::new(10),
+        None,
         "Inception (2010).mkv",
         "4K SDR",
         None,
@@ -413,6 +418,7 @@ fn collision_assessment_suggests_labels_for_default_shared_and_empty_with_editio
         std::slice::from_ref(&named_sibling),
         None,
         RootFolderId::new(10),
+        None,
         "Inception (2010)",
         "Default",
         None,
@@ -432,6 +438,7 @@ fn collision_assessment_suggests_labels_for_default_shared_and_empty_with_editio
         std::slice::from_ref(&default_sibling),
         None,
         RootFolderId::new(10),
+        None,
         "Inception (2010)",
         "",
         Some("IMAX"),
@@ -477,6 +484,7 @@ fn assess_target_collision_clamps_suggested_label_to_64_chars() {
         &[sibling],
         None,
         RootFolderId::new(1),
+        None,
         "Film (2024)",
         &long_label,
         Some(&long_edition),
@@ -489,4 +497,99 @@ fn assess_target_collision_clamps_suggested_label_to_64_chars() {
         suggested.chars().count()
     );
     assert_ne!(suggested, long_label);
+}
+
+#[test]
+fn collision_detects_mixed_abs_rel_and_dot_segments_with_root() {
+    let sib = SiblingTargetInfo {
+        version_target_id: VersionTargetId::new(10),
+        root_folder_id: RootFolderId::new(5),
+        folder_path: "/media/movies-4k/Dune (2021)".to_string(),
+        label: "4K".to_string(),
+        edition: None,
+    };
+    let res = assess_target_collision(
+        &[sib],
+        None,
+        RootFolderId::new(5),
+        Some("/media/movies-4k"),
+        "./Dune (2021)",
+        "4K HDR",
+        None,
+        VersionFolderLayout::SeparateFolders,
+    );
+    assert_eq!(res.level, CollisionLevel::PathOrLabelCollision);
+    assert!(res.suggested_folder_path.is_some());
+}
+
+#[test]
+fn resolve_label_and_suggested_folder_and_edition_parens_respect_bounds() {
+    let long_lib = "L".repeat(100);
+    let resolved = resolve_proposed_label(None, Some(&long_lib), Some("Default"), false);
+    assert_eq!(resolved.chars().count(), 64);
+
+    let long_folder = format!("{}.mkv", "F".repeat(505));
+    let sib = SiblingTargetInfo {
+        version_target_id: VersionTargetId::new(1),
+        root_folder_id: RootFolderId::new(2),
+        folder_path: long_folder.clone(),
+        label: "4K".to_string(),
+        edition: None,
+    };
+    let res_folder = assess_target_collision(
+        &[sib],
+        None,
+        RootFolderId::new(2),
+        None,
+        &long_folder,
+        "UHD",
+        None,
+        VersionFolderLayout::SeparateFolders,
+    );
+    let sf = res_folder.suggested_folder_path.expect("suggested folder");
+    assert!(sf.chars().count() <= 512, "got {} chars", sf.chars().count());
+    assert!(sf.ends_with(".mkv"), "extension must be preserved: {sf}");
+
+    let long_ed = "E".repeat(80);
+    let sib_lbl = SiblingTargetInfo {
+        version_target_id: VersionTargetId::new(3),
+        root_folder_id: RootFolderId::new(2),
+        folder_path: "Film (2024)".to_string(),
+        label: "4K".to_string(),
+        edition: None,
+    };
+    let res_ed = assess_target_collision(
+        &[sib_lbl],
+        None,
+        RootFolderId::new(2),
+        None,
+        "Film (2024)",
+        "4K",
+        Some(&long_ed),
+        VersionFolderLayout::SharedFolder,
+    );
+    let sl = res_ed.suggested_label.expect("suggested label");
+    assert!(sl.chars().count() <= 64);
+    assert!(sl.starts_with('(') && sl.ends_with(')'), "unbalanced parens: {sl}");
+}
+
+#[test]
+fn original_language_rule_matches_regional_subtags_without_cross_region_false_positive() {
+    let mut pt_rule = base_rule(1, 10, "Portuguese", 2, 20);
+    pt_rule.conditions.original_languages = vec!["pt".into()];
+    let mut pt_pt_rule = base_rule(2, 20, "PT-PT Only", 3, 30);
+    pt_pt_rule.conditions.original_languages = vec!["pt-PT".into()];
+
+    let br_ctx = RoutingEvalContext {
+        original_language: Some("pt-BR"),
+        ..base_ctx()
+    };
+    assert_eq!(
+        evaluate_routing_rules(std::slice::from_ref(&pt_rule), &br_ctx).matched_rule_id,
+        Some(RoutingRuleId::new(1))
+    );
+    assert_eq!(
+        evaluate_routing_rules(std::slice::from_ref(&pt_pt_rule), &br_ctx).matched_rule_id,
+        None
+    );
 }

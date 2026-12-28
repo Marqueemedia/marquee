@@ -109,6 +109,7 @@ impl ScannerService {
                     } else {
                         None
                     },
+                    suppress_auto_move: true,
                     ..Default::default()
                 },
             )

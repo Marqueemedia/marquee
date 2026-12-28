@@ -335,6 +335,7 @@ impl TargetService {
                         &sib_infos,
                         Some(VersionTargetId::new(target_id)),
                         RootFolderId::new(dest_rf_id),
+                        Some(dest_rf.path.as_str()),
                         &dest_folder_path,
                         &dest_label,
                         dest_edition.as_deref(),

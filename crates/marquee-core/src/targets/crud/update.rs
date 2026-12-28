@@ -69,7 +69,7 @@ impl TargetService {
         let now_utc = Utc::now();
         let now = now_utc.fixed_offset();
 
-        let media_item_id = self
+        let (media_item_id, routing_fields_changed) = self
             .db
             .write_tx_retry(|tx| {
                 let clean_label = clean_label.clone();
@@ -133,6 +133,8 @@ impl TargetService {
                     let lib_id = existing.library_id;
                     let item_id = existing.media_item_id;
                     let prev_monitor_preset = existing.monitor_preset.clone();
+                    let prev_quality_profile_id = existing.quality_profile_id;
+                    let prev_edition = existing.edition.clone();
                     let eff_rf_id = input
                         .root_folder_id
                         .map(RootFolderId::as_i64)
@@ -175,6 +177,16 @@ impl TargetService {
                         }
                         None => None,
                     };
+
+                    let next_quality_profile_id = input
+                        .quality_profile_id
+                        .map(|opt| opt.map(QualityProfileId::as_i64))
+                        .unwrap_or(prev_quality_profile_id);
+                    let next_edition = match &edition {
+                        Some(ed) => clean_opt_len(ed.clone(), 128),
+                        None => prev_edition.clone(),
+                    };
+                    let mut tags_changed = false;
 
                     let mut active: version_targets::ActiveModel = existing.into();
                     if let Some(l) = clean_label {
@@ -249,6 +261,7 @@ impl TargetService {
                                 .collect();
                         let desired_tags: std::collections::BTreeSet<i64> =
                             tids.into_iter().map(|t| t.as_i64()).collect();
+                        tags_changed = existing_tags != desired_tags;
                         let removed: Vec<i64> =
                             existing_tags.difference(&desired_tags).copied().collect();
                         for chunk in removed.chunks(400) {
@@ -308,7 +321,10 @@ impl TargetService {
                         rescore_files,
                     )
                     .await?;
-                    Ok::<_, CoreError>(MediaItemId::new(item_id))
+                    let routing_fields_changed = tags_changed
+                        || next_quality_profile_id != prev_quality_profile_id
+                        || next_edition != prev_edition;
+                    Ok::<_, CoreError>((MediaItemId::new(item_id), routing_fields_changed))
                 })
             })
             .await?;
@@ -318,14 +334,16 @@ impl TargetService {
             reason: "target.updated".to_string(),
         });
 
-        let routing_trigger = clean_tags.is_some()
-            || input.quality_profile_id.is_some()
-            || input.edition.is_some();
-        let mut detail = self.get_target_inner(id, !routing_trigger).await?;
+        let mut detail = self.get_target_inner(id, !routing_fields_changed).await?;
 
-        if routing_trigger && detail.summary.routing_mode == RoutingMode::Auto {
+        if routing_fields_changed && detail.summary.routing_mode == RoutingMode::Auto {
             detail.routing_suggestion = self
-                .evaluate_retag_routing_suggestion(id, media_item_id, &detail)
+                .evaluate_retag_routing_suggestion(
+                    id,
+                    media_item_id,
+                    &detail,
+                    !input.suppress_auto_move,
+                )
                 .await?;
         }
 

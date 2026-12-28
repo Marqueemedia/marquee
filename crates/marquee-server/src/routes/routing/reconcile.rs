@@ -252,16 +252,52 @@ pub(super) async fn evaluate_routing(
     state
         .check_interactive_rate_limit("routing.evaluate", principal.user_id)
         .await?;
+    if let Some(mid) = body.media_item_id
+        && mid.as_i64() <= 0
+    {
+        return Err(ApiError::validation(
+            "media_item_id",
+            "media_item_id must be a positive integer",
+        ));
+    }
+    if let Some(tid) = body.moving_target_id
+        && tid.as_i64() <= 0
+    {
+        return Err(ApiError::validation(
+            "moving_target_id",
+            "moving_target_id must be a positive integer",
+        ));
+    }
+    if let Some(pid) = body.quality_profile_id
+        && pid.as_i64() <= 0
+    {
+        return Err(ApiError::validation(
+            "quality_profile_id",
+            "quality_profile_id must be a positive integer",
+        ));
+    }
     if body.tag_ids.len() > MAX_ROUTING_VEC {
         return Err(ApiError::validation(
             "tag_ids",
             format!("tag_ids must contain at most {MAX_ROUTING_VEC} entries"),
         ));
     }
+    if body.tag_ids.iter().any(|id| id.as_i64() <= 0) {
+        return Err(ApiError::validation(
+            "tag_ids",
+            "tag_ids must contain only positive integers",
+        ));
+    }
     if body.genre_ids.len() > MAX_ROUTING_VEC {
         return Err(ApiError::validation(
             "genre_ids",
             format!("genre_ids must contain at most {MAX_ROUTING_VEC} entries"),
+        ));
+    }
+    if body.genre_ids.iter().any(|id| id.as_i64() <= 0) {
+        return Err(ApiError::validation(
+            "genre_ids",
+            "genre_ids must contain only positive integers",
         ));
     }
     validate_opt_bounded_text("file_resolution", body.file_resolution.as_deref(), MAX_ELEMENT_CHARS)?;
@@ -311,6 +347,7 @@ pub(super) async fn evaluate_routing(
         (status = 400, description = "Invalid query parameter", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Library not found", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -322,6 +359,14 @@ pub(super) async fn preview_reconcile(
     state
         .check_ops_rate_limit("routing.reconcile_preview", principal.user_id)
         .await?;
+    if let Some(lid) = q.library_id
+        && lid.as_i64() <= 0
+    {
+        return Err(ApiError::validation(
+            "library_id",
+            "library_id must be a positive integer",
+        ));
+    }
     let items = state
         .runtime
         .routing
@@ -345,6 +390,7 @@ pub(super) async fn preview_reconcile(
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -367,42 +413,8 @@ pub(super) async fn apply_reconcile(
             "items cannot exceed 500 entries".to_string(),
         ));
     }
-    for item in &body.items {
-        if let Some(ref tags) = item.new_tag_ids
-            && tags.len() > MAX_TAG_IDS
-        {
-            return Err(ApiError::validation(
-                "items.new_tag_ids",
-                format!("new_tag_ids must contain at most {MAX_TAG_IDS} entries"),
-            ));
-        }
-        validate_opt_bounded_text("items.new_label", item.new_label.as_deref(), MAX_ELEMENT_CHARS)?;
-        if let Some(Some(ref ed)) = item.new_edition {
-            validate_opt_bounded_text("items.new_edition", Some(ed.as_str()), MAX_EVAL_FIELD_CHARS)?;
-        }
-        if let Some(ref dest_path) = item.dest_folder_path
-            && (dest_path.chars().any(char::is_control)
-                || dest_path.chars().count() > MAX_DEST_FOLDER_CHARS
-                || dest_path.split(['/', '\\']).any(|seg| seg == ".."))
-        {
-            return Err(ApiError::validation(
-                "items.dest_folder_path",
-                format!(
-                    "dest_folder_path must be at most {MAX_DEST_FOLDER_CHARS} characters without control characters or '..' segments"
-                ),
-            ));
-        }
-        if let MoveCollisionActionBody::ReplaceExisting { replace_target_id } =
-            item.collision_action
-            && replace_target_id == item.version_target_id
-        {
-            return Err(ApiError::validation(
-                "items.collision_action.replace_target_id",
-                "Cannot replace a target with itself",
-            ));
-        }
-    }
-
+    // Check `library.delete` before per-item validation so callers without delete permission
+    // always receive 403 Forbidden on ReplaceExisting requests.
     let requires_delete = body.items.iter().any(|item| {
         matches!(
             item.collision_action,
@@ -412,6 +424,123 @@ pub(super) async fn apply_reconcile(
     if requires_delete {
         principal.require_permission("library.delete")?;
     }
+
+    let mut seen_targets = std::collections::BTreeSet::new();
+    let mut seen_replaces = std::collections::BTreeSet::new();
+    for item in &body.items {
+        let tid = item.version_target_id.as_i64();
+        if tid <= 0 {
+            return Err(ApiError::validation(
+                "items.version_target_id",
+                "version_target_id must be a positive integer",
+            ));
+        }
+        if item.dest_library_id.as_i64() <= 0 {
+            return Err(ApiError::validation(
+                "items.dest_library_id",
+                "dest_library_id must be a positive integer",
+            ));
+        }
+        if item.dest_root_folder_id.as_i64() <= 0 {
+            return Err(ApiError::validation(
+                "items.dest_root_folder_id",
+                "dest_root_folder_id must be a positive integer",
+            ));
+        }
+        if !seen_targets.insert(tid) {
+            return Err(ApiError::validation(
+                "items.version_target_id",
+                format!("Duplicate version_target_id {tid} in reconcile batch"),
+            ));
+        }
+        if let Some(ref tags) = item.new_tag_ids {
+            if tags.len() > MAX_TAG_IDS {
+                return Err(ApiError::validation(
+                    "items.new_tag_ids",
+                    format!("new_tag_ids must contain at most {MAX_TAG_IDS} entries"),
+                ));
+            }
+            if tags.iter().any(|t| t.as_i64() <= 0) {
+                return Err(ApiError::validation(
+                    "items.new_tag_ids",
+                    "new_tag_ids must contain only positive integers",
+                ));
+            }
+        }
+        if let Some(rid) = item.routed_by_rule_id
+            && rid.as_i64() <= 0
+        {
+            return Err(ApiError::validation(
+                "items.routed_by_rule_id",
+                "routed_by_rule_id must be a positive integer",
+            ));
+        }
+        if let Some(ref label) = item.new_label {
+            let trimmed = label.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > MAX_ELEMENT_CHARS
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(ApiError::validation(
+                    "items.new_label",
+                    format!("new_label must be 1..={MAX_ELEMENT_CHARS} printable characters"),
+                ));
+            }
+        }
+        if let Some(Some(ref ed)) = item.new_edition
+            && (ed.chars().count() > 128 || ed.chars().any(char::is_control))
+        {
+            return Err(ApiError::validation(
+                "items.new_edition",
+                "new_edition must be at most 128 printable characters",
+            ));
+        }
+        if let Some(ref dest_path) = item.dest_folder_path {
+            let trimmed = dest_path.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().any(char::is_control)
+                || trimmed.chars().count() > MAX_DEST_FOLDER_CHARS
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(ApiError::validation(
+                    "items.dest_folder_path",
+                    format!(
+                        "dest_folder_path must be 1..={MAX_DEST_FOLDER_CHARS} characters without control characters or '..' segments"
+                    ),
+                ));
+            }
+        }
+        if let MoveCollisionActionBody::ReplaceExisting { replace_target_id } =
+            item.collision_action
+        {
+            let rep_id = replace_target_id.as_i64();
+            if rep_id <= 0 {
+                return Err(ApiError::validation(
+                    "items.collision_action.replace_target_id",
+                    "replace_target_id must be a positive integer",
+                ));
+            }
+            if replace_target_id == item.version_target_id {
+                return Err(ApiError::validation(
+                    "items.collision_action.replace_target_id",
+                    "Cannot replace a target with itself",
+                ));
+            }
+            if !seen_replaces.insert(rep_id) {
+                return Err(ApiError::validation(
+                    "items.collision_action.replace_target_id",
+                    format!("Duplicate replace_target_id {rep_id} in reconcile batch"),
+                ));
+            }
+        }
+    }
+    if let Some(conflict_id) = seen_replaces.intersection(&seen_targets).next() {
+        return Err(ApiError::validation(
+            "items.collision_action.replace_target_id",
+            format!("Target {conflict_id} cannot be both moved and replaced in the same reconcile batch"),
+        ));
+    }
+
     let touches_disk = requires_delete || body.items.iter().any(|item| item.move_files);
     if touches_disk {
         let mm_cfg = state
@@ -460,6 +589,13 @@ pub(super) async fn apply_reconcile(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+
+    if enqueued.deduplicated {
+        return Err(ApiError::from(marquee_core::CoreError::Conflict(
+            "A routing reconciliation job is already queued or running for these targets"
+                .to_string(),
+        )));
+    }
 
     state
         .record_audit(

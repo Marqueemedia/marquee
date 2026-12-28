@@ -132,6 +132,9 @@ pub struct UpdateVersionTargetInput {
     pub tag_ids: Option<Vec<TagId>>,
     pub routing_mode: Option<RoutingMode>,
     pub routed_by_rule_id: Option<Option<RoutingRuleId>>,
+    /// Suppress enqueueing `JOB_TARGET_MOVE` for `auto_move_on_retag` rules (used by scanners,
+    /// request fulfillment, and library-scoped Arr v3 callers).
+    pub suppress_auto_move: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

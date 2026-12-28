@@ -267,6 +267,7 @@ pub(super) async fn update_target(
                 tag_ids: body.tag_ids,
                 routing_mode: body.routing_mode,
                 routed_by_rule_id: body.routed_by_rule_id,
+                suppress_auto_move: false,
             },
         )
         .await?;

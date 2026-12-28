@@ -202,6 +202,7 @@ pub async fn bulk_edit_series(
                             monitored,
                             use_season_folders,
                             tag_ids: next_tags,
+                            suppress_auto_move: scope.library_id().is_some(),
                             ..Default::default()
                         },
                     )

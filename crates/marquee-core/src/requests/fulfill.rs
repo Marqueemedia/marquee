@@ -546,6 +546,7 @@ impl RequestService {
                             tid,
                             crate::targets::UpdateVersionTargetInput {
                                 monitored: Some(true),
+                                suppress_auto_move: true,
                                 ..Default::default()
                             },
                         )
@@ -560,6 +561,7 @@ impl RequestService {
                             tid,
                             crate::targets::UpdateVersionTargetInput {
                                 monitor_preset: Some(MonitorPreset::Future),
+                                suppress_auto_move: true,
                                 ..Default::default()
                             },
                         )

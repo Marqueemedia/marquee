@@ -378,23 +378,35 @@ impl JobHandler for TargetMoveJobHandler {
 
         // System-queued auto-retag moves leave `created_by_user_id: None` and `routing_mode: None`
         // (so a queued auto move cannot overwrite a concurrent manual `Pinned` toggle).
-        // If that rule was deleted while queued, clear the reference cleanly (matching
-        // `RoutingReconcileApplyJobHandler`), while keeping explicit user moves strict.
-        if let Some(Some(rid)) = req.routed_by_rule_id {
-            let is_auto_job = req.routing_mode == Some(RoutingMode::Auto)
-                || (req.routing_mode.is_none()
-                    && jobs::Entity::find_by_id(ctx.job_id.as_i64())
-                        .one(ctx.runtime.db.read().conn())
-                        .await?
-                        .is_some_and(|j| j.created_by_user_id.is_none()));
-            if is_auto_job
-                && library_routing_rules::Entity::find_by_id(rid.as_i64())
+        // Respect a concurrent `Pinned` toggle by skipping cleanly, and if the rule was deleted
+        // while queued, clear the reference cleanly (matching `RoutingReconcileApplyJobHandler`),
+        // while keeping explicit user moves strict.
+        let is_auto_job = req.routing_mode.is_none()
+            && jobs::Entity::find_by_id(ctx.job_id.as_i64())
+                .one(ctx.runtime.db.read().conn())
+                .await?
+                .is_some_and(|j| j.created_by_user_id.is_none());
+        if is_auto_job
+            && let Some(live_target) =
+                version_targets::Entity::find_by_id(req.version_target_id.as_i64())
                     .one(ctx.runtime.db.read().conn())
                     .await?
-                    .is_none()
-            {
-                req.routed_by_rule_id = Some(None);
-            }
+            && live_target.routing_mode != RoutingMode::Auto.as_str()
+        {
+            return Ok(Some(serde_json::json!({
+                "skipped": true,
+                "reason": "target_pinned",
+                "version_target_id": req.version_target_id.as_i64(),
+            })));
+        }
+        if let Some(Some(rid)) = req.routed_by_rule_id
+            && is_auto_job
+            && library_routing_rules::Entity::find_by_id(rid.as_i64())
+                .one(ctx.runtime.db.read().conn())
+                .await?
+                .is_none()
+        {
+            req.routed_by_rule_id = Some(None);
         }
 
         let _ = ctx

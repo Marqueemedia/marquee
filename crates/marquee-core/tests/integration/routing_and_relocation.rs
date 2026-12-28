@@ -3396,6 +3396,440 @@ async fn pg_concurrent_delete_rule_and_update_target_lock_order() {
         .expect("drop isolated pg db");
 }
 
+#[tokio::test]
+async fn update_target_unchanged_fields_and_suppress_auto_move_skip_auto_move() {
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag_auto = rt.tags.create("auto-move-guard").await.unwrap();
+    rt.routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Auto Guard".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_b.id,
+            target_root_folder_id: rf_b.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_auto.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: true,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let item = create_movie_item(&rt, "NoMove Film", "77001").await;
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "NoMove Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![tag_auto.id],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Echoing unchanged tag_ids while toggling monitored must NOT trigger auto-move.
+    let unchanged = rt
+        .targets
+        .update_target(
+            target.summary.id,
+            UpdateVersionTargetInput {
+                monitored: Some(false),
+                tag_ids: Some(vec![tag_auto.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        unchanged
+            .routing_suggestion
+            .as_ref()
+            .is_none_or(|s| s.auto_move_job_id.is_none()),
+        "echoing unchanged tag_ids must not enqueue an auto-move job"
+    );
+
+    // Changing tag_ids WITH suppress_auto_move=true returns suggestion without enqueueing job.
+    let target2 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p Alt".to_string(),
+            folder_path: "NoMove Film Alt (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let suppressed = rt
+        .targets
+        .update_target(
+            target2.summary.id,
+            UpdateVersionTargetInput {
+                tag_ids: Some(vec![tag_auto.id]),
+                suppress_auto_move: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        suppressed
+            .routing_suggestion
+            .as_ref()
+            .is_some_and(|s| s.auto_move_job_id.is_none()),
+        "suppress_auto_move must not enqueue a target_move job"
+    );
+}
+
+#[tokio::test]
+async fn same_library_root_folder_move_excludes_self_from_siblings_and_preview() {
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, _lib_b, _rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let rf_a2_dir = dir.path().join("movies-rf2");
+    std::fs::create_dir_all(&rf_a2_dir).unwrap();
+    let rf_a2 = rt
+        .libraries
+        .add_root_folder(lib_a.id, &rf_a2_dir.to_string_lossy(), false)
+        .await
+        .unwrap();
+    let tag = rt.tags.create("same-lib-rf").await.unwrap();
+    rt.routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Same Lib RF2".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_a.id,
+            target_root_folder_id: rf_a2.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+    let item = create_movie_item(&rt, "SameLib Film", "77002").await;
+    let t1 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "SameLib Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![tag.id],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let t2 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a2.id,
+            label: "4K".to_string(),
+            folder_path: "SameLib Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let eval_out = rt
+        .routing
+        .evaluate_for_context(marquee_core::EvaluateRoutingInput {
+            stage: marquee_domain::RoutingStage::Reconcile,
+            media_type: MediaType::Movie,
+            media_item_id: Some(item.id),
+            moving_target_id: Some(t1.summary.id),
+            tag_ids: vec![tag.id],
+            genre_ids: vec![],
+            quality_profile_id: None,
+            has_file: false,
+            file_resolution: None,
+            file_hdr_format: None,
+            content_rating: None,
+            original_language: None,
+            edition: None,
+            proposed_folder_path: Some("SameLib Film (2024)".to_string()),
+            proposed_label: Some("1080p".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(eval_out.existing_siblings.len(), 1);
+    assert_eq!(eval_out.existing_siblings[0].version_target_id, t2.summary.id);
+
+    let previews = rt
+        .routing
+        .preview_reconcile(marquee_core::ReconcilePreviewFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].existing_siblings.len(), 1);
+    assert_eq!(previews[0].existing_siblings[0].version_target_id, t2.summary.id);
+}
+
+#[tokio::test]
+async fn reconcile_job_enforces_safe_mode_fails_all_error_and_skips_completed() {
+    let (dir, rt) = test_runtime().await;
+    let rt = Arc::new(rt);
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "ReconcileJob Film", "77003").await;
+    let t1 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "ReconcileJob Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Toggle read_only_mode on: 0-file disk-touching item must fail and mark job Failed.
+    let mut mm = rt.importer.get_media_management_config().await.unwrap();
+    mm.read_only_mode = true;
+    rt.importer.update_media_management_config(mm.clone()).await.unwrap();
+
+    let payload = serde_json::json!({
+        "items": [{
+            "version_target_id": t1.summary.id,
+            "dest_library_id": lib_b.id,
+            "dest_root_folder_id": rf_b.id,
+            "collision_action": { "action": "fail" },
+            "move_files": true
+        }]
+    });
+    let job1 = rt
+        .jobs
+        .enqueue(marquee_core::EnqueueJobRequest {
+            kind: marquee_core::JOB_ROUTING_RECONCILE_APPLY.to_string(),
+            queue_class: marquee_domain::QueueClass::DiskIo,
+            dedup_key: Some("test-reconcile-ro".to_string()),
+            priority: 10,
+            payload,
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    for _ in 0..50 {
+        let j = rt.jobs.get(job1.job_id).await.unwrap();
+        if j.state == marquee_domain::JobState::Failed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rt.jobs.get(job1.job_id).await.unwrap().state,
+        marquee_domain::JobState::Failed
+    );
+    assert_eq!(rt.targets.get_target(t1.summary.id).await.unwrap().summary.library_id, lib_a.id);
+
+    // 2. completed_target_ids skips already-completed targets on resume.
+    mm.read_only_mode = false;
+    rt.importer.update_media_management_config(mm.clone()).await.unwrap();
+    let payload_resume = serde_json::json!({
+        "items": [{
+            "version_target_id": t1.summary.id,
+            "dest_library_id": lib_b.id,
+            "dest_root_folder_id": rf_b.id,
+            "collision_action": { "action": "fail" },
+            "move_files": false
+        }],
+        "completed_target_ids": [t1.summary.id.as_i64()]
+    });
+    let job2 = rt
+        .jobs
+        .enqueue(marquee_core::EnqueueJobRequest {
+            kind: marquee_core::JOB_ROUTING_RECONCILE_APPLY.to_string(),
+            queue_class: marquee_domain::QueueClass::DiskIo,
+            dedup_key: Some("test-reconcile-resume".to_string()),
+            priority: 10,
+            payload: payload_resume,
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    for _ in 0..50 {
+        let j = rt.jobs.get(job2.job_id).await.unwrap();
+        if j.state == marquee_domain::JobState::Succeeded {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rt.jobs.get(job2.job_id).await.unwrap().state,
+        marquee_domain::JobState::Succeeded
+    );
+    assert_eq!(
+        rt.targets.get_target(t1.summary.id).await.unwrap().summary.library_id,
+        lib_a.id,
+        "completed_target_ids must skip moving t1 on resume"
+    );
+}
+
+#[tokio::test]
+async fn system_auto_retag_move_skips_target_pinned_while_queued() {
+    let (dir, rt) = test_runtime().await;
+    let rt = Arc::new(rt);
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "PinnedQueue Film", "77004").await;
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "PinnedQueue Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let payload = serde_json::to_value(MoveTargetRequest {
+        version_target_id: target.summary.id,
+        dest_library_id: lib_b.id,
+        dest_root_folder_id: rf_b.id,
+        dest_folder_path: None,
+        new_label: None,
+        new_edition: None,
+        new_tag_ids: None,
+        move_files: false,
+        collision_action: MoveCollisionAction::Fail,
+        routing_mode: None,
+        routed_by_rule_id: None,
+    })
+    .unwrap();
+    let enqueued = rt
+        .jobs
+        .enqueue(marquee_core::EnqueueJobRequest {
+            kind: marquee_core::JOB_TARGET_MOVE.to_string(),
+            queue_class: marquee_domain::QueueClass::DiskIo,
+            dedup_key: Some(marquee_core::jobs::target_move_dedup_key(
+                target.summary.id.as_i64(),
+            )),
+            priority: 0,
+            payload,
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    // User pins target before worker executes the system auto-retag move job.
+    rt.targets
+        .update_target(
+            target.summary.id,
+            UpdateVersionTargetInput {
+                routing_mode: Some(RoutingMode::Pinned),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    for _ in 0..50 {
+        let j = rt.jobs.get(enqueued.job_id).await.unwrap();
+        if j.state == marquee_domain::JobState::Succeeded {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rt.targets.get_target(target.summary.id).await.unwrap().summary.library_id,
+        lib_a.id,
+        "system auto-retag job must skip target pinned while queued"
+    );
+}
+
 
 
 

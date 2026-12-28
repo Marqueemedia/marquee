@@ -21,6 +21,7 @@ mod validation;
 pub use quick_add::{QuickAddMediaInput, QuickAddMediaResult};
 pub use relocation::TargetMoveJobHandler;
 pub(crate) use relocation::remap_folder_path_for_dest_root;
+pub(crate) use validation::{LexicalRootKind, split_lexical_path};
 pub use types::*;
 pub use validation::sanitize_default_folder_name;
 
