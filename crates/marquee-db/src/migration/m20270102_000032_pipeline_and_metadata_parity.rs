@@ -119,7 +119,31 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         let backend = manager.get_database_backend();
 
-        // 1. Restore original uq_td_active_client_ext.
+        // 1. Normalize colliding 'imported_seeding' rows before restoring the stricter pre-m0032
+        //    `uq_td_active_client_ext` unique index so rollback cannot fail or leave SQLite indexless.
+        db.execute_unprepared(
+            "UPDATE tracked_downloads \
+             SET state = 'imported' \
+             WHERE state = 'imported_seeding' \
+               AND client_id IS NOT NULL \
+               AND external_id IS NOT NULL \
+               AND ( \
+                 EXISTS ( \
+                   SELECT 1 FROM tracked_downloads other \
+                   WHERE other.id <> tracked_downloads.id \
+                     AND other.client_id = tracked_downloads.client_id \
+                     AND other.external_id = tracked_downloads.external_id \
+                     AND other.state NOT IN ('imported_seeding', 'imported', 'failed', 'removed') \
+                 ) \
+                 OR id < ( \
+                   SELECT MAX(other.id) FROM tracked_downloads other \
+                   WHERE other.client_id = tracked_downloads.client_id \
+                     AND other.external_id = tracked_downloads.external_id \
+                     AND other.state = 'imported_seeding' \
+                 ) \
+               );",
+        )
+        .await?;
         db.execute_unprepared("DROP INDEX IF EXISTS uq_td_active_client_ext;")
             .await?;
         db.execute_unprepared(

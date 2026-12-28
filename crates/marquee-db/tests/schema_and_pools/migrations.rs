@@ -2035,7 +2035,8 @@ async fn migration_000027_sonarr_radarr_parity_phase0_roundtrip_and_constraints(
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    let steps_to_m0027 = (Migrator::migrations().len() - 26) as u32;
+    Migrator::down(&conn, Some(steps_to_m0027))
         .await
         .expect("m0027::down must succeed cleanly");
     Migrator::up(&conn, None)
@@ -2291,7 +2292,8 @@ async fn migration_000028_sonarr_radarr_parity_track_a_roundtrip_and_constraints
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    let steps_to_m0028 = (Migrator::migrations().len() - 27) as u32;
+    Migrator::down(&conn, Some(steps_to_m0028))
         .await
         .expect("m0028::down must succeed cleanly");
     Migrator::up(&conn, None)
@@ -2315,7 +2317,6 @@ async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() 
         download_blocklist_episodes, download_clients, episodes, pending_delayed_grabs, seasons,
         tracked_downloads,
     };
-    use sea_orm::DatabaseBackend;
 
     let dir = TempDir::new().expect("create temp dir");
     let db_path = dir.path().join("m0032_parity.sqlite");
@@ -2598,14 +2599,8 @@ async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() 
                 }
                 .insert(tx)
                 .await?;
-                // Pre-m0032 uq_td_active_client_ext included 'imported_seeding'; transition the
-                // sibling row to terminal before verifying down() restores the legacy unique index.
-                tx.execute_raw(Statement::from_string(
-                    DatabaseBackend::Sqlite,
-                    "UPDATE tracked_downloads SET state = 'removed' WHERE release_title = 'M0032.S01E01.regrab.mkv';"
-                        .to_string(),
-                ))
-                .await?;
+                // Keep the colliding 'imported_seeding' + 'downloading' pair intact so m0032::down()
+                // proves it normalizes colliding rows before recreating uq_td_active_client_ext.
                 Ok::<_, sea_orm::DbErr>(())
             })
         })
@@ -2620,9 +2615,94 @@ async fn m0032_pipeline_and_metadata_parity_constraints_and_down_up_roundtrip() 
             ("pending_delayed_grab_episodes", 1),
             ("activity_history", 1),
             ("download_blocklist", 1),
+            ("tracked_downloads", 2),
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn wave8b_migration_downs_handle_populated_m0030_m0018_and_m0016_rows() {
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, SqlxSqliteConnector, Statement};
+    use sea_orm_migration::MigratorTrait;
+    use std::str::FromStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wave8b_downs.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let long_url = format!("enc:v3:{}", "a".repeat(600));
+    pools
+        .write_tx(|tx| {
+            let long_url = long_url.clone();
+            Box::pin(async move {
+                // Seed a >512-char indexer (m0030::down)
+                tx.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO indexers (name, protocol, base_url, enabled, created_at, updated_at) \
+                     VALUES ('LongUrlIdx', 'torrent_rss', ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    vec![long_url.into()],
+                ))
+                .await?;
+                // Seed multi-issuer user_identities sharing (provider, provider_subject) (m0018::down)
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO users (id, username, disabled, preferences_json, created_at, updated_at) \
+                     VALUES ('u-w8b-1', 'w8b_u1', 0, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), \
+                            ('u-w8b-2', 'w8b_u2', 0, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                ))
+                .await?;
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO user_identities (user_id, provider, provider_issuer, provider_subject, created_at, updated_at) \
+                     VALUES ('u-w8b-1', 'oidc', 'https://idp-a.example', 'sub-42', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), \
+                            ('u-w8b-2', 'oidc', 'https://idp-b.example', 'sub-42', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                ))
+                .await?;
+                // Seed m0016-only watchlist source ('mdblist') (m0016::down)
+                tx.execute_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "INSERT INTO user_watchlist_items (user_id, media_type, tmdb_id, title, source, added_at) \
+                     VALUES ('u-w8b-1', 'movie', 603, 'Matrix', 'mdblist', '2026-01-01T00:00:00Z');",
+                ))
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("seed wave8b rollback rows");
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    // Roll back through m0030, m0018, and m0016 (to m0015), then re-apply all migrations.
+    let steps_to_m0015 = (Migrator::migrations().len() - 15) as u32;
+    Migrator::down(&conn, Some(steps_to_m0015))
+        .await
+        .expect("down through m0030, m0018, m0016 must succeed with populated rows");
+    Migrator::up(&conn, None)
+        .await
+        .expect("up after wave8b rollback must succeed");
+
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "zero FK violations after wave8b down/up");
 }
 
 

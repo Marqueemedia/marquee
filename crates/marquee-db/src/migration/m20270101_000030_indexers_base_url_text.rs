@@ -258,6 +258,22 @@ async fn rebuild_indexers_sqlite(
             )
             .await?;
 
+        if !base_url_text {
+            // Remove indexers with >512-char base_url (and clean FK children while FKs are OFF)
+            // so SQLite matches PostgreSQL's VARCHAR(512) rollback constraint.
+            db.execute_unprepared(
+                "DELETE FROM indexer_tags \
+                 WHERE indexer_id IN (SELECT id FROM indexers WHERE LENGTH(base_url) > 512);
+                 UPDATE release_profiles SET indexer_id = NULL \
+                 WHERE indexer_id IN (SELECT id FROM indexers WHERE LENGTH(base_url) > 512);
+                 UPDATE tracked_downloads SET indexer_id = NULL \
+                 WHERE indexer_id IN (SELECT id FROM indexers WHERE LENGTH(base_url) > 512);
+                 UPDATE pending_delayed_grabs SET indexer_id = NULL \
+                 WHERE indexer_id IN (SELECT id FROM indexers WHERE LENGTH(base_url) > 512);
+                 DELETE FROM indexers WHERE LENGTH(base_url) > 512;",
+            )
+            .await?;
+        }
         db.execute_unprepared(&format!(
             "INSERT INTO indexers_new ({INDEXERS_COLUMNS}) SELECT {INDEXERS_COLUMNS} FROM indexers;"
         ))
@@ -295,6 +311,8 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         match manager.get_database_backend() {
             DbBackend::Postgres => {
+                db.execute_unprepared("DELETE FROM indexers WHERE LENGTH(base_url) > 512;")
+                    .await?;
                 db.execute_unprepared(
                     "ALTER TABLE indexers ALTER COLUMN base_url TYPE VARCHAR(512);",
                 )

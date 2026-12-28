@@ -349,7 +349,8 @@ async fn rebuild_sqlite_requests_and_watchlist(
         db.execute_unprepared(
             "CREATE INDEX IF NOT EXISTS idx_media_requests_user_type_created ON media_requests (user_id, media_type, created_at);
              CREATE INDEX IF NOT EXISTS idx_media_requests_status_created ON media_requests (status, created_at);
-             CREATE INDEX IF NOT EXISTS idx_media_requests_tmdb_profile ON media_requests (media_type, tmdb_id, quality_profile_id);",
+             CREATE INDEX IF NOT EXISTS idx_media_requests_tmdb_profile ON media_requests (media_type, tmdb_id, quality_profile_id);
+             CREATE INDEX IF NOT EXISTS idx_media_requests_target ON media_requests (version_target_id);",
         )
         .await?;
 
@@ -833,6 +834,16 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        // Normalize rows using m0016-only sources before narrowing CHECK constraints on both engines.
+        db.execute_unprepared(
+            "UPDATE media_requests SET source = 'manual' \
+             WHERE source IN ('mdblist_watchlist', 'import_list');",
+        )
+        .await?;
+        db.execute_unprepared("DELETE FROM user_watchlist_items WHERE source = 'mdblist';")
+            .await?;
+
         match manager.get_database_backend() {
             DbBackend::Sqlite => {
                 rebuild_sqlite_requests_and_watchlist(
