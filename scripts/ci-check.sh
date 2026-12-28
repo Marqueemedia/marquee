@@ -147,7 +147,7 @@ require_cmd() {
 # Match `paths-ignore` in `.github/workflows/ci-docker.yml`.
 is_ignored_path() {
   case "$1" in
-    docs/*|reviews/*|*.md|docker/Dockerfile.ci|.github/workflows/ci-image.yml|.githooks/*|scripts/ci-check.sh)
+    docs/*|reviews/*|*.md|docker/Dockerfile.ci|.github/workflows/ci-image.yml|.githooks/*|scripts/ci-check.sh|scripts/audit-risk-tier.sh)
       return 0
       ;;
     *)
@@ -271,6 +271,13 @@ run_pre_commit() {
       warn "Oversized staged source file: ${f} (${staged_line_count} lines; threshold ${max_file_lines}). Consider extracting a cohesive submodule per AGENTS.md §3.3."
     fi
   done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
+
+  if [ -x "$REPO_ROOT/scripts/audit-risk-tier.sh" ]; then
+    local tier_summary=""
+    if tier_summary="$("$REPO_ROOT/scripts/audit-risk-tier.sh" --staged --brief 2>/dev/null)" && [ -n "$tier_summary" ]; then
+      step "$tier_summary"
+    fi
+  fi
 
   if matches_any 'ui/*'; then
     ensure_ui_deps
@@ -440,6 +447,9 @@ run_postgres_parity() {
   TEST_POSTGRES_URL="$pg_url" REQUIRE_POSTGRES_PARITY=true \
     cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --test-threads 1 --workspace \
       -E 'package(marquee-core) & (test(pg_concurrent_) | test(postgres_parity))' --no-tests=pass
+  TEST_POSTGRES_URL="$pg_url" REQUIRE_POSTGRES_PARITY=true \
+    cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace \
+      -E 'package(marquee-server) & test(postgres_parity)'
 
   if [ "$started_ephemeral" -eq 1 ]; then
     cleanup_ephemeral_pg
@@ -475,7 +485,7 @@ run_pre_push_or_full() {
   if matches_any 'crates/*' 'Cargo.toml' 'Cargo.lock' 'changelog.json' 'ui/package.json'; then
     need_tests=1
   fi
-  if matches_any 'crates/marquee-db/*' 'crates/marquee-core/*' 'crates/marquee-domain/*' 'Cargo.toml' 'Cargo.lock'; then
+  if matches_any 'crates/marquee-db/*' 'crates/marquee-core/*' 'crates/marquee-domain/*' 'crates/marquee-arr-v3/*' 'crates/marquee-server/*' 'Cargo.toml' 'Cargo.lock'; then
     need_pg=1
   fi
   if matches_any 'crates/marquee-server/*' 'crates/marquee-core/*' 'crates/marquee-domain/*' 'crates/marquee-integrations/*' 'Cargo.toml' 'ui/openapi.json' 'ui/src/api/schema.d.ts'; then

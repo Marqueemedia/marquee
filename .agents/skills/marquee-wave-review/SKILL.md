@@ -12,15 +12,16 @@ Use this runbook **before committing every multi-file wave** (`>= 3` source file
 
 ---
 
-## 1. Verify Wave Size First
+## 1. Verify Wave Size & Risk Tier First
 
-Measure the uncommitted wave (excluding generated OpenAPI/schema/lockfiles and docs):
+Measure the uncommitted wave (excluding generated OpenAPI/schema/lockfiles and docs) and classify its risk tier:
 
 ```bash
 git diff HEAD --numstat -- . \
   ':!ui/openapi.json' ':!ui/src/api/schema.d.ts' ':!Cargo.lock' \
   ':!ui/package-lock.json' ':!docs/*' ':!*.md' ':!changelog.json'
 git ls-files --others --exclude-standard -- crates ui
+./scripts/audit-risk-tier.sh --working
 ```
 
 - Target: `<= 1,500` handwritten insertions per commit.
@@ -29,7 +30,15 @@ git ls-files --others --exclude-standard -- crates ui
 
 ---
 
-## 2. Run a Fresh Read-Only Diff Review
+## 2. Run a Fresh Read-Only Diff Review (Tier-Routed)
+
+Route the reviewer subagent's model and depth directly from `./scripts/audit-risk-tier.sh`:
+
+| Risk Tier | `invoke_subagent` `Model` & Depth |
+| :--- | :--- |
+| **Tier 1 (High Risk)** | `TypeName: "research"`, `Model: "pro"` (or `"inherit"`) inspecting all 6 defect classes below |
+| **Tier 2 (Standard)** | 1 `research` subagent with `Model: "flash"`; escalate to `"pro"` only if it flags an ambiguous Critical/High security, RBAC, or concurrency seam |
+| **Tier 3 (Lightweight)** | Skip subagent review for small waves (`< 300` insertions) and rely on CI + static guards + Vitest; for larger Tier 3 waves use 1 `Model: "flash_lite"` or `"flash"` pass |
 
 Delegate to a fresh read-only `research` subagent (zero author bias) inspecting **only** `git diff HEAD`, untracked wave files, and the directly adjacent seam files. Report **Critical** and **High** issues across these 6 checks:
 

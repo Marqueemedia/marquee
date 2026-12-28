@@ -604,3 +604,146 @@ fn resolve_sqlite_mmap_size(raw: Option<&str>, is_network_fs: bool) -> u64 {
         }
     }
 }
+
+/// Replaces the database path segment in a `postgres://` or `postgresql://` URL while
+/// preserving authority, `?query`, and `#fragment`.
+pub(crate) fn replace_postgres_url_database(url: &str, new_db_name: &str) -> Result<String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("postgres://") {
+        "postgres://".len()
+    } else if lower.starts_with("postgresql://") {
+        "postgresql://".len()
+    } else {
+        bail!("Expected postgres:// or postgresql:// URL for isolated test database");
+    };
+    if new_db_name.is_empty()
+        || !new_db_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        bail!("Invalid PostgreSQL test database name");
+    }
+
+    let (without_frag, fragment) = match trimmed.find('#') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let (without_query, query) = match without_frag.find('?') {
+        Some(idx) => (&without_frag[..idx], &without_frag[idx..]),
+        None => (without_frag, ""),
+    };
+    if query.len() > 1
+        && query[1..].split('&').any(|pair| {
+            pair.split('=')
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("dbname"))
+        })
+    {
+        bail!("Refusing to derive isolated test DB URL when query contains 'dbname='");
+    }
+
+    let after_scheme = &without_query[scheme_len..];
+    let authority = match after_scheme.find('/') {
+        Some(slash) => &without_query[..scheme_len + slash],
+        None => without_query,
+    };
+    Ok(format!("{authority}/{new_db_name}{query}{fragment}"))
+}
+
+fn validate_isolated_pg_test_db_name(db_name: &str) -> Result<()> {
+    if !db_name.starts_with("marquee_test_")
+        || db_name.len() <= "marquee_test_".len()
+        || db_name.len() > 63
+        || !db_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        bail!(
+            "Refusing to operate on non-isolated PostgreSQL database name '{db_name}'"
+        );
+    }
+    Ok(())
+}
+
+/// Creates a fresh isolated PostgreSQL database (`marquee_test_<prefix>_<hex12>`) from
+/// `admin_url` and returns `(isolated_url, db_name)`.
+///
+/// Used by dual-DB integration tests instead of `?options=-c search_path=...`, because
+/// [`DbPools::connect_and_migrate`] sets explicit `PgConnectOptions::options(...)`.
+pub async fn create_isolated_postgres_test_db(
+    admin_url: &str,
+    prefix: &str,
+) -> Result<(String, String)> {
+    let trimmed = admin_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("postgres://") && !lower.starts_with("postgresql://") {
+        bail!("Expected postgres:// or postgresql:// URL for isolated test database");
+    }
+    let safe_prefix: String = prefix
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+        .take(16)
+        .collect();
+    let safe_prefix = if safe_prefix.is_empty() {
+        "iso".to_string()
+    } else {
+        safe_prefix
+    };
+    let db_name = format!(
+        "marquee_test_{safe_prefix}_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    validate_isolated_pg_test_db_name(&db_name)?;
+    let isolated_url = replace_postgres_url_database(trimmed, &db_name)?;
+
+    let mut opts = PgConnectOptions::from_str(trimmed).map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid PostgreSQL admin URL (credentials redacted; verify scheme, host, and port)"
+        )
+    })?;
+    opts = SqlxConnectOptions::disable_statement_logging(opts);
+    let mut conn = PgConnection::connect_with(&opts)
+        .await
+        .context("Failed to connect to PostgreSQL admin URL to create isolated test DB")?;
+    let ddl = format!(r#"CREATE DATABASE "{db_name}""#);
+    let create_res = sea_orm::sqlx::query(sea_orm::sqlx::AssertSqlSafe(ddl))
+        .execute(&mut conn)
+        .await
+        .with_context(|| format!("Failed to create isolated PostgreSQL test DB '{db_name}'"));
+    let _ = conn.close().await;
+    create_res?;
+
+    Ok((isolated_url, db_name))
+}
+
+/// Force-drops an isolated PostgreSQL test database created by [`create_isolated_postgres_test_db`].
+///
+/// Strictly validates that `db_name` starts with `marquee_test_` and contains only `[a-z0-9_]`.
+pub async fn drop_isolated_postgres_test_db(admin_url: &str, db_name: &str) -> Result<()> {
+    validate_isolated_pg_test_db_name(db_name)?;
+    let trimmed = admin_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("postgres://") && !lower.starts_with("postgresql://") {
+        bail!("Expected postgres:// or postgresql:// URL for isolated test database");
+    }
+
+    let mut opts = PgConnectOptions::from_str(trimmed).map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid PostgreSQL admin URL (credentials redacted; verify scheme, host, and port)"
+        )
+    })?;
+    opts = SqlxConnectOptions::disable_statement_logging(opts);
+    let mut conn = PgConnection::connect_with(&opts)
+        .await
+        .context("Failed to connect to PostgreSQL admin URL to drop isolated test DB")?;
+    let ddl = format!(r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#);
+    let drop_res = sea_orm::sqlx::query(sea_orm::sqlx::AssertSqlSafe(ddl))
+        .execute(&mut conn)
+        .await
+        .with_context(|| format!("Failed to drop isolated PostgreSQL test DB '{db_name}'"));
+    let _ = conn.close().await;
+    drop_res?;
+    Ok(())
+}

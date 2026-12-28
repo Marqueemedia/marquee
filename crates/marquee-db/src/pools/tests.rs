@@ -15,8 +15,8 @@ use super::tx::is_transient_error_text;
 use super::{
     DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_SQLITE_MMAP_SIZE, DbPools, MAX_PG_MAX_CONNECTIONS,
     MIN_PG_MAX_CONNECTIONS, is_transient_db_err, normalize_sqlite_url,
-    resolve_pg_max_connections, resolve_sqlite_mmap_size, sqlite_path_from_url,
-    sqlite_url_for_path,
+    replace_postgres_url_database, resolve_pg_max_connections, resolve_sqlite_mmap_size,
+    sqlite_path_from_url, sqlite_url_for_path, validate_isolated_pg_test_db_name,
 };
 
 #[test]
@@ -505,4 +505,53 @@ async fn vacuum_into_sqlite_produces_readable_consistent_snapshot() {
     }
 
     pools.close_gracefully().await;
+}
+
+#[test]
+fn replace_postgres_url_database_preserves_authority_query_and_fragment() {
+    assert_eq!(
+        replace_postgres_url_database(
+            "postgres://marquee:secret@127.0.0.1:5432/marquee_test?sslmode=disable",
+            "marquee_test_srv_abc123def456"
+        )
+        .unwrap(),
+        "postgres://marquee:secret@127.0.0.1:5432/marquee_test_srv_abc123def456?sslmode=disable"
+    );
+    assert_eq!(
+        replace_postgres_url_database(
+            "postgresql://user@localhost/postgres",
+            "marquee_test_iso_0123456789ab"
+        )
+        .unwrap(),
+        "postgresql://user@localhost/marquee_test_iso_0123456789ab"
+    );
+    assert_eq!(
+        replace_postgres_url_database(
+            "postgres://localhost:5432/db?a=1&b=2#frag",
+            "marquee_test_x_1"
+        )
+        .unwrap(),
+        "postgres://localhost:5432/marquee_test_x_1?a=1&b=2#frag"
+    );
+    assert_eq!(
+        replace_postgres_url_database("postgres://localhost:5432", "marquee_test_x_2").unwrap(),
+        "postgres://localhost:5432/marquee_test_x_2"
+    );
+    assert!(replace_postgres_url_database("sqlite:///tmp/a.db", "marquee_test_x_3").is_err());
+    assert!(
+        replace_postgres_url_database(
+            "postgres://localhost:5432/db?dbname=other",
+            "marquee_test_x_4"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        replace_postgres_url_database("POSTGRES://[::1]:5432/db/", "marquee_test_x_5").unwrap(),
+        "POSTGRES://[::1]:5432/marquee_test_x_5"
+    );
+    assert!(validate_isolated_pg_test_db_name("marquee_test_srv_1234567890ab").is_ok());
+    assert!(validate_isolated_pg_test_db_name("marquee_test_").is_err());
+    assert!(validate_isolated_pg_test_db_name("postgres").is_err());
+    assert!(validate_isolated_pg_test_db_name("marquee_test_BAD").is_err());
+    assert!(validate_isolated_pg_test_db_name("marquee_test_a;DROP").is_err());
 }

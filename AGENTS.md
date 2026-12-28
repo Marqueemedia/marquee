@@ -123,7 +123,7 @@ Prevent giant rewrites by keeping every wave small and auditing incrementally **
 ### One Vertical Wave per Commit
 - Keep every wave small: target `<= 1,500` handwritten lines (`MARQUEE_WAVE_WARN_LINES=1500` warns, `MARQUEE_WAVE_MAX_LINES=2500` hard-blocks in `.githooks/pre-commit` / `scripts/ci-check.sh`, excluding generated OpenAPI/schema/lockfiles and docs; override only for mechanical splits/renames with `MARQUEE_ALLOW_LARGE_COMMIT=1`).
 - Never stack multiple waves uncommitted: review, test, and commit Wave N before starting Wave N+1.
-- Before committing any multi-file feature or fix wave (`>= 3` source files or `>= 200` insertions), run a fast read-only diff-only review via the `marquee-wave-review` skill.
+- Before committing any multi-file feature or fix wave (`>= 3` source files or `>= 200` insertions), run `./scripts/audit-risk-tier.sh --working` for automatic Tier 1/2/3 model-depth routing and perform the matching diff-only review via the `marquee-wave-review` skill.
 - Explicitly test all recurring defect classes on every relevant change:
   1. **Destructive + alternate paths:** `Move` + `Copy` (+ `Hardlink`) and failure rollback.
   2. **Migration `down()` with populated FK children:** never delete child rows before calling `Migrator::down()` (use `assert_sqlite_migration_down_up_preserves_tables`).

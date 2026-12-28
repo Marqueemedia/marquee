@@ -483,6 +483,131 @@ async fn postgres_parity_when_configured() {
     let sqlite_schema = introspect_schema(&sqlite_pools).await;
     let pg_schema = introspect_schema(&pools).await;
     assert_schemas_equal(&sqlite_schema, &pg_schema);
+
+    // Prevent new unbounded-content columns from using bounded VARCHAR(N) on PostgreSQL
+    // (which raises SQLSTATE 22001 while SQLite silently ignores length limits).
+    assert_postgres_varchar_bounds_guard(&pools).await;
+}
+
+/// Legacy bounded `character varying(N)` columns whose names suggest potentially unbounded
+/// content (paths, URLs, filenames, etc.). New columns with these names must use `TEXT`.
+/// When an existing column is widened to `TEXT` via migration, remove it from this ratchet.
+const LEGACY_BOUNDED_VARCHAR_RATCHET: &[(&str, &str, i32)] = &[
+    ("download_clients", "base_url", 512),
+    ("download_clients", "seed_relocate_path", 512),
+    ("indexers", "api_path", 128),
+    ("media_files", "original_filename", 512),
+    ("media_files", "relative_path", 512),
+    ("media_servers", "base_url", 512),
+    ("profile_sync_sources", "repo_url", 512),
+    ("remote_path_mappings", "local_path", 512),
+    ("remote_path_mappings", "remote_path", 512),
+    ("root_folders", "path", 512),
+    ("version_targets", "folder_path", 512),
+];
+
+fn is_unbounded_content_column(col_name: &str) -> bool {
+    let lower = col_name.to_ascii_lowercase();
+    if lower.ends_with("_hash") || lower.ends_with("_prefix") {
+        return false;
+    }
+    const RISKY_SUBSTRINGS: &[&str] = &[
+        "path", "url", "uri", "dir", "folder", "filename", "error", "msg", "message", "reason",
+        "detail", "json", "payload", "guid", "note", "desc", "template", "overview", "bio",
+        "secret", "token",
+    ];
+    RISKY_SUBSTRINGS.iter().any(|sub| lower.contains(sub))
+}
+
+async fn assert_postgres_varchar_bounds_guard(pools: &DbPools) {
+    let backend = pools.read().conn().get_database_backend();
+    let rows = pools
+        .read()
+        .conn()
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT table_name, column_name, character_maximum_length \
+             FROM information_schema.columns \
+             WHERE table_schema = current_schema() \
+               AND data_type = 'character varying' \
+               AND character_maximum_length IS NOT NULL \
+             ORDER BY table_name, column_name",
+        ))
+        .await
+        .expect("query PostgreSQL varchar column bounds");
+
+    let ratchet: BTreeMap<(&str, &str), i32> = LEGACY_BOUNDED_VARCHAR_RATCHET
+        .iter()
+        .map(|&(t, c, max_len)| ((t, c), max_len))
+        .collect();
+    let mut live_risky: BTreeMap<(String, String), i32> = BTreeMap::new();
+    let mut violations = Vec::new();
+
+    for row in rows {
+        let table: String = row.try_get_by_index(0).expect("table_name");
+        let column: String = row.try_get_by_index(1).expect("column_name");
+        let max_len: i32 = row.try_get_by_index(2).expect("character_maximum_length");
+        if max_len < 16 {
+            violations.push(format!(
+                "{table}.{column}: character varying({max_len}) is narrower than minimum 16"
+            ));
+        }
+        if is_unbounded_content_column(&column) {
+            live_risky.insert((table, column), max_len);
+        }
+    }
+
+    for (&(table, column), &expected_len) in &ratchet {
+        match live_risky.get(&(table.to_string(), column.to_string())) {
+            None => violations.push(format!(
+                "{table}.{column}: stale LEGACY_BOUNDED_VARCHAR_RATCHET entry (column is now TEXT or dropped — remove from ratchet)"
+            )),
+            Some(&actual_len) if actual_len < expected_len => violations.push(format!(
+                "{table}.{column}: character varying narrowed from {expected_len} to {actual_len}"
+            )),
+            Some(&actual_len) if actual_len > expected_len => violations.push(format!(
+                "{table}.{column}: character varying widened from {expected_len} to {actual_len} — update ratchet or migrate to TEXT"
+            )),
+            Some(_) => {}
+        }
+    }
+
+    for ((table, column), max_len) in &live_risky {
+        if !ratchet.contains_key(&(table.as_str(), column.as_str())) {
+            violations.push(format!(
+                "{table}.{column}: bounded character varying({max_len}) on unbounded-content column — use `.text()` instead of `.string_len(...)` to avoid PostgreSQL SQLSTATE 22001 truncation failures"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "PostgreSQL VARCHAR(N) column-length parity guard violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn unbounded_content_column_classifier_matches_expected_names() {
+    for risky in [
+        "relative_path",
+        "base_url",
+        "last_error",
+        "payload_json",
+        "download_url",
+        "original_filename",
+    ] {
+        assert!(
+            is_unbounded_content_column(risky),
+            "expected '{risky}' to be classified as unbounded-content"
+        );
+    }
+    for safe in ["token_hash", "key_prefix", "media_type", "status", "name"] {
+        assert!(
+            !is_unbounded_content_column(safe),
+            "expected '{safe}' to not be classified as unbounded-content"
+        );
+    }
 }
 
 

@@ -14,7 +14,7 @@ use marquee_db::entities::{
 };
 use marquee_domain::{EpisodeId, LibraryId, MediaItemId, MediaType, VersionTargetId};
 use sea_orm::sea_query::{
-    Alias, Expr, Func, NullOrdering, Order, Query, SelectStatement, UnionType,
+    Alias, Asterisk, Expr, Func, NullOrdering, Order, Query, SelectStatement, UnionType,
 };
 use sea_orm::{ConnectionTrait, FromQueryResult};
 
@@ -497,7 +497,7 @@ async fn execute_wanted_page(
     let mut count_stmt = Query::select();
     count_stmt
         .expr_as(
-            Expr::col(Alias::new("*"))
+            Expr::col(Asterisk)
                 .count()
                 .cast_as(Alias::new("BIGINT")),
             Alias::new("cnt"),

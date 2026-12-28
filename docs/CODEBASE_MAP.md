@@ -89,8 +89,8 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 | Invariant Guarded | Test Location |
 | :--- | :--- |
 | Core-vs-Sidecar 1-way boundaries, single advisory-lock call per `write_tx`, blocking `std::fs`/`std::thread::sleep` in `async fn`, locked `write_tx_retry` ratchet & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
-| Dual SQLite ↔ PostgreSQL 89-table schema, populated-FK `down()` preservation & rollup parity (incl. `m0029` / `media_artwork`, `m0030` / `indexers.base_url` TEXT, `m0031` / `media_artwork.state` `'evicted'`, `m0032` / `activity_history_episodes`, `download_blocklist_episodes`, `pending_delayed_grabs.download_client_id`, metadata parity columns) | `crates/marquee-db/tests/schema_and_pools/{common,migrations,parity,rollups}.rs` |
-| PostgreSQL concurrent `write_tx` lock-ordering parity (`pg_concurrent_*`, run by `scripts/ci-check.sh`) | `crates/marquee-core/tests/integration/` (`pg_concurrent_*`, `postgres_parity`) |
+| Dual SQLite ↔ PostgreSQL 89-table schema, populated-FK `down()` preservation, PG `VARCHAR(N)` column-length ratchet & rollup parity (incl. `m0029` / `media_artwork`, `m0030` / `indexers.base_url` TEXT, `m0031` / `media_artwork.state` `'evicted'`, `m0032` / `activity_history_episodes`, `download_blocklist_episodes`, `pending_delayed_grabs.download_client_id`, metadata parity columns) | `crates/marquee-db/tests/schema_and_pools/{common,migrations,parity,rollups}.rs` |
+| PostgreSQL concurrent `write_tx` lock-ordering & HTTP/Arr-v3/scanner parity (`pg_concurrent_*`, `postgres_parity`, run by `scripts/ci-check.sh` and `.github/workflows/ci-docker.yml`) | `crates/marquee-core/tests/integration/` (`pg_concurrent_*`, `postgres_parity`), `crates/marquee-server/tests/integration/postgres_parity.rs` |
 | Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
 | Arr v3 compatibility & RBAC parity (`/api/v3/*`) | `crates/marquee-server/tests/integration/arr_v3_ecosystem/` (incl. `slice4_hardening.rs`, `slice4_media_hardening.rs`, `slice4_collections_quality.rs`) |
 | OpenAPI 3.1 contract & `ui/openapi.json` / `schema.d.ts` parity | `crates/marquee-server/tests/integration/api_v1_and_openapi.rs` + `api_parity.rs` |
@@ -104,6 +104,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 - **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) · [`API_INTEGRATIONS.md`](./API_INTEGRATIONS.md)
 - **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-wave-review` · `marquee-code-audit`
+- **Review/Audit Tooling (`scripts/`):** `scripts/ci-check.sh` · `scripts/audit-risk-tier.sh` (deterministic Tier 1/2/3 path classifier for model-depth routing)
 
 ---
 

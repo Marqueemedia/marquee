@@ -27,6 +27,7 @@ BASE=${BASE:-cf8882a}
 echo "Audit baseline: $(git log -1 --oneline "$BASE")"
 git rev-list --count "$BASE..HEAD"
 git diff --shortstat "$BASE..HEAD" -- ':!ui/openapi.json' ':!ui/src/api/schema.d.ts' ':!Cargo.lock' ':!ui/package-lock.json'
+./scripts/audit-risk-tier.sh --range "$BASE..HEAD"
 ```
 
 Check for oversized non-test source files touched since `$BASE` (>800 lines):
@@ -47,6 +48,11 @@ git diff --name-only --diff-filter=AM "$BASE..HEAD" -- \
 ---
 
 ## 2. Incremental Audit Checklist
+
+Match audit fan-out and subagent `Model` directly to `./scripts/audit-risk-tier.sh` output:
+- **Tier 1:** 2–4 focused `research` subagents on `Model: "pro"` / `"inherit"` (reserve deep/XHigh passes strictly for Tier 1 security/RBAC, DB lock/migration, destructive FS, and Arr v3 seams).
+- **Tier 2:** 1 `research` subagent on `Model: "flash"`; escalate to `"pro"` only when a Critical/High seam surfaces.
+- **Tier 3:** Never fan out parallel `pro`/XHigh auditors on Tier 3 files — rely on CI, static guards, Vitest, or a single `flash_lite`/`flash` pass.
 
 Inspect the diff `$BASE..HEAD` across only the touched crates/areas:
 

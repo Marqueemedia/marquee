@@ -12,6 +12,7 @@
       "Hardened media_fs, scanner, and importer pipelines with cross-device move/recycle-bin/bind-mount safety, detached sync import, bulk organize/exclusions RBAC, and faster parallelized local CI checks"
     ],
     "fixed": [
+      "Fixed PostgreSQL 500 errors on /api/v1/wanted/missing and /api/v1/wanted/cutoff caused by quoted COUNT(\"*\") SQL generation",
       "Fixed mid-scan NAS unmount pruning in the library scanner and stale exclusion handling across scanner and importer flows",
       "Fixed Forward-Auth login loops, auth modal secret retention, and double-submit races in auth and security UI modals",
       "Fixed destructive Move rollback data loss, bulk organize cancellation/race bugs, and error-banner tab unmounting in media-management settings"

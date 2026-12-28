@@ -12,6 +12,7 @@ on:
       - ".github/workflows/ci-image.yml"
       - ".githooks/**"
       - "scripts/ci-check.sh"
+      - "scripts/audit-risk-tier.sh"
   pull_request:
     branches: ["main", "develop"]
     paths-ignore:
@@ -22,6 +23,7 @@ on:
       - ".github/workflows/ci-image.yml"
       - ".githooks/**"
       - "scripts/ci-check.sh"
+      - "scripts/audit-risk-tier.sh"
   workflow_dispatch:
 
 concurrency:
@@ -193,13 +195,15 @@ jobs:
           shared-key: rust-postgres
           cache-on-failure: true
 
-      - name: Run PostgreSQL 17 parity tests (marquee-db & bootstrap)
+      - name: Run PostgreSQL 17 parity tests (marquee-db, marquee-core, marquee-server)
         env:
           TEST_POSTGRES_URL: postgres://marquee:marquee@postgres:5432/marquee_test?sslmode=disable
           REQUIRE_POSTGRES_PARITY: "true"
         run: |
-          cargo nextest run --profile ci -p marquee-db
-          cargo nextest run --profile ci -p marquee-core bootstrap_defaults_idempotent_on_postgres
+          cargo nextest run --profile ci --workspace -E 'package(marquee-db)'
+          cargo nextest run --profile ci --workspace -E 'package(marquee-core) & test(bootstrap_defaults_idempotent_on_postgres)'
+          cargo nextest run --profile ci --test-threads 1 --workspace -E 'package(marquee-core) & (test(pg_concurrent_) | test(postgres_parity))' --no-tests=pass
+          cargo nextest run --profile ci --workspace -E 'package(marquee-server) & test(postgres_parity)'
 
   docker-build:
     name: Build, Scan & Push Digest (${{ matrix.platform }})
