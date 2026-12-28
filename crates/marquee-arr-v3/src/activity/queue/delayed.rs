@@ -49,29 +49,65 @@ pub(super) fn delayed_grab_id_from_queue_id(queue_id: i64) -> Option<PendingDela
     }
 }
 
+pub(super) async fn load_scoped_pending_delayed_grab(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    delayed_id: PendingDelayedGrabId,
+) -> Result<Option<(PendingDelayedGrabView, MediaType)>, ArrError> {
+    let Some(d) = runtime
+        .acquisition
+        .get_pending_delayed_grab(delayed_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if d.state != DelayedGrabState::Pending {
+        return Ok(None);
+    }
+    let scope_map =
+        load_target_scope_map_for_ids(runtime, std::iter::once(d.version_target_id)).await?;
+    let Some(&(lib_id, mt)) = scope_map.get(&d.version_target_id.as_i64()) else {
+        return Ok(None);
+    };
+    if !scope.allows_library(lib_id, mt) {
+        return Ok(None);
+    }
+    Ok(Some((d, mt)))
+}
+
 pub(super) async fn load_scoped_delayed_grabs(
     runtime: &AppRuntime,
     scope: ArrScope,
 ) -> Result<Vec<(PendingDelayedGrabView, MediaType)>, ArrError> {
-    let page = runtime
-        .acquisition
-        .list_pending_delayed_grabs(
-            Some(DelayedGrabState::Pending),
-            None,
-            PageRequest {
-                page: Some(1),
-                page_size: Some(200),
-            },
-        )
-        .await?;
-    if page.items.is_empty() {
+    const MAX_DELAYED_PAGES: u64 = 50;
+    const PAGE_SIZE: u64 = 200;
+    let mut all_items = Vec::new();
+    for page_num in 1..=MAX_DELAYED_PAGES {
+        let page = runtime
+            .acquisition
+            .list_pending_delayed_grabs(
+                Some(DelayedGrabState::Pending),
+                None,
+                PageRequest {
+                    page: Some(page_num),
+                    page_size: Some(PAGE_SIZE),
+                },
+            )
+            .await?;
+        let has_more = page.has_more;
+        all_items.extend(page.items);
+        if !has_more {
+            break;
+        }
+    }
+    if all_items.is_empty() {
         return Ok(Vec::new());
     }
     let scope_map: HashMap<i64, (LibraryId, MediaType)> =
-        load_target_scope_map_for_ids(runtime, page.items.iter().map(|d| d.version_target_id))
+        load_target_scope_map_for_ids(runtime, all_items.iter().map(|d| d.version_target_id))
             .await?;
     let mut out = Vec::new();
-    for d in page.items {
+    for d in all_items {
         if let Some(&(lib_id, mt)) = scope_map.get(&d.version_target_id.as_i64())
             && scope.allows_library(lib_id, mt)
         {
@@ -190,8 +226,10 @@ pub async fn grab_queue_item(
     let Some(delayed_id) = delayed_grab_id_from_queue_id(id) else {
         return Err(ArrError::not_found(format!("Queue item {id} not found")));
     };
-    let scoped = load_scoped_delayed_grabs(&runtime, scope).await?;
-    if !scoped.iter().any(|(d, _)| d.id == delayed_id) {
+    if load_scoped_pending_delayed_grab(&runtime, scope, delayed_id)
+        .await?
+        .is_none()
+    {
         return Err(ArrError::not_found(format!("Queue item {id} not found")));
     }
     runtime.acquisition.grab_delayed_now(delayed_id).await?;
@@ -220,36 +258,60 @@ pub async fn grab_queue_bulk(
     ArrRequireQueueManage(principal): ArrRequireQueueManage,
     Json(body): Json<ArrQueueGrabBulkBody>,
 ) -> Result<StatusCode, ArrError> {
+    if body.ids.is_empty() {
+        return Err(ArrError::bad_request("ids must not be empty"));
+    }
     if body.ids.len() > 200 {
         return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
+    }
+    if body.ids.iter().any(|&id| id <= 0) {
+        return Err(ArrError::bad_request("ids entries must be positive integers"));
     }
     let scoped = load_scoped_delayed_grabs(&runtime, scope).await?;
     let scoped_ids: HashSet<i64> = scoped.into_iter().map(|(d, _)| d.id.as_i64()).collect();
     let mut seen = HashSet::with_capacity(body.ids.len());
-    let mut grabbed = 0usize;
+    let mut to_grab = Vec::with_capacity(body.ids.len());
     for qid in body.ids {
         let Some(delayed_id) = delayed_grab_id_from_queue_id(qid) else {
-            continue;
+            return Err(ArrError::not_found(format!("Queue item {qid} not found")));
         };
-        if !seen.insert(delayed_id.as_i64()) || !scoped_ids.contains(&delayed_id.as_i64()) {
-            continue;
+        if !scoped_ids.contains(&delayed_id.as_i64()) {
+            return Err(ArrError::not_found(format!("Queue item {qid} not found")));
         }
-        runtime.acquisition.grab_delayed_now(delayed_id).await?;
-        grabbed += 1;
+        if seen.insert(delayed_id.as_i64()) {
+            to_grab.push(delayed_id);
+        }
     }
-    let _ = runtime
-        .auth
-        .record_audit(
-            Some(principal.user_id),
-            "queue.delayed_grab_bulk_forced",
-            None,
-            audit_ctx,
-            Some(json!({
-                "grabbed": grabbed,
-                "via": "arr_v3",
-                "scope": scope.scope_tag(),
-            })),
-        )
-        .await;
+    let mut grabbed = 0usize;
+    let mut first_err: Option<ArrError> = None;
+    for delayed_id in to_grab {
+        match runtime.acquisition.grab_delayed_now(delayed_id).await {
+            Ok(_) => grabbed += 1,
+            Err(err) => {
+                first_err = Some(err.into());
+                break;
+            }
+        }
+    }
+    if grabbed > 0 {
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "queue.delayed_grab_bulk_forced",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "grabbed": grabbed,
+                    "partial": first_err.is_some(),
+                    "via": "arr_v3",
+                    "scope": scope.scope_tag(),
+                })),
+            )
+            .await;
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(StatusCode::OK)
 }

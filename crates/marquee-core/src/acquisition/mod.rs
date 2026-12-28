@@ -357,7 +357,10 @@ impl AcquisitionService {
         }
     }
 
-    /// Looks up a previously searched release by GUID (preferring exact `indexer_id:guid` match).
+    /// Looks up a previously searched release by GUID.
+    ///
+    /// When `indexer_id` is provided, only the exact `indexer_id:guid` cache entry is checked
+    /// (never falling back to an unprefixed entry from another indexer).
     pub async fn lookup_cached_release_by_guid(
         &self,
         indexer_id: Option<IndexerId>,
@@ -367,13 +370,11 @@ impl AcquisitionService {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(iid) = indexer_id
-            && let Some(hit) = self
+        if let Some(iid) = indexer_id {
+            return self
                 .release_guid_cache
                 .get(&format!("{}:{trimmed}", iid.as_i64()))
-                .await
-        {
-            return Some(hit);
+                .await;
         }
         self.release_guid_cache.get(trimmed).await
     }

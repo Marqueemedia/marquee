@@ -1371,3 +1371,595 @@ async fn arr_v3_slice1b_manual_import_rbac_download_id_and_root_confinement() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "unexpected command body: {cmd_body}");
 }
+
+#[tokio::test]
+async fn arr_v3_slice2c_release_strict_ids_indexer_cache_bulk_queue_and_audit() {
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("arr_v3_slice2c.sqlite", ProxyConfig::default()).await;
+
+    let movie_lib = create_test_lib(&dir, &runtime, "Movies", "m_s2c", MediaType::Movie).await;
+    let tv_lib = create_test_lib(&dir, &runtime, "Series", "s_s2c", MediaType::Series).await;
+
+    let movie_item = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Slice2C Movie".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "777201".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let movie_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_item.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Slice2C Movie (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let show = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Slice2C Show".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "777202".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2025-01-01".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    tvdb_id: None,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Ep1".to_string()),
+                    overview: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let show_ep1 = runtime
+        .catalog
+        .get_item(show.id)
+        .await
+        .unwrap()
+        .seasons[0]
+        .episodes[0]
+        .id
+        .as_i64();
+    let show_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Slice2C Show (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Strict episodeIds parsing on POST /release.
+    for bad_eps in [
+        json!([-1, 0]),
+        json!(["bad"]),
+        json!("bad"),
+        json!([]),
+        json!([show_ep1, -5]),
+    ] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/sonarr/api/v3/release",
+            Some(&admin_key),
+            Some(json!({
+                "seriesId": show_target.summary.id.as_i64(),
+                "episodeIds": bad_eps,
+                "guid": "g1",
+                "downloadUrl": "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                "title": "Slice2C.Show.S01E01.1080p.WEB-DL-GRP"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "episodeIds={bad_eps}");
+    }
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/release",
+        Some(&admin_key),
+        Some(json!({
+            "movieId": movie_target.summary.id.as_i64(),
+            "episodeIds": [show_ep1],
+            "guid": "g2",
+            "downloadUrl": "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+            "title": "Slice2C.Movie.2025.1080p.WEB-DL-GRP"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Explicit indexerId cache isolation (never falls back to unprefixed entry from another indexer).
+    runtime
+        .acquisition
+        .remember_search_releases(
+            movie_target.summary.id,
+            true,
+            &[marquee_core::EvaluatedReleaseView {
+                indexer_id: marquee_domain::IndexerId::new(1),
+                indexer_name: "IndexerOne".to_string(),
+                guid: "shared-guid-s2c".to_string(),
+                title: "Slice2C.Movie.2025.1080p.WEB-DL-IDX1".to_string(),
+                download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333"
+                    .to_string(),
+                download_url_redacted: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333"
+                    .to_string(),
+                info_url: None,
+                protocol: marquee_domain::DownloadProtocol::Torrent,
+                size_bytes: Some(1_000_000),
+                seeders: Some(10),
+                leechers: None,
+                peers: None,
+                grabs: None,
+                info_hash: None,
+                published_at: None,
+                age_hours: None,
+                is_freeleech: false,
+                flags: vec![],
+                quality: "WEBDL-1080p".to_string(),
+                quality_rank: Some(1),
+                matched_formats: vec![],
+                custom_format_score: 0,
+                preferred_size_delta_tenths: None,
+                accepted: true,
+                rejection_reasons: vec![],
+                is_blocklisted: false,
+                is_upgrade: false,
+                matched_episode_ids: vec![],
+                is_season_pack: false,
+            }],
+        )
+        .await;
+    assert!(
+        runtime
+            .acquisition
+            .lookup_cached_release_by_guid(
+                Some(marquee_domain::IndexerId::new(999_999_999)),
+                "shared-guid-s2c",
+            )
+            .await
+            .is_none()
+    );
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/release",
+        Some(&admin_key),
+        Some(json!({
+            "guid": "shared-guid-s2c",
+            "indexerId": 999_999_999
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    for bad_idx in [json!(-1), json!("abc"), json!(1.5), json!(true)] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/radarr/api/v3/release",
+            Some(&admin_key),
+            Some(json!({
+                "guid": "shared-guid-s2c",
+                "indexerId": bad_idx
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "indexerId={bad_idx}");
+    }
+
+    // 3. POST /release and POST /release/push record audit logs without leaking raw downloadUrl.
+    let qbit = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("v5.0.3"))
+        .mount(&qbit)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    runtime
+        .acquisition
+        .create_download_client(marquee_core::SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Slice2CQbit".to_string(),
+            client_type: marquee_domain::DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let secret_hash = "4444444444444444444444444444444444444444";
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/release",
+        Some(&admin_key),
+        Some(json!({
+            "movieId": movie_target.summary.id.as_i64(),
+            "guid": "grab-audit-test",
+            "downloadUrl": format!("magnet:?xt=urn:btih:{secret_hash}"),
+            "title": "Slice2C.Movie.2025.1080p.WEB-DL-AUDIT"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Push a release that gets delayed (using a 60m torrent delay profile on show_target).
+    let prof = runtime
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Slice2C Push".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            language: "any".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    preferred_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    preferred_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: Default::default(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let _ = runtime
+        .targets
+        .update_target(
+            show_target.summary.id,
+            marquee_core::UpdateVersionTargetInput {
+                quality_profile_id: Some(Some(prof.id)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dps = runtime.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    let _ = runtime
+        .quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 120,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let (st, push_body) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/release/push",
+        Some(&admin_key),
+        Some(json!({
+            "title": "Slice2C.Show.S01E01.1080p.WEB-DL-PUSH",
+            "downloadUrl": "magnet:?xt=urn:btih:5555555555555555555555555555555555555555",
+            "protocol": "Torrent",
+            "tvdbId": 777202
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "push body: {push_body}");
+
+    let logs = marquee_db::entities::audit_logs::Entity::find()
+        .all(runtime.db.read().conn())
+        .await
+        .unwrap();
+    let grab_log = logs
+        .iter()
+        .find(|l| l.event_type == "downloads.release_grabbed")
+        .expect("expected downloads.release_grabbed audit entry");
+    assert!(!grab_log.details_json.as_deref().unwrap_or("").contains(secret_hash));
+    assert!(
+        logs.iter().any(|l| l.event_type == "downloads.release_pushed"),
+        "expected downloads.release_pushed audit entry"
+    );
+
+    // 4. Bulk queue 4-case validation + pre-validation + dedup + pagination beyond offset 200.
+    for bad_ids in [json!([]), json!([-1])] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/sonarr/api/v3/queue/grab/bulk",
+            Some(&admin_key),
+            Some(json!({ "ids": bad_ids })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "grab/bulk ids={bad_ids}");
+        let (st, _) = arr_req(
+            &app,
+            Method::DELETE,
+            "/sonarr/api/v3/queue/bulk",
+            Some(&admin_key),
+            Some(json!({ "ids": bad_ids })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "delete/bulk ids={bad_ids}");
+    }
+    for missing_ids in [json!([999_999_999]), json!([1_000_999_999])] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/sonarr/api/v3/queue/grab/bulk",
+            Some(&admin_key),
+            Some(json!({ "ids": missing_ids })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "grab/bulk ids={missing_ids}");
+        let (st, _) = arr_req(
+            &app,
+            Method::DELETE,
+            "/sonarr/api/v3/queue/bulk",
+            Some(&admin_key),
+            Some(json!({ "ids": missing_ids })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "delete/bulk ids={missing_ids}");
+    }
+
+    // Insert 201 earlier TV delayed grabs + 1 later Movie delayed grab (beyond global offset 200).
+    let now = chrono::Utc::now();
+    let movie_pdg_id = runtime
+        .db
+        .write_tx(|tx| {
+            let show_mid = show.id.as_i64();
+            let show_tid = show_target.summary.id.as_i64();
+            let movie_mid = movie_item.id.as_i64();
+            let movie_tid = movie_target.summary.id.as_i64();
+            Box::pin(async move {
+                for idx in 0..201i64 {
+                    let ts = (now + chrono::Duration::seconds(10 + idx)).fixed_offset();
+                    marquee_db::entities::pending_delayed_grabs::ActiveModel {
+                        media_item_id: Set(show_mid),
+                        version_target_id: Set(show_tid),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set(format!("Slice2C.Pad.{idx}")),
+                        download_url_enc: Set("enc".to_string()),
+                        reason: Set("pad".to_string()),
+                        published_at: Set(now.fixed_offset()),
+                        grab_after_at: Set(ts),
+                        state: Set("pending".to_string()),
+                        retry_count: Set(0),
+                        fallback_triggered: Set(false),
+                        created_at: Set(now.fixed_offset()),
+                        updated_at: Set(now.fixed_offset()),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                let late_ts = (now + chrono::Duration::hours(5)).fixed_offset();
+                let m = marquee_db::entities::pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(movie_mid),
+                    version_target_id: Set(movie_tid),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Slice2C.Movie.Beyond200".to_string()),
+                    download_url_enc: Set("enc".to_string()),
+                    reason: Set("pad".to_string()),
+                    published_at: Set(now.fixed_offset()),
+                    grab_after_at: Set(late_ts),
+                    state: Set("pending".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    created_at: Set(now.fixed_offset()),
+                    updated_at: Set(now.fixed_offset()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>(m.id)
+            })
+        })
+        .await
+        .unwrap();
+    let movie_qid = 1_000_000_000 + movie_pdg_id;
+
+    // Movie hold past offset 200 MUST appear on /radarr/api/v3/queue.
+    let (st, q_body) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/queue?page=1&pageSize=20",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let q_records = q_body["records"].as_array().unwrap();
+    assert!(
+        q_records.iter().any(|r| r["id"].as_i64() == Some(movie_qid)),
+        "expected delayed movie grab {movie_qid} past offset 200 in /radarr/api/v3/queue"
+    );
+
+    // Out-of-scope bulk delete on /sonarr rejects movie_qid with 404.
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/sonarr/api/v3/queue/bulk",
+        Some(&admin_key),
+        Some(json!({ "ids": [movie_qid] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Mixed valid + missing pre-validation leaves valid delayed grab still Pending.
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/queue/bulk",
+        Some(&admin_key),
+        Some(json!({ "ids": [movie_qid, 1_000_999_999] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(
+        runtime
+            .acquisition
+            .get_pending_delayed_grab(marquee_domain::PendingDelayedGrabId::new(movie_pdg_id))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        marquee_domain::DelayedGrabState::Pending
+    );
+
+    // Duplicate valid IDs deduplicate and cancel cleanly.
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/queue/bulk",
+        Some(&admin_key),
+        Some(json!({ "ids": [movie_qid, movie_qid] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        runtime
+            .acquisition
+            .get_pending_delayed_grab(marquee_domain::PendingDelayedGrabId::new(movie_pdg_id))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        marquee_domain::DelayedGrabState::Cancelled
+    );
+}

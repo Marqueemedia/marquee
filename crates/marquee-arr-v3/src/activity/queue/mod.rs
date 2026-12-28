@@ -29,7 +29,10 @@ use crate::{
 };
 
 use super::{EmbedOptions, arr_page_response, load_target_scope_map_for_ids};
-use delayed::{delayed_grab_id_from_queue_id, delayed_grab_to_arr, load_scoped_delayed_grabs};
+use delayed::{
+    delayed_grab_id_from_queue_id, delayed_grab_to_arr, load_scoped_delayed_grabs,
+    load_scoped_pending_delayed_grab,
+};
 use mapping::{
     ScopedQueueRow, filter_rows_by_query, queue_entry_to_arr, sort_scoped_queue_rows,
     tracked_download_status_and_state,
@@ -172,8 +175,10 @@ pub async fn delete_queue_item(
     q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
     if let Some(delayed_id) = delayed_grab_id_from_queue_id(id) {
-        let scoped = load_scoped_delayed_grabs(&runtime, scope).await?;
-        if !scoped.iter().any(|(d, _)| d.id == delayed_id) {
+        if load_scoped_pending_delayed_grab(&runtime, scope, delayed_id)
+            .await?
+            .is_none()
+        {
             return Err(ArrError::not_found(format!("Queue item {id} not found")));
         }
         runtime.acquisition.cancel_delayed_grab(delayed_id).await?;
@@ -251,8 +256,14 @@ pub async fn delete_queue_bulk(
 ) -> Result<StatusCode, ArrError> {
     let remove_from_client = q.get_bool("removeFromClient").unwrap_or(true);
     let blocklist = q.get_bool("blocklist").unwrap_or(false);
+    if body.ids.is_empty() {
+        return Err(ArrError::bad_request("ids must not be empty"));
+    }
     if body.ids.len() > 200 {
         return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
+    }
+    if body.ids.iter().any(|&id| id <= 0) {
+        return Err(ArrError::bad_request("ids entries must be positive integers"));
     }
     let all = runtime.acquisition.list_queue().await?;
     let target_map = load_target_scope_map_for_queue(&runtime, &all).await?;
@@ -280,22 +291,36 @@ pub async fn delete_queue_bulk(
         HashSet::new()
     };
     let mut seen_ids = HashSet::with_capacity(body.ids.len());
-    let mut removed = 0usize;
+    let mut to_remove = Vec::with_capacity(body.ids.len());
     for id in body.ids {
-        if !seen_ids.insert(id) {
-            continue;
-        }
         if let Some(delayed_id) = delayed_grab_id_from_queue_id(id) {
-            if delayed_scoped_ids.contains(&delayed_id.as_i64()) {
-                runtime.acquisition.cancel_delayed_grab(delayed_id).await?;
-                removed += 1;
+            if !delayed_scoped_ids.contains(&delayed_id.as_i64()) {
+                return Err(ArrError::not_found(format!("Queue item {id} not found")));
+            }
+        } else if !scoped_by_id.contains_key(&id) {
+            return Err(ArrError::not_found(format!("Queue item {id} not found")));
+        }
+        if seen_ids.insert(id) {
+            to_remove.push(id);
+        }
+    }
+    let mut removed = 0usize;
+    let mut first_err: Option<ArrError> = None;
+    for id in to_remove {
+        if let Some(delayed_id) = delayed_grab_id_from_queue_id(id) {
+            match runtime.acquisition.cancel_delayed_grab(delayed_id).await {
+                Ok(_) => removed += 1,
+                Err(err) => {
+                    first_err = Some(err.into());
+                    break;
+                }
             }
             continue;
         }
         if let Some(entry) = scoped_by_id.get(&id)
             && let Some(td) = entry.tracked_download.as_ref()
         {
-            runtime
+            match runtime
                 .acquisition
                 .remove_queue_item_with_client_control(
                     td.client_id,
@@ -304,26 +329,38 @@ pub async fn delete_queue_bulk(
                     remove_from_client,
                     blocklist,
                 )
-                .await?;
-            removed += 1;
+                .await
+            {
+                Ok(_) => removed += 1,
+                Err(err) => {
+                    first_err = Some(err.into());
+                    break;
+                }
+            }
         }
     }
-    let _ = runtime
-        .auth
-        .record_audit(
-            Some(principal.user_id),
-            "queue.bulk_removed",
-            None,
-            audit_ctx,
-            Some(json!({
-                "removed": removed,
-                "remove_from_client": remove_from_client,
-                "blocklist": blocklist,
-                "via": "arr_v3",
-                "scope": scope.scope_tag(),
-            })),
-        )
-        .await;
+    if removed > 0 {
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "queue.bulk_removed",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "removed": removed,
+                    "partial": first_err.is_some(),
+                    "remove_from_client": remove_from_client,
+                    "blocklist": blocklist,
+                    "via": "arr_v3",
+                    "scope": scope.scope_tag(),
+                })),
+            )
+            .await;
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(StatusCode::OK)
 }
 
