@@ -1,20 +1,23 @@
 //! Filesystem transfer, backup staging, sidecar moves, and rollback primitives for relocation.
 //!
 //! Owns `transfer_target_files_on_disk`, `rollback_transferred_pairs`, `append_rollback_warning`,
-//! and noreplace/case-only rename guards. Does *not* own DB state (`relocation::commit`).
+//! `collect_matching_sidecars`, `paths_refer_to_same_file`, and noreplace/case-only rename guards.
+//! Does *not* own DB state (`relocation::commit`) or post-commit cleanup (`relocation::cleanup`).
 //! Invariant: confines all paths within root folders on blocking threads outside any DB TX.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use marquee_domain::parser::is_video_file;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, atomic_move_noreplace_with_group_fallback, atomic_transfer_file,
-    atomic_transfer_file_with_group_fallback, create_dir_all_with_perms, ensure_within_root,
-    is_case_only_same_file, normalize_rel_path, resolve_target_dir,
+    atomic_move_noreplace_with_group_fallback, atomic_move_noreplace_with_group_fallback_cancel,
+    create_dir_all_with_perms_and_group, ensure_within_root, is_case_only_same_file,
+    normalize_rel_path, resolve_chown_group, resolve_target_dir,
 };
 
 use super::MovePreflight;
@@ -34,6 +37,41 @@ pub(super) struct DiskTransferOutcome {
     pub(super) is_standalone: bool,
 }
 
+/// Returns `true` when `a` and `b` refer to the same directory entry — including exact path match,
+/// canonical equality, case-only aliases on case-insensitive mounts (SMB/NTFS/exFAT/casefold),
+/// and Linux bind mounts (same `(st_dev, st_ino)`, same parent `(st_dev, st_ino)`, and
+/// case-insensitively equal leaf filename). Distinct hardlinks at different names return `false`.
+pub(super) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if is_case_only_same_file(a, b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Some(na), Some(nb)) = (
+            a.file_name().and_then(|n| n.to_str()),
+            b.file_name().and_then(|n| n.to_str()),
+        ) && na.to_lowercase() == nb.to_lowercase()
+            && let (Some(pa), Some(pb)) = (a.parent(), b.parent())
+            && let (Ok(ma), Ok(mb), Ok(mpa), Ok(mpb)) = (
+                std::fs::symlink_metadata(a),
+                std::fs::symlink_metadata(b),
+                std::fs::metadata(pa),
+                std::fs::metadata(pb),
+            )
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+            && mpa.dev() == mpb.dev()
+            && mpa.ino() == mpb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collects regular non-symlink sidecars matching `media_file`'s stem while excluding any sidecar
+/// owned by a longer sibling video stem (e.g. `Dune.mkv` must never claim `Dune.Part.Two.en.srt`).
 pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     let Some(parent) = media_file.parent() else {
         return Vec::new();
@@ -45,7 +83,8 @@ pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+
+    let mut dir_files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path == media_file {
@@ -57,6 +96,20 @@ pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
+        dir_files.push(path);
+    }
+
+    let other_video_stems_lower: Vec<String> = dir_files
+        .iter()
+        .filter(|p| is_video_file(p))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() > stem_lower.len() && s.starts_with(&stem_lower))
+        .collect();
+
+    let own_prefix = format!("{stem_lower}.");
+    let mut out = Vec::new();
+    for path in dir_files {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -67,11 +120,16 @@ pub(super) fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
             continue;
         };
         let fname_lower = fname.to_ascii_lowercase();
-        if fname_lower == format!("{stem_lower}.{}", ext.to_ascii_lowercase())
-            || fname_lower.starts_with(&format!("{stem_lower}."))
-        {
-            out.push(path);
+        if !fname_lower.starts_with(&own_prefix) {
+            continue;
         }
+        if other_video_stems_lower
+            .iter()
+            .any(|other| fname_lower.starts_with(&format!("{other}.")))
+        {
+            continue;
+        }
+        out.push(path);
     }
     out
 }
@@ -139,10 +197,25 @@ pub(super) fn rollback_transferred_pairs(
 ) -> Vec<String> {
     let mut failures = Vec::new();
     for (src, dst) in pairs.iter().rev() {
-        if std::fs::symlink_metadata(dst).is_ok()
-            && std::fs::symlink_metadata(src).is_err()
-            && let Err(e) = atomic_transfer_file(dst, src, TransferMode::Move, None)
-        {
+        if std::fs::symlink_metadata(dst).is_err() {
+            continue;
+        }
+        let can_restore =
+            std::fs::symlink_metadata(src).is_err() || is_case_only_same_file(dst, src);
+        if !can_restore {
+            tracing::error!(
+                source_path = %dst.display(),
+                dest_path = %src.display(),
+                "Failed rolling back moved file: original path is occupied; preserved destination"
+            );
+            failures.push(format!(
+                "restore '{}' -> '{}': original path is occupied (destination preserved)",
+                dst.display(),
+                src.display()
+            ));
+            continue;
+        }
+        if let Err(e) = atomic_move_noreplace_with_group_fallback(dst, src, None, None) {
             tracing::error!(
                 source_path = %dst.display(),
                 dest_path = %src.display(),
@@ -157,10 +230,23 @@ pub(super) fn rollback_transferred_pairs(
         }
     }
     for (bak, orig, _) in staged_backups.iter().rev() {
-        if std::fs::symlink_metadata(bak).is_ok()
-            && std::fs::symlink_metadata(orig).is_err()
-            && let Err(e) = atomic_transfer_file(bak, orig, TransferMode::Move, None)
-        {
+        if std::fs::symlink_metadata(bak).is_err() {
+            continue;
+        }
+        if std::fs::symlink_metadata(orig).is_ok() {
+            tracing::error!(
+                backup_path = %bak.display(),
+                orig_path = %orig.display(),
+                "Failed restoring staged backup: original path is still occupied; backup preserved"
+            );
+            failures.push(format!(
+                "restore backup '{}' -> '{}': original path is still occupied (backup preserved)",
+                bak.display(),
+                orig.display()
+            ));
+            continue;
+        }
+        if let Err(e) = atomic_move_noreplace_with_group_fallback(bak, orig, None, None) {
             tracing::error!(
                 source_path = %bak.display(),
                 dest_path = %orig.display(),
@@ -225,15 +311,20 @@ enum StageBackupResult {
 fn try_stage_replaced_backup(
     dst_path: &Path,
     replaced_owned_canon: &HashSet<PathBuf>,
+    replaced_owned_paths: &[PathBuf],
     replaced_root_path: Option<&PathBuf>,
     staged_backups: &mut Vec<(PathBuf, PathBuf, PathBuf)>,
 ) -> StageBackupResult {
-    let is_owned = std::fs::symlink_metadata(dst_path)
+    let is_regular = std::fs::symlink_metadata(dst_path)
         .ok()
-        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-        && std::fs::canonicalize(dst_path)
+        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+    let is_owned = is_regular
+        && (std::fs::canonicalize(dst_path)
             .ok()
-            .is_some_and(|c| replaced_owned_canon.contains(&c));
+            .is_some_and(|c| replaced_owned_canon.contains(&c))
+            || replaced_owned_paths
+                .iter()
+                .any(|p| paths_refer_to_same_file(p, dst_path)));
     let (true, Some(rep_root), Some(parent)) = (is_owned, replaced_root_path, dst_path.parent())
     else {
         return StageBackupResult::NotOwned;
@@ -248,6 +339,52 @@ fn try_stage_replaced_backup(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_collision_for_dest(
+    dst_abs: &mut PathBuf,
+    allow_filename_disambig: bool,
+    dest_label: &str,
+    dest_root: &Path,
+    replaced_owned_canon: &HashSet<PathBuf>,
+    replaced_owned_paths: &[PathBuf],
+    replaced_root_path: Option<&PathBuf>,
+    staged_backups: &mut Vec<(PathBuf, PathBuf, PathBuf)>,
+) -> Result<(), CoreError> {
+    if allow_filename_disambig {
+        *dst_abs = disambiguate_dest_file_path(dst_abs, dest_label);
+        ensure_within_root(dest_root, dst_abs)?;
+    } else {
+        match try_stage_replaced_backup(
+            dst_abs,
+            replaced_owned_canon,
+            replaced_owned_paths,
+            replaced_root_path,
+            staged_backups,
+        ) {
+            StageBackupResult::Staged => {}
+            StageBackupResult::RenameFailed(e) => {
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "Failed staging backup of replaced file '{}': {e}",
+                    dst_abs.display()
+                )));
+            }
+            StageBackupResult::NotOwned => {
+                return Err(CoreError::Conflict(format!(
+                    "Destination file '{}' already exists on disk",
+                    dst_abs.display()
+                )));
+            }
+        }
+    }
+    if std::fs::symlink_metadata(&*dst_abs).is_ok() {
+        return Err(CoreError::Conflict(format!(
+            "Destination file '{}' already exists on disk",
+            dst_abs.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn transfer_target_files_on_disk(
     req: &MoveTargetRequest,
     plan: &MovePreflight,
@@ -255,7 +392,7 @@ pub(super) async fn transfer_target_files_on_disk(
 ) -> Result<DiskTransferOutcome, CoreError> {
     if !req.move_files || plan.owned_files.is_empty() || plan.old_target_dir == plan.dest_target_dir
     {
-        let is_standalone = if req.move_files && !plan.owned_files.is_empty() {
+        let is_standalone = if !plan.owned_files.is_empty() {
             let p = plan.old_target_dir.clone();
             tokio::task::spawn_blocking(move || {
                 std::fs::symlink_metadata(&p)
@@ -281,11 +418,7 @@ pub(super) async fn transfer_target_files_on_disk(
         .cfg
         .set_permissions
         .then(|| (plan.cfg.chmod_folder.clone(), plan.cfg.chmod_file.clone()));
-    let chown_group_owned = plan
-        .cfg
-        .set_permissions
-        .then(|| plan.cfg.chown_group.clone())
-        .flatten();
+    let chown_group_owned = resolve_chown_group(&plan.cfg).map(str::to_string);
     let folder_mode = plan
         .cfg
         .set_permissions
@@ -320,10 +453,11 @@ pub(super) async fn transfer_target_files_on_disk(
         let mut updated_standalone_folder_path: Option<String> = None;
         let mut files_moved: usize = 0;
 
-        // Collect canonical paths owned by the replaced target (and its regular sidecars)
-        // so ReplaceExisting can stage reversible `.marquee-bak-*` backups rather than
-        // overwriting files on disk. Untracked files are never overwritten.
+        // Collect canonical and raw paths owned by the replaced target (and its regular sidecars)
+        // so ReplaceExisting can stage reversible `.marquee-bak-*` backups on POSIX,
+        // case-insensitive, and bind-mounted roots without ever overwriting untracked files.
         let mut replaced_owned_canon: HashSet<PathBuf> = HashSet::new();
+        let mut replaced_owned_paths: Vec<PathBuf> = Vec::new();
         let mut replaced_root_path: Option<PathBuf> = None;
         if let Some((rep_root, rep_folder_path, rep_rel_paths)) = replaced_spec {
             if let Ok(rep_dir) = resolve_target_dir(&rep_root, &rep_folder_path) {
@@ -342,34 +476,36 @@ pub(super) async fn transfer_target_files_on_disk(
                         && meta.file_type().is_file()
                     {
                         for sc in collect_matching_sidecars(&checked) {
-                            if ensure_within_root(&rep_root, &sc).is_ok()
-                                && let Ok(sc_c) = std::fs::canonicalize(&sc)
-                            {
-                                replaced_owned_canon.insert(sc_c);
+                            if let Ok(safe_sc) = ensure_within_root(&rep_root, &sc) {
+                                if let Ok(sc_c) = std::fs::canonicalize(&safe_sc) {
+                                    replaced_owned_canon.insert(sc_c);
+                                }
+                                replaced_owned_paths.push(safe_sc);
                             }
                         }
                         if let Ok(c) = std::fs::canonicalize(&checked) {
                             replaced_owned_canon.insert(c);
                         }
+                        replaced_owned_paths.push(checked);
                     }
                 }
             }
             replaced_root_path = Some(rep_root);
         }
 
-        let is_standalone = std::fs::symlink_metadata(&old_dir)
-            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-            .unwrap_or(false);
-        if !is_standalone {
-            create_dir_all_with_perms(&dest_dir, folder_mode.as_deref())?;
-        } else if let Some(parent) = dest_dir.parent() {
-            create_dir_all_with_perms(parent, folder_mode.as_deref())?;
-        }
-
         let perms_ref = perms_owned
             .as_ref()
             .map(|(d, f)| (d.as_str(), f.as_str()));
         let chown_group_ref = chown_group_owned.as_deref();
+
+        let is_standalone = std::fs::symlink_metadata(&old_dir)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(false);
+        if !is_standalone {
+            create_dir_all_with_perms_and_group(&dest_dir, folder_mode.as_deref(), chown_group_ref)?;
+        } else if let Some(parent) = dest_dir.parent() {
+            create_dir_all_with_perms_and_group(parent, folder_mode.as_deref(), chown_group_ref)?;
+        }
 
         for (file_id, rel_path) in files_to_move {
             if cancel_c.is_cancelled() {
@@ -385,8 +521,19 @@ pub(super) async fn transfer_target_files_on_disk(
             } else {
                 old_dir.join(&rel_path)
             };
-            let Ok(src_meta) = std::fs::symlink_metadata(&src_abs) else {
-                continue;
+            let src_meta = match std::fs::symlink_metadata(&src_abs) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(fail_with_rollback(
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed inspecting source '{}': {e}",
+                            src_abs.display()
+                        )),
+                        &transferred_pairs,
+                        &staged_backups,
+                    ));
+                }
             };
             if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
                 return Err(fail_with_rollback(
@@ -410,83 +557,88 @@ pub(super) async fn transfer_target_files_on_disk(
             } else {
                 dest_dir.join(&rel_path)
             };
-            let same_file = is_case_only_same_file(&src_abs, &dst_abs);
-
-            if !same_file && std::fs::symlink_metadata(&dst_abs).is_ok() {
-                if allow_filename_disambig {
-                    dst_abs = disambiguate_dest_file_path(&dst_abs, &dest_label);
-                } else {
-                    match try_stage_replaced_backup(
-                        &dst_abs,
-                        &replaced_owned_canon,
-                        replaced_root_path.as_ref(),
-                        &mut staged_backups,
-                    ) {
-                        StageBackupResult::Staged => {}
-                        StageBackupResult::RenameFailed(e) => {
-                            return Err(fail_with_rollback(
-                                CoreError::Internal(anyhow::anyhow!(
-                                    "Failed staging backup of replaced file '{}': {e}",
-                                    dst_abs.display()
-                                )),
-                                &transferred_pairs,
-                                &staged_backups,
-                            ));
-                        }
-                        StageBackupResult::NotOwned => {
-                            return Err(fail_with_rollback(
-                                CoreError::Conflict(format!(
-                                    "Destination file '{}' already exists on disk",
-                                    dst_abs.display()
-                                )),
-                                &transferred_pairs,
-                                &staged_backups,
-                            ));
-                        }
-                    }
-                }
-            }
-            if !same_file && std::fs::symlink_metadata(&dst_abs).is_ok() {
-                return Err(fail_with_rollback(
-                    CoreError::Conflict(format!(
-                        "Destination file '{}' already exists on disk",
-                        dst_abs.display()
-                    )),
-                    &transferred_pairs,
-                    &staged_backups,
-                ));
-            }
+            // Always verify root containment before inspecting, disambiguating, or staging
+            // backups at `dst_abs` so a symlinked intermediate dir can never be traversed.
             if let Err(e) = ensure_within_root(&dest_root, &dst_abs) {
+                return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups));
+            }
+
+            let same_file = is_case_only_same_file(&src_abs, &dst_abs);
+            if !same_file
+                && std::fs::symlink_metadata(&dst_abs).is_ok()
+                && let Err(e) = resolve_collision_for_dest(
+                    &mut dst_abs,
+                    allow_filename_disambig,
+                    &dest_label,
+                    &dest_root,
+                    &replaced_owned_canon,
+                    &replaced_owned_paths,
+                    replaced_root_path.as_ref(),
+                    &mut staged_backups,
+                )
+            {
                 return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups));
             }
 
             let sidecars = collect_matching_sidecars(&src_abs);
 
             if let Some(parent) = dst_abs.parent()
-                && let Err(e) = create_dir_all_with_perms(parent, folder_mode.as_deref())
+                && let Err(e) = create_dir_all_with_perms_and_group(
+                    parent,
+                    folder_mode.as_deref(),
+                    chown_group_ref,
+                )
             {
                 return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups));
             }
 
-            let move_res = if same_file {
-                atomic_transfer_file_with_group_fallback(
-                    &src_abs,
-                    &dst_abs,
-                    TransferMode::Move,
-                    perms_ref,
-                    chown_group_ref,
-                )
-            } else {
-                atomic_move_noreplace_with_group_fallback(
-                    &src_abs,
-                    &dst_abs,
-                    perms_ref,
-                    chown_group_ref,
-                )
+            // Always use noreplace so case-sensitive distinct hardlinks at case-differing paths
+            // never clobber `dst_abs` or destroy it during rollback.
+            let move_res = match atomic_move_noreplace_with_group_fallback_cancel(
+                &src_abs,
+                &dst_abs,
+                perms_ref,
+                chown_group_ref,
+                Some(&cancel_c),
+            ) {
+                Ok(res) => Ok(res),
+                Err(CoreError::Conflict(_)) if same_file && !cancel_c.is_cancelled() => {
+                    if let Err(e) = resolve_collision_for_dest(
+                        &mut dst_abs,
+                        allow_filename_disambig,
+                        &dest_label,
+                        &dest_root,
+                        &replaced_owned_canon,
+                        &replaced_owned_paths,
+                        replaced_root_path.as_ref(),
+                        &mut staged_backups,
+                    ) {
+                        return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups));
+                    }
+                    if let Some(parent) = dst_abs.parent()
+                        && let Err(e) = create_dir_all_with_perms_and_group(
+                            parent,
+                            folder_mode.as_deref(),
+                            chown_group_ref,
+                        )
+                    {
+                        return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups));
+                    }
+                    atomic_move_noreplace_with_group_fallback_cancel(
+                        &src_abs,
+                        &dst_abs,
+                        perms_ref,
+                        chown_group_ref,
+                        Some(&cancel_c),
+                    )
+                }
+                Err(e) => Err(e),
             };
-            if let Err(e) = move_res {
-                return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups));
-            }
+            let (_, actual_dst) = match move_res {
+                Ok(res) => res,
+                Err(e) => return Err(fail_with_rollback(e, &transferred_pairs, &staged_backups)),
+            };
+            dst_abs = actual_dst;
             transferred_pairs.push((src_abs.clone(), dst_abs.clone()));
             files_moved += 1;
 
@@ -495,6 +647,13 @@ pub(super) async fn transfer_target_files_on_disk(
             let new_stem = dst_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let dst_parent = dst_abs.parent().unwrap_or(&dest_dir);
             for sc in sidecars {
+                if cancel_c.is_cancelled() {
+                    return Err(fail_with_rollback(
+                        CoreError::Conflict("Target move cancelled".to_string()),
+                        &transferred_pairs,
+                        &staged_backups,
+                    ));
+                }
                 if ensure_within_root(&old_root, &sc).is_err() {
                     continue;
                 }
@@ -506,39 +665,101 @@ pub(super) async fn transfer_target_files_on_disk(
                     continue;
                 }
                 let sc_same = is_case_only_same_file(&sc, &sc_dst);
+                let mut sc_staged_bak = false;
                 if !sc_same && std::fs::symlink_metadata(&sc_dst).is_ok() {
                     // Stage backup if owned by the replaced target; otherwise never overwrite
                     // an unrelated existing sidecar.
-                    if !matches!(
-                        try_stage_replaced_backup(
-                            &sc_dst,
-                            &replaced_owned_canon,
-                            replaced_root_path.as_ref(),
-                            &mut staged_backups,
-                        ),
-                        StageBackupResult::Staged
+                    match try_stage_replaced_backup(
+                        &sc_dst,
+                        &replaced_owned_canon,
+                        &replaced_owned_paths,
+                        replaced_root_path.as_ref(),
+                        &mut staged_backups,
                     ) {
-                        continue;
+                        StageBackupResult::Staged => sc_staged_bak = true,
+                        StageBackupResult::NotOwned => continue,
+                        StageBackupResult::RenameFailed(e) => {
+                            tracing::warn!(
+                                source = %sc.display(),
+                                dest = %sc_dst.display(),
+                                error = %e,
+                                "Failed staging backup for replaced sidecar during relocation"
+                            );
+                            continue;
+                        }
                     }
                 }
-                let sc_move_res = if sc_same {
-                    atomic_transfer_file_with_group_fallback(
-                        &sc,
-                        &sc_dst,
-                        TransferMode::Move,
-                        perms_ref,
-                        chown_group_ref,
-                    )
-                } else {
-                    atomic_move_noreplace_with_group_fallback(
-                        &sc,
-                        &sc_dst,
-                        perms_ref,
-                        chown_group_ref,
-                    )
+                let sc_move_res = match atomic_move_noreplace_with_group_fallback_cancel(
+                    &sc,
+                    &sc_dst,
+                    perms_ref,
+                    chown_group_ref,
+                    Some(&cancel_c),
+                ) {
+                    Ok(res) => Ok(res),
+                    Err(CoreError::Conflict(_)) if sc_same && !cancel_c.is_cancelled() => {
+                        match try_stage_replaced_backup(
+                            &sc_dst,
+                            &replaced_owned_canon,
+                            &replaced_owned_paths,
+                            replaced_root_path.as_ref(),
+                            &mut staged_backups,
+                        ) {
+                            StageBackupResult::Staged => {
+                                sc_staged_bak = true;
+                                atomic_move_noreplace_with_group_fallback_cancel(
+                                    &sc,
+                                    &sc_dst,
+                                    perms_ref,
+                                    chown_group_ref,
+                                    Some(&cancel_c),
+                                )
+                            }
+                            StageBackupResult::NotOwned => continue,
+                            StageBackupResult::RenameFailed(e) => {
+                                tracing::warn!(
+                                    source = %sc.display(),
+                                    dest = %sc_dst.display(),
+                                    error = %e,
+                                    "Failed staging backup for replaced sidecar during relocation"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
                 };
-                if sc_move_res.is_ok() {
-                    transferred_pairs.push((sc, sc_dst));
+                match sc_move_res {
+                    Ok((_, actual_sc_dst)) => transferred_pairs.push((sc, actual_sc_dst)),
+                    Err(e) => {
+                        // Never leave a just-staged replaced sidecar backup orphaned on retry failure.
+                        if sc_staged_bak
+                            && let Some((bak, orig, rep_root)) = staged_backups.pop()
+                            && let Err(restore_err) =
+                                atomic_move_noreplace_with_group_fallback(&bak, &orig, None, None)
+                        {
+                            tracing::error!(
+                                backup = %bak.display(),
+                                orig = %orig.display(),
+                                error = %restore_err,
+                                "Failed restoring replaced sidecar backup after sidecar move error"
+                            );
+                            staged_backups.push((bak, orig, rep_root));
+                        }
+                        if cancel_c.is_cancelled() {
+                            return Err(fail_with_rollback(
+                                CoreError::Conflict("Target move cancelled".to_string()),
+                                &transferred_pairs,
+                                &staged_backups,
+                            ));
+                        }
+                        tracing::warn!(
+                            source = %sc.display(),
+                            dest = %sc_dst.display(),
+                            error = %e,
+                            "Failed moving sidecar during target relocation"
+                        );
+                    }
                 }
             }
 
@@ -558,11 +779,11 @@ pub(super) async fn transfer_target_files_on_disk(
                     if let Some(nf) = new_folder {
                         updated_standalone_folder_path = Some(nf);
                     }
-                    if let Some(leaf) = dst_abs.file_name().and_then(|n| n.to_str())
-                        && leaf != rel_path
-                    {
-                        updated_rel_paths.push((file_id, leaf.to_string()));
-                    }
+                }
+                if let Some(leaf) = dst_abs.file_name().and_then(|n| n.to_str())
+                    && leaf != rel_path
+                {
+                    updated_rel_paths.push((file_id, leaf.to_string()));
                 }
             } else if let Ok(new_rel) = dst_abs.strip_prefix(&dest_dir)
                 && let Ok(norm) = normalize_rel_path(new_rel)

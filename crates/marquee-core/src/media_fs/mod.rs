@@ -53,12 +53,13 @@ pub use recycle_bin::{
 };
 pub(crate) use permissions::{
     apply_file_permissions, apply_group_ownership, create_dir_all_with_perms,
-    parse_safe_unix_mode, resolve_chown_group,
+    create_dir_all_with_perms_and_group, parse_safe_unix_mode, resolve_chown_group,
 };
 #[cfg(unix)]
 pub(crate) use permissions::resolve_unix_gid;
 pub use transfer::{
-    TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback, atomic_transfer_file,
+    TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback,
+    atomic_move_noreplace_with_group_fallback_cancel, atomic_transfer_file,
     atomic_transfer_file_with_fallback, atomic_transfer_file_with_group_fallback,
     is_case_only_same_file,
 };

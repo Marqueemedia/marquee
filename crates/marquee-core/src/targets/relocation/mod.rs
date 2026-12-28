@@ -200,17 +200,38 @@ impl TargetService {
             )
             .await
             .unwrap_or_else(|_| plan.dest_target_dir.clone());
-            let owned_dest_paths: Vec<PathBuf> = plan
-                .owned_files
+            let updated_rel_map: std::collections::HashMap<i64, &str> = transfer
+                .updated_rel_paths
                 .iter()
-                .map(|f| {
-                    if transfer.is_standalone {
+                .map(|(fid, rel)| (*fid, rel.as_str()))
+                .collect();
+            let mut owned_dest_paths: Vec<PathBuf> = Vec::with_capacity(plan.owned_files.len() * 2);
+            for f in &plan.owned_files {
+                let eff_rel = updated_rel_map
+                    .get(&f.id)
+                    .copied()
+                    .unwrap_or(f.relative_path.as_str());
+                if req.move_files {
+                    owned_dest_paths.push(if transfer.is_standalone {
                         effective_dest_dir.clone()
                     } else {
-                        effective_dest_dir.join(&f.relative_path)
-                    }
-                })
-                .collect();
+                        effective_dest_dir.join(eff_rel)
+                    });
+                } else {
+                    // When `move_files == false`, surviving files may still live at `old_target_dir`
+                    // or already reside at `effective_dest_dir` — protect both.
+                    owned_dest_paths.push(if transfer.is_standalone {
+                        plan.old_target_dir.clone()
+                    } else {
+                        plan.old_target_dir.join(&f.relative_path)
+                    });
+                    owned_dest_paths.push(if transfer.is_standalone {
+                        effective_dest_dir.clone()
+                    } else {
+                        effective_dest_dir.join(eff_rel)
+                    });
+                }
+            }
             post_commit_move_cleanup(
                 &plan.cfg,
                 plan.replaced_target,
@@ -219,8 +240,9 @@ impl TargetService {
                 owned_dest_paths,
                 plan.old_target_dir,
                 plan.old_root_path,
-                plan.dest_target_dir,
+                effective_dest_dir,
                 req.move_files,
+                transfer.is_standalone,
             )
             .await;
         }

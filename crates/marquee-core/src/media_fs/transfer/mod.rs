@@ -11,6 +11,7 @@ mod copy_and_fallback;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::copy_and_fallback::{
@@ -77,7 +78,7 @@ pub fn atomic_transfer_file(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<TransferOutcome, CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, None, false, false)
+    atomic_transfer_file_inner(src, dest, mode, perms, None, false, false, None)
         .map(|(outcome, _)| outcome)
 }
 
@@ -90,7 +91,7 @@ pub fn atomic_transfer_file_with_fallback(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, None, true, false)
+    atomic_transfer_file_inner(src, dest, mode, perms, None, true, false, None)
 }
 
 /// Variant of [`atomic_transfer_file_with_fallback`] that also applies optional best-effort
@@ -103,7 +104,7 @@ pub fn atomic_transfer_file_with_group_fallback(
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
-    atomic_transfer_file_inner(src, dest, mode, perms, chown_group, true, false)
+    atomic_transfer_file_inner(src, dest, mode, perms, chown_group, true, false, None)
 }
 
 /// Non-overwriting move variant used by Organize Phase 2 so a TOCTOU destination collision can
@@ -114,7 +115,49 @@ pub fn atomic_move_noreplace_with_group_fallback(
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
-    atomic_transfer_file_inner(src, dest, TransferMode::Move, perms, chown_group, true, true)
+    atomic_transfer_file_inner(src, dest, TransferMode::Move, perms, chown_group, true, true, None)
+}
+
+/// Non-overwriting move variant that also honors a [`CancellationToken`] during chunked
+/// cross-device (`EXDEV`) copies so large relocations can abort cleanly and drop temp files.
+pub fn atomic_move_noreplace_with_group_fallback_cancel(
+    src: &Path,
+    dest: &Path,
+    perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
+    cancel: Option<&CancellationToken>,
+) -> Result<(TransferOutcome, PathBuf), CoreError> {
+    atomic_transfer_file_inner(
+        src,
+        dest,
+        TransferMode::Move,
+        perms,
+        chown_group,
+        true,
+        true,
+        cancel,
+    )
+}
+
+/// Applies file permissions and group ownership only when the target is not a shared hardlink
+/// (`nlink <= 1`) so moving a seeding torrent's hardlink never mutates the shared inode.
+fn apply_moved_perms_if_unshared(
+    path: &Path,
+    perms: Option<(&str, &str)>,
+    chown_group: Option<&str>,
+) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.nlink() > 1 {
+            return;
+        }
+    }
+    apply_file_permissions(path, perms);
+    apply_group_ownership(path, chown_group);
 }
 
 /// Returns `true` when `a` and `b` refer to the same file path (including case-only aliases on
@@ -164,6 +207,7 @@ fn is_distinct_hardlink(a: &Path, b: &Path) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn atomic_transfer_file_inner(
     src: &Path,
     dest: &Path,
@@ -172,6 +216,7 @@ fn atomic_transfer_file_inner(
     chown_group: Option<&str>,
     allow_enametoolong_fallback: bool,
     noreplace: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(TransferOutcome, PathBuf), CoreError> {
     ensure_regular_non_symlink_file(src, "transfer source")?;
 
@@ -254,8 +299,7 @@ fn atomic_transfer_file_inner(
                 )));
             }
             let _ = sync_parent_dir(&tmp);
-            apply_file_permissions(dest, perms);
-            apply_group_ownership(dest, chown_group);
+            apply_moved_perms_if_unshared(dest, perms, chown_group);
             return Ok((TransferOutcome::Moved, dest.to_path_buf()));
         }
         let final_dest_res = if noreplace {
@@ -280,8 +324,7 @@ fn atomic_transfer_file_inner(
                 return Err(err);
             }
         };
-        apply_file_permissions(&final_dest, perms);
-        apply_group_ownership(&final_dest, chown_group);
+        apply_moved_perms_if_unshared(&final_dest, perms, chown_group);
         return Ok((TransferOutcome::Moved, final_dest));
     }
 
@@ -300,8 +343,7 @@ fn atomic_transfer_file_inner(
             ))
         })?;
         let _ = sync_parent_dir(src);
-        apply_file_permissions(dest, perms);
-        apply_group_ownership(dest, chown_group);
+        apply_moved_perms_if_unshared(dest, perms, chown_group);
         return Ok((TransferOutcome::Moved, dest.to_path_buf()));
     }
 
@@ -341,6 +383,7 @@ fn atomic_transfer_file_inner(
                     allow_enametoolong_fallback,
                     perms,
                     chown_group,
+                    cancel,
                 )?;
                 let outcome = if reflinked {
                     TransferOutcome::Reflinked
@@ -359,6 +402,7 @@ fn atomic_transfer_file_inner(
                 allow_enametoolong_fallback,
                 perms,
                 chown_group,
+                cancel,
             )?;
             let outcome = if reflinked {
                 TransferOutcome::Reflinked
@@ -394,6 +438,7 @@ fn atomic_transfer_file_inner(
                                 perms,
                                 chown_group,
                                 true,
+                                cancel,
                             )?,
                             Err(e2) => {
                                 return Err(format_rename_error(
@@ -416,6 +461,7 @@ fn atomic_transfer_file_inner(
                     perms,
                     chown_group,
                     noreplace,
+                    cancel,
                 )?,
                 Err(e) => {
                     return Err(format_rename_error("Failed moving", src, &move_dest, &e));
@@ -428,8 +474,7 @@ fn atomic_transfer_file_inner(
     // Never chmod/chown a hardlinked file: mutating its shared inode can break seeding
     // torrent clients. Copied/reflinked files already received `fchmod`/`fchown` on the temp FD.
     if outcome == TransferOutcome::Moved {
-        apply_file_permissions(&final_dest, perms);
-        apply_group_ownership(&final_dest, chown_group);
+        apply_moved_perms_if_unshared(&final_dest, perms, chown_group);
     }
     Ok((outcome, final_dest))
 }
@@ -570,7 +615,7 @@ mod tests {
         assert!(verify_copied_length(&src, 100, 100).is_ok());
 
         let actual =
-            cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true, None, None, false).unwrap();
+            cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true, None, None, false, None).unwrap();
         assert_eq!(actual, dest);
         assert!(!src.exists());
         assert_eq!(
@@ -589,14 +634,14 @@ mod tests {
         std::fs::hard_link(&lower, &upper).unwrap();
 
         // `noreplace = true` must reject and restore `lower`.
-        let err = atomic_transfer_file_inner(&lower, &upper, TransferMode::Move, None, None, false, true);
+        let err = atomic_transfer_file_inner(&lower, &upper, TransferMode::Move, None, None, false, true, None);
         assert!(matches!(err, Err(CoreError::Conflict(_))));
         assert!(lower.exists());
         assert!(upper.exists());
 
         // `noreplace = false` must unlink `lower` without leaking `.marquee-tmp-*`.
         let (outcome, actual) =
-            atomic_transfer_file_inner(&lower, &upper, TransferMode::Move, None, None, false, false)
+            atomic_transfer_file_inner(&lower, &upper, TransferMode::Move, None, None, false, false, None)
                 .unwrap();
         assert_eq!(outcome, TransferOutcome::Moved);
         assert_eq!(actual, upper);
@@ -619,7 +664,7 @@ mod tests {
         let tmp_copy = tmp.path().join(".marquee-tmp-fail");
         std::fs::write(&dest, b"existing-movie").unwrap();
 
-        let err = cross_device_copy_and_unlink(&missing_src, &tmp_copy, &dest, true, None, None, false);
+        let err = cross_device_copy_and_unlink(&missing_src, &tmp_copy, &dest, true, None, None, false, None);
         assert!(err.is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"existing-movie");
         assert!(!tmp_copy.exists());
@@ -667,5 +712,79 @@ mod tests {
         assert!(atomic_move_noreplace_with_group_fallback(&src, &dest, None, None).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"existing");
         assert_eq!(std::fs::read(&src).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_hardlinked_inode_preserves_shared_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("seed.mkv");
+        let src = tmp.path().join("src.mkv");
+        let dest = tmp.path().join("dest.mkv");
+        std::fs::write(&seed, b"video").unwrap();
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::hard_link(&seed, &src).unwrap();
+
+        let (outcome, _) =
+            atomic_move_noreplace_with_group_fallback(&src, &dest, Some(("0775", "0666")), None)
+                .unwrap();
+        assert_eq!(outcome, TransferOutcome::Moved);
+        let mode = std::fs::metadata(&seed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "moving a hardlink must not mutate the shared inode's mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_move_noreplace_case_differing_distinct_hardlinks_returns_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_lower = tmp.path().join("dune (2021)");
+        let dir_upper = tmp.path().join("Dune (2021)");
+        std::fs::create_dir_all(&dir_lower).unwrap();
+        std::fs::create_dir_all(&dir_upper).unwrap();
+        let src = dir_lower.join("Dune.mkv");
+        let dst = dir_upper.join("Dune.mkv");
+        std::fs::write(&src, b"video").unwrap();
+        std::fs::hard_link(&src, &dst).unwrap();
+
+        // Only applies on case-sensitive filesystems where both directories coexist.
+        if dir_lower.exists() && dir_upper.exists() && src.exists() && dst.exists() {
+            let err = atomic_move_noreplace_with_group_fallback(&src, &dst, None, None)
+                .expect_err("noreplace must reject distinct hardlink at case-differing path");
+            assert!(matches!(err, CoreError::Conflict(_)));
+            assert!(src.exists(), "source hardlink must be restored on conflict");
+            assert!(dst.exists(), "destination hardlink must remain untouched");
+        }
+    }
+
+    #[test]
+    fn cancellable_copy_aborts_when_token_pre_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        let dest = tmp.path().join("dest.mkv");
+        let temp_file = tmp.path().join(".marquee-tmp-cancel");
+        std::fs::write(&src, b"video-payload").unwrap();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = copy_and_fallback::cross_device_copy_and_unlink(
+            &src,
+            &temp_file,
+            &dest,
+            false,
+            None,
+            None,
+            true,
+            Some(&cancel),
+        )
+        .expect_err("cancelled copy must return Conflict");
+        assert!(matches!(err, CoreError::Conflict(_)));
+        assert!(src.exists());
+        assert!(!dest.exists());
+        assert!(!temp_file.exists());
     }
 }

@@ -6,8 +6,10 @@
 //! Invariants: applies `fchmod`/`fchown` on the open temp FD before rename, verifies copied byte
 //! length, and syncs parent directory before unlinking source on `EXDEV` moves.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::super::os_primitives::{
@@ -193,13 +195,49 @@ pub(super) fn verify_copied_length(
     Ok(())
 }
 
+fn copy_cancellable(
+    src_file: &mut std::fs::File,
+    tmp_file: &mut std::fs::File,
+    src: &Path,
+    tmp: &Path,
+    cancel: &CancellationToken,
+) -> Result<u64, CoreError> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Conflict("Transfer cancelled".to_string()));
+        }
+        let n = src_file.read(&mut buf).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed reading source '{}' during copy: {e}",
+                src.display()
+            ))
+        })?;
+        if n == 0 {
+            return Ok(total);
+        }
+        tmp_file.write_all(&buf[..n]).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed writing temp '{}' during copy: {e}",
+                tmp.display()
+            ))
+        })?;
+        total += n as u64;
+    }
+}
+
 fn copy_to_tmp_verified(
     src: &Path,
     tmp: &Path,
     sync_file: bool,
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(u64, bool), CoreError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Conflict("Transfer cancelled".to_string()));
+    }
     let mut src_file = open_regular_file_nofollow(src).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed opening source '{}' for copy: {e}",
@@ -238,6 +276,9 @@ fn copy_to_tmp_verified(
             })?
             .len();
         (cloned_len, true)
+    } else if let Some(token) = cancel {
+        let n = copy_cancellable(&mut src_file, &mut tmp_file, src, tmp, token)?;
+        (n, false)
     } else {
         let n = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
@@ -249,6 +290,9 @@ fn copy_to_tmp_verified(
         (n, false)
     };
     verify_copied_length(src, expected_len, copied)?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Conflict("Transfer cancelled".to_string()));
+    }
     // Apply target mode and group ownership on the open temp FD before rename (zero TOCTOU window).
     fapply_file_perms_and_group(&tmp_file, perms, chown_group);
     if sync_file {
@@ -262,6 +306,7 @@ fn copy_to_tmp_verified(
     Ok((copied, reflinked))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn copy_to_tmp_and_rename(
     src: &Path,
     tmp: &Path,
@@ -270,8 +315,9 @@ pub(super) fn copy_to_tmp_and_rename(
     allow_enametoolong_fallback: bool,
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(PathBuf, bool), CoreError> {
-    let (_, reflinked) = copy_to_tmp_verified(src, tmp, sync_file, perms, chown_group)?;
+    let (_, reflinked) = copy_to_tmp_verified(src, tmp, sync_file, perms, chown_group, cancel)?;
     let actual = rename_with_retry_and_fallback(
         tmp,
         dest,
@@ -281,6 +327,7 @@ pub(super) fn copy_to_tmp_and_rename(
     Ok((actual, reflinked))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn cross_device_copy_and_unlink(
     src: &Path,
     tmp: &Path,
@@ -289,6 +336,7 @@ pub(super) fn cross_device_copy_and_unlink(
     perms: Option<(&str, &str)>,
     chown_group: Option<&str>,
     noreplace: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<PathBuf, CoreError> {
     if noreplace && std::fs::symlink_metadata(dest).is_ok() {
         return Err(CoreError::Conflict(format!(
@@ -297,10 +345,21 @@ pub(super) fn cross_device_copy_and_unlink(
         )));
     }
 
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Conflict("Transfer cancelled".to_string()));
+    }
+
     // Copy & fsync into temp BEFORE staging any backup of `dest` so an existing file stays
     // visible at its real path for the entire duration of a slow cross-device copy and is
     // untouched if the copy fails or the process crashes mid-copy.
-    copy_to_tmp_verified(src, tmp, true, perms, chown_group)?;
+    if let Err(err) = copy_to_tmp_verified(src, tmp, true, perms, chown_group, cancel) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(CoreError::Conflict("Transfer cancelled".to_string()));
+    }
 
     let mut existing_backup: Option<PathBuf> = None;
     if !noreplace

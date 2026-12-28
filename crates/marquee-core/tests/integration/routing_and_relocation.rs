@@ -2130,6 +2130,219 @@ async fn relocation_blocks_submitting_and_relocating_downloads_on_moving_and_rep
     assert_eq!(final_view.files.len(), 1);
 }
 
+#[tokio::test]
+async fn standalone_move_files_false_replace_preserves_surviving_file_and_sidecars() {
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "SoloFilm", "777111").await;
+
+    let file_path = std::path::PathBuf::from(&rf_a.path).join("SoloFilm (2024).mkv");
+    let sc_path = std::path::PathBuf::from(&rf_a.path).join("SoloFilm (2024).en.srt");
+    std::fs::write(&file_path, b"solo-movie-bytes").unwrap();
+    std::fs::write(&sc_path, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+
+    let t_a = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "SoloFilm (2024).mkv".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_target(
+            t_a.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let t_b = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "4K".to_string(),
+            folder_path: "SoloFilm (2024) - Old.mkv".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    // Simulate a duplicate/pre-existing target pointing at the same standalone movie file.
+    {
+        use marquee_db::entities::version_targets;
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::sea_query::Expr;
+        let rep_id = t_b.summary.id.as_i64();
+        let src_file_row = rt
+            .targets
+            .get_target(t_a.summary.id)
+            .await
+            .unwrap()
+            .files[0]
+            .clone();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    version_targets::Entity::update_many()
+                        .col_expr(
+                            version_targets::Column::FolderPath,
+                            Expr::value("SoloFilm (2024).mkv"),
+                        )
+                        .filter(version_targets::Column::Id.eq(rep_id))
+                        .exec(tx)
+                        .await?;
+                    marquee_db::entities::media_files::ActiveModel {
+                        version_target_id: sea_orm::Set(rep_id),
+                        relative_path: sea_orm::Set(src_file_row.relative_path),
+                        size_bytes: sea_orm::Set(src_file_row.size_bytes),
+                        discovered_at: sea_orm::Set(chrono::Utc::now().fixed_offset()),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    rt.targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: t_a.summary.id,
+                dest_library_id: lib_a.id,
+                dest_root_folder_id: rf_a.id,
+                dest_folder_path: Some("SoloFilm (2024).mkv".to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: t_b.summary.id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("standalone move_files: false ReplaceExisting succeeds");
+
+    assert!(
+        file_path.exists(),
+        "surviving standalone movie file must NEVER be deleted by ReplaceExisting cleanup"
+    );
+    assert!(
+        sc_path.exists(),
+        "surviving standalone movie sidecar must NEVER be deleted by ReplaceExisting cleanup"
+    );
+    let _ = (lib_b, rf_b);
+}
+
+#[tokio::test]
+async fn standalone_movie_renamed_dest_folder_updates_relative_path() {
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "Inception", "27205").await;
+
+    let src = std::path::PathBuf::from(&rf_a.path).join("Inception (2010).mkv");
+    std::fs::write(&src, b"inception-bytes").unwrap();
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "Inception (2010).mkv".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_target(
+            target.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let moved = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: lib_b.id,
+                dest_root_folder_id: rf_b.id,
+                dest_folder_path: Some("Inception (2010) - 4K.mkv".to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("standalone rename move succeeds");
+    assert_eq!(moved.new_folder_path, "Inception (2010) - 4K.mkv");
+
+    let after = rt.targets.get_target(target.summary.id).await.unwrap();
+    assert_eq!(after.files.len(), 1);
+    assert_eq!(
+        after.files[0].relative_path,
+        "Inception (2010) - 4K.mkv",
+        "media_files.relative_path must follow renamed standalone dest_folder_path"
+    );
+    assert!(std::path::PathBuf::from(&rf_b.path).join("Inception (2010) - 4K.mkv").exists());
+}
+
+
 
 
 
