@@ -158,6 +158,8 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/settings/auth/providers/{provider}/users/{external_id}"),
     ("PUT", "/api/v1/settings/email"),
     ("POST", "/api/v1/settings/email/test"),
+    ("GET", "/api/v1/system/backups/{filename}/download"),
+    ("DELETE", "/api/v1/system/backups/{filename}"),
     ("POST", "/api/v1/system/backups/{filename}/restore"),
     ("POST", "/api/v1/system/backups/{filename}/stage-db-restore"),
     ("DELETE", "/api/v1/system/backups/staged-db-restore"),

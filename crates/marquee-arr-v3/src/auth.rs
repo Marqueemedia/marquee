@@ -36,6 +36,11 @@ pub struct ArrClientIp(pub IpAddr);
 /// Returns `true` if the failed attempt is within quota (`401`), or `false` when the IP
 /// has exceeded the failed-credential limit (`429 Too Many Requests`).
 pub trait FailedCredentialLimiter: Send + Sync {
+    fn is_blocked(
+        &self,
+        client_ip: Option<IpAddr>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+
     fn record_failure(
         &self,
         client_ip: Option<IpAddr>,
@@ -110,6 +115,20 @@ pub(crate) async fn arr_v3_auth_middleware(
             let attempted = query_pair.is_some();
             ("query", attempted, query_pair.filter(|s| !s.is_empty()))
         };
+
+    if attempted_credential
+        && let Some(ref limiter) = auth_state.failure_limiter
+        && limiter.is_blocked(client_ip).await
+    {
+        tracing::warn!(
+            method = %method,
+            path = %path,
+            auth_source,
+            client_ip = ?client_ip,
+            "arr_v3 request blocked by pre-auth failed-credential cooldown"
+        );
+        return too_many_requests_response();
+    }
 
     let Some(raw_key) = extracted_key else {
         tracing::warn!(

@@ -251,7 +251,7 @@ async fn get_config(
     path = "/media-management/config",
     tag = "MediaManagement",
     request_body = MediaManagementConfig,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Media management config updated", body = MediaManagementConfig),
         (status = 400, description = "Validation error", body = ErrorEnvelope),

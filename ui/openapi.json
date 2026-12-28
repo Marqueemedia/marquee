@@ -13493,12 +13493,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14593,12 +14587,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -24197,17 +24185,21 @@
         "responses": {
           "204": {
             "description": "Backup deleted"
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings (and Admin + system.users for SQLite snapshots)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -24256,7 +24248,7 @@
             }
           },
           "403": {
-            "description": "Insufficient permissions (SQLite snapshots require Admin with system.settings and system.users)",
+            "description": "Requires interactive Admin session with system.settings and system.users",
             "content": {
               "application/json": {
                 "schema": {
@@ -24279,12 +24271,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }

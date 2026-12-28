@@ -26611,6 +26611,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Requires interactive session with system.settings (and Admin + system.users for SQLite snapshots) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     download_backup: {
@@ -26643,7 +26652,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Insufficient permissions (SQLite snapshots require Admin with system.settings and system.users) */
+            /** @description Requires interactive Admin session with system.settings and system.users */
             403: {
                 headers: {
                     [name: string]: unknown;

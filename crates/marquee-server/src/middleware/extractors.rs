@@ -52,6 +52,52 @@ fn finalize_auth(parts: &Parts, principal: AuthPrincipal) -> AuthUser {
     AuthUser(principal)
 }
 
+pub async fn reject_if_credential_rate_limited(
+    state: &ServerState,
+    req_ctx: Option<&RequestContext>,
+    auth_source: &'static str,
+    path: &str,
+) -> Result<(), ApiError> {
+    let client_ip = req_ctx.and_then(|c| c.client_ip);
+    let limiter = if auth_source == "cookie" {
+        &state.cookie_failure_limiter
+    } else {
+        &state.api_key_failure_limiter
+    };
+    if limiter.is_blocked(client_ip).await {
+        tracing::warn!(
+            auth_source,
+            client_ip = ?client_ip,
+            path,
+            "request rejected by pre-auth failed-credential cooldown"
+        );
+        let ip_str = req_ctx.and_then(RequestContext::client_ip_string);
+        let ua = req_ctx.and_then(|c| c.user_agent.clone());
+        let event_type = if auth_source == "cookie" {
+            "security.cookie_rate_limited"
+        } else {
+            "security.api_key_rate_limited"
+        };
+        state
+            .record_security_audit(
+                None,
+                event_type,
+                ip_str,
+                ua,
+                json!({
+                    "auth_source": auth_source,
+                    "path": path,
+                    "cooldown": true,
+                }),
+            )
+            .await;
+        return Err(ApiError::TooManyRequests(
+            "Too many failed authentication attempts; please try again later".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn check_failed_credential_rate_limit(
     state: &ServerState,
     req_ctx: Option<&RequestContext>,
@@ -113,6 +159,8 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
             .unwrap_or_else(|| parts.uri.path().to_string());
 
         if parts.headers.contains_key(API_KEY_HEADER_NAME) {
+            reject_if_credential_rate_limited(state, req_ctx.as_ref(), "x-api-key", &req_path)
+                .await?;
             let Some(raw) = extract_api_key_header(&parts.headers) else {
                 tracing::warn!(
                     auth_source = "x-api-key",
@@ -159,6 +207,7 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         }
 
         if has_bearer_authorization_header(&parts.headers) {
+            reject_if_credential_rate_limited(state, req_ctx.as_ref(), "bearer", &req_path).await?;
             let Some(token) = extract_bearer_token(&parts.headers) else {
                 tracing::warn!(auth_source = "bearer", "rejected empty Bearer token");
                 return Err(check_failed_credential_rate_limit(
@@ -205,6 +254,7 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         let Some(cookie) = jar.get(SESSION_COOKIE_NAME) else {
             return Err(ApiError::Unauthorized("Authentication required".to_string()));
         };
+        reject_if_credential_rate_limited(state, req_ctx.as_ref(), "cookie", &req_path).await?;
         let principal = match state.runtime.auth.authenticate_session(cookie.value()).await {
             Ok(p) => p,
             Err(marquee_core::CoreError::Unauthorized(msg)) => {
@@ -257,7 +307,32 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                 false
             };
             if !live_matches {
-                let _ = state.runtime.auth.logout(cookie.value()).await;
+                // Tombstone and evict the session in memory immediately so replaying the cookie
+                // fails closed right away, then offload the DB session row deletion to a bounded
+                // background task so HTTP GET handlers never synchronously execute a `write_tx`.
+                if let Some(ref token_hash) = principal.session_token_hash {
+                    state
+                        .runtime
+                        .auth
+                        .sessions()
+                        .revoke_token_hash_immediately(token_hash.clone())
+                        .await;
+                } else {
+                    state
+                        .runtime
+                        .auth
+                        .sessions()
+                        .invalidate_user(principal.user_id)
+                        .await;
+                }
+                if let Ok(permit) = state.security_audit_semaphore.clone().try_acquire_owned() {
+                    let auth = state.runtime.auth.clone();
+                    let raw_cookie = cookie.value().to_string();
+                    state.runtime.tasks.spawn(async move {
+                        let _permit = permit;
+                        let _ = auth.logout(&raw_cookie).await;
+                    });
+                }
                 tracing::warn!(
                     user_id = %principal.user_id,
                     is_trusted,

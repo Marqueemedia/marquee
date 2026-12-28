@@ -189,7 +189,7 @@ pub(crate) fn extract_forward_auth_headers(
 
 /// Returns `true` for interactive/session-only mutation paths where an attacker must NOT be
 /// able to bypass CSRF validation by injecting an arbitrary `X-Api-Key` or `Bearer` header.
-fn is_session_only_mutation_path(raw_path: &str) -> bool {
+fn is_session_only_mutation_path(method: &Method, raw_path: &str) -> bool {
     let path = raw_path.strip_prefix("/api/v1").unwrap_or(raw_path);
     matches!(
         path,
@@ -216,7 +216,10 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/account/request-preferences"
             | "/import-lists/multi-user-sharing"
             | "/calendar/feed-token/rotate"
+            | "/media-management/config"
+            | "/media-management/recycle-bin/cleanup"
             | "/media-servers/plex/pin"
+            | "/schedules/config_backup/run"
             | "/settings/auth"
             | "/settings/email"
             | "/settings/requests"
@@ -236,6 +239,7 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
         || path.starts_with("/system/outbox/dead")
         || (path.starts_with("/import-lists/providers/")
             && (path.ends_with("/oauth/start") || path.ends_with("/oauth/poll")))
+        || (*method == Method::DELETE && path.starts_with("/system/backups/"))
         || (path.starts_with("/system/backups/")
             && (path.ends_with("/restore") || path.ends_with("/stage-db-restore")))
 }
@@ -262,7 +266,7 @@ pub async fn csrf_guard_middleware(
         .map(|u| u.0.path().to_string())
         .unwrap_or_else(|| inner_path.clone());
     let req_ctx = req.extensions().get::<RequestContext>().cloned();
-    let is_cookie_only_auth_endpoint = is_session_only_mutation_path(&inner_path);
+    let is_cookie_only_auth_endpoint = is_session_only_mutation_path(req.method(), &inner_path);
 
     if !is_cookie_only_auth_endpoint
         && (extract_api_key_header(req.headers()).is_some()
@@ -448,32 +452,66 @@ mod tests {
     #[test]
     fn session_only_mutation_path_covers_all_import_list_oauth_providers() {
         assert!(is_session_only_mutation_path(
+            &Method::POST,
             "/import-lists/providers/trakt/oauth/start"
         ));
         assert!(is_session_only_mutation_path(
+            &Method::POST,
             "/import-lists/providers/trakt/oauth/poll"
         ));
         assert!(is_session_only_mutation_path(
+            &Method::POST,
             "/api/v1/import-lists/providers/tmdb/oauth/start"
         ));
         assert!(is_session_only_mutation_path(
+            &Method::POST,
             "/api/v1/import-lists/providers/mdblist/oauth/poll"
         ));
         assert!(!is_session_only_mutation_path(
+            &Method::POST,
             "/import-lists/providers/trakt/browse"
         ));
         assert!(is_session_only_mutation_path(
+            &Method::PUT,
             "/import-lists/multi-user-sharing"
         ));
-        assert!(is_session_only_mutation_path("/account/lists"));
+        assert!(is_session_only_mutation_path(&Method::POST, "/account/lists"));
         assert!(is_session_only_mutation_path(
+            &Method::PUT,
             "/api/v1/account/lists/shared/42/visibility"
         ));
         assert!(is_session_only_mutation_path(
+            &Method::POST,
             "/api/v1/account/lists/providers/trakt/oauth/start"
         ));
-        assert!(is_session_only_mutation_path("/settings/requests"));
-        assert!(is_session_only_mutation_path("/api/v1/settings/requests"));
+        assert!(is_session_only_mutation_path(
+            &Method::PUT,
+            "/settings/requests"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::PUT,
+            "/api/v1/settings/requests"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::PUT,
+            "/api/v1/media-management/config"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::POST,
+            "/api/v1/media-management/recycle-bin/cleanup"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::POST,
+            "/api/v1/schedules/config_backup/run"
+        ));
+        assert!(is_session_only_mutation_path(
+            &Method::DELETE,
+            "/api/v1/system/backups/snap.json"
+        ));
+        assert!(!is_session_only_mutation_path(
+            &Method::POST,
+            "/api/v1/system/backups"
+        ));
     }
 
     #[test]

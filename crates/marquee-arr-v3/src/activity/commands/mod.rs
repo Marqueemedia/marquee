@@ -18,7 +18,7 @@ use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use marquee_core::jobs::{
-    DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_RSS_SYNC,
+    DEDUP_CDH, DEDUP_LIBRARY_SCAN_ALL, DEDUP_RSS_SYNC,
     JOB_HOUSEKEEPING_PRUNING, is_library_job_kind, is_queue_job_kind, library_scan_dedup_key,
 };
 use marquee_core::{
@@ -648,18 +648,14 @@ pub async fn run_command(
                     Some(DEDUP_RSS_SYNC.to_string()),
                 ),
                 "Backup" => {
-                    // H-2: Non-admin callers with `system.settings` are restricted to config_json
-                    // backups so Arr commands cannot trigger full SQLite/PG dumps containing IAM secrets.
-                    let can_full_backup = principal.is_effective_admin()
-                        && principal.has_permission("system.settings")
-                        && principal.has_permission("system.users");
-                    let dedup = if !can_full_backup {
-                        base_payload.insert("kind".to_string(), json!("config_json"));
-                        "config_backup:config_json".to_string()
-                    } else {
-                        DEDUP_CONFIG_BACKUP.to_string()
-                    };
-                    (JOB_CONFIG_BACKUP, QueueClass::DiskIo, Some(dedup))
+                    // Arr v3 is API-key-only; always restrict Backup commands to `config_json`
+                    // so API keys cannot trigger full SQLite DB snapshots containing IAM data.
+                    base_payload.insert("kind".to_string(), json!("config_json"));
+                    (
+                        JOB_CONFIG_BACKUP,
+                        QueueClass::DiskIo,
+                        Some("config_backup:config_json".to_string()),
+                    )
                 }
                 _ => unreachable!(),
             };

@@ -202,6 +202,19 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
                 .map(|(_, v)| v.into_owned())
         });
         if let Some(raw_token) = query_token {
+            let req_ctx = parts.extensions.get::<RequestContext>().cloned();
+            let req_path = parts
+                .extensions
+                .get::<OriginalUri>()
+                .map(|u| u.0.path().to_string())
+                .unwrap_or_else(|| parts.uri.path().to_string());
+            crate::middleware::reject_if_credential_rate_limited(
+                state,
+                req_ctx.as_ref(),
+                "calendar_token",
+                &req_path,
+            )
+            .await?;
             let trimmed = raw_token.trim();
             if !trimmed.is_empty()
                 && let Some(user_id) = state
@@ -213,12 +226,6 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
                 tracing::Span::current().record("user_id", tracing::field::display(&user_id));
                 return Ok(Self(user_id));
             }
-            let req_ctx = parts.extensions.get::<RequestContext>().cloned();
-            let req_path = parts
-                .extensions
-                .get::<OriginalUri>()
-                .map(|u| u.0.path().to_string())
-                .unwrap_or_else(|| parts.uri.path().to_string());
             tracing::warn!(
                 auth_source = "calendar_token",
                 path = %req_path,

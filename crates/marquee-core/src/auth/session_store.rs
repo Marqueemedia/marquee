@@ -39,6 +39,7 @@ pub(crate) struct CachedSession {
 #[derive(Clone)]
 pub struct SessionStore {
     cache: Cache<String, CachedSession>,
+    revoked_hashes: Cache<String, ()>,
     invalidation_epoch: Arc<AtomicU64>,
     invalidation_lock: Arc<tokio::sync::RwLock<()>>,
     invalidations: broadcast::Sender<AuthInvalidation>,
@@ -53,10 +54,32 @@ impl SessionStore {
                 .time_to_live(Duration::from_secs(30))
                 .support_invalidation_closures()
                 .build(),
+            revoked_hashes: Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
             invalidation_lock: Arc::new(tokio::sync::RwLock::new(())),
             invalidations,
         }
+    }
+
+    /// Returns `true` when `token_hash` was tombstoned by an immediate in-memory revocation
+    /// (such as Forward-Auth mismatch on HTTP `GET` while DB deletion runs asynchronously).
+    pub async fn is_token_hash_revoked(&self, token_hash: &str) -> bool {
+        self.revoked_hashes.get(token_hash).await.is_some()
+    }
+
+    /// Atomically tombstones and evicts `token_hash`, bumps the epoch, and notifies SSE streams
+    /// so immediate replay fails closed even while DB row deletion completes asynchronously.
+    pub async fn revoke_token_hash_immediately(&self, token_hash: String) -> u64 {
+        let _guard = self.invalidation_lock.write().await;
+        self.revoked_hashes.insert(token_hash.clone(), ()).await;
+        self.cache.invalidate(&token_hash).await;
+        self.cache.run_pending_tasks().await;
+        let new_epoch = self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.invalidations.send(AuthInvalidation::Session { token_hash });
+        new_epoch
     }
 
     pub fn subscribe_invalidations(&self) -> broadcast::Receiver<AuthInvalidation> {

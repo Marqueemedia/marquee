@@ -156,8 +156,9 @@ pub(super) async fn trigger_backup(
             ));
         }
     }
-    // Non-Admin `system.settings` users cannot trigger or prune full SQLite DB backups.
-    let is_sqlite_admin = principal.is_effective_admin()
+    // Non-Admin or non-session callers cannot trigger or prune full SQLite DB backups.
+    let is_sqlite_admin = matches!(principal.auth_method, marquee_core::AuthMethod::Session)
+        && principal.is_effective_admin()
         && principal.has_permission("system.settings")
         && principal.has_permission("system.users");
     let kind = match requested_kind {
@@ -300,15 +301,10 @@ fn require_sqlite_backup_admin(
 ) -> Result<(), ApiError> {
     let is_sqlite = kind == Some(BackupKind::SqliteDatabase)
         || filename.trim().to_ascii_lowercase().ends_with(".sqlite");
-    if is_sqlite
-        && (!principal.is_effective_admin()
-            || !principal.has_permission("system.settings")
-            || !principal.has_permission("system.users"))
-    {
-        return Err(ApiError::Forbidden(
-            "Full SQLite database backups require Admin role with system.settings and system.users permissions"
-                .to_string(),
-        ));
+    if is_sqlite {
+        principal.require_admin_session()?;
+        principal.require_permission("system.settings")?;
+        principal.require_permission("system.users")?;
     }
     Ok(())
 }
@@ -318,20 +314,21 @@ fn require_sqlite_backup_admin(
     path = "/system/backups/{filename}/download",
     tag = "System",
     params(("filename" = String, Path, description = "Backup snapshot filename (.json or .sqlite)")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Stream backup JSON or SQLite snapshot file", content_type = "application/octet-stream", body = Vec<u8>),
         (status = 400, description = "Invalid backup filename", body = ErrorEnvelope),
-        (status = 403, description = "Insufficient permissions (SQLite snapshots require Admin with system.settings and system.users)", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive Admin session with system.settings and system.users", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn download_backup(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
     Path(filename): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
     require_sqlite_backup_admin(&principal, &filename, None)?;
     let (file, size_bytes, kind) = state.runtime.system.open_backup_file(&filename).await?;
     require_sqlite_backup_admin(&principal, &filename, Some(kind))?;
@@ -411,13 +408,16 @@ pub(super) async fn restore_backup_upload(
     path = "/system/backups/{filename}",
     tag = "System",
     params(("filename" = String, Path, description = "Backup snapshot filename")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Backup deleted"))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "Backup deleted"),
+        (status = 403, description = "Requires interactive session with system.settings (and Admin + system.users for SQLite snapshots)", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn delete_backup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    crate::middleware::SessionUser(principal): crate::middleware::SessionUser,
     Path(filename): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;

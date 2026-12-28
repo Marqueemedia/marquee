@@ -463,19 +463,11 @@ impl SettingsService {
                     let existing = config
                         .get_json_tx::<GeneralSettings>(tx, CONFIG_KEY_GENERAL)
                         .await?;
-                    let existing_ref = existing.as_ref();
-                    let security_fields_changed = match existing_ref {
-                        Some(ex) => {
-                            next.public_url.trim() != ex.public_url.trim()
-                                || next.trusted_proxies != ex.trusted_proxies
-                                || next.frame_ancestors.trim() != ex.frame_ancestors.trim()
-                        }
-                        None => {
-                            !next.public_url.trim().is_empty()
-                                || !next.trusted_proxies.is_empty()
-                                || next.frame_ancestors.trim() != "'self'"
-                        }
-                    };
+                    let baseline = existing.clone().unwrap_or_default();
+                    let security_fields_changed = next.public_url.trim()
+                        != baseline.public_url.trim()
+                        || next.trusted_proxies != baseline.trusted_proxies
+                        || next.frame_ancestors.trim() != baseline.frame_ancestors.trim();
 
                     if let Some(aid) = actor_id {
                         let actor = crate::iam::resolve_actor_context_tx(

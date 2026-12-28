@@ -38,6 +38,12 @@ impl AuthService {
         let token_hash = sha256_hex(raw_token);
         let now = Utc::now();
 
+        if self.sessions.is_token_hash_revoked(&token_hash).await {
+            return Err(CoreError::Unauthorized(
+                "Invalid or expired session".to_string(),
+            ));
+        }
+
         if let Some((cached, cache_epoch)) = self.sessions.get_with_epoch(&token_hash).await {
             if cached.expires_at > now {
                 let mut principal = cached.principal;

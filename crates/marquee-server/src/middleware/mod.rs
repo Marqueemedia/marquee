@@ -30,7 +30,7 @@ pub use self::extractors::{
     RequireRequestsManage,
     RequireSystemSettings, SessionCalendarView, SessionPersonalLists, SessionSystemSettings,
     SessionSystemSettingsAndUsers, SessionSystemUsers, SessionUser,
-    check_failed_credential_rate_limit,
+    check_failed_credential_rate_limit, reject_if_credential_rate_limited,
 };
 pub use self::headers_audit::{
     AuditActor, AuditActorSlot, security_audit_middleware, security_headers_middleware,

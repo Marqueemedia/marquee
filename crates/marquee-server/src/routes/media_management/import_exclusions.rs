@@ -261,7 +261,7 @@ pub(super) async fn import_file(
     post,
     path = "/media-management/recycle-bin/cleanup",
     tag = "MediaManagement",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 202, description = "Recycle bin cleanup job queued", body = AsyncJobAcceptedResponse),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),

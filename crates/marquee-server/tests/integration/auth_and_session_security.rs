@@ -514,14 +514,29 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
         .await
         .expect("create sqlite snapshot");
 
-    // Streaming download returns application/vnd.sqlite3 + Content-Length + valid SQLite header.
-    let res_dl = app
+    // Admin API key MUST be rejected with 403 on backup download (interactive Admin session required).
+    let res_dl_key = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
                 .uri(format!("/api/v1/system/backups/{}/download", db_snap.filename))
                 .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_dl_key.status(), StatusCode::FORBIDDEN);
+
+    // Streaming download via interactive Admin session returns application/vnd.sqlite3 + Content-Length + valid SQLite header.
+    let res_dl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/system/backups/{}/download", db_snap.filename))
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -782,14 +797,29 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
             .unwrap();
     assert!(cleared_body.is_null());
 
-    // Delete .sqlite snapshot via HTTP DELETE.
-    let res_del_sqlite = app
+    // Delete .sqlite snapshot rejects Admin API key (403) and succeeds via interactive Admin session (204).
+    let res_del_key = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::DELETE)
                 .uri(format!("/api/v1/system/backups/{}", db_snap.filename))
                 .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_del_key.status(), StatusCode::FORBIDDEN);
+
+    let res_del_sqlite = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/system/backups/{}", db_snap.filename))
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
                 .body(Body::empty())
                 .unwrap(),
         )

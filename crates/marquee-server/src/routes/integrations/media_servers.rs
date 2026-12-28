@@ -611,7 +611,7 @@ async fn poll_plex_pin(
 ) -> Result<Json<PlexDiscoveryPollResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     state
-        .check_ops_rate_limit("integration.media_server_plex_pin", principal.user_id)
+        .check_interactive_rate_limit("integration.media_server_plex_pin", principal.user_id)
         .await?;
     let uid = principal.user_id.to_string();
     let res = state

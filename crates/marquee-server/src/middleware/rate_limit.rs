@@ -35,6 +35,7 @@ enum IpBucketKey {
 
 pub struct AuthRateLimiter {
     buckets: Cache<IpBucketKey, Arc<DirectLimiter>>,
+    blocked_ips: Cache<IpBucketKey, ()>,
     quota: Quota,
 }
 
@@ -46,23 +47,54 @@ impl AuthRateLimiter {
             .max_capacity(10_000)
             .time_to_idle(Duration::from_secs(15 * 60))
             .build();
-        Self { buckets, quota }
+        let blocked_ips = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(60))
+            .build();
+        Self {
+            buckets,
+            blocked_ips,
+            quota,
+        }
+    }
+
+    fn key_for(client_ip: Option<IpAddr>) -> IpBucketKey {
+        client_ip
+            .map(|ip| IpBucketKey::Ip(ip.to_canonical()))
+            .unwrap_or(IpBucketKey::Unknown)
+    }
+
+    /// Returns `true` when `client_ip` is in its 60-second cooldown window after exceeding
+    /// the failed-credential quota, allowing callers to reject before hitting `ReadDb`.
+    pub async fn is_blocked(&self, client_ip: Option<IpAddr>) -> bool {
+        let key = Self::key_for(client_ip);
+        self.blocked_ips.get(&key).await.is_some()
     }
 
     pub async fn check(&self, client_ip: Option<IpAddr>) -> bool {
-        let key = client_ip
-            .map(|ip| IpBucketKey::Ip(ip.to_canonical()))
-            .unwrap_or(IpBucketKey::Unknown);
+        let key = Self::key_for(client_ip);
         let quota = self.quota;
         let limiter = self
             .buckets
             .get_with(key, async move { Arc::new(RateLimiter::direct(quota)) })
             .await;
-        limiter.check().is_ok()
+        if limiter.check().is_ok() {
+            true
+        } else {
+            self.blocked_ips.insert(key, ()).await;
+            false
+        }
     }
 }
 
 impl marquee_arr_v3::FailedCredentialLimiter for AuthRateLimiter {
+    fn is_blocked(
+        &self,
+        client_ip: Option<IpAddr>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move { AuthRateLimiter::is_blocked(self, client_ip).await })
+    }
+
     fn record_failure(
         &self,
         client_ip: Option<IpAddr>,
@@ -156,11 +188,15 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[tokio::test]
-    async fn auth_rate_limiter_canonicalizes_ipv4_mapped_ipv6() {
+    async fn auth_rate_limiter_canonicalizes_ipv4_mapped_ipv6_and_sets_cooldown() {
         let limiter = AuthRateLimiter::new(1, 1);
         let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
         let v6_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xcb00, 0x7105));
+        assert!(!limiter.is_blocked(Some(v4)).await);
         assert!(limiter.check(Some(v4)).await);
+        assert!(!limiter.is_blocked(Some(v4)).await);
         assert!(!limiter.check(Some(v6_mapped)).await);
+        assert!(limiter.is_blocked(Some(v4)).await);
+        assert!(limiter.is_blocked(Some(v6_mapped)).await);
     }
 }

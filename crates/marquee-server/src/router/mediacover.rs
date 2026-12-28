@@ -29,7 +29,7 @@ use crate::error::ApiError;
 use crate::middleware::{
     API_KEY_HEADER_NAME, AuditActor, AuditActorSlot, AuthUser, ServerState,
     check_failed_credential_rate_limit, has_bearer_authorization_header,
-    security_audit_middleware,
+    reject_if_credential_rate_limited, security_audit_middleware,
 };
 use crate::proxy::RequestContext;
 
@@ -102,6 +102,7 @@ impl FromRequestParts<Arc<ServerState>> for MediaCoverAuth {
                 .get::<OriginalUri>()
                 .map(|u| u.0.path().to_string())
                 .unwrap_or_else(|| parts.uri.path().to_string());
+            reject_if_credential_rate_limited(state, req_ctx.as_ref(), "query", &req_path).await?;
             let Some(raw_key) = query.apikey.as_deref() else {
                 return Err(check_failed_credential_rate_limit(
                     state,
