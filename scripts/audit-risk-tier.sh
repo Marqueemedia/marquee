@@ -107,6 +107,10 @@ classify_path() {
     crates/marquee-core/src/importer/*|\
     crates/marquee-core/src/scanner/*|\
     crates/marquee-core/src/targets/relocation/*|\
+    crates/marquee-core/src/catalog/merge.rs|\
+    crates/marquee-core/src/artwork/storage.rs|\
+    crates/marquee-core/src/artwork/proxy.rs|\
+    crates/marquee-core/src/artwork/sidecar/*|\
     crates/marquee-core/src/acquisition/cdh/*|\
     crates/marquee-core/src/acquisition/grab/*|\
     crates/marquee-core/src/acquisition/history/*|\
@@ -169,9 +173,28 @@ classify_path() {
   echo 3
 }
 
+is_non_test_source_file() {
+  local p="${1#./}"
+  case "$p" in
+    crates/*/src/*.rs|ui/src/*.ts|ui/src/*.vue) ;;
+    *) return 1 ;;
+  esac
+  case "$p" in
+    */entities/*|*/migration/*|*/tests/*|*_tests.rs|*_test.rs|*/tests.rs|ui/src/api/schema.d.ts|ui/src/__tests__/*|*.spec.ts)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 T1_FILES=()
 T2_FILES=()
 T3_FILES=()
+NON_TEST_LINES=0
+SLICE_MAX_LINES="${MARQUEE_SLICE_MAX_LINES:-2500}"
+if ! [[ "$SLICE_MAX_LINES" =~ ^[0-9]+$ ]]; then
+  SLICE_MAX_LINES=2500
+fi
 
 RAW_PATHS="$(collect_paths)"
 while IFS= read -r path; do
@@ -182,6 +205,13 @@ while IFS= read -r path; do
     2) T2_FILES+=("$path") ;;
     *) T3_FILES+=("$path") ;;
   esac
+  if is_non_test_source_file "$path" && [ -f "$path" ]; then
+    file_lines="$(wc -l < "$path" 2>/dev/null || echo 0)"
+    file_lines="${file_lines//[[:space:]]/}"
+    if [[ "$file_lines" =~ ^[0-9]+$ ]]; then
+      NON_TEST_LINES=$((NON_TEST_LINES + file_lines))
+    fi
+  fi
 done <<< "$RAW_PATHS"
 
 T1_COUNT="${#T1_FILES[@]}"
@@ -239,6 +269,10 @@ print_group() {
 
 echo "Overall: ${OVERALL}"
 echo "Counts:  ${T1_COUNT} Tier 1, ${T2_COUNT} Tier 2, ${T3_COUNT} Tier 3 (${TOTAL} total)"
+echo "Budget:  ${NON_TEST_LINES} non-test source lines (slice ceiling: ${SLICE_MAX_LINES})"
+if [ "$NON_TEST_LINES" -gt "$SLICE_MAX_LINES" ]; then
+  echo "Warning: Slice exceeds ${SLICE_MAX_LINES} non-test lines (${NON_TEST_LINES}) — split into sub-slices (A/B) before spawning auditors."
+fi
 echo "Routing: ${GUIDANCE}"
 if [ "$T1_COUNT" -gt 0 ]; then
   print_group "Tier 1 (High Risk)" "${T1_FILES[@]}"

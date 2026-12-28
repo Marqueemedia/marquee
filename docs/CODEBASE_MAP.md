@@ -108,20 +108,25 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 ---
 
-## 8. Vertical Work & Audit Slices (~500–2,000 Lines Each)
+## 8. Vertical Work & Audit Slices (`<= 2,500` Non-Test Lines Each)
 
-Keep work, pre-commit reviews (`marquee-wave-review`), and incremental audits scoped to **one vertical end-to-end flow plus its direct seams** instead of wide subsystem sweeps:
+Keep work, pre-commit reviews (`marquee-wave-review`), and incremental audits scoped to **one vertical end-to-end flow plus its direct seams** (`<= 2,500` non-test lines) instead of wide subsystem sweeps:
 
-| Slice ID | Scope (End-to-End Flow + Seams) |
-| :--- | :--- |
-| `acquisition:cdh-import` *(done — Slice 1)* | `cdh/import_exec`, `cdh/manual_import`, `importer/` (`Move`/`Copy`/`Hardlink` + rollback), `ManualImportModal.vue` |
-| `acquisition:grab-and-delay` *(done — Slice 2)* | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
-| `acquisition:history-and-blocklist` *(done — Slice 3)* | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
-| `arr-v3:compatibility-bridge` *(done — Slice 4)* | `marquee-arr-v3/{activity,integrations,media,quality,system}`, command/calendar/filesystem/collection/Recyclarr RBAC & parity |
-| `acquisition:search-and-indexers` *(done — Slice 5)* | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
-| `iam:users-roles-and-policy-seams` *(done — Slice 6)* | `iam/{users,roles,roles_auth_refs,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`, `IamLifecycleHook`), sidecar policy/invite/delegation callers |
-| `iam:sessions-keys-and-lockout` *(done — Slice 7)* | `iam/sessions_audit`, `auth/{sessions,api_keys,lockout}`, `external_auth/grants`, `settings/{auth,general}`, `routes/security.rs`, `middleware/extractors.rs` |
-| `db:migrations-and-pg-locks` *(done — Slice 8)* | Latest migration `up()`/`down()` with populated FK children, `sqlite_rebuild.rs`, Postgres lock-order & `pg_concurrent_*` tests |
-| `media:scanner-and-importer` *(done — Slice 9)* | `scanner/`, `importer/organize/`, `media_fs/`, destructive/alternate file-ops & error-injection tests |
-| `catalog:merge-relocation-routing` *(optional)* | `catalog/merge.rs`, `catalog/refresh/`, `targets/relocation/`, `routing/` file moves & catalog mutation invariants |
-| `integrations:http-ssrf-artwork` *(optional)* | `marquee-integrations/src/http/`, `resilience.rs`, `artwork/`, SSRF/redirect/proxy edge cases |
+| Slice ID | Risk Tier | Size Target | Last Audited | Scope (1 Flow + Direct Seams) |
+| :--- | :--- | :--- | :--- | :--- |
+| `acquisition:cdh-import` | Tier 1 | <= 2,500 | `rc.30` (Slice 1) | `cdh/import_exec`, `cdh/manual_import`, `importer/` (`Move`/`Copy`/`Hardlink` + rollback), `ManualImportModal.vue` |
+| `acquisition:grab-and-delay` | Tier 1 | <= 2,500 | `rc.30` (Slice 2) | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
+| `acquisition:history-and-blocklist` | Tier 1 | <= 2,500 | `rc.30` (Slice 3) | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
+| `arr-v3:compatibility-bridge` | Tier 1 | <= 2,500 | `rc.30` (Slice 4) | `marquee-arr-v3/{activity,integrations,media,quality,system}`, command/calendar/filesystem/collection/Recyclarr RBAC & parity |
+| `acquisition:search-and-indexers` | Tier 1 | <= 2,500 | `rc.30` (Slice 5) | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
+| `iam:users-roles-and-policy-seams` | Tier 1 | <= 2,500 | `rc.30` (Slice 6) | `iam/{users,roles,roles_auth_refs,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`, `IamLifecycleHook`), sidecar policy/invite/delegation callers |
+| `iam:sessions-keys-and-lockout` | Tier 1 | <= 2,500 | `rc.30` (Slice 7) | `iam/sessions_audit`, `auth/{sessions,api_keys,lockout}`, `external_auth/grants`, `settings/{auth,general}`, `routes/security.rs`, `middleware/extractors.rs` |
+| `db:migrations-and-pg-locks` | Tier 1 | <= 2,500 | `rc.30` (Slice 8) | Latest migration `up()`/`down()` with populated FK children, `sqlite_rebuild.rs`, Postgres lock-order & `pg_concurrent_*` tests |
+| `media:scanner-and-importer` | Tier 1 | <= 2,500 | `rc.30` (Slice 9) | `scanner/`, `importer/organize/`, `media_fs/`, destructive/alternate file-ops & error-injection tests |
+| `targets:relocation` *(Slice 10A)* | Tier 1 | ~2,035 lines | *pending* | `targets/relocation/{mod,preflight,commit,disk,cleanup}.rs`, `routes/media/targets/relocation.rs` (destructive disk moves, collision/rollback recovery, PG lock order) |
+| `routing:rules-and-reconcile` *(Slice 10B)* | Tier 1/2 | ~3,200 non-test *(split eval vs reconcile if >2.5k)* | *pending* | `routing/{rules,validation,evaluate,jobs}.rs`, `marquee-domain/src/routing/*`, `routes/routing/{rules,reconcile}.rs` (rule evaluation, collision resolution, reconcile moves) |
+| `catalog:merge` *(Slice 11)* | Tier 1 | ~1,090 lines + seams | *pending* | `catalog/merge.rs` (also split `< 800` lines) + FK/sidecar seams (`episodes`, `targets`, `requests`, `watchlist`, `activity_history`, `artwork`) |
+| `integrations:http-ssrf` *(Slice 12A)* | Tier 1 | ~2,600 non-test | `rc.25` *(delta)* | `marquee-integrations/src/http/{client,body,ssrf,redact/*}.rs`, `resilience.rs` (delta pass on DNS/IP pinning, redirects, decompression, redaction, circuit breakers) |
+| `artwork:storage-sidecar-proxy` *(Slice 12B)* | Tier 1 | ~5,300 non-test *(split storage/sidecar vs proxy)* | `rc.25` *(delta)* | `marquee-integrations/src/artwork/*`, `marquee-core/src/artwork/{storage,proxy,slots,sidecar/*}.rs`, `router/mediacover.rs`, `routes/{media,system}/artwork.rs` (delta pass on path safety, atomic sidecars, HMAC proxy cache, PG slot locks) |
+
+> **Hard-Stop Rule:** Once the remaining Tier 1 slices (`10A`–`12B`) are stamped done, stop proactive cold backend sweeps and shift to live browser E2E smoke tests + staging/Docker soak testing. Thereafter, `marquee-code-audit` fires only when new feature diffs cross the Code Audit Gate thresholds in `AGENTS.md` §5.

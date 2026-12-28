@@ -49,10 +49,15 @@ git diff --name-only --diff-filter=AM "$BASE..HEAD" -- \
 
 ## 2. Incremental Audit Checklist
 
-Match audit fan-out and subagent `Model` directly to `./scripts/audit-risk-tier.sh` output:
-- **Tier 1:** 2–4 focused `research` subagents on `Model: "pro"` / `"inherit"` (reserve deep/XHigh passes strictly for Tier 1 security/RBAC, DB lock/migration, destructive FS, and Arr v3 seams).
-- **Tier 2:** 1 `research` subagent on `Model: "flash"`; escalate to `"pro"` only when a Critical/High seam surfaces.
-- **Tier 3:** Never fan out parallel `pro`/XHigh auditors on Tier 3 files — rely on CI, static guards, Vitest, or a single `flash_lite`/`flash` pass.
+- **Slice Size Ceiling (`<= 2,500` non-test lines):** Run `./scripts/audit-risk-tier.sh <slice_files...>` first; if `NON_TEST_LINES > 2500`, split into sub-slices (`A`/`B`) before spawning auditors.
+- **Pre-Audit Delta Brief (Mandatory Before Spawning Auditors):**
+  1. Check `Last Audited` in `docs/CODEBASE_MAP.md` §8 and inspect `git log --oneline <last_rc_or_commit>..HEAD -- <slice_paths>` plus matching `changelog.json` bullets.
+  2. List existing slice test names (`grep -rn 'fn ' <slice_test_paths>`).
+  3. Include this **Delta Brief** in every auditor prompt: *"Prior audit `<rc>` and tests `<list>` already cover baseline invariants. Do NOT re-report verified behavior; hunt strictly for uncovered races, crash/rollback cleanup bugs, auth/path bypasses, and SQLite/PostgreSQL dialect gaps."*
+- **Right-Sized Fan-Out & Model Caps** (match `./scripts/audit-risk-tier.sh` output):
+  - **Tier 1 (`<= 2,500` lines):** **1–2 focused `pro`/`inherit` auditors max** (split by seam, e.g., disk/rollback vs. DB/locking) + at most **1 `flash` auditor** for adjacent Tier 2 DTO/route wrappers (unless the user explicitly asks for full `inherit`/extra-high depth).
+  - **Tier 2:** **1 `flash` auditor**; escalate to `pro` only on flagged Critical/High seams.
+  - **Tier 3:** **0 auditors** (rely on CI + static guards + Vitest) or 1 `flash_lite` sanity check.
 
 Inspect the diff `$BASE..HEAD` across only the touched crates/areas:
 
@@ -100,4 +105,8 @@ cargo nextest run -P fast --workspace -E 'package(marquee-server) & (test(rbac_z
 ## 4. Report & Reset Checkpoint
 
 1. Present findings grouped by severity: **Critical** (security/data-loss/TX deadlock), **High** (RBAC/parity/bug), **Medium** (validation/UX/duplication), **Low / Maintainability** (file splits, headers, cleanup), with exact file links and line numbers.
-2. Fix Critical/High issues (and any agreed refactors), verify tests pass, and commit with a `chore(audit): <summary>` message so the next audit cycle automatically baselines from that commit.
+2. **Guard & PG-Parity Promotion:**
+   - Any PostgreSQL SQL/lock defect fixed during an audit must add a live test case to `crates/marquee-server/tests/integration/postgres_parity.rs` or `pg_concurrent_*`.
+   - Any recurring structural defect class seen `>= 2` times across slices must be promoted into a static guard in `crates/marquee-core/tests/sidecar_boundaries.rs` or `crates/marquee-db/tests/schema_and_pools/parity.rs`.
+3. **Hard-Stop Rule:** Once the registered Tier 1 backend slices in `docs/CODEBASE_MAP.md` §8 are complete, do not run cold sweeps on untouched Tier 2/3 views — only fire when new feature diffs trip the Code Audit Gate.
+4. Fix Critical/High issues (and any agreed refactors), verify tests pass, and commit with a `chore(audit): <summary>` message so the next audit cycle automatically baselines from that commit.

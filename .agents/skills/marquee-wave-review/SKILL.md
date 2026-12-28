@@ -66,3 +66,4 @@ Delegate to a fresh read-only `research` subagent (zero author bias) inspecting 
 1. Fix confirmed **Critical** and **High** findings in-place (avoid unrelated refactors).
 2. Re-review **only** the small fix diff to confirm zero second-order regressions.
 3. Run targeted verification tests (including `pg_concurrent_*` on PostgreSQL when locking changed), then commit the single wave before starting the next.
+4. **Guard & PG-Parity Promotion:** If a wave fixes a PostgreSQL dialect or lock bug, add a live regression test in `crates/marquee-server/tests/integration/postgres_parity.rs` or `pg_concurrent_*`. If a recurring structural defect class appears across `>= 2` waves, promote it to a static guard in `crates/marquee-core/tests/sidecar_boundaries.rs` or `crates/marquee-db/tests/schema_and_pools/parity.rs`.
