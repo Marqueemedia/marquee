@@ -28,6 +28,7 @@ impl ScannerService {
         tmdb_client: Option<&TmdbClient>,
         tvdb_client: Option<&TvdbClient>,
         excluded_tmdb_ids: &HashSet<i32>,
+        excluded_tvdb_ids: &HashSet<i32>,
         matched_items: &HashSet<i64>,
         attempted_rematch_items: &mut HashSet<i64>,
         cancel: &CancellationToken,
@@ -77,6 +78,15 @@ impl ScannerService {
             match search_tvdb_id(tvdb, title_hint, year_hint, embedded_tvdb, cancel).await {
                 Ok(Some(tvdb_id)) => {
                     if cancel.is_cancelled() {
+                        return;
+                    }
+                    if excluded_tvdb_ids.contains(&tvdb_id) {
+                        tracing::info!(
+                            media_item_id = target.media_item_id,
+                            tvdb_id,
+                            folder = %target.folder_path,
+                            "skipping TVDB auto-rematch because TVDB ID is excluded"
+                        );
                         return;
                     }
                     // Verify linked TMDB ID against import_exclusions before rematching via TVDB.

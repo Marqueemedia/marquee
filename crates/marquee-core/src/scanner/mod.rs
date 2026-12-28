@@ -16,6 +16,7 @@ mod metadata_upsert;
 mod persistence;
 mod scan_indexing;
 mod target_scan;
+mod target_scan_commit;
 mod tmdb_match;
 mod types;
 

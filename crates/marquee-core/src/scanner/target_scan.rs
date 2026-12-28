@@ -7,41 +7,33 @@
 //! Invariants: filesystem walks and `ffprobe` run strictly outside DB write transactions; reuses
 //! `ScanSessionCache` when invoked from a library scan to avoid per-target `ffprobe -version` spawns.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
-use futures::stream::{self, StreamExt};
-use marquee_db::PgLockExt;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use marquee_db::entities::{
-    episodes, media_file_episodes, media_files, media_items, root_folders,
-    version_target_episodes, version_targets,
+    episodes, media_file_episodes, media_files, media_items, root_folders, version_targets,
 };
-use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::parser::{is_suspect_release_group, parse_release_name};
-use marquee_domain::quality::{CompiledRuleset, QualityProfile};
+use marquee_domain::quality::{
+    CompiledRuleset, QualityProfile, effective_profile_for_target_language,
+};
 use marquee_domain::{EpisodeId, MediaItemId, QualityProfileId, VersionTargetId};
 use marquee_integrations::mediainfo::ProbedMediaInfo;
-use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::events::DomainEvent;
-use crate::media_fs::{extract_file_metadata, load_media_management_config};
+use crate::media_fs::{extract_file_metadata_with_context, load_media_management_config};
 
 use super::discovery::{
     discover_video_files_in_dir, extract_movie_part_number, match_episodes_for_file,
 };
-use super::fs_guard::{TargetFsStatus, resolve_target_scan_fs};
-use super::persistence::{
-    PendingScanFile, collect_pruned_files, prune_target_media_files_in_tx,
-    upsert_target_media_files_in_tx,
-};
+use super::fs_guard::{TargetFsStatus, check_root_empty_live, resolve_target_scan_fs};
+use super::persistence::{PendingScanFile, collect_pruned_files};
 use super::types::{DiscoveredVideoFile, ScanOptions, ScanSessionCache, TargetScanReport};
 use super::{
     SCAN_DB_BATCH_CHUNK, ScannerService, is_probe_failed_sentinel, make_probe_failed_sentinel,
@@ -74,7 +66,8 @@ impl ScannerService {
         opts: ScanOptions,
         cancel: CancellationToken,
     ) -> Result<TargetScanReport, CoreError> {
-        let (report, _warnings) = self.scan_target_inner(target_id, opts, cancel, None).await?;
+        let (report, _warnings, _root_empty) =
+            self.scan_target_inner(target_id, opts, cancel, None).await?;
         Ok(report)
     }
 
@@ -84,8 +77,14 @@ impl ScannerService {
         opts: ScanOptions,
         cancel: CancellationToken,
         session: Option<&ScanSessionCache>,
-    ) -> Result<(TargetScanReport, Vec<String>), CoreError> {
+    ) -> Result<(TargetScanReport, Vec<String>, bool), CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+        }
         let _target_lock = self.target_locks.lock_target(target_id).await;
+        if cancel.is_cancelled() {
+            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+        }
 
         let ctx = self.load_target_scan_context(target_id).await?;
         let owned_cfg;
@@ -140,6 +139,7 @@ impl ScannerService {
         )
         .await?;
 
+        let mut root_appeared_empty = fs_res.root_is_empty;
         let mut can_prune =
             opts.prune_missing && !(fs_res.root_is_empty && !ctx.existing_files.is_empty());
 
@@ -155,9 +155,12 @@ impl ScannerService {
                     "Target {} ('{}') inaccessible ({reason}); aborted scan with zero pruning",
                     target_id, ctx.target.label
                 ));
-                return Ok((report, warnings));
+                return Ok((report, warnings, root_appeared_empty));
             }
             TargetFsStatus::NotFound => {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+                }
                 if can_prune && !ctx.existing_files.is_empty() {
                     self.prune_missing_target_folder(
                         target_id,
@@ -180,7 +183,7 @@ impl ScannerService {
                         ctx.root_folder.path, target_id, ctx.target.label
                     ));
                 }
-                return Ok((report, warnings));
+                return Ok((report, warnings, root_appeared_empty));
             }
             TargetFsStatus::Present => {}
         }
@@ -194,7 +197,7 @@ impl ScannerService {
         };
 
         let discovery =
-            discover_video_files_in_dir(root_path, fs_res.target_dir, recycle_bin, &cancel)
+            discover_video_files_in_dir(root_path.clone(), fs_res.target_dir, recycle_bin.clone(), &cancel)
                 .await?;
         if !discovery.walk_errors.is_empty() {
             can_prune = false;
@@ -250,6 +253,27 @@ impl ScannerService {
             )
             .await?;
 
+        if can_prune && seen_paths.is_empty() && !ctx.existing_files.is_empty() {
+            let live_empty = check_root_empty_live(root_path, recycle_bin).await?;
+            if live_empty {
+                root_appeared_empty = true;
+                can_prune = false;
+                tracing::warn!(
+                    target_id = %target_id,
+                    root_folder = %ctx.root_folder.path,
+                    "skipping target pruning because root folder became empty mid-scan"
+                );
+                warnings.push(format!(
+                    "Root folder '{}' appears empty or unmounted; skipped pruning target {} ('{}')",
+                    ctx.root_folder.path, target_id, ctx.target.label
+                ));
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+        }
+
         let (pruned_ids, pruned_ep_ids) =
             collect_pruned_files(&ctx, can_prune, &seen_paths, &mut report);
 
@@ -267,7 +291,7 @@ impl ScannerService {
             .await?;
         }
 
-        Ok((report, warnings))
+        Ok((report, warnings, root_appeared_empty))
     }
 
     async fn load_target_scan_context(
@@ -362,110 +386,6 @@ impl ScannerService {
             item_episodes,
             sibling_owned_paths,
         })
-    }
-
-    async fn prune_missing_target_folder(
-        &self,
-        target_id: VersionTargetId,
-        ctx: &TargetScanContext,
-        unmonitor_deleted: bool,
-        profile: &Option<QualityProfile>,
-        ruleset: &Arc<CompiledRuleset>,
-        report: &mut TargetScanReport,
-    ) -> Result<(), CoreError> {
-        let pruned_ids: Vec<i64> = ctx.existing_files.iter().map(|e| e.id).collect();
-        let mut unmonitor_ep_ids = BTreeSet::new();
-        for existing in &ctx.existing_files {
-            if let Some(ep_ids) = ctx.file_ep_map.get(&existing.id) {
-                unmonitor_ep_ids.extend(ep_ids.iter().map(|e| e.as_i64()));
-            }
-        }
-        report.files_pruned = pruned_ids.len();
-
-        let now = Utc::now().fixed_offset();
-        let media_item_type = ctx.media_item.media_type.clone();
-        let profile_tx = profile.clone();
-        let ruleset_tx = Arc::clone(ruleset);
-        let hook_events = self
-            .db
-            .write_tx_retry(|tx| {
-                let target_hooks = self.target_hooks.clone();
-                let pruned_ids = pruned_ids.clone();
-                let unmonitor_ep_ids = unmonitor_ep_ids.clone();
-                let media_item_type = media_item_type.clone();
-                let profile_tx = profile_tx.clone();
-                let ruleset_tx = Arc::clone(&ruleset_tx);
-                Box::pin(async move {
-                    let Some(target_row) =
-                        version_targets::Entity::find_by_id(target_id.as_i64())
-                            .lock_exclusive_pg(tx)
-                            .one(tx)
-                            .await?
-                    else {
-                        return Ok::<_, CoreError>(Vec::new());
-                    };
-
-                    for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
-                        media_files::Entity::delete_many()
-                            .filter(media_files::Column::Id.is_in(chunk.to_vec()))
-                            .exec(tx)
-                            .await?;
-                    }
-
-                    if unmonitor_deleted {
-                        if media_item_type == "movie" {
-                            if target_row.monitored {
-                                let mut active: version_targets::ActiveModel = target_row.into();
-                                active.monitored = Set(false);
-                                active.updated_at = Set(now);
-                                active.update(tx).await?;
-                            }
-                        } else if !unmonitor_ep_ids.is_empty() {
-                            let ep_vec: Vec<i64> = unmonitor_ep_ids.into_iter().collect();
-                            for chunk in ep_vec.chunks(SCAN_DB_BATCH_CHUNK) {
-                                version_target_episodes::Entity::update_many()
-                                    .col_expr(
-                                        version_target_episodes::Column::Monitored,
-                                        Expr::value(false),
-                                    )
-                                    .filter(
-                                        version_target_episodes::Column::VersionTargetId
-                                            .eq(target_row.id),
-                                    )
-                                    .filter(
-                                        version_target_episodes::Column::EpisodeId
-                                            .is_in(chunk.to_vec()),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                        }
-                    }
-
-                    recompute_target_rollups(
-                        tx,
-                        target_id,
-                        profile_tx.as_ref(),
-                        Some(ruleset_tx.as_ref()),
-                    )
-                    .await?;
-                    let mut hook_events = Vec::new();
-                    for hook in &target_hooks {
-                        hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
-                    }
-                    Ok(hook_events)
-                })
-            })
-            .await?;
-
-        self.events.publish(DomainEvent::MediaUpdated {
-            media_item_id: MediaItemId::new(ctx.media_item.id),
-            reason: "scan.target_pruned".to_string(),
-        });
-        for ev in hook_events {
-            self.events.publish(ev);
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,19 +516,28 @@ impl ScannerService {
                         if cancel.is_cancelled() {
                             return Err(CoreError::BadRequest("Scan cancelled".to_string()));
                         }
-                        let probed = prober.probe_file(&abs_path).await;
-                        Ok::<_, CoreError>((slot, probed))
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                Err(CoreError::BadRequest("Scan cancelled".to_string()))
+                            }
+                            probed = prober.probe_file(&abs_path) => {
+                                Ok::<_, CoreError>((slot, probed))
+                            }
+                        }
                     }
                 })
                 .buffer_unordered(MAX_CONCURRENT_TARGET_PROBES)
-                .collect::<Vec<_>>()
-                .await;
-            for res in probed_results {
-                let (slot, probed) = res?;
+                .try_collect::<Vec<_>>()
+                .await?;
+            for (slot, probed) in probed_results {
                 probed_by_slot[slot] = probed;
             }
         }
 
+        let eff_profile = profile.map(|p| {
+            effective_profile_for_target_language(p, ctx.target.preferred_language.as_deref())
+        });
         let mut pending_upserts = Vec::with_capacity(work_items.len());
         for (item, probed) in work_items.into_iter().zip(probed_by_slot) {
             if probed.is_some() {
@@ -625,15 +554,23 @@ impl ScannerService {
             } else {
                 None
             };
+            let indexer_flags: Vec<String> = existing_opt
+                .and_then(|e| e.indexer_flags_json.as_deref())
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .unwrap_or_default();
+            let ep_count = (item.matched_episode_ids.len() as i64).max(1);
+            let effective_size = item.file.size_bytes / ep_count;
 
-            let meta = extract_file_metadata(
+            let meta = extract_file_metadata_with_context(
                 &item.file.relative_path,
                 Some(&item.source_name),
-                item.file.size_bytes,
+                effective_size,
                 ctx.media_item.runtime_mins,
                 ctx.media_item.original_language.as_deref(),
+                &indexer_flags,
+                ctx.media_item.year,
                 probed.as_ref().or(preserved_probed.as_ref()),
-                profile,
+                eff_profile.as_deref(),
                 Some(ruleset),
             );
 
@@ -674,89 +611,5 @@ impl ScannerService {
         }
 
         Ok((pending_upserts, seen_paths))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn commit_target_scan_changes(
-        &self,
-        target_id: VersionTargetId,
-        media_item: &media_items::Model,
-        pending_upserts: Vec<PendingScanFile>,
-        pruned_ids: Vec<i64>,
-        pruned_ep_ids: BTreeSet<i64>,
-        unmonitor_deleted: bool,
-        profile: &Option<QualityProfile>,
-        ruleset: &Arc<CompiledRuleset>,
-    ) -> Result<(), CoreError> {
-        let now = Utc::now().fixed_offset();
-        let media_item_type = media_item.media_type.clone();
-        let profile_tx = profile.clone();
-        let ruleset_tx = Arc::clone(ruleset);
-
-        let hook_events = self
-            .db
-            .write_tx_retry(|tx| {
-                let target_hooks = self.target_hooks.clone();
-                let pending_upserts = pending_upserts.clone();
-                let pruned_ids = pruned_ids.clone();
-                let pruned_ep_ids = pruned_ep_ids.clone();
-                let media_item_type = media_item_type.clone();
-                let profile_tx = profile_tx.clone();
-                let ruleset_tx = Arc::clone(&ruleset_tx);
-                Box::pin(async move {
-                    let Some(target_row) =
-                        version_targets::Entity::find_by_id(target_id.as_i64())
-                            .lock_exclusive_pg(tx)
-                            .one(tx)
-                            .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Version target {} not found",
-                            target_id.as_i64()
-                        )));
-                    };
-
-                    if !pending_upserts.is_empty() {
-                        upsert_target_media_files_in_tx(tx, target_row.id, pending_upserts, now)
-                            .await?;
-                    }
-
-                    if !pruned_ids.is_empty() {
-                        prune_target_media_files_in_tx(
-                            tx,
-                            &target_row,
-                            &media_item_type,
-                            pruned_ids,
-                            pruned_ep_ids,
-                            unmonitor_deleted,
-                            now,
-                        )
-                        .await?;
-                    }
-
-                    recompute_target_rollups(
-                        tx,
-                        target_id,
-                        profile_tx.as_ref(),
-                        Some(ruleset_tx.as_ref()),
-                    )
-                    .await?;
-                    let mut hook_events = Vec::new();
-                    for hook in &target_hooks {
-                        hook_events.extend(hook.on_target_changed_tx(tx, target_id).await?);
-                    }
-                    Ok::<_, CoreError>(hook_events)
-                })
-            })
-            .await?;
-
-        self.events.publish(DomainEvent::MediaUpdated {
-            media_item_id: MediaItemId::new(media_item.id),
-            reason: "scan.target_updated".to_string(),
-        });
-        for ev in hook_events {
-            self.events.publish(ev);
-        }
-        Ok(())
     }
 }

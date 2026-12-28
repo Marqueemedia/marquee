@@ -40,17 +40,27 @@ fn is_root_sentinel_entry(
     root_path: &Path,
     recycle_bin: Option<&Path>,
 ) -> bool {
-    let lower = entry_name.to_ascii_lowercase();
+    let trimmed = entry_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "lost+found"
-            | ".keep"
-            | ".gitkeep"
             | "@eadir"
-            | "#recycle"
             | "@recycle"
-            | ".ds_store"
+            | "@recently-snapshot"
+            | "@transcode"
+            | "@__thumb"
+            | "@tmp"
+            | "@sharesnap"
+            | "~snapshot"
+            | "#recycle"
+            | "$recycle.bin"
+            | "system volume information"
             | "thumbs.db"
+            | "desktop.ini"
     ) {
         return true;
     }
@@ -115,6 +125,19 @@ pub(super) async fn check_roots_empty(
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Root emptiness probe panicked: {e}")))
 }
 
+/// Live root-emptiness check executed on `spawn_blocking` (used dynamically before pruning
+/// when a previously non-empty root appears empty mid-scan).
+pub(super) async fn check_root_empty_live(
+    root_path: PathBuf,
+    recycle_bin: Option<PathBuf>,
+) -> Result<bool, CoreError> {
+    tokio::task::spawn_blocking(move || {
+        root_has_only_sentinel_or_no_entries(&root_path, recycle_bin.as_deref())
+    })
+    .await
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("Live root emptiness probe panicked: {e}")))
+}
+
 pub(super) async fn resolve_target_scan_fs(
     root_path: PathBuf,
     target_folder_rel: String,
@@ -147,10 +170,6 @@ pub(super) async fn resolve_target_scan_fs(
         };
         let _ = root_meta;
 
-        let root_is_empty = cached_root_is_empty.unwrap_or_else(|| {
-            root_has_only_sentinel_or_no_entries(&root_path, recycle_bin.as_deref())
-        });
-
         let target_dir = match resolve_target_dir(&root_path, &target_folder_rel) {
             Ok(dir) => dir,
             Err(err) => {
@@ -158,7 +177,10 @@ pub(super) async fn resolve_target_scan_fs(
                 if msg.contains("cannot be inspected:") || msg.contains("is not accessible:") {
                     return Ok(TargetScanFsResolution {
                         target_dir: root_path.join(&target_folder_rel),
-                        root_is_empty,
+                        root_is_empty: root_has_only_sentinel_or_no_entries(
+                            &root_path,
+                            recycle_bin.as_deref(),
+                        ),
                         target_status: TargetFsStatus::Inaccessible(msg),
                     });
                 }
@@ -173,6 +195,16 @@ pub(super) async fn resolve_target_scan_fs(
                 "target path '{}': {e}",
                 target_dir.display()
             )),
+        };
+
+        // Always re-probe root emptiness live on `NotFound` / `Inaccessible` so a clean mid-scan
+        // NAS/SMB unmount can never rely on a stale `Some(false)` snapshot from scan start.
+        let root_is_empty = if target_status != TargetFsStatus::Present {
+            root_has_only_sentinel_or_no_entries(&root_path, recycle_bin.as_deref())
+        } else {
+            cached_root_is_empty.unwrap_or_else(|| {
+                root_has_only_sentinel_or_no_entries(&root_path, recycle_bin.as_deref())
+            })
         };
 
         Ok::<_, CoreError>(TargetScanFsResolution {
@@ -345,16 +377,36 @@ mod tests {
         assert!(!res2.root_is_empty);
         assert_eq!(res2.target_status, TargetFsStatus::NotFound);
 
-        // Cached emptiness value bypasses re-scanning the root directory.
+        // On `NotFound`, a stale cached `Some(false)` MUST be ignored so a mid-scan NAS unmount
+        // cannot wipe remaining targets.
         let res3 = resolve_target_scan_fs(
-            root,
+            root.clone(),
             "Inception (2010)".to_string(),
             None,
             Some(true),
         )
         .await
         .expect("resolved");
-        assert!(res3.root_is_empty);
+        assert!(!res3.root_is_empty, "NotFound must re-check root emptiness live");
+
+        // Simulate mid-scan unmount leaving only OS/NAS sentinel entries.
+        std::fs::remove_dir_all(root.join("Interstellar (2014)")).unwrap();
+        std::fs::create_dir_all(root.join("$RECYCLE.BIN")).unwrap();
+        std::fs::create_dir_all(root.join("System Volume Information")).unwrap();
+        std::fs::create_dir_all(root.join("@__thumb")).unwrap();
+        std::fs::write(root.join("desktop.ini"), b"[]").unwrap();
+        let res4 = resolve_target_scan_fs(
+            root,
+            "Inception (2010)".to_string(),
+            None,
+            Some(false),
+        )
+        .await
+        .expect("resolved");
+        assert!(
+            res4.root_is_empty,
+            "mid-scan unmount with stale Some(false) must detect sentinel-only root live"
+        );
     }
 
     #[tokio::test]

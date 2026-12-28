@@ -42,8 +42,8 @@ impl ScannerService {
             .await
             {
                 Ok(tid) => tid,
-                Err(err) if cancel.is_cancelled() => {
-                    return Err(CoreError::BadRequest(err.to_string()));
+                Err(_err) if cancel.is_cancelled() => {
+                    return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -126,6 +126,9 @@ impl ScannerService {
                         return Ok(Some((item.id, true)));
                     }
                     Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+                        }
                         tracing::warn!(
                             title = %fallback_title,
                             tmdb_id = tid,
@@ -137,6 +140,9 @@ impl ScannerService {
             }
         }
 
+        if cancel.is_cancelled() {
+            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+        }
         let item = self
             .catalog
             .upsert_movie(UpsertMovieInput {

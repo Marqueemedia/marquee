@@ -188,8 +188,10 @@ impl CatalogService {
                         && existing_tmdb_id.is_some()
                         && clean_tmdb.is_some()
                         && existing_tmdb_id != clean_tmdb);
+                let unmatched_initial_tvdb =
+                    existing_tvdb_id.is_none() && existing_tmdb_id.is_none();
                 let tmdb_changed = clean_tmdb.is_some() && existing_tmdb_id != clean_tmdb;
-                let is_rematch = primary_changed;
+                let is_rematch = primary_changed || unmatched_initial_tvdb;
 
                 let conflict_check = if is_rematch {
                     self.check_pre_fetch_rematch_conflict(

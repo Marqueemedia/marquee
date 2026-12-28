@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::join_all;
-use marquee_db::entities::media_items;
+use marquee_db::entities::{episodes, media_external_ids, media_items};
 use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, SeriesType};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::metadata::{TmdbClient, TvdbClient};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, sea_query::Expr};
 use tokio_util::sync::CancellationToken;
 
 use super::super::ScannerService;
@@ -26,6 +26,40 @@ use crate::error::CoreError;
 const MAX_CONCURRENT_SCAN_SEASON_FETCHES: usize = 6;
 
 impl ScannerService {
+    async fn find_existing_series_with_episodes(
+        &self,
+        media_type: MediaType,
+        provider: ExternalIdProvider,
+        external_id: &str,
+    ) -> Result<Option<MediaItemId>, CoreError> {
+        let conn = self.db.read().conn();
+        let owner_ids: Vec<i64> = media_external_ids::Entity::find()
+            .select_only()
+            .column(media_external_ids::Column::MediaItemId)
+            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
+            .filter(media_external_ids::Column::ExternalId.eq(external_id))
+            .into_tuple()
+            .all(conn)
+            .await?;
+        for owner_id in owner_ids {
+            let matches_type = media_items::Entity::find_by_id(owner_id)
+                .one(conn)
+                .await?
+                .is_some_and(|m| m.media_type == media_type.as_str());
+            if !matches_type {
+                continue;
+            }
+            let ep_count = episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.eq(owner_id))
+                .count(conn)
+                .await?;
+            if ep_count > 0 {
+                return Ok(Some(MediaItemId::new(owner_id)));
+            }
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn match_and_upsert_discovered_series(
         &self,
@@ -38,6 +72,7 @@ impl ScannerService {
         tmdb: Option<&TmdbClient>,
         tvdb: Option<&TvdbClient>,
         excluded_tmdb_ids: &HashSet<i32>,
+        excluded_tvdb_ids: &HashSet<i32>,
         cancel: &CancellationToken,
     ) -> Result<Option<(MediaItemId, bool)>, CoreError> {
         let series_type = if media_type == MediaType::Anime {
@@ -62,8 +97,8 @@ impl ScannerService {
             .await
             {
                 Ok(id) => id,
-                Err(err) if cancel.is_cancelled() => {
-                    return Err(CoreError::BadRequest(err.to_string()));
+                Err(_err) if cancel.is_cancelled() => {
+                    return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -75,6 +110,24 @@ impl ScannerService {
                 }
             };
             if let Some(tvdb_id) = searched_tvdb_id {
+                if excluded_tvdb_ids.contains(&tvdb_id) {
+                    tracing::info!(
+                        title = %fallback_title,
+                        tvdb_id,
+                        "skipping excluded series (TVDB) during library scan"
+                    );
+                    return Ok(None);
+                }
+                if let Some(existing_id) = self
+                    .find_existing_series_with_episodes(
+                        media_type,
+                        ExternalIdProvider::Tvdb,
+                        &tvdb_id.to_string(),
+                    )
+                    .await?
+                {
+                    return Ok(Some((existing_id, true)));
+                }
                 if cancel.is_cancelled() {
                     return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
                 }
@@ -90,6 +143,17 @@ impl ScannerService {
                                 "skipping excluded series during library scan"
                             );
                             return Ok(None);
+                        }
+                        if let Some(tid) = ext.tmdb_id
+                            && let Some(existing_id) = self
+                                .find_existing_series_with_episodes(
+                                    media_type,
+                                    ExternalIdProvider::TmdbTv,
+                                    &tid.to_string(),
+                                )
+                                .await?
+                        {
+                            return Ok(Some((existing_id, true)));
                         }
                         let season_type = if default_episode_ordering == EpisodeOrdering::Absolute {
                             "absolute"
@@ -108,6 +172,11 @@ impl ScannerService {
                                 eps
                             }
                             Err(err) => {
+                                if cancel.is_cancelled() {
+                                    return Err(CoreError::BadRequest(
+                                        "Library scan cancelled".to_string(),
+                                    ));
+                                }
                                 tracing::warn!(
                                     title = %fallback_title,
                                     tvdb_id,
@@ -251,6 +320,9 @@ impl ScannerService {
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+                        }
                         tracing::warn!(
                             title = %fallback_title,
                             tvdb_id,
@@ -277,8 +349,8 @@ impl ScannerService {
             .await
             {
                 Ok(tid) => tid,
-                Err(err) if cancel.is_cancelled() => {
-                    return Err(CoreError::BadRequest(err.to_string()));
+                Err(_err) if cancel.is_cancelled() => {
+                    return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -297,6 +369,16 @@ impl ScannerService {
                         "skipping excluded series during library scan"
                     );
                     return Ok(None);
+                }
+                if let Some(existing_id) = self
+                    .find_existing_series_with_episodes(
+                        media_type,
+                        ExternalIdProvider::TmdbTv,
+                        &tid.to_string(),
+                    )
+                    .await?
+                {
+                    return Ok(Some((existing_id, true)));
                 }
                 if cancel.is_cancelled() {
                     return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
@@ -447,6 +529,9 @@ impl ScannerService {
                         return Ok(Some((item.id, true)));
                     }
                     Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+                        }
                         tracing::warn!(
                             title = %fallback_title,
                             tmdb_id = tid,
@@ -458,6 +543,9 @@ impl ScannerService {
             }
         }
 
+        if cancel.is_cancelled() {
+            return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+        }
         let item = self
             .catalog
             .upsert_series(UpsertSeriesInput {
@@ -490,7 +578,7 @@ impl ScannerService {
         let raw_id = media_item_id.as_i64();
         if let Err(err) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     media_items::Entity::update_many()
                         .col_expr(media_items::Column::LastMetadataSyncAt, Expr::value(Some(now)))

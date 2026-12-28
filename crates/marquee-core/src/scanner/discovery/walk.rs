@@ -181,6 +181,14 @@ pub(in crate::scanner) async fn discover_video_files_in_dir(
             let Ok(relative_path) = normalize_rel_path(rel) else {
                 continue;
             };
+            if relative_path.chars().count() > 512 {
+                tracing::warn!(
+                    path = %path.display(),
+                    len = relative_path.chars().count(),
+                    "skipping video file whose relative_path exceeds PostgreSQL VARCHAR(512) limit"
+                );
+                continue;
+            }
             let size_bytes = match entry.metadata() {
                 Ok(m) => i64::try_from(m.len()).unwrap_or(i64::MAX),
                 Err(err) => {
@@ -312,6 +320,14 @@ pub(in crate::scanner) async fn discover_unmatched_files(
             let Ok(relative_path) = normalize_rel_path(rel) else {
                 continue;
             };
+            if relative_path.chars().count() > 512 {
+                tracing::warn!(
+                    path = %path.display(),
+                    len = relative_path.chars().count(),
+                    "skipping video file whose relative_path exceeds PostgreSQL VARCHAR(512) limit"
+                );
+                continue;
+            }
             if media_type != MediaType::Movie
                 && let Some((first_segment, _)) = relative_path.split_once('/')
                 && !seen_show_folders.insert(first_segment.to_string())

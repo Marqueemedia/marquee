@@ -51,6 +51,7 @@ impl ScannerService {
                 tmdb_client,
                 tvdb_client,
                 &ctx.excluded_tmdb_ids,
+                &ctx.excluded_tvdb_ids,
                 cancel,
             )
             .await;
@@ -58,6 +59,7 @@ impl ScannerService {
         let (media_item_id, was_tmdb_matched) = match upsert_outcome {
             Ok(Some(res)) => res,
             Ok(None) => return Ok(()), // Excluded via import_exclusions
+            Err(err) if cancel.is_cancelled() => return Err(err),
             Err(err) => {
                 tracing::warn!(
                     library_id = ctx.library.id,
@@ -103,7 +105,7 @@ impl ScannerService {
                 )
                 .await
             {
-                Ok((target_report, target_warnings)) => {
+                Ok((target_report, target_warnings, _)) => {
                     merge_target_scan_report(report, target_report);
                     report.warnings.extend(target_warnings);
                 }
@@ -197,7 +199,7 @@ impl ScannerService {
             )
             .await
         {
-            Ok((target_report, target_warnings)) => {
+            Ok((target_report, target_warnings, _)) => {
                 merge_target_scan_report(report, target_report);
                 report.warnings.extend(target_warnings);
                 self.refine_newly_scanned_target_label(

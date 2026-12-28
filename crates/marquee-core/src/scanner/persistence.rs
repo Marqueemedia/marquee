@@ -63,6 +63,24 @@ pub(super) async fn upsert_target_media_files_in_tx(
     pending_upserts: Vec<PendingScanFile>,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
+    let pending_upserts: Vec<PendingScanFile> = pending_upserts
+        .into_iter()
+        .filter(|p| {
+            if p.relative_path.chars().count() > 512 {
+                tracing::warn!(
+                    target_id = target_row_id,
+                    len = p.relative_path.chars().count(),
+                    "skipping media_files upsert exceeding VARCHAR(512) relative_path limit"
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if pending_upserts.is_empty() {
+        return Ok(());
+    }
     let ep_by_rel: HashMap<String, Vec<i64>> = pending_upserts
         .iter()
         .map(|p| (p.relative_path.clone(), p.episode_ids.clone()))

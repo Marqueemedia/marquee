@@ -35,6 +35,7 @@ impl ScannerService {
         tmdb: Option<&TmdbClient>,
         tvdb: Option<&TvdbClient>,
         excluded_tmdb_ids: &HashSet<i32>,
+        excluded_tvdb_ids: &HashSet<i32>,
         cancel: &CancellationToken,
     ) -> Result<Option<(MediaItemId, bool)>, CoreError> {
         if cancel.is_cancelled() {
@@ -61,6 +62,7 @@ impl ScannerService {
                 tmdb,
                 tvdb,
                 excluded_tmdb_ids,
+                excluded_tvdb_ids,
                 cancel,
             )
             .await

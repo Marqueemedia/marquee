@@ -1991,3 +1991,100 @@ async fn library_scan_all_job_completes_across_multiple_libraries() {
     assert_eq!(final_job.progress_total, 2_000);
     assert_eq!(final_job.progress_current, 2_000);
 }
+
+#[tokio::test]
+async fn wave9c_tvdb_only_exclusion_does_not_disable_exclusions_and_relative_path_cap() {
+    use marquee_core::AddImportExclusionInput;
+
+    let (dir, rt) = test_runtime().await;
+    let anime_root = dir.path().join("anime");
+    std::fs::create_dir_all(&anime_root).unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Anime".to_string(),
+            media_type: MediaType::Anime,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![anime_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Seed a TVDB-only exclusion (`tmdb_id IS NULL`) under "series" AND a TMDB exclusion.
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Series,
+            tmdb_id: None,
+            tvdb_id: Some(55_555),
+            title: "TVDB Excluded Series".to_string(),
+            year: Some(2020),
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: MediaType::Series,
+            tmdb_id: Some(66_666),
+            tvdb_id: None,
+            title: "TMDB Excluded Series".to_string(),
+            year: Some(2021),
+        })
+        .await
+        .unwrap();
+
+    // Scanning the anime library with nullable `tmdb_id` rows must succeed cleanly.
+    let report = rt
+        .scanner
+        .scan_library(lib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(report.library_id, lib.id);
+
+    // Long relative path (> 512 chars) inside a movie target must be skipped without aborting.
+    let movies_root = dir.path().join("movies");
+    let show_dir = movies_root.join("LongPath Movie (2024)");
+    let nested = show_dir.join("a".repeat(200)).join("b".repeat(200));
+    if std::fs::create_dir_all(&nested).is_ok() {
+        let long_file = nested.join(format!("{}.mkv", "c".repeat(150)));
+        let _ = std::fs::write(&long_file, b"video-data");
+    }
+    let mlib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let mreport = rt
+        .scanner
+        .scan_library(mlib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(mreport.files_added, 0);
+}

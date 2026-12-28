@@ -45,6 +45,7 @@ pub(super) struct LibraryScanContext {
     pub(super) root_folders: Vec<root_folders::Model>,
     pub(super) targets: Vec<version_targets::Model>,
     pub(super) excluded_tmdb_ids: HashSet<i32>,
+    pub(super) excluded_tvdb_ids: HashSet<i32>,
     pub(super) media_type: MediaType,
     pub(super) scan_label_mode: ScanLabelMode,
     pub(super) default_monitor_preset: MonitorPreset,
@@ -227,7 +228,7 @@ impl ScannerService {
         .await;
 
         // 1. Rescan existing targets (retrying TMDB match for any unmatched items when TMDB is configured).
-        let prune_disabled_roots = if opts.prune_missing && !ctx.targets.is_empty() {
+        let mut prune_disabled_roots = if opts.prune_missing && !ctx.targets.is_empty() {
             self.probe_mass_prune_circuit_breaker(&ctx, &mut report)
                 .await?
         } else {
@@ -270,6 +271,7 @@ impl ScannerService {
                     tmdb_client.as_ref(),
                     tvdb_client.as_ref(),
                     &ctx.excluded_tmdb_ids,
+                    &ctx.excluded_tvdb_ids,
                     &matched_items,
                     &mut attempted_rematch_items,
                     &cancel,
@@ -294,7 +296,10 @@ impl ScannerService {
                 )
                 .await
             {
-                Ok((target_report, target_warnings)) => {
+                Ok((target_report, target_warnings, root_appeared_empty)) => {
+                    if root_appeared_empty {
+                        prune_disabled_roots.insert(target.root_folder_id);
+                    }
                     merge_target_scan_report(&mut report, target_report);
                     report.warnings.extend(target_warnings);
                 }
@@ -398,7 +403,7 @@ impl ScannerService {
         &self,
         library_id: LibraryId,
     ) -> Result<LibraryScanContext, CoreError> {
-        let (library, root_folders, targets, excluded_tmdb_ids, default_tag_ids) = {
+        let (library, root_folders, targets, excluded_tmdb_ids, excluded_tvdb_ids, default_tag_ids) = {
             let conn = self.db.read().conn();
             let library = libraries::Entity::find_by_id(library_id.as_i64())
                 .one(conn)
@@ -416,16 +421,29 @@ impl ScannerService {
                 .order_by_asc(version_targets::Column::Id)
                 .all(conn)
                 .await?;
-            let excluded_tmdb_ids: HashSet<i32> = import_exclusions::Entity::find()
+            let mut excl_query = import_exclusions::Entity::find()
                 .select_only()
                 .column(import_exclusions::Column::TmdbId)
-                .filter(import_exclusions::Column::MediaType.eq(&library.media_type))
-                .into_tuple::<i32>()
-                .all(conn)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+                .column(import_exclusions::Column::TvdbId);
+            if library.media_type == MediaType::Movie.as_str() {
+                excl_query = excl_query.filter(import_exclusions::Column::MediaType.eq("movie"));
+            } else {
+                // Sonarr v3 stores anime exclusions under "series"; match both.
+                excl_query = excl_query
+                    .filter(import_exclusions::Column::MediaType.is_in(["series", "anime"]));
+            }
+            let excl_rows: Vec<(Option<i32>, Option<i32>)> =
+                excl_query.into_tuple().all(conn).await?;
+            let mut excluded_tmdb_ids = HashSet::new();
+            let mut excluded_tvdb_ids = HashSet::new();
+            for (tmdb_opt, tvdb_opt) in excl_rows {
+                if let Some(tid) = tmdb_opt.filter(|&n| n > 0) {
+                    excluded_tmdb_ids.insert(tid);
+                }
+                if let Some(tvdb_id) = tvdb_opt.filter(|&n| n > 0) {
+                    excluded_tvdb_ids.insert(tvdb_id);
+                }
+            }
             let default_tag_ids: Vec<TagId> = library_default_tags::Entity::find()
                 .select_only()
                 .column(library_default_tags::Column::TagId)
@@ -436,7 +454,14 @@ impl ScannerService {
                 .into_iter()
                 .map(TagId::new)
                 .collect();
-            (library, rfs, targets, excluded_tmdb_ids, default_tag_ids)
+            (
+                library,
+                rfs,
+                targets,
+                excluded_tmdb_ids,
+                excluded_tvdb_ids,
+                default_tag_ids,
+            )
         };
 
         let media_type = MediaType::from_str(&library.media_type).unwrap_or(MediaType::Movie);
@@ -487,6 +512,7 @@ impl ScannerService {
             root_folders,
             targets,
             excluded_tmdb_ids,
+            excluded_tvdb_ids,
             media_type,
             scan_label_mode,
             default_monitor_preset,
