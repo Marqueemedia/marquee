@@ -1727,3 +1727,143 @@ async fn phase0_delay_profile_per_media_type_and_disabled_protocol_rejected() {
         .unwrap_err();
     assert!(err.to_string().contains("disables torrent"), "unexpected err: {err}");
 }
+
+#[tokio::test]
+async fn grab_and_delayed_hold_validate_indexer_and_client_foreign_keys() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    // Configure an active delay profile so bypass_delay=false exercises the delayed validation path.
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                media_type: marquee_domain::RuleMediaScope::Any,
+                enable_usenet: true,
+                enable_torrent: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 120,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let disabled_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "DisabledQbit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:1".to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: false,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let usenet_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "UsenetSAB".to_string(),
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: "http://127.0.0.1:1".to_string(),
+            username: None,
+            secret: Some("key".to_string()),
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 2,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let make_req = |bypass_delay: bool,
+                    indexer_id: Option<i64>,
+                    download_client_id: Option<i64>| GrabReleaseRequest {
+        version_target_id: target.summary.id,
+        episode_ids: vec![],
+        release_title: "Inception.2010.1080p.WEB-DL.H264-GRP".to_string(),
+        download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".to_string(),
+        protocol: DownloadProtocol::Torrent,
+        indexer_id: indexer_id.map(marquee_domain::IndexerId::new),
+        indexer_name: None,
+        download_client_id: download_client_id.map(marquee_domain::DownloadClientId::new),
+        quality: Some("WEBDL-1080p".to_string()),
+        custom_format_score: Some(0),
+        size_bytes: None,
+        published_at: Some(Utc::now()),
+        info_hash: None,
+        is_season_pack: false,
+        bypass_delay,
+        fallback_triggered: false,
+    };
+
+    // 1. Immediate path (bypass_delay = true) + nonexistent indexer_id -> NotFound
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(true, Some(999_999_999), None))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    // 2. Delayed path + nonexistent indexer_id -> NotFound
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, Some(999_999_999), None))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    // 3. Delayed path + nonexistent download_client_id -> NotFound
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, None, Some(999_999_999)))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    // 4. Delayed path + disabled download_client_id -> Validation (400)
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, None, Some(disabled_client.id.as_i64())))
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    // 5. Delayed path + wrong-protocol download_client_id -> Validation (400)
+    assert!(matches!(
+        rt.acquisition
+            .hold_or_grab_release(make_req(false, None, Some(usenet_client.id.as_i64())))
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+}

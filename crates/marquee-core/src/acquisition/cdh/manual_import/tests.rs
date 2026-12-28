@@ -1152,3 +1152,412 @@ async fn manual_import_uses_same_host_sibling_queue_roots_when_item_aged_out() {
         .unwrap();
     assert!(imported.destination_path.exists());
 }
+
+#[tokio::test]
+async fn manual_import_zero_claim_torrent_pack_protects_unimported_episode_even_without_keep_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("manual_import_zero_claim_torrent.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+    let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+
+    let mut mm_cfg = MediaManagementConfig::preset_trash();
+    mm_cfg.use_hardlinks = false;
+    mm_cfg.use_ffprobe = false;
+    rt.importer
+        .update_media_management_config(mm_cfg)
+        .await
+        .unwrap();
+
+    let lib_root = dir.path().join("tv_lib");
+    let dl_dir = dir.path().join("torrent_pack");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let ep1_src = dl_dir.join("SeedPack.S01E01.1080p.WEB-DL.mkv");
+    let ep2_src = dl_dir.join("SeedPack.S01E02.1080p.WEB-DL.mkv");
+    std::fs::write(&ep1_src, b"ep1-torrent-bytes").unwrap();
+    std::fs::write(&ep2_src, b"ep2-torrent-bytes").unwrap();
+
+    rt.acquisition
+        .create_remote_path_mapping(crate::SaveRemotePathMappingInput {
+            host: "*".to_string(),
+            remote_path: dl_dir.to_string_lossy().to_string(),
+            local_path: dl_dir.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let (td_id, target_id, ep1_id, ep2_id) = db
+        .write_tx(|tx| {
+            let root_str = lib_root.to_string_lossy().to_string();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Series".to_string()),
+                    media_type: Set("series".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(root_str),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let show = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("SeedPack".to_string()),
+                    sort_title: Set("seedpack".to_string()),
+                    year: Set(Some(2025)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep1 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    title: Set(Some("One".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep2 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(2),
+                    title: Set(Some("Two".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(show.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("SeedPack (2025)".to_string()),
+                    monitored: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let client = download_clients::ActiveModel {
+                    name: Set("OfflineTorrentRemove".to_string()),
+                    client_type: Set("torrent_blackhole".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:1".to_string()),
+                    priority: Set(1),
+                    enabled: Set(true),
+                    remove_completed: Set(true),
+                    remove_failed: Set(false),
+                    add_paused: Set(false),
+                    ignore_tls_errors: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(show.id)),
+                    version_target_id: Set(Some(target.id)),
+                    client_id: Set(Some(client.id)),
+                    external_id: Set(Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("SeedPack.S01.1080p.WEB-DL".to_string()),
+                    state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, crate::error::CoreError>((td.id, target.id, ep1.id, ep2.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // First import with keep_open = false MUST stay NeedsManualImport because ep2 is unimported.
+    rt.acquisition
+        .manual_import_tracked_download(
+            TrackedDownloadId::new(td_id),
+            ep1_src.clone(),
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep1_id)],
+        )
+        .await
+        .unwrap();
+    let td_mid = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_mid.state, DownloadState::NeedsManualImport.as_str());
+    assert!(ep2_src.exists());
+
+    // Re-importing ep1 as ep2 (different destination relative_path!) STILL leaves ep2_src unimported
+    // because deduplication tracks source_path, not destination relative_path.
+    rt.acquisition
+        .manual_import_tracked_download(
+            TrackedDownloadId::new(td_id),
+            ep1_src,
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep2_id)],
+        )
+        .await
+        .unwrap();
+    let td_re = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_re.state, DownloadState::NeedsManualImport.as_str());
+    assert!(ep2_src.exists());
+
+    // Importing ep2 completes the pack and finalizes cleanly to Imported.
+    rt.acquisition
+        .manual_import_tracked_download(
+            TrackedDownloadId::new(td_id),
+            ep2_src,
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep2_id)],
+        )
+        .await
+        .unwrap();
+    let td_after = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_after.state, DownloadState::Imported.as_str());
+}
+
+#[tokio::test]
+async fn manual_import_nested_usenet_pack_with_offline_client_preserves_other_episode_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("manual_import_nested_usenet.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
+    let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+
+    let mut mm_cfg = MediaManagementConfig::preset_trash();
+    mm_cfg.use_hardlinks = false;
+    mm_cfg.use_ffprobe = false;
+    rt.importer
+        .update_media_management_config(mm_cfg)
+        .await
+        .unwrap();
+
+    let lib_root = dir.path().join("tv_lib");
+    let dl_dir = dir.path().join("usenet_pack");
+    let ep1_dir = dl_dir.join("Ep01");
+    let ep2_dir = dl_dir.join("Ep02");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    std::fs::create_dir_all(&ep1_dir).unwrap();
+    std::fs::create_dir_all(&ep2_dir).unwrap();
+    let ep1_src = ep1_dir.join("Nested.S01E01.1080p.WEB-DL.mkv");
+    let ep2_src = ep2_dir.join("Nested.S01E02.1080p.WEB-DL.mkv");
+    std::fs::write(&ep1_src, b"nested-ep1").unwrap();
+    std::fs::write(&ep2_src, b"nested-ep2").unwrap();
+
+    rt.acquisition
+        .create_remote_path_mapping(crate::SaveRemotePathMappingInput {
+            host: "*".to_string(),
+            remote_path: dl_dir.to_string_lossy().to_string(),
+            local_path: dl_dir.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let (td_id, target_id, ep1_id, ep2_id) = db
+        .write_tx(|tx| {
+            let root_str = lib_root.to_string_lossy().to_string();
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Series".to_string()),
+                    media_type: Set("series".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set(root_str),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let show = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Nested".to_string()),
+                    sort_title: Set("nested".to_string()),
+                    year: Set(Some(2025)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_number: Set(1),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep1 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    title: Set(Some("One".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep2 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(2),
+                    title: Set(Some("Two".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(show.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Nested (2025)".to_string()),
+                    monitored: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let client = download_clients::ActiveModel {
+                    name: Set("OfflineSABNested".to_string()),
+                    client_type: Set("sabnzbd".to_string()),
+                    protocol: Set("usenet".to_string()),
+                    base_url: Set("http://127.0.0.1:1".to_string()),
+                    priority: Set(1),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    add_paused: Set(false),
+                    ignore_tls_errors: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(show.id)),
+                    version_target_id: Set(Some(target.id)),
+                    client_id: Set(Some(client.id)),
+                    external_id: Set(Some("SABnzbd_nzo_nested".to_string())),
+                    protocol: Set("usenet".to_string()),
+                    release_title: Set("Nested.S01.1080p.WEB-DL".to_string()),
+                    state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                for eid in [ep1.id, ep2.id] {
+                    active_download_claims::ActiveModel {
+                        claim_key: Set(format!("target:{}:ep:{eid}", target.id)),
+                        tracked_download_id: Set(td.id),
+                        created_at: Set(now),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<_, crate::error::CoreError>((td.id, target.id, ep1.id, ep2.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Ep01 subfolder contains only Ep01 and live_item == None; ep2's claim MUST survive.
+    rt.acquisition
+        .manual_import_tracked_download(
+            TrackedDownloadId::new(td_id),
+            ep1_src,
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep1_id)],
+        )
+        .await
+        .unwrap();
+    let td_mid = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_mid.state, DownloadState::NeedsManualImport.as_str());
+    let claims_mid = active_download_claims::Entity::find()
+        .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+        .all(db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(claims_mid.len(), 1);
+    assert_eq!(
+        claims_mid[0].claim_key,
+        format!("target:{target_id}:ep:{ep2_id}")
+    );
+    assert!(ep2_src.exists());
+
+    // Importing ep2 clears the last claim and transitions to Imported.
+    rt.acquisition
+        .manual_import_tracked_download(
+            TrackedDownloadId::new(td_id),
+            ep2_src,
+            VersionTargetId::new(target_id),
+            vec![EpisodeId::new(ep2_id)],
+        )
+        .await
+        .unwrap();
+    let td_after = tracked_downloads::Entity::find_by_id(td_id)
+        .one(db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_after.state, DownloadState::Imported.as_str());
+    let claims_after = active_download_claims::Entity::find()
+        .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+        .all(db.read().conn())
+        .await
+        .unwrap();
+    assert!(claims_after.is_empty());
+}

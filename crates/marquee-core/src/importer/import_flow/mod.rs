@@ -324,6 +324,7 @@ impl ImportService {
             meta,
             edition_clean: naming_ctx.edition,
             orig_name_clean: clean_opt_len(Some(orig_name.to_string()), 512),
+            source_path: req.source_path.to_string_lossy().into_owned(),
             req_source_title: clean_opt_len(req.source_title.clone(), 512)
                 .unwrap_or_else(|| src_file_name.chars().take(512).collect()),
             protocol_str: req.protocol.map(|p| p.as_str().to_string()),

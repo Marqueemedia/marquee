@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    active_download_claims, pending_delayed_grab_episodes, pending_delayed_grabs,
-    version_target_tags, version_targets,
+    active_download_claims, download_clients, indexers, pending_delayed_grab_episodes,
+    pending_delayed_grabs, version_target_tags, version_targets,
 };
 use marquee_db::{PageRequest, Paginated, PgLockExt};
 use marquee_domain::quality::{effective_quality_rank, resolve_quality_name};
@@ -60,6 +60,12 @@ impl AcquisitionService {
         }
 
         let release_title = validate_required_name(&req.release_title, 512, "release_title")?;
+        if req.size_bytes.is_some_and(|n| n < 0) {
+            return Err(CoreError::validation(
+                "size_bytes must be non-negative",
+                Some("size_bytes"),
+            ));
+        }
         req.release_title = release_title.clone();
         req.download_url = self
             .resolve_grab_url(req.indexer_id, &req.download_url)
@@ -77,6 +83,45 @@ impl AcquisitionService {
             let (target, item) =
                 load_and_validate_target_and_episodes(conn, req.version_target_id, &ep_ids_raw)
                     .await?;
+            let indexer_opt = match req.indexer_id {
+                Some(iid) => {
+                    let row = indexers::Entity::find_by_id(iid.as_i64())
+                        .one(conn)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("Indexer {} not found", iid.as_i64()))
+                        })?;
+                    Some(row)
+                }
+                None => None,
+            };
+            let preferred_client_id = req
+                .download_client_id
+                .map(DownloadClientId::as_i64)
+                .or_else(|| indexer_opt.as_ref().and_then(|i| i.download_client_id));
+            if let Some(cid) = preferred_client_id {
+                let c = download_clients::Entity::find_by_id(cid)
+                    .one(conn)
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!("Download client {cid} not found"))
+                    })?;
+                if !c.enabled {
+                    return Err(CoreError::validation(
+                        format!("Download client '{}' is disabled", c.name),
+                        Some("download_client_id"),
+                    ));
+                }
+                if c.protocol != req.protocol.as_str() {
+                    return Err(CoreError::validation(
+                        format!(
+                            "Download client '{}' expects '{}' protocol, not '{}'",
+                            c.name, c.protocol, req.protocol
+                        ),
+                        Some("download_client_id"),
+                    ));
+                }
+            }
             let tags = version_target_tags::Entity::find()
                 .filter(version_target_tags::Column::VersionTargetId.eq(target.id))
                 .all(conn)

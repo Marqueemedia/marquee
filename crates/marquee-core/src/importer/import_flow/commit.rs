@@ -49,6 +49,7 @@ pub(super) struct ImportCommitInput {
     pub(super) meta: ExtractedFileMetadata,
     pub(super) edition_clean: Option<String>,
     pub(super) orig_name_clean: Option<String>,
+    pub(super) source_path: String,
     pub(super) req_source_title: String,
     pub(super) protocol_str: Option<String>,
     pub(super) indexer_name: Option<String>,
@@ -259,6 +260,7 @@ impl ImportService {
                     };
                     let mut details_map = json!({
                         "relative_path": input.final_rel_path,
+                        "source_path": input.source_path,
                         "transfer_outcome": input.outcome,
                         "replaced_files": input.replaced_rel_paths,
                         "extra_files": input.extra_rel_paths,

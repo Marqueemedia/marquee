@@ -9,11 +9,12 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration as StdDuration;
 
 use marquee_db::entities::{
-    active_download_claims, download_clients, indexers, tracked_downloads,
+    active_download_claims, activity_history, download_clients, indexers, tracked_downloads,
 };
 use marquee_domain::parser::{is_anime_extra_filename, is_video_file};
 use marquee_domain::{
@@ -164,58 +165,65 @@ impl AcquisitionService {
 
         match res {
             Ok(imported) => {
-                let has_other_video = if !episode_ids.is_empty() {
+                let authoritative_root = live_item.as_ref().and_then(|i| {
+                    i.mapped_output_path
+                        .as_deref()
+                        .or(i.remote_output_path.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                });
+                let has_authoritative_pack_root = authoritative_root.is_some();
+                let other_video_paths: Option<Vec<String>> = if !episode_ids.is_empty() {
                     let check_file = safe_file_path.clone();
-                    let check_root = live_item
-                        .as_ref()
-                        .and_then(|i| {
-                            i.mapped_output_path
-                                .as_deref()
-                                .or(i.remote_output_path.as_deref())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(PathBuf::from)
-                        })
+                    let check_root = authoritative_root
                         .or_else(|| safe_file_path.parent().map(Path::to_path_buf));
                     tokio::task::spawn_blocking(move || {
-                        let Some(root) = check_root else {
-                            return true;
-                        };
-                        let Ok(meta) = std::fs::symlink_metadata(&root) else {
-                            return true;
-                        };
+                        let root = check_root?;
+                        let meta = std::fs::symlink_metadata(&root).ok()?;
                         if !meta.is_dir() {
-                            return false;
+                            return Some(Vec::new());
                         }
                         let imported_canon = std::fs::canonicalize(&check_file).ok();
-                        walkdir::WalkDir::new(&root)
+                        let paths: Vec<String> = walkdir::WalkDir::new(&root)
                             .follow_links(false)
                             .max_depth(6)
                             .into_iter()
                             .filter_entry(|e| e.depth() == 0 || !e.file_type().is_symlink())
                             .filter_map(Result::ok)
-                            .any(|e| {
+                            .filter_map(|e| {
                                 if e.depth() == 0 || !e.file_type().is_file() {
-                                    return false;
+                                    return None;
                                 }
                                 let p = e.path();
                                 if !is_video_file(p) {
-                                    return false;
+                                    return None;
                                 }
                                 if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                                     is_probable_sample_filename(n)
                                         || is_ignored_video_extra_filename(n)
                                         || is_anime_extra_filename(n)
                                 }) {
-                                    return false;
+                                    return None;
                                 }
-                                std::fs::canonicalize(p).ok() != imported_canon
+                                let canon = std::fs::canonicalize(p).ok();
+                                if imported_canon.is_some() && canon == imported_canon {
+                                    return None;
+                                }
+                                Some(
+                                    canon
+                                        .unwrap_or_else(|| p.to_path_buf())
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                )
                             })
+                            .collect();
+                        Some(paths)
                     })
                     .await
-                    .unwrap_or(true)
+                    .unwrap_or(None)
                 } else {
-                    false
+                    Some(Vec::new())
                 };
 
                 let remaining_claims = if !episode_ids.is_empty() {
@@ -234,20 +242,12 @@ impl AcquisitionService {
                         }
                     }
                     let was_moved = imported.transfer_outcome == TransferOutcome::Moved;
+                    let other_video_count = other_video_paths.as_ref().map(Vec::len);
                     self.db
                         .write_tx(|tx| {
                             let claim_keys = claim_keys.clone();
+                            let other_video_paths = other_video_paths.clone();
                             Box::pin(async move {
-                                if !has_other_video && !keep_open {
-                                    active_download_claims::Entity::delete_many()
-                                        .filter(
-                                            active_download_claims::Column::TrackedDownloadId
-                                                .eq(td_id_raw),
-                                        )
-                                        .exec(tx)
-                                        .await?;
-                                    return Ok::<_, CoreError>(0usize);
-                                }
                                 let existing_claims = active_download_claims::Entity::find()
                                     .filter(
                                         active_download_claims::Column::TrackedDownloadId
@@ -255,34 +255,89 @@ impl AcquisitionService {
                                     )
                                     .all(tx)
                                     .await?;
-                                if !claim_keys.is_empty() {
-                                    for chunk in claim_keys.chunks(SQL_IN_CHUNK_SIZE) {
+                                if !existing_claims.is_empty() {
+                                    // Only wipe all claims when we verified the authoritative
+                                    // download root is completely empty after a Move.
+                                    if has_authoritative_pack_root
+                                        && was_moved
+                                        && other_video_count == Some(0)
+                                        && !keep_open
+                                    {
                                         active_download_claims::Entity::delete_many()
                                             .filter(
                                                 active_download_claims::Column::TrackedDownloadId
                                                     .eq(td_id_raw),
                                             )
-                                            .filter(
-                                                active_download_claims::Column::ClaimKey
-                                                    .is_in(chunk.to_vec()),
-                                            )
                                             .exec(tx)
                                             .await?;
+                                        return Ok::<_, CoreError>(0usize);
                                     }
+                                    if !claim_keys.is_empty() {
+                                        for chunk in claim_keys.chunks(SQL_IN_CHUNK_SIZE) {
+                                            active_download_claims::Entity::delete_many()
+                                                .filter(
+                                                    active_download_claims::Column::TrackedDownloadId
+                                                        .eq(td_id_raw),
+                                                )
+                                                .filter(
+                                                    active_download_claims::Column::ClaimKey
+                                                        .is_in(chunk.to_vec()),
+                                                )
+                                                .exec(tx)
+                                                .await?;
+                                        }
+                                    }
+                                    let rem = active_download_claims::Entity::find()
+                                        .filter(
+                                            active_download_claims::Column::TrackedDownloadId
+                                                .eq(td_id_raw),
+                                        )
+                                        .all(tx)
+                                        .await?;
+                                    return Ok::<_, CoreError>(rem.len());
                                 }
-                                let rem = active_download_claims::Entity::find()
-                                    .filter(
-                                        active_download_claims::Column::TrackedDownloadId
-                                            .eq(td_id_raw),
-                                    )
-                                    .all(tx)
-                                    .await?;
-                                if !existing_claims.is_empty() {
-                                    Ok::<_, CoreError>(rem.len())
-                                } else if was_moved {
-                                    Ok::<_, CoreError>(1usize)
-                                } else {
-                                    Ok::<_, CoreError>(0usize)
+                                if was_moved {
+                                    return Ok::<_, CoreError>(other_video_count.unwrap_or(1));
+                                }
+                                match other_video_paths {
+                                    None => Ok::<_, CoreError>(1usize),
+                                    Some(other_paths) if other_paths.is_empty() => {
+                                        Ok::<_, CoreError>(0usize)
+                                    }
+                                    Some(other_paths) => {
+                                        let rows = activity_history::Entity::find()
+                                            .filter(
+                                                activity_history::Column::TrackedDownloadId
+                                                    .eq(td_id_raw),
+                                            )
+                                            .filter(
+                                                activity_history::Column::EventType
+                                                    .is_in(["imported", "upgraded"]),
+                                            )
+                                            .all(tx)
+                                            .await?;
+                                        let mut imported_sources = HashSet::new();
+                                        for row in rows {
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                                                &row.details_json,
+                                            ) {
+                                                if let Some(sp) =
+                                                    v.get("source_path").and_then(|p| p.as_str())
+                                                {
+                                                    imported_sources.insert(sp.to_string());
+                                                } else if let Some(rp) =
+                                                    v.get("relative_path").and_then(|p| p.as_str())
+                                                {
+                                                    imported_sources.insert(rp.to_string());
+                                                }
+                                            }
+                                        }
+                                        let unimported = other_paths
+                                            .iter()
+                                            .filter(|p| !imported_sources.contains(*p))
+                                            .count();
+                                        Ok::<_, CoreError>(unimported)
+                                    }
                                 }
                             })
                         })
@@ -415,7 +470,14 @@ impl AcquisitionService {
                 if !base_seed.is_empty() {
                     let mapped_seed =
                         apply_remote_path_mappings(&c.base_url, &cid_str, &base_seed, &mappings);
-                    allowed_roots.push(PathBuf::from(mapped_seed));
+                    let mapped_trimmed = mapped_seed.trim();
+                    let mapped_path = Path::new(mapped_trimmed);
+                    if !mapped_trimmed.is_empty()
+                        && mapped_path.parent().is_some()
+                        && !crate::media_fs::is_forbidden_system_path(mapped_path)
+                    {
+                        allowed_roots.push(mapped_path.to_path_buf());
+                    }
                 }
             }
             for m in &mappings {

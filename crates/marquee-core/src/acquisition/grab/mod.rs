@@ -96,7 +96,15 @@ impl AcquisitionService {
                     .await?;
 
             let indexer_opt = match req.indexer_id {
-                Some(iid) => indexers::Entity::find_by_id(iid.as_i64()).one(conn).await?,
+                Some(iid) => {
+                    let row = indexers::Entity::find_by_id(iid.as_i64())
+                        .one(conn)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("Indexer {} not found", iid.as_i64()))
+                        })?;
+                    Some(row)
+                }
                 None => None,
             };
 

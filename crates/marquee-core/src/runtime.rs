@@ -6,7 +6,7 @@
 //! Invariants: zero process-global `OnceLock` mutable state; Core services and lifecycle hooks
 //! are wired before sidecars so dependencies remain strictly one-way.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -532,7 +532,14 @@ impl AppRuntime {
                 local_path: m.local_path.clone(),
             })
             .collect();
-        allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
+        allowed_roots.extend(mappings.into_iter().filter_map(|m| {
+            let trimmed = m.local_path.trim();
+            let p = Path::new(trimmed);
+            (!trimmed.is_empty()
+                && p.parent().is_some()
+                && !crate::media_fs::is_forbidden_system_path(p))
+            .then(|| p.to_path_buf())
+        }));
         for dc in self.acquisition.list_download_clients().await? {
             if let Some(raw_seed) = dc
                 .seed_relocate_path
@@ -540,17 +547,22 @@ impl AppRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let base = raw_seed.split("{category}").next().unwrap_or(raw_seed).trim();
+                let base = crate::acquisition::cdh::relocate_base_dir(raw_seed);
                 if !base.is_empty() {
                     let cid_str = dc.id.to_string();
                     let mapped = marquee_integrations::downloads::apply_remote_path_mappings(
                         &dc.base_url,
                         &cid_str,
-                        base,
+                        &base,
                         &rpm_rules,
                     );
-                    if !mapped.trim().is_empty() {
-                        allowed_roots.push(PathBuf::from(mapped));
+                    let mapped_trimmed = mapped.trim();
+                    let mapped_path = Path::new(mapped_trimmed);
+                    if !mapped_trimmed.is_empty()
+                        && mapped_path.parent().is_some()
+                        && !crate::media_fs::is_forbidden_system_path(mapped_path)
+                    {
+                        allowed_roots.push(mapped_path.to_path_buf());
                     }
                 }
             }

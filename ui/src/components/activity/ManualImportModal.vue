@@ -334,12 +334,14 @@ async function submitBatchImport(): Promise<void> {
         continue;
       }
       batchProgress.value = `Importing ${idx + 1} of ${queue.length}…`;
+      const remainingAfterThis = scanCandidates.value.filter((c) => c.path !== cand.path).length;
+      const keepOpen = remainingAfterThis > 0 || failures.length > 0;
       try {
         await manualImportTrackedDownload(trackedId, {
           file_path: cand.path,
           version_target_id: resolvedTargetId,
           episode_ids: cand.episode_ids.length > 0 ? cand.episode_ids.map(String) : undefined,
-          keep_open: idx < queue.length - 1,
+          keep_open: keepOpen,
         });
         scanCandidates.value = scanCandidates.value.filter((c) => c.path !== cand.path);
         selectedCandidatePaths.value = selectedCandidatePaths.value.filter((p) => p !== cand.path);
@@ -352,7 +354,7 @@ async function submitBatchImport(): Promise<void> {
     emit('imported');
     if (failures.length > 0) {
       error.value = `Imported with ${failures.length} error(s): ${failures.join('; ')}`;
-    } else {
+    } else if (scanCandidates.value.length === 0) {
       emit('close');
     }
   } finally {
@@ -375,16 +377,23 @@ async function submitImport(): Promise<void> {
     error.value = 'Select a file path and version target.';
     return;
   }
+  const trimmedPath = filePath.value.trim();
+  const hasOtherCandidates = scanCandidates.value.some((c) => c.path !== trimmedPath);
   saving.value = true;
   error.value = '';
   try {
     await manualImportTrackedDownload(String(tracked.value.id), {
-      file_path: filePath.value.trim(),
+      file_path: trimmedPath,
       version_target_id: targetId.value,
       episode_ids: selectedEpisodeIds.value.length > 0 ? selectedEpisodeIds.value : undefined,
+      keep_open: hasOtherCandidates,
     });
+    scanCandidates.value = scanCandidates.value.filter((c) => c.path !== trimmedPath);
+    selectedCandidatePaths.value = selectedCandidatePaths.value.filter((p) => p !== trimmedPath);
     emit('imported');
-    emit('close');
+    if (!hasOtherCandidates) {
+      emit('close');
+    }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Manual import failed.';
   } finally {
