@@ -271,7 +271,7 @@ export function createAppRouter() {
       const redirect = sanitizeRedirectPath(current.fullPath);
       void router.replace({
         path: '/login',
-        query: redirect !== '/' ? { redirect } : undefined,
+        query: redirect !== '/' ? { redirect, reason: 'expired' } : { reason: 'expired' },
       });
     }
   });

@@ -117,6 +117,7 @@ async function loadWizardResources(): Promise<void> {
 }
 
 async function submitAdmin(payload: { username: string; email: string | null; password: string }): Promise<void> {
+  if (creatingAdmin.value) return;
   adminError.value = '';
   creatingAdmin.value = true;
   try {

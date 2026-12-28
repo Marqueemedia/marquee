@@ -88,10 +88,12 @@ onBeforeUnmount(() => {
 async function finishLogin(principal: PrincipalResponse): Promise<void> {
   auth.adoptPrincipal(principal);
   await shell.initShellTelemetry();
+  if (isDisposed || !auth.isAuthenticated) return;
   await router.replace(sanitizeRedirectPath(route.query.redirect));
 }
 
 async function submit(): Promise<void> {
+  if (submitting.value) return;
   stopPlexPolling();
   errorMsg.value = '';
   submitting.value = true;
@@ -101,19 +103,26 @@ async function submit(): Promise<void> {
         username: username.value.trim(),
         password: password.value,
       });
+      if (isDisposed) return;
       await finishLogin(principal);
     } else {
       await auth.login({
         username: username.value.trim(),
         password: password.value,
       });
+      if (isDisposed) return;
       await shell.initShellTelemetry();
+      if (isDisposed || !auth.isAuthenticated) return;
       await router.replace(sanitizeRedirectPath(route.query.redirect));
     }
   } catch (err) {
-    errorMsg.value = err instanceof ApiClientError ? err.message : t('auth.login.failed');
+    if (!isDisposed) {
+      errorMsg.value = err instanceof ApiClientError ? err.message : t('auth.login.failed');
+    }
   } finally {
-    submitting.value = false;
+    if (!isDisposed) {
+      submitting.value = false;
+    }
   }
 }
 
@@ -176,6 +185,8 @@ async function beginPlexLogin(): Promise<void> {
 }
 
 async function beginOidcLogin(): Promise<void> {
+  if (oidcStarting.value) return;
+  stopPlexPolling();
   errorMsg.value = '';
   oidcStarting.value = true;
   try {
@@ -191,40 +202,53 @@ async function beginOidcLogin(): Promise<void> {
     }
     const callbackUrl = new URL(apiUrl('/auth/oidc/callback'), window.location.origin).toString();
     const res = await startOidcLogin(callbackUrl);
+    if (isDisposed) return;
     if (!isSafeHttpUrl(res.authorize_url)) {
       throw new Error('Server returned an invalid SSO authorization URL.');
     }
     window.location.href = res.authorize_url;
   } catch (err) {
-    errorMsg.value = err instanceof ApiClientError ? err.message : 'Unable to start SSO login.';
-    oidcStarting.value = false;
+    if (!isDisposed) {
+      errorMsg.value = err instanceof ApiClientError ? err.message : 'Unable to start SSO login.';
+      oidcStarting.value = false;
+    }
   }
 }
 
 async function beginForwardAuthLogin(silent = false): Promise<void> {
+  if (forwardAuthStarting.value) return;
+  stopPlexPolling();
   if (!silent) errorMsg.value = '';
   forwardAuthStarting.value = true;
   try {
     const principal = await loginForwardAuth();
+    if (isDisposed) return;
     await finishLogin(principal);
   } catch (err) {
-    if (!silent) {
+    if (!isDisposed && !silent) {
       errorMsg.value =
         err instanceof ApiClientError ? err.message : 'Forward-Auth sign-in failed.';
     }
   } finally {
-    forwardAuthStarting.value = false;
+    if (!isDisposed) {
+      forwardAuthStarting.value = false;
+    }
   }
 }
 
 onMounted(async () => {
   try {
     const p = await getAuthProviders();
+    if (isDisposed) return;
     providers.value = p;
     if (!p.local_enabled && p.jellyfin_enabled) {
       mode.value = 'jellyfin';
     }
-    if (p.forward_auth_enabled && route.query.logged_out !== '1') {
+    if (
+      p.forward_auth_enabled &&
+      route.query.logged_out !== '1' &&
+      route.query.reason !== 'expired'
+    ) {
       await beginForwardAuthLogin(true);
     }
   } catch {

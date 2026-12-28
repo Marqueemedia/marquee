@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   AlertTriangle,
@@ -190,11 +190,23 @@ function resetDraftsFromProps(): void {
   }
 }
 
+function clearSensitiveDrafts(): void {
+  oidcSecretDraft.value = '';
+  showOidcSecret.value = false;
+  clearOidcSecret.value = false;
+}
+
+onBeforeUnmount(() => {
+  clearSensitiveDrafts();
+});
+
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
       resetDraftsFromProps();
+    } else {
+      clearSensitiveDrafts();
     }
   },
   { immediate: true },
@@ -267,6 +279,7 @@ async function runOidcTest(): Promise<void> {
 }
 
 function handleSubmit(): void {
+  if (props.saving) return;
   modalError.value = '';
   if (selectedKind.value === 'oidc') {
     if (!oidcDraft.issuer_url.trim()) {

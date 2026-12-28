@@ -341,7 +341,7 @@ async function executeBackupAction(): Promise<void> {
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <a
-            v-if="canRestoreBackups || b.kind !== 'sqlite_database'"
+            v-if="canRestoreBackups"
             :href="backupDownloadUrl(b.filename)"
             :download="b.filename"
             class="btn btn-sm"

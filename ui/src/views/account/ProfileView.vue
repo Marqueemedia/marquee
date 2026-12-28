@@ -167,9 +167,7 @@ async function toggleEmailNotifications(ev: Event): Promise<void> {
 }
 
 onMounted(() => {
-  if (!auth.providers) {
-    void auth.loadProviders();
-  }
+  void auth.loadProviders();
   void prefs.load();
   void loadProfileSecurity();
 });

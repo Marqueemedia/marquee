@@ -313,7 +313,7 @@ async function load(isRefresh = false): Promise<void> {
 }
 
 async function saveProxy(): Promise<void> {
-  if (!savedGeneral.value || !canEditProxySecurity.value) return;
+  if (savingProxy.value || savingInstance.value || !savedGeneral.value || !canEditProxySecurity.value) return;
   savingProxy.value = true;
   error.value = '';
   feedback.value = '';
@@ -344,7 +344,7 @@ async function saveProxy(): Promise<void> {
 }
 
 async function saveInstance(): Promise<void> {
-  if (!savedGeneral.value) return;
+  if (savingProxy.value || savingInstance.value || !savedGeneral.value) return;
   savingInstance.value = true;
   error.value = '';
   feedback.value = '';

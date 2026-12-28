@@ -141,7 +141,7 @@ function applyPreset(presetId: string): void {
 }
 
 async function handleCreateKey(): Promise<void> {
-  if (!newKeyName.value.trim()) return;
+  if (creatingKey.value || !newKeyName.value.trim()) return;
   if (keyScopeMode.value === 'restricted' && selectedScopes.value.length === 0) {
     emit('error', 'Select at least one permission scope for a restricted API key.');
     return;

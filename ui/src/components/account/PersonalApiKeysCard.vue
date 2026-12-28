@@ -75,6 +75,7 @@ function toggleScope(scope: string): void {
 }
 
 async function handleCreateKey(): Promise<void> {
+  if (creatingKey.value) return;
   const name = newKeyName.value.trim();
   if (!name) return;
   if (keyScopeMode.value === 'restricted' && selectedScopes.value.length === 0) {
@@ -92,6 +93,7 @@ async function handleCreateKey(): Promise<void> {
     createdKey.value = created;
     copiedRawKey.value = false;
     newKeyName.value = '';
+    keyScopeMode.value = availableScopes.value.length > 0 ? 'restricted' : 'full';
     selectedScopes.value = [];
     expiresPreset.value = 'never';
     emit('created', created.key);

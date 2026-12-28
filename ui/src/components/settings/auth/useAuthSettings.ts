@@ -399,6 +399,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
         }
       }
       const saved = await putAuthSettings(payload);
+      void authStore.loadProviders();
       if (sectionOnly) {
         // Preserve any unsaved drafts on other tabs while adopting the saved section & server metadata.
         const savedLocal = {

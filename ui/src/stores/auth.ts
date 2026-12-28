@@ -142,7 +142,24 @@ export const useAuthStore = defineStore('auth', () => {
 
   /** Reads app-level Read-Only Safe Mode & recycle-bin flags for any authenticated user. */
   async function refreshReadOnlyMode(expectedEpoch = sessionEpoch): Promise<void> {
-    if (!hasPermission('library.view')) return;
+    if (!hasPermission('library.view')) {
+      try {
+        const fresh = await getCurrentUser();
+        if (
+          expectedEpoch !== sessionEpoch ||
+          !principal.value ||
+          !fresh ||
+          typeof fresh !== 'object' ||
+          !('user_id' in fresh)
+        ) {
+          return;
+        }
+        syncPrincipal(fresh);
+      } catch {
+        // keep previous value
+      }
+      return;
+    }
     try {
       const rt = await getMediaManagementRuntime();
       if (expectedEpoch !== sessionEpoch || !principal.value) return;

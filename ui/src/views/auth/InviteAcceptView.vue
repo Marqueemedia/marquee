@@ -6,7 +6,7 @@
  * adopting the resulting session via `useAuthStore` and initializing `useShellStore`.
  * Public route (`meta.public`, no AppShell chrome).
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {
   AlertCircle,
@@ -54,12 +54,16 @@ const plexAuthUrl = ref<string | null>(null);
 let plexTimer: ReturnType<typeof setInterval> | null = null;
 let plexPollInFlight = false;
 let plexPollSeq = 0;
+let loadSeq = 0;
 let isDisposed = false;
 
 const invalidReason = computed(() => {
   if (loadError.value) return loadError.value;
   if (!invite.value) return 'This invite link could not be found.';
   if (invite.value.valid) return '';
+  if (invite.value.status === 'active' && invite.value.is_plex_targeted && !invite.value.allow_plex) {
+    return 'Plex authentication is currently disabled — ask your server admin to enable Plex sign-in to redeem this invite.';
+  }
   switch (invite.value.status) {
     case 'revoked':
       return 'This invite link has been revoked by an administrator.';
@@ -94,11 +98,20 @@ async function finishOnboarding(principal: PrincipalResponse): Promise<void> {
   await router.replace('/');
 }
 
-async function loadInvite(): Promise<void> {
+async function loadInvite(code: string): Promise<void> {
+  const seq = ++loadSeq;
+  stopPlexPolling();
   loading.value = true;
   loadError.value = '';
+  actionError.value = '';
+  invite.value = null;
+  username.value = '';
+  email.value = '';
+  password.value = '';
+  confirmPassword.value = '';
   try {
-    const res = await previewInvite(props.code);
+    const res = await previewInvite(code);
+    if (isDisposed || seq !== loadSeq) return;
     invite.value = res;
     if (res.target_plex_username && !username.value) {
       username.value = res.target_plex_username;
@@ -107,6 +120,7 @@ async function loadInvite(): Promise<void> {
       email.value = res.target_plex_email;
     }
   } catch (err) {
+    if (isDisposed || seq !== loadSeq) return;
     loadError.value =
       err instanceof ApiClientError && err.status === 404
         ? 'This invite link is invalid or no longer exists.'
@@ -114,7 +128,9 @@ async function loadInvite(): Promise<void> {
           ? err.message
           : 'Unable to verify invite link.';
   } finally {
-    loading.value = false;
+    if (!isDisposed && seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -201,7 +217,13 @@ async function submitLocal(): Promise<void> {
   }
 }
 
-onMounted(() => void loadInvite());
+watch(
+  () => props.code,
+  (code) => {
+    void loadInvite(code);
+  },
+  { immediate: true },
+);
 </script>
 
 <template>

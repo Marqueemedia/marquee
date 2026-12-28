@@ -58,7 +58,7 @@ function toggleScope(scope: string): void {
 }
 
 async function handleSave(): Promise<void> {
-  if (!props.apiKey) return;
+  if (saving.value || !props.apiKey) return;
   const name = form.name.trim();
   if (!name) {
     error.value = 'API key name is required.';

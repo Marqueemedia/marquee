@@ -23,6 +23,8 @@ const plexModalRef = ref<InstanceType<typeof PlexAuthModal> | null>(null);
 const jellyfinTabRef = ref<InstanceType<typeof JellyfinAuthTab> | null>(null);
 
 const {
+  canEditAuthSettings,
+  canManageExternalUsers,
   canManageUsers,
   activeTab,
   loading,
@@ -174,8 +176,9 @@ onMounted(() => void load());
           v-else-if="activeTab === 'plex'"
           ref="plexTabRef"
           :form="form"
-          :can-manage-users="canManageUsers"
-          :busy="saving || !canManageUsers"
+          :can-edit-settings="canEditAuthSettings"
+          :can-manage-users="canManageExternalUsers"
+          :busy="saving || !canEditAuthSettings"
           :busy-revoke-id="busyRevokeId"
           :server-names="plexServerNames"
           @add="openAddPlexModal"
@@ -191,7 +194,8 @@ onMounted(() => void load());
           ref="jellyfinTabRef"
           :form="form"
           :role-options="roleOptions"
-          :can-manage-users="canManageUsers"
+          :can-edit-settings="canEditAuthSettings"
+          :can-manage-users="canManageExternalUsers"
           :jellyfin-emby-servers="jellyfinEmbyServers"
           :initial-server-id="initialJellyfinServerId"
           :busy-revoke-id="busyRevokeId"
@@ -256,7 +260,7 @@ onMounted(() => void load());
       :target-server-name="plexModalMachineId ? plexServerNames[plexModalMachineId] ?? null : null"
       :form="form"
       :role-options="roleOptions"
-      :can-manage-users="canManageUsers"
+      :can-manage-users="canManageExternalUsers"
       :saving="saving"
       :save-error="modalSaveError"
       :busy-revoke-id="busyRevokeId"

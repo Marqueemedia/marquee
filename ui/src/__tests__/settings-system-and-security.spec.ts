@@ -1204,7 +1204,7 @@ describe('Settings — Integrations, Access & System', () => {
     expect(pgWrapper.text()).toContain('pg_dump');
     expect(pgWrapper.text()).not.toContain('Create Full DB Backup');
 
-    // Non-Admin (canRestoreBackups: false) hides .sqlite Download, Restore, and Delete while keeping .json controls.
+    // Non-Admin (canRestoreBackups: false) hides Download (Admin session only) and Restore, while keeping .json Delete.
     const nonAdminWrapper = mount(SystemBackupsTab, {
       props: {
         backups,
@@ -1215,7 +1215,7 @@ describe('Settings — Integrations, Access & System', () => {
     });
     await flushPromises();
     const downloadLinks = nonAdminWrapper.findAll('a[download]').map((a) => a.attributes('download'));
-    expect(downloadLinks).toEqual(['marquee-backup-20260101-120000-def456.json']);
+    expect(downloadLinks).toEqual([]);
     const deleteLabels = nonAdminWrapper
       .findAll('button[aria-label^="Delete backup "]')
       .map((b) => b.attributes('aria-label'));
