@@ -325,11 +325,12 @@ impl AcquisitionService {
 
     async fn record_client_poll_statuses(
         &self,
-        updates: Vec<(i64, Option<String>, chrono::DateTime<chrono::FixedOffset>)>,
+        mut updates: Vec<(i64, Option<String>, chrono::DateTime<chrono::FixedOffset>)>,
     ) {
+        updates.sort_by_key(|(client_id, _, _)| *client_id);
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let updates = updates.clone();
                 Box::pin(async move {
                     for (client_id, last_error, now) in updates {

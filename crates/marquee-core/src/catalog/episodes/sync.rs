@@ -476,8 +476,10 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_unlocked_tx(
         .filter(|&s| s > 0)
         .max();
 
+    use sea_orm::QueryOrder;
     let targets = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+        .order_by_asc(version_targets::Column::Id)
         .all(tx)
         .await?;
     let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();

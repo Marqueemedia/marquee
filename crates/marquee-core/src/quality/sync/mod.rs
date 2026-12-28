@@ -126,17 +126,20 @@ impl QualityService {
         let etag = bundle.etag.clone();
         let (cf_written, written_profile_ids, recompute_ids, final_warnings) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let cf_delta = plan.cf_delta.clone();
                 let profile_delta = plan.profile_delta.clone();
                 let mut tx_warnings = base_warnings.clone();
                 let sync_policy = sync_policy.clone();
                 let etag = etag.clone();
                 Box::pin(async move {
+                    let mut advisory_keys = vec!["quality:sync".to_string()];
                     if let Some(src_id) = source_id {
-                        let lock_key = format!("profile_sync_source:{}", src_id.as_i64());
-                        acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+                        advisory_keys.push(format!("profile_sync_source:{}", src_id.as_i64()));
                     }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    acquire_tx_advisory_locks(tx, &advisory_refs).await?;
                     // Refresh live CF IDs inside `write_tx` so concurrent CF deletions between
                     // `ReadDb` prefilter and `write_tx` can never trigger FK violations.
                     let mut ext_id_to_cf_id = refresh_ext_id_to_cf_id_in_tx(tx).await?;
@@ -211,7 +214,7 @@ impl QualityService {
         let clean_err = redact_urls_in_text(err);
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let clean_err = clean_err.clone();
                 Box::pin(async move {
                     if let Some(src) = profile_sync_sources::Entity::find_by_id(id.as_i64())

@@ -156,7 +156,7 @@ impl QualityService {
         let now = Utc::now().fixed_offset();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let clean = clean.clone();
                 Box::pin(async move {
                     let Some(existing) = quality_profiles::Entity::find_by_id(id.as_i64())
@@ -211,8 +211,9 @@ impl QualityService {
     pub async fn delete_profile(&self, id: QualityProfileId) -> Result<(), CoreError> {
         let detached_target_ids = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
+                    use marquee_db::PgLockExt;
                     let affected_rule_ids: Vec<i64> =
                         marquee_db::entities::library_routing_rule_profiles::Entity::find()
                             .filter(
@@ -224,10 +225,30 @@ impl QualityService {
                             .into_iter()
                             .map(|r| r.rule_id)
                             .collect();
+                    // Canonical PG lock order: lock referencing `libraries` ORDER BY id ASC FOR UPDATE
+                    // before updating/deleting `quality_profiles` (prevents inversion with library ops).
+                    let _ = marquee_db::entities::libraries::Entity::find()
+                        .filter(
+                            sea_orm::Condition::any()
+                                .add(
+                                    marquee_db::entities::libraries::Column::DefaultQualityProfileId
+                                        .eq(id.as_i64()),
+                                )
+                                .add(
+                                    marquee_db::entities::libraries::Column::ScanQualityProfileId
+                                        .eq(id.as_i64()),
+                                ),
+                        )
+                        .order_by_asc(marquee_db::entities::libraries::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .all(tx)
+                        .await?;
                     let target_ids: Vec<i64> = version_targets::Entity::find()
                         .select_only()
                         .column(version_targets::Column::Id)
                         .filter(version_targets::Column::QualityProfileId.eq(id.as_i64()))
+                        .order_by_asc(version_targets::Column::Id)
+                        .lock_exclusive_pg(tx)
                         .into_tuple()
                         .all(tx)
                         .await?;
@@ -451,22 +472,59 @@ pub(super) async fn replace_profile_children(
             .await?;
     }
 
-    quality_profile_format_scores::Entity::delete_many()
+    // Diff-based update on `quality_profile_format_scores` (avoid DELETE ALL + re-INSERT
+    // lock churn on concurrent custom-format deletions).
+    let existing_scores: HashMap<i64, i32> = quality_profile_format_scores::Entity::find()
         .filter(quality_profile_format_scores::Column::QualityProfileId.eq(profile_id))
-        .exec(tx)
-        .await?;
-    let score_models: Vec<quality_profile_format_scores::ActiveModel> = scores
-        .iter()
-        .map(|(cf_id, score)| quality_profile_format_scores::ActiveModel {
-            quality_profile_id: Set(profile_id),
-            custom_format_id: Set(cf_id.as_i64()),
-            score: Set(*score),
-        })
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|s| (s.custom_format_id, s.score))
         .collect();
-    for chunk in score_models.chunks(500) {
-        quality_profile_format_scores::Entity::insert_many(chunk.to_vec())
+    let desired_scores: BTreeMap<i64, i32> = scores
+        .iter()
+        .map(|(cf_id, score)| (cf_id.as_i64(), *score))
+        .collect();
+    let mut removed_cf_ids: Vec<i64> = existing_scores
+        .keys()
+        .copied()
+        .filter(|cf_id| !desired_scores.contains_key(cf_id))
+        .collect();
+    removed_cf_ids.sort_unstable();
+    for chunk in removed_cf_ids.chunks(500) {
+        quality_profile_format_scores::Entity::delete_many()
+            .filter(quality_profile_format_scores::Column::QualityProfileId.eq(profile_id))
+            .filter(
+                quality_profile_format_scores::Column::CustomFormatId.is_in(chunk.to_vec()),
+            )
             .exec(tx)
             .await?;
+    }
+    let upsert_models: Vec<quality_profile_format_scores::ActiveModel> = desired_scores
+        .into_iter()
+        .filter(|(cf_id, score)| existing_scores.get(cf_id).copied() != Some(*score))
+        .map(|(cf_id, score)| quality_profile_format_scores::ActiveModel {
+            quality_profile_id: Set(profile_id),
+            custom_format_id: Set(cf_id),
+            score: Set(score),
+        })
+        .collect();
+    for chunk in upsert_models.chunks(500) {
+        match quality_profile_format_scores::Entity::insert_many(chunk.to_vec())
+            .on_conflict(
+                sea_orm::sea_query::OnConflict::columns([
+                    quality_profile_format_scores::Column::QualityProfileId,
+                    quality_profile_format_scores::Column::CustomFormatId,
+                ])
+                .update_column(quality_profile_format_scores::Column::Score)
+                .to_owned(),
+            )
+            .exec(tx)
+            .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }

@@ -184,22 +184,51 @@ impl TargetService {
                     active.update(tx).await?;
 
                     if let Some(tids) = clean_tags {
-                        version_target_tags::Entity::delete_many()
-                            .filter(version_target_tags::Column::VersionTargetId.eq(target_id))
-                            .exec(tx)
-                            .await?;
-                        if !tids.is_empty() {
-                            let tag_models: Vec<version_target_tags::ActiveModel> = tids
+                        use sea_orm::{QuerySelect, sea_query::OnConflict};
+                        let existing_tags: std::collections::BTreeSet<i64> =
+                            version_target_tags::Entity::find()
+                                .select_only()
+                                .column(version_target_tags::Column::TagId)
+                                .filter(version_target_tags::Column::VersionTargetId.eq(target_id))
+                                .into_tuple::<i64>()
+                                .all(tx)
+                                .await?
                                 .into_iter()
-                                .map(|tid| version_target_tags::ActiveModel {
-                                    version_target_id: Set(target_id),
-                                    tag_id: Set(tid.as_i64()),
-                                })
                                 .collect();
-                            for chunk in tag_models.chunks(400) {
-                                version_target_tags::Entity::insert_many(chunk.to_vec())
-                                    .exec(tx)
-                                    .await?;
+                        let desired_tags: std::collections::BTreeSet<i64> =
+                            tids.into_iter().map(|t| t.as_i64()).collect();
+                        let removed: Vec<i64> =
+                            existing_tags.difference(&desired_tags).copied().collect();
+                        for chunk in removed.chunks(400) {
+                            version_target_tags::Entity::delete_many()
+                                .filter(version_target_tags::Column::VersionTargetId.eq(target_id))
+                                .filter(version_target_tags::Column::TagId.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
+                        }
+                        let added: Vec<version_target_tags::ActiveModel> = desired_tags
+                            .difference(&existing_tags)
+                            .copied()
+                            .map(|tid| version_target_tags::ActiveModel {
+                                version_target_id: Set(target_id),
+                                tag_id: Set(tid),
+                            })
+                            .collect();
+                        for chunk in added.chunks(400) {
+                            match version_target_tags::Entity::insert_many(chunk.to_vec())
+                                .on_conflict(
+                                    OnConflict::columns([
+                                        version_target_tags::Column::VersionTargetId,
+                                        version_target_tags::Column::TagId,
+                                    ])
+                                    .do_nothing()
+                                    .to_owned(),
+                                )
+                                .exec(tx)
+                                .await
+                            {
+                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                Err(e) => return Err(e.into()),
                             }
                         }
                     }

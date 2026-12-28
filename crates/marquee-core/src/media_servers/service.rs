@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use secrecy::{ExposeSecret, SecretString};
 
 use marquee_db::{
@@ -382,7 +382,7 @@ impl MediaServerService {
 
         let (saved, old_base_url) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let new_token_enc = new_token_enc.clone();
@@ -464,21 +464,54 @@ impl MediaServerService {
                             CoreError::from(e)
                         }
                     })?;
-                    media_server_tags::Entity::delete_many()
-                        .filter(media_server_tags::Column::MediaServerId.eq(row.id))
-                        .exec(tx)
-                        .await?;
-                    if !clean_tags.is_empty() {
-                        let links: Vec<media_server_tags::ActiveModel> = clean_tags
-                            .iter()
+                    {
+                        use sea_orm::sea_query::OnConflict;
+                        let existing_tags: std::collections::BTreeSet<i64> =
+                            media_server_tags::Entity::find()
+                                .select_only()
+                                .column(media_server_tags::Column::TagId)
+                                .filter(media_server_tags::Column::MediaServerId.eq(row.id))
+                                .into_tuple::<i64>()
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .collect();
+                        let desired_tags: std::collections::BTreeSet<i64> =
+                            clean_tags.iter().copied().collect();
+                        let removed: Vec<i64> =
+                            existing_tags.difference(&desired_tags).copied().collect();
+                        for chunk in removed.chunks(400) {
+                            media_server_tags::Entity::delete_many()
+                                .filter(media_server_tags::Column::MediaServerId.eq(row.id))
+                                .filter(media_server_tags::Column::TagId.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
+                        }
+                        let added: Vec<media_server_tags::ActiveModel> = desired_tags
+                            .difference(&existing_tags)
+                            .copied()
                             .map(|tid| media_server_tags::ActiveModel {
                                 media_server_id: Set(row.id),
-                                tag_id: Set(*tid),
+                                tag_id: Set(tid),
                             })
                             .collect();
-                        media_server_tags::Entity::insert_many(links)
-                            .exec(tx)
-                            .await?;
+                        for chunk in added.chunks(400) {
+                            match media_server_tags::Entity::insert_many(chunk.to_vec())
+                                .on_conflict(
+                                    OnConflict::columns([
+                                        media_server_tags::Column::MediaServerId,
+                                        media_server_tags::Column::TagId,
+                                    ])
+                                    .do_nothing()
+                                    .to_owned(),
+                                )
+                                .exec(tx)
+                                .await
+                            {
+                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
                     }
                     Ok::<_, CoreError>((row, old_base_url))
                 })

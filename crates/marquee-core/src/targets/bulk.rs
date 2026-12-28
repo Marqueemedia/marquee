@@ -86,11 +86,11 @@ impl TargetService {
         let now = Utc::now().fixed_offset();
         let rescore_files = input.quality_profile_id.is_some();
 
-        // Phase 1: commit target metadata and tag updates in a single fast write_tx
+        // Phase 1: commit target metadata and tag updates in a single fast write_tx_retry
         // (without holding the SQLite writer lock across 500 rollup recomputations).
         let updated_targets_with_profiles: Vec<(i64, Option<i64>)> = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let target_ids = target_ids.clone();
                 let add_tags = add_tags.clone();
                 let remove_tags = remove_tags.clone();
@@ -129,10 +129,12 @@ impl TargetService {
                     for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
                         let mut batch = version_targets::Entity::find()
                             .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                            .order_by_asc(version_targets::Column::Id)
                             .all(tx)
                             .await?;
                         targets.append(&mut batch);
                     }
+                    targets.sort_by_key(|t| t.id);
                     if targets.len() != target_ids.len() {
                         return Err(CoreError::NotFound(
                             "One or more version targets do not exist".to_string(),
@@ -282,13 +284,15 @@ impl TargetService {
             })
             .await?;
 
-        // Phase 2: recompute target rollups in small chunked write_tx batches so other writers
+        // Phase 2: recompute target rollups in small chunked write_tx_retry batches so other writers
         // can interleave cleanly on SQLite.
         for chunk in updated_targets_with_profiles.chunks(BULK_ROLLUP_CHUNK_SIZE) {
             let chunk_vec = chunk.to_vec();
             let ruleset = Arc::clone(&ruleset);
             self.db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
+                    let chunk_vec = chunk_vec.clone();
+                    let ruleset = Arc::clone(&ruleset);
                     Box::pin(async move {
                         let policy = RollupPolicy::load_from_tx(tx).await?;
                         let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> =
@@ -377,7 +381,9 @@ impl TargetService {
             let ruleset = Arc::clone(&ruleset);
             let chunk_updated = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
+                    let chunk_vec = chunk_vec.clone();
+                    let ruleset = Arc::clone(&ruleset);
                     Box::pin(async move {
                         let Some(profile) =
                             load_domain_quality_profile_in_tx(tx, profile_id).await?
@@ -390,6 +396,7 @@ impl TargetService {
                             .filter(
                                 version_targets::Column::QualityProfileId.eq(profile_id.as_i64()),
                             )
+                            .order_by_asc(version_targets::Column::Id)
                             .all(tx)
                             .await?;
                         let mut count = 0usize;
@@ -422,18 +429,23 @@ impl TargetService {
         &self,
         target_ids: &[i64],
     ) -> Result<usize, CoreError> {
+        let mut sorted_ids: Vec<i64> = target_ids.to_vec();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
         let mut updated = 0usize;
-        for chunk in target_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
+        for chunk in sorted_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
             let chunk_vec = chunk.to_vec();
             let chunk_updated = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
+                    let chunk_vec = chunk_vec.clone();
                     Box::pin(async move {
                         let still_detached: Vec<i64> = version_targets::Entity::find()
                             .select_only()
                             .column(version_targets::Column::Id)
                             .filter(version_targets::Column::Id.is_in(chunk_vec))
                             .filter(version_targets::Column::QualityProfileId.is_null())
+                            .order_by_asc(version_targets::Column::Id)
                             .into_tuple()
                             .all(tx)
                             .await?;

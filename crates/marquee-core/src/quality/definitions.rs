@@ -139,6 +139,7 @@ impl QualityService {
             let clean_title = validate_definition_input(&input)?;
             validated.push((id, input, clean_title));
         }
+        validated.sort_by_key(|(id, _, _)| id.as_i64());
 
         let rows = self
             .db
@@ -207,11 +208,15 @@ impl QualityService {
         };
         let batches: Vec<(&'static str, Vec<TierSizeLimit>)> = target_media_types
             .iter()
-            .map(|&mt| (mt, preset_size_limits_for_media_type(normalized_preset, mt).tiers))
+            .map(|&mt| {
+                let mut tiers = preset_size_limits_for_media_type(normalized_preset, mt).tiers;
+                tiers.sort_by(|a, b| a.name.cmp(&b.name));
+                (mt, tiers)
+            })
             .collect();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let batches = batches.clone();
                 Box::pin(async move {
                     for (mt, tiers) in batches {

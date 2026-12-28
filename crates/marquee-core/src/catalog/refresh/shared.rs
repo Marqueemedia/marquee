@@ -124,8 +124,10 @@ pub(in crate::catalog::refresh) async fn rescore_item_targets_in_tx(
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     rescore_files: bool,
 ) -> Result<(), CoreError> {
+    use sea_orm::QueryOrder;
     let targets = version_targets::Entity::find()
         .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+        .order_by_asc(version_targets::Column::Id)
         .all(tx)
         .await?;
     if targets.is_empty() {

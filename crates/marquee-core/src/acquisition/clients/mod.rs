@@ -180,7 +180,7 @@ impl AcquisitionService {
 
         let saved = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let username = clean_opt(input.username.clone(), 128);
@@ -295,7 +295,7 @@ impl AcquisitionService {
 
         let saved = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let username = clean_opt(input.username.clone(), 128);
@@ -374,11 +374,42 @@ impl AcquisitionService {
                         }
                     })?;
 
-                    download_client_tags::Entity::delete_many()
-                        .filter(download_client_tags::Column::DownloadClientId.eq(updated.id))
-                        .exec(tx)
-                        .await?;
-                    insert_client_tags(tx, updated.id, &dedup_tags).await?;
+                    {
+                        use sea_orm::QuerySelect;
+                        let existing_tags: std::collections::BTreeSet<i64> =
+                            download_client_tags::Entity::find()
+                                .select_only()
+                                .column(download_client_tags::Column::TagId)
+                                .filter(
+                                    download_client_tags::Column::DownloadClientId.eq(updated.id),
+                                )
+                                .into_tuple::<i64>()
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .collect();
+                        let desired_tags: std::collections::BTreeSet<i64> =
+                            dedup_tags.iter().map(|t| t.as_i64()).collect();
+                        let removed: Vec<i64> =
+                            existing_tags.difference(&desired_tags).copied().collect();
+                        for chunk in removed.chunks(400) {
+                            download_client_tags::Entity::delete_many()
+                                .filter(
+                                    download_client_tags::Column::DownloadClientId.eq(updated.id),
+                                )
+                                .filter(download_client_tags::Column::TagId.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
+                        }
+                        let added: Vec<TagId> = desired_tags
+                            .difference(&existing_tags)
+                            .copied()
+                            .map(TagId::new)
+                            .collect();
+                        if !added.is_empty() {
+                            insert_client_tags(tx, updated.id, &added).await?;
+                        }
+                    }
                     Ok::<_, CoreError>(updated)
                 })
             })

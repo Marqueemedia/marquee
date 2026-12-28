@@ -408,7 +408,7 @@ impl TagService {
     ) -> Result<(), CoreError> {
         let tag_lock_key = format!("tag:{}", id.as_i64());
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let tag_lock_key = tag_lock_key.clone();
                 Box::pin(async move {
                     acquire_tx_advisory_locks(tx, &[tag_lock_key.as_str()]).await?;

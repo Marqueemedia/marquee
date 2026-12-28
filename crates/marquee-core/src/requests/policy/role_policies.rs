@@ -157,7 +157,7 @@ impl RequestService {
         let config_store = self.config_store.clone();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let grants = input.profile_grants.clone();
                 let quota = input.quota;
                 let actor_clone = actor_clone.clone();
@@ -211,23 +211,59 @@ impl RequestService {
                     )
                     .await?;
 
-                    role_request_profile_grants::Entity::delete_many()
+                    // Diff-based update on `role_request_profile_grants` (preserve unchanged rows).
+                    let existing_grants = role_request_profile_grants::Entity::find()
                         .filter(role_request_profile_grants::Column::RoleId.eq(role_id.as_i64()))
-                        .exec(tx)
+                        .all(tx)
                         .await?;
-
-                    for g in &dedup_grants {
-                        role_request_profile_grants::ActiveModel {
-                            role_id: Set(role_id.as_i64()),
-                            media_type: Set(g.media_type.as_str().to_string()),
-                            quality_profile_id: Set(g.quality_profile_id.as_i64()),
-                            auto_approve: Set(g.auto_approve),
-                            created_at: Set(now),
-                            updated_at: Set(now),
-                            ..Default::default()
+                    let existing_map: std::collections::BTreeMap<(String, i64), role_request_profile_grants::Model> =
+                        existing_grants
+                            .into_iter()
+                            .map(|g| ((g.media_type.clone(), g.quality_profile_id), g))
+                            .collect();
+                    let desired_map: std::collections::BTreeMap<(String, i64), Option<bool>> =
+                        dedup_grants
+                            .iter()
+                            .map(|g| {
+                                (
+                                    (g.media_type.as_str().to_string(), g.quality_profile_id.as_i64()),
+                                    g.auto_approve,
+                                )
+                            })
+                            .collect();
+                    let removed_ids: Vec<i64> = existing_map
+                        .iter()
+                        .filter(|(k, _)| !desired_map.contains_key(*k))
+                        .map(|(_, m)| m.id)
+                        .collect();
+                    if !removed_ids.is_empty() {
+                        role_request_profile_grants::Entity::delete_many()
+                            .filter(role_request_profile_grants::Column::Id.is_in(removed_ids))
+                            .exec(tx)
+                            .await?;
+                    }
+                    for ((mt, pid), auto_approve) in desired_map {
+                        if let Some(cur) = existing_map.get(&(mt.clone(), pid)) {
+                            if cur.auto_approve != auto_approve {
+                                let mut am: role_request_profile_grants::ActiveModel =
+                                    cur.clone().into();
+                                am.auto_approve = Set(auto_approve);
+                                am.updated_at = Set(now);
+                                am.update(tx).await?;
+                            }
+                        } else {
+                            role_request_profile_grants::ActiveModel {
+                                role_id: Set(role_id.as_i64()),
+                                media_type: Set(mt),
+                                quality_profile_id: Set(pid),
+                                auto_approve: Set(auto_approve),
+                                created_at: Set(now),
+                                updated_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
                         }
-                        .insert(tx)
-                        .await?;
                     }
 
                     if quota == QuotaOverrideSpec::default() {

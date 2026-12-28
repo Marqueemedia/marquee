@@ -18,7 +18,7 @@ use marquee_db::PgLockExt;
 use marquee_db::entities::{download_clients, indexer_tags, indexers};
 use marquee_domain::{DownloadClientId, IndexerId, IndexerProtocol, TagId};
 use marquee_integrations::http::{redact_additional_params, redact_url_secrets, same_url_origin};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use secrecy::ExposeSecret;
 
 use crate::error::{CoreError, is_unique_violation};
@@ -282,7 +282,7 @@ impl AcquisitionService {
 
         let (prev_updated_at, saved) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let new_key_op = new_key_op.clone();
@@ -465,11 +465,37 @@ impl AcquisitionService {
                         }
                     })?;
 
-                    indexer_tags::Entity::delete_many()
-                        .filter(indexer_tags::Column::IndexerId.eq(updated.id))
-                        .exec(tx)
-                        .await?;
-                    insert_indexer_tags(tx, updated.id, &dedup_tags).await?;
+                    {
+                        let existing_tags: std::collections::BTreeSet<i64> =
+                            indexer_tags::Entity::find()
+                                .select_only()
+                                .column(indexer_tags::Column::TagId)
+                                .filter(indexer_tags::Column::IndexerId.eq(updated.id))
+                                .into_tuple::<i64>()
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .collect();
+                        let desired_tags: std::collections::BTreeSet<i64> =
+                            dedup_tags.iter().map(|t| t.as_i64()).collect();
+                        let removed: Vec<i64> =
+                            existing_tags.difference(&desired_tags).copied().collect();
+                        for chunk in removed.chunks(400) {
+                            indexer_tags::Entity::delete_many()
+                                .filter(indexer_tags::Column::IndexerId.eq(updated.id))
+                                .filter(indexer_tags::Column::TagId.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
+                        }
+                        let added: Vec<TagId> = desired_tags
+                            .difference(&existing_tags)
+                            .copied()
+                            .map(TagId::new)
+                            .collect();
+                        if !added.is_empty() {
+                            insert_indexer_tags(tx, updated.id, &added).await?;
+                        }
+                    }
                     Ok::<_, CoreError>((prev_updated_at, updated))
                 })
             })

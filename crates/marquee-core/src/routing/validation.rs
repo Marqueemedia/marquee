@@ -250,6 +250,7 @@ pub(super) async fn validate_rule_references_tx(
     conditions: &RoutingConditions,
 ) -> Result<(), CoreError> {
     let Some(lib) = libraries::Entity::find_by_id(target_library_id.as_i64())
+        .lock_shared_pg(tx)
         .one(tx)
         .await?
     else {
@@ -290,15 +291,20 @@ pub(super) async fn validate_rule_references_tx(
     }
 
     if !conditions.tag_ids.is_empty() {
-        let raw: Vec<i64> = conditions.tag_ids.iter().map(|id| id.as_i64()).collect();
-        let mut found = 0u64;
+        let mut raw: Vec<i64> = conditions.tag_ids.iter().map(|id| id.as_i64()).collect();
+        raw.sort_unstable();
+        raw.dedup();
+        let mut found = 0usize;
         for chunk in raw.chunks(ROUTING_BATCH_CHUNK_SIZE) {
             found += tags::Entity::find()
                 .filter(tags::Column::Id.is_in(chunk.to_vec()))
-                .count(tx)
-                .await?;
+                .order_by_asc(tags::Column::Id)
+                .lock_shared_pg(tx)
+                .all(tx)
+                .await?
+                .len();
         }
-        if found as usize != raw.len() {
+        if found != raw.len() {
             return Err(CoreError::validation(
                 "One or more referenced tags do not exist",
                 Some("conditions.tag_ids"),
@@ -307,7 +313,9 @@ pub(super) async fn validate_rule_references_tx(
     }
 
     if !conditions.genre_ids.is_empty() {
-        let raw: Vec<i64> = conditions.genre_ids.iter().map(|id| id.as_i64()).collect();
+        let mut raw: Vec<i64> = conditions.genre_ids.iter().map(|id| id.as_i64()).collect();
+        raw.sort_unstable();
+        raw.dedup();
         let mut found = 0u64;
         for chunk in raw.chunks(ROUTING_BATCH_CHUNK_SIZE) {
             found += genres::Entity::find()
@@ -324,15 +332,19 @@ pub(super) async fn validate_rule_references_tx(
     }
 
     if !conditions.quality_profile_ids.is_empty() {
-        let raw: Vec<i64> = conditions
+        let mut raw: Vec<i64> = conditions
             .quality_profile_ids
             .iter()
             .map(|id| id.as_i64())
             .collect();
+        raw.sort_unstable();
+        raw.dedup();
         let mut found = 0usize;
         for chunk in raw.chunks(ROUTING_BATCH_CHUNK_SIZE) {
             let profiles = quality_profiles::Entity::find()
                 .filter(quality_profiles::Column::Id.is_in(chunk.to_vec()))
+                .order_by_asc(quality_profiles::Column::Id)
+                .lock_shared_pg(tx)
                 .all(tx)
                 .await?;
             for p in profiles {
@@ -366,63 +378,147 @@ pub(super) async fn replace_rule_joins_tx<C: ConnectionTrait>(
     rule_id: i64,
     conditions: &RoutingConditions,
 ) -> Result<(), CoreError> {
-    library_routing_rule_tags::Entity::delete_many()
+    use sea_orm::{QuerySelect, sea_query::OnConflict};
+
+    // Diff-based tag join update
+    let existing_tags: BTreeSet<i64> = library_routing_rule_tags::Entity::find()
+        .select_only()
+        .column(library_routing_rule_tags::Column::TagId)
         .filter(library_routing_rule_tags::Column::RuleId.eq(rule_id))
-        .exec(tx)
-        .await?;
-    if !conditions.tag_ids.is_empty() {
-        let models: Vec<library_routing_rule_tags::ActiveModel> = conditions
-            .tag_ids
-            .iter()
-            .map(|tid| library_routing_rule_tags::ActiveModel {
-                rule_id: Set(rule_id),
-                tag_id: Set(tid.as_i64()),
-            })
-            .collect();
-        for chunk in models.chunks(ROUTING_BATCH_CHUNK_SIZE) {
-            library_routing_rule_tags::Entity::insert_many(chunk.to_vec())
-                .exec(tx)
-                .await?;
+        .into_tuple::<i64>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .collect();
+    let desired_tags: BTreeSet<i64> = conditions.tag_ids.iter().map(|id| id.as_i64()).collect();
+    let removed_tags: Vec<i64> = existing_tags.difference(&desired_tags).copied().collect();
+    for chunk in removed_tags.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        library_routing_rule_tags::Entity::delete_many()
+            .filter(library_routing_rule_tags::Column::RuleId.eq(rule_id))
+            .filter(library_routing_rule_tags::Column::TagId.is_in(chunk.to_vec()))
+            .exec(tx)
+            .await?;
+    }
+    let added_tags: Vec<library_routing_rule_tags::ActiveModel> = desired_tags
+        .difference(&existing_tags)
+        .copied()
+        .map(|tid| library_routing_rule_tags::ActiveModel {
+            rule_id: Set(rule_id),
+            tag_id: Set(tid),
+        })
+        .collect();
+    for chunk in added_tags.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        match library_routing_rule_tags::Entity::insert_many(chunk.to_vec())
+            .on_conflict(
+                OnConflict::columns([
+                    library_routing_rule_tags::Column::RuleId,
+                    library_routing_rule_tags::Column::TagId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec(tx)
+            .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
         }
     }
 
-    library_routing_rule_genres::Entity::delete_many()
+    // Diff-based genre join update
+    let existing_genres: BTreeSet<i64> = library_routing_rule_genres::Entity::find()
+        .select_only()
+        .column(library_routing_rule_genres::Column::GenreId)
         .filter(library_routing_rule_genres::Column::RuleId.eq(rule_id))
-        .exec(tx)
-        .await?;
-    if !conditions.genre_ids.is_empty() {
-        let models: Vec<library_routing_rule_genres::ActiveModel> = conditions
-            .genre_ids
-            .iter()
-            .map(|gid| library_routing_rule_genres::ActiveModel {
-                rule_id: Set(rule_id),
-                genre_id: Set(gid.as_i64()),
-            })
-            .collect();
-        for chunk in models.chunks(ROUTING_BATCH_CHUNK_SIZE) {
-            library_routing_rule_genres::Entity::insert_many(chunk.to_vec())
-                .exec(tx)
-                .await?;
+        .into_tuple::<i64>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .collect();
+    let desired_genres: BTreeSet<i64> = conditions.genre_ids.iter().map(|id| id.as_i64()).collect();
+    let removed_genres: Vec<i64> = existing_genres.difference(&desired_genres).copied().collect();
+    for chunk in removed_genres.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        library_routing_rule_genres::Entity::delete_many()
+            .filter(library_routing_rule_genres::Column::RuleId.eq(rule_id))
+            .filter(library_routing_rule_genres::Column::GenreId.is_in(chunk.to_vec()))
+            .exec(tx)
+            .await?;
+    }
+    let added_genres: Vec<library_routing_rule_genres::ActiveModel> = desired_genres
+        .difference(&existing_genres)
+        .copied()
+        .map(|gid| library_routing_rule_genres::ActiveModel {
+            rule_id: Set(rule_id),
+            genre_id: Set(gid),
+        })
+        .collect();
+    for chunk in added_genres.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        match library_routing_rule_genres::Entity::insert_many(chunk.to_vec())
+            .on_conflict(
+                OnConflict::columns([
+                    library_routing_rule_genres::Column::RuleId,
+                    library_routing_rule_genres::Column::GenreId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec(tx)
+            .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
         }
     }
 
-    library_routing_rule_profiles::Entity::delete_many()
+    // Diff-based quality profile join update
+    let existing_profiles: BTreeSet<i64> = library_routing_rule_profiles::Entity::find()
+        .select_only()
+        .column(library_routing_rule_profiles::Column::QualityProfileId)
         .filter(library_routing_rule_profiles::Column::RuleId.eq(rule_id))
-        .exec(tx)
-        .await?;
-    if !conditions.quality_profile_ids.is_empty() {
-        let models: Vec<library_routing_rule_profiles::ActiveModel> = conditions
-            .quality_profile_ids
-            .iter()
-            .map(|pid| library_routing_rule_profiles::ActiveModel {
-                rule_id: Set(rule_id),
-                quality_profile_id: Set(pid.as_i64()),
-            })
-            .collect();
-        for chunk in models.chunks(ROUTING_BATCH_CHUNK_SIZE) {
-            library_routing_rule_profiles::Entity::insert_many(chunk.to_vec())
-                .exec(tx)
-                .await?;
+        .into_tuple::<i64>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .collect();
+    let desired_profiles: BTreeSet<i64> = conditions
+        .quality_profile_ids
+        .iter()
+        .map(|id| id.as_i64())
+        .collect();
+    let removed_profiles: Vec<i64> = existing_profiles
+        .difference(&desired_profiles)
+        .copied()
+        .collect();
+    for chunk in removed_profiles.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        library_routing_rule_profiles::Entity::delete_many()
+            .filter(library_routing_rule_profiles::Column::RuleId.eq(rule_id))
+            .filter(library_routing_rule_profiles::Column::QualityProfileId.is_in(chunk.to_vec()))
+            .exec(tx)
+            .await?;
+    }
+    let added_profiles: Vec<library_routing_rule_profiles::ActiveModel> = desired_profiles
+        .difference(&existing_profiles)
+        .copied()
+        .map(|pid| library_routing_rule_profiles::ActiveModel {
+            rule_id: Set(rule_id),
+            quality_profile_id: Set(pid),
+        })
+        .collect();
+    for chunk in added_profiles.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        match library_routing_rule_profiles::Entity::insert_many(chunk.to_vec())
+            .on_conflict(
+                OnConflict::columns([
+                    library_routing_rule_profiles::Column::RuleId,
+                    library_routing_rule_profiles::Column::QualityProfileId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec(tx)
+            .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
         }
     }
 

@@ -433,8 +433,15 @@ impl ImportListService {
         let config_store = self.settings.config_store();
         if let Err(err) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let config_store = config_store.clone();
+                let actor_perms = actor_perms.clone();
+                let config_json = config_json.clone();
+                let name = name.clone();
+                let requested_config_for_guard = requested_config_for_guard.clone();
+                let secret_key = secret_key.clone();
+                let secret_override = secret_override.clone();
+                let validated_tag_ids = validated_tag_ids.clone();
                 Box::pin(async move {
                     validate_import_list_actor_and_target_tx(
                         tx,
@@ -620,22 +627,34 @@ async fn replace_list_tags_tx(
     list_id: i64,
     validated_tag_ids: &[i64],
 ) -> Result<(), CoreError> {
-    import_list_tags::Entity::delete_many()
-        .filter(import_list_tags::Column::ImportListId.eq(list_id))
-        .exec(tx)
-        .await?;
-    if validated_tag_ids.is_empty() {
-        return Ok(());
-    }
-    let mut existing: Vec<i64> = Vec::with_capacity(validated_tag_ids.len());
+    use sea_orm::QuerySelect;
+    let mut desired: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     for chunk in validated_tag_ids.chunks(500) {
         let found = tags::Entity::find()
             .filter(tags::Column::Id.is_in(chunk.iter().copied()))
             .all(tx)
             .await?;
-        existing.extend(found.into_iter().map(|t| t.id));
+        desired.extend(found.into_iter().map(|t| t.id));
     }
-    for tid in existing {
+    let existing: std::collections::BTreeSet<i64> = import_list_tags::Entity::find()
+        .select_only()
+        .column(import_list_tags::Column::TagId)
+        .filter(import_list_tags::Column::ImportListId.eq(list_id))
+        .into_tuple::<i64>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .collect();
+    let removed: Vec<i64> = existing.difference(&desired).copied().collect();
+    for chunk in removed.chunks(400) {
+        import_list_tags::Entity::delete_many()
+            .filter(import_list_tags::Column::ImportListId.eq(list_id))
+            .filter(import_list_tags::Column::TagId.is_in(chunk.to_vec()))
+            .exec(tx)
+            .await?;
+    }
+    let added: Vec<i64> = desired.difference(&existing).copied().collect();
+    for tid in added {
         let am = import_list_tags::ActiveModel {
             import_list_id: Set(list_id),
             tag_id: Set(tid),

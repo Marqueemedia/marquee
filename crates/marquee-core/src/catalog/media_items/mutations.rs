@@ -350,13 +350,14 @@ impl CatalogService {
         if updates.is_empty() {
             return Ok(0);
         }
+        updates.sort_by_key(|(id, _, _)| *id);
         let now = Utc::now().fixed_offset();
         let mut updated_count = 0usize;
         for chunk in updates.chunks(250) {
             let chunk_vec = chunk.to_vec();
             let count = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
                     let chunk_vec = chunk_vec.clone();
                     Box::pin(async move {
                         let chunk_ids: Vec<i64> = chunk_vec.iter().map(|(id, _, _)| *id).collect();

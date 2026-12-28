@@ -342,7 +342,7 @@ impl RequestService {
 
         let wl_prefs = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let overrides = input.profile_overrides.clone();
                 let quota = input.quota_override;
                 let auto_movies = input.plex_auto_request_movies;
@@ -450,24 +450,59 @@ impl RequestService {
         now: DateTime<FixedOffset>,
     ) -> Result<(), CoreError> {
         let uid_str = user_id.to_string();
-        user_request_profile_grants::Entity::delete_many()
+        let existing_grants = user_request_profile_grants::Entity::find()
             .filter(user_request_profile_grants::Column::UserId.eq(&uid_str))
-            .exec(tx)
+            .all(tx)
             .await?;
-
-        for ov in overrides {
-            user_request_profile_grants::ActiveModel {
-                user_id: Set(uid_str.clone()),
-                media_type: Set(ov.media_type.as_str().to_string()),
-                quality_profile_id: Set(ov.quality_profile_id.as_i64()),
-                effect: Set(ov.effect.as_str().to_string()),
-                auto_approve: Set(ov.auto_approve),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
+        let existing_map: std::collections::BTreeMap<(String, i64), user_request_profile_grants::Model> =
+            existing_grants
+                .into_iter()
+                .map(|g| ((g.media_type.clone(), g.quality_profile_id), g))
+                .collect();
+        let desired_map: std::collections::BTreeMap<(String, i64), (String, Option<bool>)> =
+            overrides
+                .iter()
+                .map(|ov| {
+                    (
+                        (ov.media_type.as_str().to_string(), ov.quality_profile_id.as_i64()),
+                        (ov.effect.as_str().to_string(), ov.auto_approve),
+                    )
+                })
+                .collect();
+        let removed_ids: Vec<i64> = existing_map
+            .iter()
+            .filter(|(k, _)| !desired_map.contains_key(*k))
+            .map(|(_, m)| m.id)
+            .collect();
+        if !removed_ids.is_empty() {
+            user_request_profile_grants::Entity::delete_many()
+                .filter(user_request_profile_grants::Column::Id.is_in(removed_ids))
+                .exec(tx)
+                .await?;
+        }
+        for ((mt, pid), (effect, auto_approve)) in desired_map {
+            if let Some(cur) = existing_map.get(&(mt.clone(), pid)) {
+                if cur.effect != effect || cur.auto_approve != auto_approve {
+                    let mut am: user_request_profile_grants::ActiveModel = cur.clone().into();
+                    am.effect = Set(effect);
+                    am.auto_approve = Set(auto_approve);
+                    am.updated_at = Set(now);
+                    am.update(tx).await?;
+                }
+            } else {
+                user_request_profile_grants::ActiveModel {
+                    user_id: Set(uid_str.clone()),
+                    media_type: Set(mt),
+                    quality_profile_id: Set(pid),
+                    effect: Set(effect),
+                    auto_approve: Set(auto_approve),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
             }
-            .insert(tx)
-            .await?;
         }
 
         if quota == QuotaOverrideSpec::default() {

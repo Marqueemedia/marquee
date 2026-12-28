@@ -96,7 +96,7 @@ impl RoutingService {
         let now = Utc::now().fixed_offset();
         let inserted_id = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = clean_name.clone();
                 let default_label = clean_label.clone();
                 let conditions = clean_conditions.clone();
@@ -183,16 +183,16 @@ impl RoutingService {
 
         let now = Utc::now().fixed_offset();
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = clean_name.clone();
                 let default_label = clean_label.clone();
                 let conditions = clean_conditions.clone();
                 let conditions_json = scalar_json.clone();
                 Box::pin(async move {
-                    let Some(existing) = library_routing_rules::Entity::find_by_id(id.as_i64())
-                        .lock_exclusive_pg(tx)
-                        .one(tx)
-                        .await?
+                    let Some(existing_peek) =
+                        library_routing_rules::Entity::find_by_id(id.as_i64())
+                            .one(tx)
+                            .await?
                     else {
                         return Err(CoreError::NotFound(format!(
                             "Routing rule {} not found",
@@ -202,21 +202,21 @@ impl RoutingService {
 
                     let effective_media_type = match input.media_type {
                         Some(mt) => mt,
-                        None => MediaType::from_str(&existing.media_type)
+                        None => MediaType::from_str(&existing_peek.media_type)
                             .unwrap_or(MediaType::Movie),
                     };
                     let effective_lib_id = input
                         .target_library_id
-                        .unwrap_or_else(|| LibraryId::new(existing.target_library_id));
+                        .unwrap_or_else(|| LibraryId::new(existing_peek.target_library_id));
                     let effective_rf_id = input
                         .target_root_folder_id
-                        .unwrap_or_else(|| RootFolderId::new(existing.target_root_folder_id));
+                        .unwrap_or_else(|| RootFolderId::new(existing_peek.target_root_folder_id));
 
                     let stored_cond;
                     let ref_conditions = if let Some(ref c) = conditions {
                         c
                     } else if input.enabled == Some(true) || input.media_type.is_some() {
-                        stored_cond = hydrate_existing_conditions_tx(tx, &existing).await?;
+                        stored_cond = hydrate_existing_conditions_tx(tx, &existing_peek).await?;
                         if input.enabled == Some(true) && stored_cond.is_empty() {
                             return Err(CoreError::validation(
                                 "Cannot enable a routing rule with no remaining conditions",
@@ -229,6 +229,8 @@ impl RoutingService {
                         &stored_cond
                     };
 
+                    // Canonical PG lock order: lock referenced libraries / root_folders / tags /
+                    // quality_profiles BEFORE taking FOR UPDATE on `library_routing_rules`.
                     validate_rule_references_tx(
                         tx,
                         effective_media_type,
@@ -237,6 +239,25 @@ impl RoutingService {
                         ref_conditions,
                     )
                     .await?;
+
+                    let Some(existing) = library_routing_rules::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Routing rule {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    if existing.media_type != existing_peek.media_type
+                        || existing.target_library_id != existing_peek.target_library_id
+                        || existing.target_root_folder_id != existing_peek.target_root_folder_id
+                    {
+                        return Err(CoreError::Conflict(
+                            "Routing rule target changed concurrently; retry".to_string(),
+                        ));
+                    }
 
                     let err_name = name.clone().unwrap_or_else(|| existing.name.clone());
                     let mut active: library_routing_rules::ActiveModel = existing.into();
@@ -296,7 +317,7 @@ impl RoutingService {
 
     pub async fn delete_rule(&self, id: RoutingRuleId) -> Result<(), CoreError> {
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     let res = library_routing_rules::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
@@ -319,10 +340,12 @@ impl RoutingService {
     ) -> Result<Vec<RoutingRuleView>, CoreError> {
         let now = Utc::now().fixed_offset();
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
+                let ordered_ids = ordered_ids.clone();
                 Box::pin(async move {
                     acquire_tx_advisory_locks(tx, &[ROUTING_ORDER_LOCK]).await?;
                     let existing = library_routing_rules::Entity::find()
+                        .order_by_asc(library_routing_rules::Column::Id)
                         .lock_exclusive_pg(tx)
                         .all(tx)
                         .await?;
@@ -456,6 +479,7 @@ pub(crate) async fn disable_emptied_routing_rules_tx(
         let enabled_rules = library_routing_rules::Entity::find()
             .filter(library_routing_rules::Column::Id.is_in(chunk.to_vec()))
             .filter(library_routing_rules::Column::Enabled.eq(true))
+            .order_by_asc(library_routing_rules::Column::Id)
             .lock_exclusive_pg(tx)
             .all(tx)
             .await?;

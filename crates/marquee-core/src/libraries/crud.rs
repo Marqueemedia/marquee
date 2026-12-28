@@ -334,7 +334,7 @@ impl LibraryService {
         let default_lock_key = format!("library_default:{existing_media_type}");
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let input = input.clone();
                 let default_lock_key = default_lock_key.clone();
                 Box::pin(async move {
@@ -502,19 +502,34 @@ impl LibraryService {
                     }
 
                     if let Some(tag_ids_raw) = input.default_tag_ids {
-                        let tag_ids: Vec<i64> = tag_ids_raw
-                            .into_iter()
-                            .map(TagId::as_i64)
-                            .collect::<BTreeSet<_>>()
+                        let desired_tags: BTreeSet<i64> =
+                            tag_ids_raw.into_iter().map(TagId::as_i64).collect();
+                        let desired_vec: Vec<i64> = desired_tags.iter().copied().collect();
+                        if !desired_vec.is_empty() {
+                            ensure_tags_exist(tx, &desired_vec).await?;
+                        }
+                        let existing_tags: BTreeSet<i64> = library_default_tags::Entity::find()
+                            .select_only()
+                            .column(library_default_tags::Column::TagId)
+                            .filter(library_default_tags::Column::LibraryId.eq(id.as_i64()))
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?
                             .into_iter()
                             .collect();
-                        library_default_tags::Entity::delete_many()
-                            .filter(library_default_tags::Column::LibraryId.eq(id.as_i64()))
-                            .exec(tx)
-                            .await?;
-                        if !tag_ids.is_empty() {
-                            ensure_tags_exist(tx, &tag_ids).await?;
-                            insert_library_default_tags(tx, id.as_i64(), &tag_ids).await?;
+                        let removed: Vec<i64> =
+                            existing_tags.difference(&desired_tags).copied().collect();
+                        for chunk in removed.chunks(400) {
+                            library_default_tags::Entity::delete_many()
+                                .filter(library_default_tags::Column::LibraryId.eq(id.as_i64()))
+                                .filter(library_default_tags::Column::TagId.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
+                        }
+                        let added: Vec<i64> =
+                            desired_tags.difference(&existing_tags).copied().collect();
+                        if !added.is_empty() {
+                            insert_library_default_tags(tx, id.as_i64(), &added).await?;
                         }
                     }
 

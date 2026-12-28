@@ -610,7 +610,7 @@ impl NotificationService {
 
         let saved = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let name = name.clone();
                 let incoming_config = incoming_config.clone();
                 let incoming_secrets = incoming_secrets.clone();
@@ -703,21 +703,34 @@ impl NotificationService {
                             CoreError::from(e)
                         }
                     })?;
-                    notification_channel_tags::Entity::delete_many()
+                    use sea_orm::QuerySelect;
+                    let cur_tags: std::collections::BTreeSet<i64> = notification_channel_tags::Entity::find()
+                        .select_only().column(notification_channel_tags::Column::TagId)
                         .filter(notification_channel_tags::Column::ChannelId.eq(row.id))
-                        .exec(tx)
-                        .await?;
-                    if !clean_tags.is_empty() {
-                        let links: Vec<notification_channel_tags::ActiveModel> = clean_tags
-                            .iter()
-                            .map(|tid| notification_channel_tags::ActiveModel {
-                                channel_id: Set(row.id),
-                                tag_id: Set(*tid),
-                            })
-                            .collect();
-                        notification_channel_tags::Entity::insert_many(links)
-                            .exec(tx)
-                            .await?;
+                        .into_tuple::<i64>().all(tx).await?.into_iter().collect();
+                    let want_tags: std::collections::BTreeSet<i64> = clean_tags.iter().copied().collect();
+                    let rm_tags: Vec<i64> = cur_tags.difference(&want_tags).copied().collect();
+                    for chunk in rm_tags.chunks(400) {
+                        notification_channel_tags::Entity::delete_many()
+                            .filter(notification_channel_tags::Column::ChannelId.eq(row.id))
+                            .filter(notification_channel_tags::Column::TagId.is_in(chunk.to_vec()))
+                            .exec(tx).await?;
+                    }
+                    let add_tags: Vec<notification_channel_tags::ActiveModel> = want_tags
+                        .difference(&cur_tags).copied()
+                        .map(|tid| notification_channel_tags::ActiveModel { channel_id: Set(row.id), tag_id: Set(tid) })
+                        .collect();
+                    for chunk in add_tags.chunks(400) {
+                        match notification_channel_tags::Entity::insert_many(chunk.to_vec())
+                            .on_conflict(sea_orm::sea_query::OnConflict::columns([
+                                notification_channel_tags::Column::ChannelId,
+                                notification_channel_tags::Column::TagId,
+                            ]).do_nothing().to_owned())
+                            .exec(tx).await
+                        {
+                            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                     Ok::<_, CoreError>(row)
                 })

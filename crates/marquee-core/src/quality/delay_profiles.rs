@@ -126,7 +126,7 @@ impl QualityService {
         let now = Utc::now().fixed_offset();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let clean = clean.clone();
                 Box::pin(async move {
                     let Some(existing) = delay_profiles::Entity::find_by_id(id.as_i64())
@@ -179,17 +179,58 @@ impl QualityService {
                         }
                     })?;
 
-                    delay_profile_tags::Entity::delete_many()
-                        .filter(delay_profile_tags::Column::DelayProfileId.eq(id.as_i64()))
-                        .exec(tx)
-                        .await?;
-                    for tid in clean.tag_ids {
-                        delay_profile_tags::ActiveModel {
-                            delay_profile_id: Set(id.as_i64()),
-                            tag_id: Set(tid.as_i64()),
+                    {
+                        use sea_orm::{QuerySelect, sea_query::OnConflict};
+                        let existing_tags: std::collections::BTreeSet<i64> =
+                            delay_profile_tags::Entity::find()
+                                .select_only()
+                                .column(delay_profile_tags::Column::TagId)
+                                .filter(
+                                    delay_profile_tags::Column::DelayProfileId.eq(id.as_i64()),
+                                )
+                                .into_tuple::<i64>()
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .collect();
+                        let desired_tags: std::collections::BTreeSet<i64> =
+                            clean.tag_ids.into_iter().map(|t| t.as_i64()).collect();
+                        let removed: Vec<i64> =
+                            existing_tags.difference(&desired_tags).copied().collect();
+                        for chunk in removed.chunks(400) {
+                            delay_profile_tags::Entity::delete_many()
+                                .filter(
+                                    delay_profile_tags::Column::DelayProfileId.eq(id.as_i64()),
+                                )
+                                .filter(delay_profile_tags::Column::TagId.is_in(chunk.to_vec()))
+                                .exec(tx)
+                                .await?;
                         }
-                        .insert(tx)
-                        .await?;
+                        let added: Vec<delay_profile_tags::ActiveModel> = desired_tags
+                            .difference(&existing_tags)
+                            .copied()
+                            .map(|tid| delay_profile_tags::ActiveModel {
+                                delay_profile_id: Set(id.as_i64()),
+                                tag_id: Set(tid),
+                            })
+                            .collect();
+                        for chunk in added.chunks(400) {
+                            match delay_profile_tags::Entity::insert_many(chunk.to_vec())
+                                .on_conflict(
+                                    OnConflict::columns([
+                                        delay_profile_tags::Column::DelayProfileId,
+                                        delay_profile_tags::Column::TagId,
+                                    ])
+                                    .do_nothing()
+                                    .to_owned(),
+                                )
+                                .exec(tx)
+                                .await
+                            {
+                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
                     }
                     Ok::<_, CoreError>(())
                 })
