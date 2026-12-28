@@ -33,7 +33,7 @@ use marquee_domain::{
 
 use crate::auth::AuthService;
 use crate::config_store::ConfigStore;
-use crate::hooks::{IdentityLifecycleHook, RoleDeleteGuard, UserPrivilegeGuard};
+use crate::hooks::{IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard, UserPrivilegeGuard};
 
 pub(crate) use self::anti_escalation::{
     ensure_perms_subset, load_roles_effective_permissions_conn, resolve_actor_context_tx,
@@ -197,6 +197,7 @@ pub struct IamService {
     role_delete_guards: Vec<Arc<dyn RoleDeleteGuard>>,
     user_privilege_guards: Vec<Arc<dyn UserPrivilegeGuard>>,
     identity_hooks: Vec<Arc<dyn IdentityLifecycleHook>>,
+    iam_lifecycle_hooks: Vec<Arc<dyn IamLifecycleHook>>,
 }
 
 impl IamService {
@@ -208,6 +209,7 @@ impl IamService {
             role_delete_guards: Vec::new(),
             user_privilege_guards: Vec::new(),
             identity_hooks: Vec::new(),
+            iam_lifecycle_hooks: Vec::new(),
         }
     }
 
@@ -228,6 +230,11 @@ impl IamService {
 
     pub fn with_identity_hook(mut self, hook: Arc<dyn IdentityLifecycleHook>) -> Self {
         self.identity_hooks.push(hook);
+        self
+    }
+
+    pub fn with_iam_lifecycle_hook(mut self, hook: Arc<dyn IamLifecycleHook>) -> Self {
+        self.iam_lifecycle_hooks.push(hook);
         self
     }
 }

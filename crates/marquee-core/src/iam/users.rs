@@ -259,6 +259,7 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
         let privilege_guards = self.user_privilege_guards.clone();
+        let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
         let uid_str = id.to_string();
 
         let saved = self
@@ -273,6 +274,7 @@ impl IamService {
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let privilege_guards = privilege_guards.clone();
+                let lifecycle_hooks = lifecycle_hooks.clone();
                 let uid_str = uid_str.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> target roles sorted -> users sorted.
@@ -509,6 +511,12 @@ impl IamService {
                         }
                     }
 
+                    if input_disabled == Some(true) || deduped_role_ids.is_some() {
+                        for hook in &lifecycle_hooks {
+                            hook.after_user_updated_tx(tx, id, updated.disabled).await?;
+                        }
+                    }
+
                     record_audit_tx(
                         tx,
                         actor_str.as_deref(),
@@ -566,12 +574,14 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
         let privilege_guards = self.user_privilege_guards.clone();
+        let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let privilege_guards = privilege_guards.clone();
+                let lifecycle_hooks = lifecycle_hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> target/actor users sorted by id.
@@ -625,6 +635,9 @@ impl IamService {
                         }
                     }
                     ensure_not_last_admin(tx, id).await?;
+                    for hook in &lifecycle_hooks {
+                        hook.before_user_deleted_tx(tx, id).await?;
+                    }
                     let res = users::Entity::delete_by_id(&uid_str).exec(tx).await?;
                     if res.rows_affected == 0 {
                         return Err(CoreError::NotFound(format!("User {id} not found")));

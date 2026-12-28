@@ -433,7 +433,7 @@ impl AuthService {
         if deleted_prev && let Some(ref ph) = prev_hash {
             let new_epoch = self
                 .sessions
-                .invalidate_and_insert(std::slice::from_ref(ph), token_hash, entry)
+                .invalidate_and_insert(std::slice::from_ref(ph), token_hash, entry, before_epoch)
                 .await;
             principal.auth_epoch = new_epoch;
         } else {

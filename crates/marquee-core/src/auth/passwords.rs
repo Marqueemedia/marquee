@@ -135,6 +135,7 @@ impl AuthService {
             + chrono::Duration::days(lifetime_days.unwrap_or(SESSION_LIFETIME_DAYS).clamp(1, 365)))
         .fixed_offset();
         let ua_capped = audit.user_agent.map(|s| truncate_user_agent(&s));
+        let before_epoch = self.sessions.epoch();
 
         let (revoked_hashes, rotated_cache_entry) = self
             .db
@@ -259,6 +260,7 @@ impl AuthService {
                         principal,
                         expires_at: exp_utc,
                     },
+                    before_epoch,
                 )
                 .await;
         } else {

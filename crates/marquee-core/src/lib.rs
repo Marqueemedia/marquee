@@ -44,7 +44,7 @@ pub mod watchlist;
 
 pub use marquee_db::{PageRequest, Paginated};
 pub use marquee_integrations::http::{
-    redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
+    redact_http_path_secrets, redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
 };
 pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
@@ -98,7 +98,10 @@ pub use external_auth::{
     MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
-pub use hooks::{IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook, UserPrivilegeGuard};
+pub use hooks::{
+    IamLifecycleHook, IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook,
+    UserPrivilegeGuard,
+};
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
     JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, MAX_PREFERENCES_JSON_BYTES,

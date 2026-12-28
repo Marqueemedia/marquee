@@ -37,6 +37,8 @@ impl From<InviteStatus> for InviteStatusDto {
 pub struct InviteEmailStatusResponse {
     pub smtp_configured: bool,
     pub public_url_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]

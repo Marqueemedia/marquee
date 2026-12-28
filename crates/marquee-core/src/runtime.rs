@@ -51,7 +51,7 @@ use crate::importer::{
     JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler,
     RecycleBinCleanupJobHandler,
 };
-use crate::invites::{InviteEmailOutboxHandler, InviteRoleDeleteGuard, InviteService};
+use crate::invites::{InviteEmailOutboxHandler, InviteIamLifecycleHook, InviteRoleDeleteGuard, InviteService};
 use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
 use crate::libraries::LibraryService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
@@ -306,7 +306,8 @@ impl AppRuntime {
         let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
         let iam = IamService::new(db.clone(), auth.clone())
             .with_config_store(config_store.clone())
-            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
+            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard::new(config_store.clone())))
+            .with_iam_lifecycle_hook(Arc::new(InviteIamLifecycleHook::new(config_store.clone())))
             .with_user_privilege_guard(Arc::new(RequestUserPrivilegeGuard::new(
                 config_store.clone(),
             )))

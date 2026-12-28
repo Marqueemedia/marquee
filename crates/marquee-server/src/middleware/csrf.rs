@@ -31,6 +31,7 @@ async fn reject_csrf(
     reason: &'static str,
     message: String,
 ) -> Response {
+    let redacted_path = marquee_core::redact_http_path_secrets(path);
     let ip_str = req_ctx.as_ref().and_then(RequestContext::client_ip_string);
     let ua = req_ctx.and_then(|c| c.user_agent);
     state
@@ -41,12 +42,12 @@ async fn reject_csrf(
             ua,
             json!({
                 "method": method,
-                "path": path,
+                "path": redacted_path,
                 "reason": reason,
             }),
         )
         .await;
-    tracing::warn!(path, reason, detail = %message, "CSRF guard rejected request");
+    tracing::warn!(path = %redacted_path, reason, detail = %message, "CSRF guard rejected request");
     ApiError::Forbidden(message).into_response()
 }
 

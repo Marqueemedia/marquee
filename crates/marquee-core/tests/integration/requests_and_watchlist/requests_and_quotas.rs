@@ -2506,3 +2506,366 @@ async fn wave6b_policy_moderation_settings_and_import_list_fks() {
         assert!(matches!(err, marquee_core::CoreError::Validation { .. }), "got {err:?}");
     }
 }
+
+#[tokio::test]
+async fn wave6c_invite_inviter_authority_and_local_auth_recheck() {
+    use marquee_core::{
+        AcceptLocalInviteInput, CreateInviteInput, CreateUserInput, SaveRoleInput,
+        UpdateUserInput,
+    };
+
+    let (_dir, rt) = test_runtime_without_ffprobe("wave6c_invites.sqlite", false).await;
+    let (admin, _req_user, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let mgr_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6CMgr".to_string(),
+                description: None,
+                permissions: vec![
+                    "system.users".to_string(),
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let target_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Wave6CMember".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let viewer_role = rt
+        .iam
+        .list_roles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "Viewer")
+        .unwrap();
+
+    // 1. Disabling inviter revokes active invite and blocks redemption/preview.
+    let inviter_a = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6c_inv_a".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("InviterPass123!".to_string())),
+                role_ids: vec![mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (inviter_a_p, _) = rt
+        .auth
+        .login_local("w6c_inv_a", "InviterPass123!", None, None)
+        .await
+        .unwrap();
+    let inv_a = rt
+        .invites
+        .create_invite(
+            &inviter_a_p,
+            CreateInviteInput {
+                label: Some("Disable test".to_string()),
+                role_id: Some(target_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(3),
+                expires_in_hours: Some(24),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+                email: None,
+                send_email: false,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let code_a = inv_a.code.clone().expect("code returned");
+    rt.iam
+        .update_user(
+            inviter_a.id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: Some(true),
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!rt.invites.preview_invite(&code_a).await.unwrap().valid);
+    let err = rt
+        .invites
+        .accept_local_invite(
+            &code_a,
+            AcceptLocalInviteInput {
+                username: "w6c_new_a".to_string(),
+                email: None,
+                password: secrecy::SecretString::from("NewPass123456!".to_string()),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("disabled inviter's invite must be rejected");
+    assert!(matches!(err, marquee_core::CoreError::Conflict(_)));
+
+    // 2. Deleting inviter revokes active invite and blocks redemption.
+    let inviter_b = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6c_inv_b".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("InviterPass123!".to_string())),
+                role_ids: vec![mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (inviter_b_p, _) = rt
+        .auth
+        .login_local("w6c_inv_b", "InviterPass123!", None, None)
+        .await
+        .unwrap();
+    let inv_b = rt
+        .invites
+        .create_invite(
+            &inviter_b_p,
+            CreateInviteInput {
+                label: Some("Delete test".to_string()),
+                role_id: Some(target_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(3),
+                expires_in_hours: Some(24),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+                email: None,
+                send_email: false,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let code_b = inv_b.code.clone().unwrap();
+    rt.iam
+        .delete_user(inviter_b.id, Some(admin.user_id), AuditContext::default())
+        .await
+        .unwrap();
+    assert!(!rt.invites.preview_invite(&code_b).await.unwrap().valid);
+
+    // 3. Demoting inviter revokes active invite.
+    let inviter_c = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6c_inv_c".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("InviterPass123!".to_string())),
+                role_ids: vec![mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (inviter_c_p, _) = rt
+        .auth
+        .login_local("w6c_inv_c", "InviterPass123!", None, None)
+        .await
+        .unwrap();
+    let inv_c = rt
+        .invites
+        .create_invite(
+            &inviter_c_p,
+            CreateInviteInput {
+                label: Some("Demote test".to_string()),
+                role_id: Some(target_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(3),
+                expires_in_hours: Some(24),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+                email: None,
+                send_email: false,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let code_c = inv_c.code.clone().unwrap();
+    rt.iam
+        .update_user(
+            inviter_c.id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: Some(vec![viewer_role.id]),
+                disabled: None,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!rt.invites.preview_invite(&code_c).await.unwrap().valid);
+
+    // 4. Elevating target role permissions beyond inviter's authority revokes active invite.
+    let _inviter_d = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "w6c_inv_d".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("InviterPass123!".to_string())),
+                role_ids: vec![mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (inviter_d_p, _) = rt
+        .auth
+        .login_local("w6c_inv_d", "InviterPass123!", None, None)
+        .await
+        .unwrap();
+    let inv_d = rt
+        .invites
+        .create_invite(
+            &inviter_d_p,
+            CreateInviteInput {
+                label: Some("Role elevate test".to_string()),
+                role_id: Some(target_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(3),
+                expires_in_hours: Some(24),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+                email: None,
+                send_email: false,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let code_d = inv_d.code.clone().unwrap();
+    rt.iam
+        .update_role(
+            target_role.id,
+            SaveRoleInput {
+                name: "Wave6CMember".to_string(),
+                description: None,
+                permissions: vec![
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                    "system.settings".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!rt.invites.preview_invite(&code_d).await.unwrap().valid);
+
+    // 5. Disabling local_auth_enabled blocks accept_local_invite.
+    let inv_admin = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Local off test".to_string()),
+                role_id: Some(viewer_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+                email: None,
+                send_email: false,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let code_admin = inv_admin.code.unwrap();
+    let mut auth_cfg = rt.settings.get_auth().await.unwrap().settings;
+    auth_cfg.local_auth_enabled = false;
+    auth_cfg.plex.enabled = true;
+    rt.settings
+        .update_auth(marquee_core::UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    let err = rt
+        .invites
+        .accept_local_invite(
+            &code_admin,
+            AcceptLocalInviteInput {
+                username: "w6c_blocked".to_string(),
+                email: None,
+                password: secrecy::SecretString::from("NewPass123456!".to_string()),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .expect_err("accept_local_invite must fail when local_auth_enabled is false");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+}

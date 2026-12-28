@@ -315,6 +315,7 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
         let privilege_guards = self.user_privilege_guards.clone();
+        let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
 
         let (saved, auth_settings_updated) = self
             .db
@@ -325,6 +326,7 @@ impl IamService {
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let privilege_guards = privilege_guards.clone();
+                let lifecycle_hooks = lifecycle_hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> settings(auth) -> target role -> users sorted.
@@ -512,6 +514,9 @@ impl IamService {
                                 }
                             }
                         }
+                    }
+                    for hook in &lifecycle_hooks {
+                        hook.after_role_updated_tx(tx, row.id).await?;
                     }
                     record_audit_tx(
                         tx,

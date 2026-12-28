@@ -206,7 +206,7 @@ pub(super) async fn concurrency_load_shed_middleware(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         tracing::warn!(
-            path = %req.uri().path(),
+            path = %marquee_core::redact_http_path_secrets(req.uri().path()),
             "shedding HTTP request because concurrency limit is saturated"
         );
         let mut res = (
@@ -279,7 +279,8 @@ pub(super) async fn http_access_log_middleware(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path().to_string();
+    let path = marquee_core::redact_http_path_secrets(&raw_path);
     let span = tracing::info_span!(
         "http_request",
         method = %req.method(),

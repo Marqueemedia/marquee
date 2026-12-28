@@ -4317,3 +4317,143 @@ async fn wave6a_iam_role_override_and_session_privilege_guards() {
         .expect_err("unknown session probe without system.users must be Forbidden");
     assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
 }
+
+#[tokio::test]
+async fn pg_concurrent_revoke_invite_and_delete_user() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    assert_eq!(db.engine(), marquee_db::DbEngine::Postgres);
+    let key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let runtime = std::sync::Arc::new(marquee_core::AppRuntime::new(db.clone(), key));
+
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let admin_role_id = runtime
+        .iam
+        .list_roles()
+        .await
+        .expect("list roles")
+        .into_iter()
+        .find(|r| r.name == "Admin" && r.is_system)
+        .expect("Admin role")
+        .id;
+    let viewer_role_id = runtime
+        .iam
+        .list_roles()
+        .await
+        .expect("list roles")
+        .into_iter()
+        .find(|r| r.name == "Viewer")
+        .expect("Viewer role")
+        .id;
+
+    let permanent_admin = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: format!("pg_inv_perm_{suffix}"),
+                email: None,
+                password: Some(secrecy::SecretString::from("PgInvPass123!".to_string())),
+                role_ids: vec![admin_role_id],
+                disabled: false,
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create permanent admin");
+    let (perm_p, _) = runtime
+        .auth
+        .login_local(&format!("pg_inv_perm_{suffix}"), "PgInvPass123!", None, None)
+        .await
+        .expect("login permanent admin");
+
+    for i in 0..5 {
+        let victim = runtime
+            .iam
+            .create_user(
+                marquee_core::CreateUserInput {
+                    username: format!("pg_inv_vic_{suffix}_{i}"),
+                    email: None,
+                    password: Some(secrecy::SecretString::from("PgInvPass123!".to_string())),
+                    role_ids: vec![admin_role_id],
+                    disabled: false,
+                },
+                Some(permanent_admin.id),
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .expect("create victim");
+        let (vic_p, _) = runtime
+            .auth
+            .login_local(&format!("pg_inv_vic_{suffix}_{i}"), "PgInvPass123!", None, None)
+            .await
+            .expect("login victim");
+        let inv = runtime
+            .invites
+            .create_invite(
+                &vic_p,
+                marquee_core::CreateInviteInput {
+                    label: Some(format!("race-{i}")),
+                    role_id: Some(viewer_role_id),
+                    allow_local: true,
+                    allow_plex: false,
+                    profile_overrides: vec![],
+                    quota_override: marquee_domain::QuotaOverrideSpec::default(),
+                    plex_auto_request_movies: false,
+                    plex_auto_request_tv: false,
+                    max_uses: Some(1),
+                    expires_in_hours: Some(1),
+                    target_plex_id: None,
+                    target_plex_username: None,
+                    target_plex_email: None,
+                    email: None,
+                    send_email: false,
+                },
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .expect("create invite");
+
+        let rt1 = runtime.clone();
+        let perm_p1 = perm_p.clone();
+        let t_revoke = tokio::spawn(async move {
+            rt1.invites
+                .revoke_invite(&perm_p1, inv.id, marquee_core::AuditContext::default())
+                .await
+        });
+        let rt2 = runtime.clone();
+        let perm_id = permanent_admin.id;
+        let t_del = tokio::spawn(async move {
+            rt2.iam
+                .delete_user(victim.id, Some(perm_id), marquee_core::AuditContext::default())
+                .await
+        });
+        let (r1, r2) = tokio::join!(t_revoke, t_del);
+        assert!(r1.unwrap().is_ok(), "revoke_invite must not deadlock or 500");
+        assert!(r2.unwrap().is_ok(), "delete_user must not deadlock or 500");
+    }
+
+    db.write_tx(|tx| {
+        let uid = permanent_admin.id.to_string();
+        Box::pin(async move {
+            use sea_orm::EntityTrait;
+            marquee_db::entities::users::Entity::delete_by_id(uid)
+                .exec(tx)
+                .await
+                .map(|_| ())
+        })
+    })
+    .await
+    .expect("cleanup pg permanent admin");
+}

@@ -1254,3 +1254,108 @@ async fn account_lists_and_multi_user_sharing_http_security_and_visibility() {
         "Admin API key must be rejected on PUT /api/v1/settings/requests: {raw}"
     );
 }
+
+#[tokio::test]
+async fn wave6c_invite_audit_redaction_and_email_status_public_url() {
+    let (_dir, _rt, app) = boot_test_env("wave6c_invite_http.sqlite").await;
+
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.test",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Trigger CSRF 403 on invite redemption path with a raw invite code.
+    let secret_code = "SUPER_SECRET_INVITE_CODE_W6C";
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/auth/invites/{secret_code}/accept-local"),
+        &[("Cookie", admin_cookie.as_str())],
+        Some(json!({ "username": "nope", "password": "Password123456!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let mut has_redacted = false;
+    let mut last_raw_logs = String::new();
+    for _ in 0..20 {
+        let (st, _, raw_logs, logs_json) = send(
+            &app,
+            Method::GET,
+            "/api/v1/security/audit-logs?page_size=50",
+            &admin_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "audit logs failed: {raw_logs}");
+        assert!(
+            !raw_logs.contains(secret_code),
+            "audit logs leaked raw invite code: {raw_logs}"
+        );
+        has_redacted = logs_json["items"].as_array().is_some_and(|items| {
+            items.iter().any(|it| {
+                it["details"]["path"].as_str()
+                    == Some("/api/v1/auth/invites/REDACTED/accept-local")
+            })
+        });
+        last_raw_logs = raw_logs;
+        if has_redacted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        has_redacted,
+        "expected redacted invite path in audit logs: {last_raw_logs}"
+    );
+
+    // Configure public_url and verify GET /api/v1/invites/email-status exposes it cleanly.
+    let (st, _, raw_get, mut general_body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/settings/general",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "get general failed: {raw_get}");
+    general_body["public_url"] = json!("https://marquee.example.test/");
+    let (st, _, raw, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        &admin_hdrs,
+        Some(general_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "set public_url failed: {raw}");
+
+    let (st, _, raw_email_status, email_status) = send(
+        &app,
+        Method::GET,
+        "/api/v1/invites/email-status",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "email-status failed: {raw_email_status}");
+    assert_eq!(
+        email_status["public_url"].as_str(),
+        Some("https://marquee.example.test"),
+        "expected trimmed public_url in email-status: {raw_email_status}"
+    );
+}

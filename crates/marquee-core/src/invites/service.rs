@@ -64,7 +64,7 @@ fn invite_grants_unlimited(quota: &QuotaOverrideSpec) -> bool {
     quota.movie_limit == Some(0) || quota.tv_limit == Some(0)
 }
 
-fn parse_invite_overrides(
+pub(super) fn parse_invite_overrides(
     profile_overrides_json: &str,
     quota_override_json: &str,
 ) -> Option<(Vec<UserProfileGrantOverrideSpec>, QuotaOverrideSpec)> {
@@ -98,7 +98,7 @@ fn actor_can_grant_role_summary(
         .all(|p| actor_perms.contains(p))
 }
 
-fn actor_can_manage_invite_privileges(
+pub(super) fn actor_can_manage_invite_privileges(
     actor: &AuthPrincipal,
     role: Option<&RoleRbacSummary>,
     overrides: &[UserProfileGrantOverrideSpec],
@@ -165,7 +165,12 @@ impl InviteService {
         let now = Utc::now();
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
-            let status = compute_invite_status(&row, now);
+            let mut status = compute_invite_status(&row, now);
+            if status == InviteStatus::Active
+                && !super::verify_inviter_authority_conn(conn, &req_settings, &row).await?
+            {
+                status = InviteStatus::Revoked;
+            }
             let parsed_policies =
                 parse_invite_overrides(&row.profile_overrides_json, &row.quota_override_json);
             let (profile_overrides, quota_override, policies_corrupt) = match parsed_policies {
@@ -646,6 +651,8 @@ impl InviteService {
                         )));
                     };
                     IamService::lock_role_row_tx(tx, peek_role_id).await?;
+                    // Canonical PG lock order matching delete_user: roles -> users -> advisory -> user_invites.
+                    IamService::lock_users_sorted_tx(tx, &[actor.user_id]).await?;
                     let lock_key = format!("marquee:invite:{}", invite_id.as_i64());
                     marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
 

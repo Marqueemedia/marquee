@@ -51,11 +51,12 @@ pub async fn security_audit_middleware(
     next: Next,
 ) -> Response {
     let method = req.method().as_str().to_string();
-    let path = req
+    let raw_path = req
         .extensions()
         .get::<OriginalUri>()
         .map(|u| u.0.path().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
+    let path = marquee_core::redact_http_path_secrets(&raw_path);
     let req_ctx = req.extensions().get::<RequestContext>().cloned();
     let slot = AuditActorSlot::default();
     req.extensions_mut().insert(slot.clone());

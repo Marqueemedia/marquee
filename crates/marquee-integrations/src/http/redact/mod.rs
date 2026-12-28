@@ -10,7 +10,9 @@ mod text;
 mod url;
 
 pub use self::text::redact_secrets_in_text;
-pub use self::url::{redact_additional_params, redact_url_secrets, redact_urls_in_text};
+pub use self::url::{
+    redact_additional_params, redact_http_path_secrets, redact_url_secrets, redact_urls_in_text,
+};
 
 pub(super) const SENSITIVE_KEYS: &[&str] = &[
     "apikey",

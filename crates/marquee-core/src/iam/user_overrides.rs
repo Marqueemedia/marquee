@@ -73,12 +73,14 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
         let privilege_guards = self.user_privilege_guards.clone();
+        let lifecycle_hooks = self.iam_lifecycle_hooks.clone();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let privilege_guards = privilege_guards.clone();
+                let lifecycle_hooks = lifecycle_hooks.clone();
                 let overrides = overrides.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
@@ -217,6 +219,9 @@ impl IamService {
                                 )
                                 .await?;
                         }
+                    }
+                    for hook in &lifecycle_hooks {
+                        hook.after_user_updated_tx(tx, id, existing.disabled).await?;
                     }
                     record_audit_tx(
                         tx,

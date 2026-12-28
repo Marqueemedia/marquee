@@ -75,6 +75,37 @@ pub trait UserPrivilegeGuard: Send + Sync {
     }
 }
 
+/// Hook invoked by Core IAM (`delete_user`, `update_user`, `set_user_permission_overrides`,
+/// `update_role`) inside the write transaction so sidecars (such as `invites`) can revoke active
+/// invites whose inviter is deleted, disabled, demoted, or no longer authorized for a role.
+#[async_trait]
+pub trait IamLifecycleHook: Send + Sync {
+    async fn before_user_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _user_id: UserId,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn after_user_updated_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _user_id: UserId,
+        _disabled: bool,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn after_role_updated_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _role_id: i64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
 /// Hook invoked by `ExternalAuthService` when a login identity is unlinked or reassigned.
 ///
 /// Sidecars (such as `watchlist`) implement this trait to clean up provider-synced rows

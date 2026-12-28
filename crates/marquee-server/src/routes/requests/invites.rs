@@ -37,9 +37,13 @@ pub(super) async fn get_invite_email_status(
     SessionRequestPolicyAccess(_principal): SessionRequestPolicyAccess,
 ) -> Result<Json<InviteEmailStatusResponse>, ApiError> {
     let email_view = state.runtime.settings.get_email().await?;
+    let general = state.runtime.settings.get_general().await?;
+    let trimmed_pub = general.public_url.trim().trim_end_matches('/');
+    let public_url = (!trimmed_pub.is_empty()).then(|| trimmed_pub.to_string());
     Ok(Json(InviteEmailStatusResponse {
         smtp_configured: email_view.is_configured,
         public_url_configured: email_view.public_url_configured,
+        public_url,
     }))
 }
 

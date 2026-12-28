@@ -173,3 +173,44 @@ fn redaction_is_linear_time_on_adversarial_inputs() {
         start.elapsed()
     );
 }
+
+#[test]
+fn redacts_invite_paths_in_paths_urls_and_free_text() {
+    assert_eq!(
+        redact_http_path_secrets("/api/v1/auth/invites/secretCode123"),
+        "/api/v1/auth/invites/REDACTED"
+    );
+    assert_eq!(
+        redact_http_path_secrets("/subpath/api/v1/auth/invites/secretCode123/accept-local"),
+        "/subpath/api/v1/auth/invites/REDACTED/accept-local"
+    );
+    assert_eq!(
+        redact_http_path_secrets("/marquee/invite/secretCode123"),
+        "/marquee/invite/REDACTED"
+    );
+    assert_eq!(
+        redact_http_path_secrets("/invite/invite/secretCode123"),
+        "/invite/REDACTED/REDACTED"
+    );
+    assert_eq!(
+        redact_http_path_secrets("/%69nvite/secretCode123"),
+        "/%69nvite/REDACTED"
+    );
+    assert_eq!(
+        redact_http_path_secrets("/auth/%69nvites/secretCode123"),
+        "/auth/%69nvites/REDACTED"
+    );
+    assert_eq!(
+        redact_http_path_secrets("/api/v1/invites/email-status"),
+        "/api/v1/invites/email-status"
+    );
+    assert_eq!(
+        redact_url_secrets("https://media.example.com/invite/secretCode123?foo=bar"),
+        "https://media.example.com/invite/REDACTED?foo=bar"
+    );
+    let scrubbed = redact_secrets_in_text(
+        "GET /api/v1/auth/invites/secretCode123/plex/poll 429 and https://example.com/invite/abc999",
+    );
+    assert!(!scrubbed.contains("secretCode123"), "{scrubbed}");
+    assert!(!scrubbed.contains("abc999"), "{scrubbed}");
+}

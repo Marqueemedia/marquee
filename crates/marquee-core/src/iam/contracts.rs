@@ -746,18 +746,20 @@ impl IamService {
         Ok(target_principal)
     }
 
-    /// Canonical transactional user creation helper (inserts `users` with Unicode-safe collision
-    /// check and assigns `role_ids` tagged with `role_source`).
-    ///
-    /// Used by `invites/redeem.rs` (and available to Core services) so sidecars never directly
-    /// insert into `users` or `user_roles`.
+    /// Exclusive PostgreSQL row locks on `users` sorted by `id` for sidecars preserving canonical lock order.
+    pub(crate) async fn lock_users_sorted_tx(
+        tx: &DatabaseTransaction,
+        user_ids: &[UserId],
+    ) -> Result<(), CoreError> {
+        super::anti_escalation::lock_users_sorted_tx(tx, user_ids).await
+    }
+
+    /// Canonical transactional user creation helper (inserts `users` with Unicode-safe check and assigns `role_ids`).
     pub(crate) async fn provision_user_tx(
         tx: &DatabaseTransaction,
         spec: ProvisionUserSpec,
     ) -> Result<users::Model, CoreError> {
-        if !spec.username.is_ascii()
-            && find_user_by_username_ci(tx, &spec.username).await?.is_some()
-        {
+        if !spec.username.is_ascii() && find_user_by_username_ci(tx, &spec.username).await?.is_some() {
             return Err(CoreError::Conflict("Username already exists".to_string()));
         }
         let now = Utc::now().fixed_offset();
@@ -780,19 +782,17 @@ impl IamService {
                 CoreError::from(e)
             }
         })?;
-
         let mut seen = HashSet::new();
         for rid in spec.role_ids {
-            if !seen.insert(rid) {
-                continue;
+            if seen.insert(rid) {
+                user_roles::ActiveModel {
+                    user_id: Set(inserted.id.clone()),
+                    role_id: Set(rid),
+                    source: Set(spec.role_source.to_string()),
+                }
+                .insert(tx)
+                .await?;
             }
-            user_roles::ActiveModel {
-                user_id: Set(inserted.id.clone()),
-                role_id: Set(rid),
-                source: Set(spec.role_source.to_string()),
-            }
-            .insert(tx)
-            .await?;
         }
         Ok(inserted)
     }

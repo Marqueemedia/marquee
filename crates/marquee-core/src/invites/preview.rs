@@ -9,12 +9,13 @@ use chrono::Utc;
 use marquee_db::entities::user_invites;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-use super::InviteService;
+use super::{InviteService, verify_inviter_authority_conn};
 use super::types::{InviteStatus, PublicInvitePreview};
 use crate::auth::ROLE_REQUESTER;
 use crate::crypto::sha256_hex;
 use crate::error::CoreError;
 use crate::iam::IamService;
+use crate::requests::{CONFIG_KEY_REQUESTS_SETTINGS, RequestSettings};
 
 pub(super) fn compute_invite_status(
     row: &user_invites::Model,
@@ -58,7 +59,19 @@ impl InviteService {
             .await?
             .map(|r| r.name)
             .unwrap_or_else(|| ROLE_REQUESTER.to_string());
-        let status = compute_invite_status(&row, Utc::now());
+        let mut status = compute_invite_status(&row, Utc::now());
+        if status == InviteStatus::Active {
+            let req_settings: RequestSettings = self
+                .settings
+                .config_store()
+                .get_json::<RequestSettings>(CONFIG_KEY_REQUESTS_SETTINGS)
+                .await?
+                .map(|(_, cfg)| cfg)
+                .unwrap_or_default();
+            if !verify_inviter_authority_conn(conn, &req_settings, &row).await? {
+                status = InviteStatus::Revoked;
+            }
+        }
         let remaining_uses = row.max_uses.map(|m| (m - row.uses_count).max(0));
 
         let auth_cfg = self.settings.get_auth().await?.settings;

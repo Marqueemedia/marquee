@@ -92,26 +92,31 @@ impl SessionStore {
         }
     }
 
-    /// Atomically evicts `revoke_hashes`, bumps epoch once, broadcasts invalidations, and
-    /// inserts `new_entry` stamped with the post-revocation epoch (used by password rotation).
+    /// Atomically evicts `revoke_hashes`, bumps epoch once, and broadcasts invalidations.
+    /// Inserts `new_entry` into the cache ONLY if the epoch observed under the write lock still
+    /// matches `expected_epoch`, preventing concurrent revocations/disables from resurrecting.
     pub(super) async fn invalidate_and_insert(
         &self,
         revoke_hashes: &[String],
         new_hash: String,
         mut new_entry: CachedSession,
+        expected_epoch: u64,
     ) -> u64 {
         let _guard = self.invalidation_lock.write().await;
+        let pre_epoch = self.epoch();
         for hash in revoke_hashes {
             self.cache.invalidate(hash).await;
         }
         self.cache.run_pending_tasks().await;
         let new_epoch = if revoke_hashes.is_empty() {
-            self.epoch()
+            pre_epoch
         } else {
             self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1
         };
-        new_entry.principal.auth_epoch = new_epoch;
-        self.cache.insert(new_hash, new_entry).await;
+        if pre_epoch == expected_epoch {
+            new_entry.principal.auth_epoch = new_epoch;
+            self.cache.insert(new_hash, new_entry).await;
+        }
         if revoke_hashes.len() > BATCH_ALL_INVALIDATION_THRESHOLD {
             let _ = self.invalidations.send(AuthInvalidation::All);
         } else {
@@ -273,11 +278,31 @@ mod tests {
         store.invalidate_user(uid).await;
         assert!(store.get_with_epoch("hash-2").await.is_none());
         store
-            .insert_if_epoch("hash-2".to_string(), fresh_entry, fresh_epoch)
+            .insert_if_epoch("hash-2".to_string(), fresh_entry.clone(), fresh_epoch)
             .await;
         assert!(
             store.get_with_epoch("hash-2").await.is_none(),
             "stale epoch insert_if_epoch must not resurrect a revoked session"
+        );
+
+        // invalidate_and_insert must evict revoke_hashes while refusing to cache new_entry on stale epoch.
+        let valid_epoch = store.epoch();
+        store
+            .insert_if_epoch("old-hash".to_string(), fresh_entry.clone(), valid_epoch)
+            .await;
+        store.invalidate_user(uid).await;
+        let _ = store
+            .invalidate_and_insert(
+                &["old-hash".to_string()],
+                "resurrected-hash".to_string(),
+                fresh_entry,
+                valid_epoch,
+            )
+            .await;
+        assert!(store.get_with_epoch("old-hash").await.is_none());
+        assert!(
+            store.get_with_epoch("resurrected-hash").await.is_none(),
+            "stale epoch invalidate_and_insert must not resurrect a concurrently revoked session"
         );
     }
 

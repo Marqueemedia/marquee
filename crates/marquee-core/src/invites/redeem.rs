@@ -19,8 +19,13 @@ use serde_json::json;
 use super::preview::compute_invite_status;
 use super::service::MAX_USERNAME_CHARS;
 use super::types::{AcceptLocalInviteInput, InviteStatus};
-use super::{InviteService, PendingPlexInvitePin};
-use crate::auth::{AuditContext, AuthPrincipal, normalize_and_validate_email, record_audit_tx};
+use super::{InviteService, PendingPlexInvitePin, verify_inviter_authority_conn};
+use crate::auth::{
+    AuditContext, AuthPrincipal, load_auth_login_policy_tx, normalize_and_validate_email,
+    record_audit_tx,
+};
+use crate::config_store::ConfigStore;
+use crate::requests::{CONFIG_KEY_REQUESTS_SETTINGS, RequestSettings};
 use crate::crypto::{generate_opaque_token, sha256_hex};
 use crate::error::CoreError;
 use crate::external_auth::identity::{allocate_unique_username, build_identity_metadata_json};
@@ -99,6 +104,7 @@ impl InviteService {
             .hash_password_for_user(input.password.expose_secret())
             .await?;
 
+        let config_store = self.settings.config_store();
         let new_uid = self
             .db
             .write_tx(|tx| {
@@ -107,8 +113,15 @@ impl InviteService {
                 let email = email.clone();
                 let pw_hash = pw_hash.clone();
                 let audit = audit.clone();
+                let config_store = config_store.clone();
                 Box::pin(async move {
-                    let invite = consume_invite_slot_tx(tx, &hash, true, false).await?;
+                    let policy = load_auth_login_policy_tx(tx).await?;
+                    if !policy.local_auth_enabled {
+                        return Err(CoreError::Forbidden(
+                            "Local password authentication is disabled".into(),
+                        ));
+                    }
+                    let invite = consume_invite_slot_tx(tx, &config_store, &hash, true, false).await?;
                     // Disallow local signup on Plex-targeted invites (F-14 / FED-07).
                     if invite.target_plex_id.is_some() {
                         return Err(CoreError::Forbidden(
@@ -320,6 +333,7 @@ impl InviteService {
             .unwrap_or_else(|| format!("plex_{}", plex_user.id));
         let email = normalize_and_validate_email(plex_user.email.as_deref(), "email")?;
         let external_auth = self.external_auth.clone();
+        let config_store = self.settings.config_store();
 
         let new_uid = self
             .db
@@ -330,8 +344,15 @@ impl InviteService {
                 let email = email.clone();
                 let auth_token = auth_token.clone();
                 let external_auth = external_auth.clone();
+                let config_store = config_store.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    let policy = load_auth_login_policy_tx(tx).await?;
+                    if !policy.plex_usable {
+                        return Err(CoreError::Forbidden(
+                            "Plex authentication is disabled".into(),
+                        ));
+                    }
                     if ExternalAuthService::has_login_identity_tx(tx, "plex", &subject).await? {
                         return Err(CoreError::Conflict(
                             "This Plex account already has a Marquee account. Please sign in normally."
@@ -339,7 +360,7 @@ impl InviteService {
                         ));
                     }
 
-                    let invite = consume_invite_slot_tx(tx, &hash, false, true).await?;
+                    let invite = consume_invite_slot_tx(tx, &config_store, &hash, false, true).await?;
                     if let Some(ref target_plex_id) = invite.target_plex_id
                         && target_plex_id != &subject
                     {
@@ -464,33 +485,54 @@ fn ensure_invite_usable(
 
 async fn consume_invite_slot_tx(
     tx: &DatabaseTransaction,
+    config_store: &ConfigStore,
     code_hash: &str,
     require_local: bool,
     require_plex: bool,
 ) -> Result<user_invites::Model, CoreError> {
-    let Some((invite_id, invite_role_id)) = user_invites::Entity::find()
+    let Some((invite_id, invite_role_id, peek_creator_id)) = user_invites::Entity::find()
         .select_only()
         .column(user_invites::Column::Id)
         .column(user_invites::Column::RoleId)
+        .column(user_invites::Column::CreatedByUserId)
         .filter(user_invites::Column::CodeHash.eq(code_hash))
-        .into_tuple::<(i64, i64)>()
+        .into_tuple::<(i64, i64, Option<String>)>()
         .one(tx)
         .await?
     else {
         return Err(CoreError::NotFound("Invite not found".into()));
     };
 
-    // Canonical lock order matching delete_role: roles -> user_invites.
+    // Canonical lock order matching delete_role / delete_user: roles -> users -> advisory -> user_invites.
     IamService::lock_role_row_tx(tx, invite_role_id).await?;
+    if let Some(creator_uid) = peek_creator_id
+        .as_deref()
+        .and_then(|s| s.parse::<UserId>().ok())
+    {
+        IamService::lock_users_sorted_tx(tx, &[creator_uid]).await?;
+    }
     let lock_key = format!("marquee:invite:{invite_id}");
     marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
 
-    // Re-read after acquiring the role + advisory locks so concurrent redemptions/revocations serialize cleanly.
+    // Re-read after acquiring the role + creator + advisory locks so concurrent redemptions,
+    // role edits, and inviter revocations serialize cleanly.
     let invite = user_invites::Entity::find_by_id(invite_id)
         .one(tx)
         .await?
         .ok_or_else(|| CoreError::NotFound("Invite not found".into()))?;
+    if invite.role_id != invite_role_id || invite.created_by_user_id != peek_creator_id {
+        return Err(CoreError::Conflict(
+            "Invite changed concurrently; please retry".into(),
+        ));
+    }
     ensure_invite_usable(&invite, require_local, require_plex)?;
+    let req_settings: RequestSettings = config_store
+        .get_json_tx(tx, CONFIG_KEY_REQUESTS_SETTINGS)
+        .await?
+        .unwrap_or_default();
+    if !verify_inviter_authority_conn(tx, &req_settings, &invite).await? {
+        return Err(CoreError::Conflict("This invite link is no longer valid".into()));
+    }
 
     use sea_orm::ExprTrait as _;
     let now = Utc::now().fixed_offset();

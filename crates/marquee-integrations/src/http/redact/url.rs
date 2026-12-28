@@ -102,14 +102,57 @@ pub fn redact_additional_params(raw: &str) -> String {
         .join("&")
 }
 
-/// Redact credentials, path-embedded webhook/bot tokens, nested URL values, fragments, and
-/// sensitive query parameters from a URL.
+/// Redact secret-bearing HTTP path segments such as `/auth/invites/{code}` and `/invite/{code}`
+/// while leaving non-secret routes like `/api/v1/invites/email-status` untouched.
+/// Percent-decodes segments before matching and inspects the original slice so encoded or
+/// repeated markers (`/invite/invite/{secret}`, `/%69nvite/{code}`) are still scrubbed.
+pub fn redact_http_path_secrets(path: &str) -> String {
+    let orig: Vec<&str> = path.split('/').collect();
+    let decoded: Vec<String> = orig.iter().map(|s| percent_decode_component(s)).collect();
+    let mut parts: Vec<String> = orig.iter().map(|s| (*s).to_string()).collect();
+    let mut modified = false;
+    for i in 0..decoded.len() {
+        // Match `.../auth/invites/{code}` (case-insensitive, percent-decoded)
+        if i + 2 < decoded.len()
+            && decoded[i].eq_ignore_ascii_case("auth")
+            && decoded[i + 1].eq_ignore_ascii_case("invites")
+            && !orig[i + 2].is_empty()
+            && orig[i + 2] != "REDACTED"
+        {
+            parts[i + 2] = "REDACTED".to_string();
+            modified = true;
+        }
+        // Match `.../invite/{code}` (SPA link, case-insensitive, percent-decoded)
+        if i + 1 < decoded.len()
+            && decoded[i].eq_ignore_ascii_case("invite")
+            && !orig[i + 1].is_empty()
+            && orig[i + 1] != "REDACTED"
+        {
+            parts[i + 1] = "REDACTED".to_string();
+            modified = true;
+        }
+    }
+    if modified {
+        parts.join("/")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Redact credentials, path-embedded webhook/bot tokens, invite codes, nested URL values,
+/// fragments, and sensitive query parameters from a URL.
 pub fn redact_url_secrets(raw: &str) -> String {
     let Ok(mut parsed) = Url::parse(raw.trim()) else {
         return "[unparseable URL redacted]".to_string();
     };
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
+
+    let orig_path = parsed.path().to_string();
+    let invite_redacted = redact_http_path_secrets(&orig_path);
+    if invite_redacted != orig_path {
+        parsed.set_path(&invite_redacted);
+    }
 
     // Redact Discord webhook tokens (`/api/webhooks/{id}/{token}`), Telegram bot tokens
     // (`/bot{id}:{token}/...`, case-insensitive & percent-decoded), Slack webhooks

@@ -6259,6 +6259,7 @@ export interface components {
             status: string;
         };
         InviteEmailStatusResponse: {
+            public_url?: string | null;
             public_url_configured: boolean;
             smtp_configured: boolean;
         };

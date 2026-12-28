@@ -33383,6 +33383,12 @@
           "public_url_configured"
         ],
         "properties": {
+          "public_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "public_url_configured": {
             "type": "boolean"
           },

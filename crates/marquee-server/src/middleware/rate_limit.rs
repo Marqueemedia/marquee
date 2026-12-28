@@ -110,11 +110,12 @@ pub async fn auth_rate_limit_middleware(
     let client_ip = req_ctx.as_ref().and_then(|ctx| ctx.client_ip);
 
     if !limiter.check(client_ip).await {
-        let path = req
+        let raw_path = req
             .extensions()
             .get::<OriginalUri>()
             .map(|u| u.0.path().to_string())
             .unwrap_or_else(|| req.uri().path().to_string());
+        let path = marquee_core::redact_http_path_secrets(&raw_path);
         tracing::warn!(
             client_ip = ?client_ip,
             path = %path,

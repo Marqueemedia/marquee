@@ -501,5 +501,43 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         }
     }
 
+    redact_invite_paths_in_text(&out)
+}
+
+fn redact_invite_paths_in_text(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        let matched = ["/auth/invites/", "/invite/"].iter().find_map(|prefix| {
+            let plen = prefix.len();
+            (rest.len() >= plen
+                && rest.is_char_boundary(plen)
+                && rest[..plen].eq_ignore_ascii_case(prefix))
+            .then_some(plen)
+        });
+        if let Some(plen) = matched {
+            out.push_str(&rest[..plen]);
+            i += plen;
+            let seg_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(
+                    bytes[i],
+                    b'/' | b'?' | b'#' | b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
+                )
+            {
+                i += 1;
+            }
+            if i > seg_start {
+                out.push_str("REDACTED");
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
     out
 }
