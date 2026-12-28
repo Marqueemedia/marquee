@@ -68,7 +68,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 - `ui/src/composables/` — Reactive feature state, SSE subscriptions (`useSseEvent.ts`), filtering, selection, detail/action logic.
 - `ui/src/views/` — Route-level page layouts (`account`, `activity`, `auth`, `calendar`, `collections`, `dashboard`, `discover`, `library`, `media`, `people`, `search`, `settings`).
 - `ui/src/components/` — Reusable UI primitives, modals, and feature cards.
-- `ui/src/__tests__/` — 29 Vitest specs (`vmThreads` pool) including `DomainEvent` parity, responsive/a11y guards, and `frontend-audit-hardening.spec.ts`.
+- `ui/src/__tests__/` — 33 Vitest specs (`vmThreads` pool) including `DomainEvent` parity, responsive/a11y guards, and `frontend-audit-hardening.spec.ts`.
 
 ---
 
@@ -88,7 +88,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 | Invariant Guarded | Test Location |
 | :--- | :--- |
-| Core-vs-Sidecar 1-way boundaries, single advisory-lock call per `write_tx` & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
+| Core-vs-Sidecar 1-way boundaries, single advisory-lock call per `write_tx`, blocking `std::fs`/`std::thread::sleep` in `async fn`, locked `write_tx_retry` ratchet & Rust `//!` module headers | `crates/marquee-core/tests/sidecar_boundaries.rs` |
 | Dual SQLite ↔ PostgreSQL 89-table schema, populated-FK `down()` preservation & rollup parity (incl. `m0029` / `media_artwork`, `m0030` / `indexers.base_url` TEXT, `m0031` / `media_artwork.state` `'evicted'`, `m0032` / `activity_history_episodes`, `download_blocklist_episodes`, `pending_delayed_grabs.download_client_id`, metadata parity columns) | `crates/marquee-db/tests/schema_and_pools/{common,migrations,parity,rollups}.rs` |
 | PostgreSQL concurrent `write_tx` lock-ordering parity (`pg_concurrent_*`, run by `scripts/ci-check.sh`) | `crates/marquee-core/tests/integration/` (`pg_concurrent_*`, `postgres_parity`) |
 | Zero-Escape RBAC route matrix (`/api/v1/*` + session-only control plane) | `crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs` |
@@ -113,11 +113,14 @@ Keep work, pre-commit reviews (`marquee-wave-review`), and incremental audits sc
 
 | Slice ID | Scope (End-to-End Flow + Seams) |
 | :--- | :--- |
-| `acquisition:cdh-import` | `cdh/import_exec`, `cdh/manual_import`, `importer/` (`Move`/`Copy`/`Hardlink` + rollback), `ManualImportModal.vue` |
-| `acquisition:grab-and-delay` | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
-| `acquisition:history-and-blocklist` | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
-| `acquisition:search-and-indexers` | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
+| `acquisition:cdh-import` *(done — Slice 1)* | `cdh/import_exec`, `cdh/manual_import`, `importer/` (`Move`/`Copy`/`Hardlink` + rollback), `ManualImportModal.vue` |
+| `acquisition:grab-and-delay` *(done — Slice 2)* | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
+| `acquisition:history-and-blocklist` *(done — Slice 3)* | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
+| `arr-v3:compatibility-bridge` *(done — Slice 4)* | `marquee-arr-v3/{activity,integrations,media,quality,system}`, command/calendar/filesystem/collection/Recyclarr RBAC & parity |
+| `acquisition:search-and-indexers` *(done — Slice 5)* | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
 | `iam:users-roles-and-policy-seams` *(done — Slice 6)* | `iam/{users,roles,roles_auth_refs,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`, `IamLifecycleHook`), sidecar policy/invite/delegation callers |
 | `iam:sessions-keys-and-lockout` *(done — Slice 7)* | `iam/sessions_audit`, `auth/{sessions,api_keys,lockout}`, `external_auth/grants`, `settings/{auth,general}`, `routes/security.rs`, `middleware/extractors.rs` |
 | `db:migrations-and-pg-locks` *(done — Slice 8)* | Latest migration `up()`/`down()` with populated FK children, `sqlite_rebuild.rs`, Postgres lock-order & `pg_concurrent_*` tests |
 | `media:scanner-and-importer` *(done — Slice 9)* | `scanner/`, `importer/organize/`, `media_fs/`, destructive/alternate file-ops & error-injection tests |
+| `catalog:merge-relocation-routing` *(optional)* | `catalog/merge.rs`, `catalog/refresh/`, `targets/relocation/`, `routing/` file moves & catalog mutation invariants |
+| `integrations:http-ssrf-artwork` *(optional)* | `marquee-integrations/src/http/`, `resilience.rs`, `artwork/`, SSRF/redirect/proxy edge cases |

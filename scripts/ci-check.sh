@@ -17,6 +17,7 @@
 #   MARQUEE_WAVE_WARN_LINES=1500  Warn when staged handwritten insertions reach this count
 #   MARQUEE_WAVE_MAX_LINES=2500   Block commit when staged handwritten insertions reach this count
 #   MARQUEE_WAVE_WARN_FILES=20    Warn when staged handwritten source files reach this count
+#   MARQUEE_MAX_FILE_LINES=800    Warn when staged non-test source files exceed this line count
 #   MARQUEE_ALLOW_LARGE_COMMIT=1  Bypass staged wave-size hard block (mechanical splits/renames)
 #   TEST_POSTGRES_URL=...         Use an existing PostgreSQL instance instead of auto-starting an ephemeral local one
 
@@ -245,6 +246,31 @@ run_pre_commit() {
   elif [ "$staged_added" -ge "$wave_warn_lines" ] || [ "$staged_files" -ge "$wave_warn_files" ]; then
     warn "Large staged wave (+${staged_added} handwritten lines across ${staged_files} files; warn at ${wave_warn_lines} lines / ${wave_warn_files} files). Ensure you ran a read-only diff review (marquee-wave-review) before committing."
   fi
+
+  local max_file_lines="${MARQUEE_MAX_FILE_LINES:-800}"
+  if ! [[ "$max_file_lines" =~ ^[0-9]+$ ]]; then
+    max_file_lines=800
+  fi
+  local f staged_line_count
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    case "$f" in
+      crates/*/src/*.rs|ui/src/*.ts|ui/src/*.vue) ;;
+      *) continue ;;
+    esac
+    case "$f" in
+      */entities/*|*/migration/*|*/tests/*|*_tests.rs|*/tests.rs|ui/src/api/schema.d.ts|ui/src/__tests__/*|*.spec.ts)
+        continue
+        ;;
+    esac
+    if ! staged_line_count="$(git show ":$f" 2>/dev/null | wc -l)"; then
+      continue
+    fi
+    staged_line_count="${staged_line_count//[[:space:]]/}"
+    if [[ "$staged_line_count" =~ ^[0-9]+$ ]] && [ "$staged_line_count" -gt "$max_file_lines" ]; then
+      warn "Oversized staged source file: ${f} (${staged_line_count} lines; threshold ${max_file_lines}). Consider extracting a cohesive submodule per AGENTS.md §3.3."
+    fi
+  done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
 
   if matches_any 'ui/*'; then
     ensure_ui_deps

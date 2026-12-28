@@ -13,6 +13,11 @@
 //!    multiple `acquire_tx_advisory_locks` / `acquire_tx_advisory_lock_key` calls.
 //! 5. Every non-generated Rust source file under `crates/*/src/` (excluding `entities/` and
 //!    `migration/`) must begin with a `//!` module header per `AGENTS.md` Section 3.5.
+//! 6. Production `async fn` bodies across `crates/*/src/` must not call blocking `std::fs::*`
+//!    (except pure in-memory `std::fs::Permissions::from_mode`) or `std::thread::sleep` outside
+//!    `spawn_blocking`.
+//! 7. Legacy locked `.write_tx(...)` calls in `marquee-core` are ratcheted so no new locked
+//!    transaction can bypass `.write_tx_retry(...)`.
 //!
 //! Only the composition root (`lib.rs`, `runtime.rs`) and explicitly documented read-only /
 //! Track-4 allowlisted files may bridge Core and Sidecar layers, so any accidental regression
@@ -553,10 +558,201 @@ fn find_matching_brace(code: &str, open_idx: usize) -> Option<usize> {
     find_matching_delim(code, open_idx, b'{', b'}')
 }
 
-fn find_write_tx_closure_bodies(code: &str) -> Vec<(usize, &str)> {
+fn is_test_source_rel_path(rel: &str) -> bool {
+    rel.ends_with("_tests.rs")
+        || rel.ends_with("/tests.rs")
+        || rel == "tests.rs"
+        || rel.contains("/tests/")
+}
+
+/// Returns `true` if a `cfg(...)` predicate *requires* `test` to be enabled:
+/// - `test` -> `true`
+/// - `all(a, b, ...)` -> `true` if any argument requires `test`
+/// - `any(a, b, ...)` -> `true` only if *every* argument requires `test` (so `any(unix, test)` is preserved!)
+/// - `not(...)` -> `false` (so `not(test)` is preserved)
+fn cfg_requires_test(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "test" {
+        return true;
+    }
+    if let Some(inner) = strip_cfg_call(trimmed, "not") {
+        let _ = inner;
+        return false;
+    }
+    if let Some(inner) = strip_cfg_call(trimmed, "all") {
+        return split_top_level_cfg_args(inner)
+            .into_iter()
+            .any(cfg_requires_test);
+    }
+    if let Some(inner) = strip_cfg_call(trimmed, "any") {
+        let args = split_top_level_cfg_args(inner);
+        return !args.is_empty() && args.into_iter().all(cfg_requires_test);
+    }
+    false
+}
+
+fn strip_cfg_call<'a>(expr: &'a str, name: &str) -> Option<&'a str> {
+    let rest = expr.strip_prefix(name)?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close_p = find_matching_delim(rest, 0, b'(', b')')?;
+    if !rest[close_p + 1..].trim().is_empty() {
+        return None;
+    }
+    Some(&rest[1..close_p])
+}
+
+fn split_top_level_cfg_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let seg = inner[start..i].trim();
+                if !seg.is_empty() {
+                    args.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+/// Masks `#[cfg(...test...)]`-gated items (modules, fns, declarations) with spaces while
+/// preserving newlines so line numbers stay accurate. Expects comment-stripped Rust source.
+fn strip_cfg_test_items(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'[' {
+                let Some(close_bracket) = find_matching_delim(code, j, b'[', b']') else {
+                    i += 1;
+                    continue;
+                };
+                let mut k = j + 1;
+                while k < close_bracket && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if bytes[k..close_bracket].starts_with(b"cfg") {
+                    let mut p = k + 3;
+                    while p < close_bracket && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < close_bracket
+                        && bytes[p] == b'('
+                        && let Some(close_paren) = find_matching_delim(code, p, b'(', b')')
+                        && close_paren < close_bracket
+                        && cfg_requires_test(&code[p + 1..close_paren])
+                    {
+                        // Skip any chained outer attributes `#[...]` before the item body.
+                        let mut cur = close_bracket + 1;
+                        let mut item_end = cur;
+                        loop {
+                            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                                cur += 1;
+                            }
+                            if cur < bytes.len() && bytes[cur] == b'#' {
+                                let mut attr_j = cur + 1;
+                                while attr_j < bytes.len() && bytes[attr_j].is_ascii_whitespace() {
+                                    attr_j += 1;
+                                }
+                                if attr_j < bytes.len()
+                                    && bytes[attr_j] == b'['
+                                    && let Some(next_close) =
+                                        find_matching_delim(code, attr_j, b'[', b']')
+                                {
+                                    cur = next_close + 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        let mut paren_depth = 0usize;
+                        let mut bracket_depth = 0usize;
+                        while cur < bytes.len() {
+                            if let Some(next_cur) = skip_rust_literal(bytes, cur) {
+                                cur = next_cur;
+                                continue;
+                            }
+                            match bytes[cur] {
+                                b'(' => paren_depth += 1,
+                                b')' => paren_depth = paren_depth.saturating_sub(1),
+                                b'[' => bracket_depth += 1,
+                                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                b';' | b',' if paren_depth == 0 && bracket_depth == 0 => {
+                                    item_end = cur + 1;
+                                    break;
+                                }
+                                b'}' if paren_depth == 0 && bracket_depth == 0 => {
+                                    // Inside a struct/enum/match block, stop before the enclosing `}`.
+                                    item_end = cur;
+                                    break;
+                                }
+                                b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                                    item_end = find_matching_brace(code, cur)
+                                        .map(|end_b| end_b + 1)
+                                        .unwrap_or(bytes.len());
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            cur += 1;
+                        }
+                        let mask_end = item_end.min(out.len());
+                        for b in &mut out[i..mask_end] {
+                            if *b != b'\n' {
+                                *b = b' ';
+                            }
+                        }
+                        i = item_end.max(close_bracket + 1);
+                        continue;
+                    }
+                }
+                i = close_bracket + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("utf-8 preserved when masking ASCII tokens")
+}
+
+fn find_tx_closure_bodies<'a>(code: &'a str, needles: &[&str]) -> Vec<(usize, &'a str)> {
     let mut bodies = Vec::new();
     let bytes = code.as_bytes();
-    for needle in [".write_tx_retry", ".write_tx"] {
+    for needle in needles {
         let mut offset = 0;
         while let Some(pos) = code[offset..].find(needle) {
             let start = offset + pos;
@@ -630,6 +826,319 @@ fn find_write_tx_closure_bodies(code: &str) -> Vec<(usize, &str)> {
         }
     }
     bodies
+}
+
+fn find_write_tx_closure_bodies(code: &str) -> Vec<(usize, &str)> {
+    find_tx_closure_bodies(code, &[".write_tx_retry", ".write_tx"])
+}
+
+fn imports_std_fs(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i..].starts_with(b"use")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && (i + 3 == bytes.len() || !is_ident_char(bytes[i + 3]))
+        {
+            let stmt_start = i + 3;
+            let Some(rel_semi) = code[stmt_start..].find(';') else {
+                i = stmt_start;
+                continue;
+            };
+            let stmt = code[stmt_start..stmt_start + rel_semi].trim();
+            let stmt = stmt.strip_prefix("::").unwrap_or(stmt);
+            let check_std_branch = |s: &str| -> bool {
+                let s = s.trim();
+                let s = s.strip_prefix("::").unwrap_or(s);
+                let Some(after_std) = s.strip_prefix("std::") else {
+                    return false;
+                };
+                if let Some(rest) = after_std.strip_prefix("fs")
+                    && (rest.is_empty() || !is_ident_char(rest.as_bytes()[0]))
+                {
+                    return true;
+                }
+                if let Some(brace_inner) = after_std
+                    .strip_prefix('{')
+                    .and_then(|inner| inner.strip_suffix('}'))
+                {
+                    for item in brace_inner.split(',') {
+                        let first = item.trim();
+                        if first == "fs"
+                            || first.starts_with("fs::")
+                            || first.starts_with("fs ")
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            if check_std_branch(stmt) {
+                return true;
+            }
+            if let Some(brace_inner) = stmt
+                .strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+                && brace_inner.split(',').any(check_std_branch)
+            {
+                return true;
+            }
+            i = stmt_start + rel_semi + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Masks `spawn_blocking(|| ...)` / `spawn_blocking(move || ...)` closure spans inside an
+/// `async fn` body. Leaves method calls (`foo.spawn_blocking(...)`) and eagerly evaluated
+/// non-closure arguments (`spawn_blocking(std::fs::read_to_string(p))`) unmasked so blocking
+/// calls on the async thread are still caught.
+fn mask_spawn_blocking_calls(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = bytes.to_vec();
+    let needle = "spawn_blocking";
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i..].starts_with(needle.as_bytes())
+            && (i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.'))
+            && (i + needle.len() == bytes.len() || !is_ident_char(bytes[i + needle.len()]))
+        {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && let Some(close_p) = find_matching_delim(body, j, b'(', b')')
+            {
+                let mut arg = j + 1;
+                while arg < close_p && bytes[arg].is_ascii_whitespace() {
+                    arg += 1;
+                }
+                if arg + 4 <= close_p
+                    && &bytes[arg..arg + 4] == b"move"
+                    && !is_ident_char(bytes[arg + 4])
+                {
+                    arg += 4;
+                    while arg < close_p && bytes[arg].is_ascii_whitespace() {
+                        arg += 1;
+                    }
+                }
+                if arg < close_p && bytes[arg] == b'|' {
+                    for b in &mut out[j..=close_p] {
+                        if *b != b'\n' {
+                            *b = b' ';
+                        }
+                    }
+                    i = close_p + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("utf-8 preserved when masking spawn_blocking")
+}
+
+/// Scans comment-stripped, `cfg(test)`-stripped Rust source for blocking `std::fs::*`
+/// (excluding pure in-memory `std::fs::Permissions::from_mode`), bare `fs::*` (when `std::fs`
+/// is imported), or `std::thread::sleep(...)` calls inside `async fn` outside `spawn_blocking`.
+fn find_async_blocking_calls(code: &str) -> Vec<(usize, String, String)> {
+    const ALLOWED_STD_FS_CALLS: &[&str] = &[
+        "std::fs::Permissions::from_mode",
+        "fs::Permissions::from_mode",
+    ];
+
+    let uses_std_fs = imports_std_fs(code);
+    let bytes = code.as_bytes();
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i..].starts_with(b"async")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && (i + 5 == bytes.len() || !is_ident_char(bytes[i + 5]))
+        {
+            let mut j = i + 5;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(b"fn")
+                && (j + 2 == bytes.len() || !is_ident_char(bytes[j + 2]))
+            {
+                j += 2;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let name_start = j;
+                while j < bytes.len() && is_ident_char(bytes[j]) {
+                    j += 1;
+                }
+                let fn_name = code[name_start..j].to_string();
+                if fn_name.is_empty() {
+                    i += 5;
+                    continue;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'<' {
+                    // Track angle-bracket depth while skipping `->` arrows inside generic bounds
+                    // (e.g. `async fn foo<F: Fn() -> u32>(f: F)`).
+                    let mut angle_depth = 0usize;
+                    let mut k_gen = j;
+                    while k_gen < bytes.len() {
+                        if let Some(next_k) = skip_rust_literal(bytes, k_gen) {
+                            k_gen = next_k;
+                            continue;
+                        }
+                        if bytes[k_gen] == b'<' {
+                            angle_depth += 1;
+                        } else if bytes[k_gen] == b'>'
+                            && !(k_gen > 0 && bytes[k_gen - 1] == b'-')
+                        {
+                            angle_depth = angle_depth.saturating_sub(1);
+                            if angle_depth == 0 {
+                                j = k_gen + 1;
+                                break;
+                            }
+                        }
+                        k_gen += 1;
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                }
+                if j >= bytes.len() || bytes[j] != b'(' {
+                    i += 5;
+                    continue;
+                }
+                let Some(close_params) = find_matching_delim(code, j, b'(', b')') else {
+                    i += 5;
+                    continue;
+                };
+                let mut k = close_params + 1;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut brace_idx = None;
+                while k < bytes.len() {
+                    if let Some(next_k) = skip_rust_literal(bytes, k) {
+                        k = next_k;
+                        continue;
+                    }
+                    match bytes[k] {
+                        b'(' => paren_depth += 1,
+                        b')' => paren_depth = paren_depth.saturating_sub(1),
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b';' if paren_depth == 0 && bracket_depth == 0 => break,
+                        b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                            brace_idx = Some(k);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(open_b) = brace_idx
+                    && let Some(close_b) = find_matching_brace(code, open_b)
+                {
+                    let base_line = code[..open_b].bytes().filter(|&b| b == b'\n').count() + 1;
+                    let masked = mask_spawn_blocking_calls(&code[open_b..=close_b]);
+                    let mbytes = masked.as_bytes();
+                    let mut p = 0usize;
+                    while p < mbytes.len() {
+                        if let Some(next_p) = skip_rust_literal(mbytes, p) {
+                            p = next_p;
+                            continue;
+                        }
+                        let matched_prefix = if mbytes[p..].starts_with(b"std::fs::")
+                            && (p == 0 || !is_ident_char(mbytes[p - 1]))
+                        {
+                            Some("std::fs::")
+                        } else if mbytes[p..].starts_with(b"std::thread::sleep")
+                            && (p == 0 || !is_ident_char(mbytes[p - 1]))
+                        {
+                            let end_sleep = p + "std::thread::sleep".len();
+                            let mut s = end_sleep;
+                            while s < mbytes.len() && mbytes[s].is_ascii_whitespace() {
+                                s += 1;
+                            }
+                            if s < mbytes.len() && mbytes[s] == b'(' {
+                                let line = base_line
+                                    + mbytes[..p].iter().filter(|&&b| b == b'\n').count();
+                                hits.push((
+                                    line,
+                                    fn_name.clone(),
+                                    "std::thread::sleep".to_string(),
+                                ));
+                                p = s + 1;
+                                continue;
+                            }
+                            None
+                        } else if uses_std_fs
+                            && mbytes[p..].starts_with(b"fs::")
+                            && (p == 0 || (!is_ident_char(mbytes[p - 1]) && mbytes[p - 1] != b':'))
+                        {
+                            Some("fs::")
+                        } else {
+                            None
+                        };
+
+                        if let Some(prefix) = matched_prefix {
+                            let mut q = p + prefix.len();
+                            while q < mbytes.len()
+                                && (is_ident_char(mbytes[q]) || mbytes[q] == b':')
+                            {
+                                q += 1;
+                            }
+                            let call = &masked[p..q];
+                            let mut s = q;
+                            while s < mbytes.len() && mbytes[s].is_ascii_whitespace() {
+                                s += 1;
+                            }
+                            if s < mbytes.len()
+                                && mbytes[s] == b'('
+                                && q > p + prefix.len()
+                                && !ALLOWED_STD_FS_CALLS.contains(&call)
+                            {
+                                let line = base_line
+                                    + mbytes[..p].iter().filter(|&&b| b == b'\n').count();
+                                hits.push((line, fn_name.clone(), call.to_string()));
+                            }
+                            p = q;
+                            continue;
+                        }
+                        p += 1;
+                    }
+                    // Continue scanning right after the opening brace so nested async fns
+                    // (rare, e.g. closures/helper items) are still inspected.
+                    i = open_b + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    hits
 }
 
 fn has_looped_advisory_lock_call(body: &str) -> bool {
@@ -736,5 +1245,243 @@ fn write_tx_never_chains_multiple_advisory_lock_calls() {
         violations.is_empty(),
         "Chained or looped advisory lock calls inside a single write_tx (PostgreSQL deadlock risk):\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn async_fns_never_call_blocking_std_fs_or_thread_sleep() {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates workspace directory");
+
+    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(crates_dir)
+        .expect("read crates/")
+        .map(|entry| entry.expect("crate dir entry").path())
+        .filter(|path| path.is_dir() && path.join("src").is_dir())
+        .collect();
+    crate_dirs.sort();
+
+    let mut checked_files = 0usize;
+    let mut violations = Vec::new();
+
+    for crate_dir in crate_dirs {
+        let src_dir = crate_dir.join("src");
+        let mut files = Vec::new();
+        collect_non_generated_crate_rs_files(&src_dir, &mut files);
+        files.sort();
+
+        for file in files {
+            let rel = file
+                .strip_prefix(&src_dir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_source_rel_path(&rel) {
+                continue;
+            }
+            checked_files += 1;
+            let raw = fs::read_to_string(&file).expect("read rust source");
+            let code = strip_cfg_test_items(&strip_comments(&raw));
+            let crate_rel = file
+                .strip_prefix(crates_dir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (line, fn_name, call) in find_async_blocking_calls(&code) {
+                violations.push(format!(
+                    "crates/{crate_rel}:{line} ({fn_name}): blocking `{call}` inside async fn — use `tokio::fs` / `tokio::time::sleep` or wrap in `tokio::task::spawn_blocking`"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        checked_files >= 250,
+        "expected to audit at least 250 production Rust source files, audited {checked_files}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Blocking std::fs/std::thread::sleep calls detected inside async fn:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Ratchet of existing `.write_tx(...)` call sites in `marquee-core` that acquire PostgreSQL
+/// advisory or row locks. New locked write transactions must use `.write_tx_retry(...)`; when a
+/// legacy file is migrated, lower or remove its entry here.
+const LEGACY_LOCKED_WRITE_TX_RATCHET: &[(&str, usize)] = &[
+    ("acquisition/clients/mod.rs", 1),
+    ("acquisition/indexers/health.rs", 2),
+    ("acquisition/indexers/mod.rs", 1),
+    ("acquisition/prowlarr.rs", 3),
+    ("auth/api_keys.rs", 2),
+    ("catalog/anime_mappings.rs", 2),
+    ("external_auth/contracts.rs", 1),
+    ("external_auth/identity/mod.rs", 1),
+    ("import_lists/personal/legacy_migration.rs", 1),
+    ("import_lists/personal/mod.rs", 2),
+    ("import_lists/settings.rs", 1),
+    ("import_lists/sync/mod.rs", 2),
+    ("invites/service.rs", 1),
+    ("libraries/crud.rs", 1),
+    ("libraries/root_folders.rs", 1),
+    ("libraries/virtual_libraries.rs", 1),
+    ("media_servers/service.rs", 1),
+    ("notifications/service.rs", 1),
+    ("quality/delay_profiles.rs", 1),
+    ("requests/policy/mod.rs", 1),
+    ("requests/service/create.rs", 1),
+    ("requests/service/moderation.rs", 4),
+    ("system/backups/key_rotation.rs", 1),
+    ("tags.rs", 1),
+    ("watchlist/mdblist_sync.rs", 1),
+    ("watchlist/plex_sync.rs", 1),
+    ("watchlist/service.rs", 1),
+    ("watchlist/settings.rs", 1),
+    ("watchlist/trakt/sync.rs", 1),
+];
+
+fn body_acquires_db_locks(body: &str) -> bool {
+    [
+        "acquire_tx_advisory_locks(",
+        "acquire_tx_advisory_lock_key(",
+        ".lock_exclusive_pg(",
+        ".lock_shared_pg(",
+        ".lock_update_skip_locked_pg(",
+    ]
+    .iter()
+    .any(|needle| body.contains(needle))
+}
+
+#[test]
+fn locked_write_tx_must_use_write_tx_retry_ratchet() {
+    use std::collections::BTreeMap;
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let ratchet: BTreeMap<&str, usize> = LEGACY_LOCKED_WRITE_TX_RATCHET.iter().copied().collect();
+
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    files.sort();
+
+    let mut observed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut violations = Vec::new();
+
+    for file in files {
+        let rel = file
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_test_source_rel_path(&rel) {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).expect("read core rust source");
+        let code = strip_cfg_test_items(&strip_comments(&raw));
+        let count = find_tx_closure_bodies(&code, &[".write_tx"])
+            .into_iter()
+            .filter(|(_, body)| body_acquires_db_locks(body))
+            .count();
+        if count > 0 {
+            observed.insert(rel, count);
+        }
+    }
+
+    for (&path, &max_allowed) in &ratchet {
+        if !src_root.join(path).exists() {
+            violations.push(format!(
+                "{path}: stale LEGACY_LOCKED_WRITE_TX_RATCHET entry (file no longer exists)"
+            ));
+            continue;
+        }
+        let actual = observed.get(path).copied().unwrap_or(0);
+        if actual == 0 {
+            violations.push(format!(
+                "{path}: stale LEGACY_LOCKED_WRITE_TX_RATCHET entry (now 0 locked .write_tx calls — remove from ratchet)"
+            ));
+        } else if actual < max_allowed {
+            violations.push(format!(
+                "{path}: locked .write_tx count dropped from {max_allowed} to {actual} — tighten LEGACY_LOCKED_WRITE_TX_RATCHET"
+            ));
+        } else if actual > max_allowed {
+            violations.push(format!(
+                "{path}: locked .write_tx count increased from {max_allowed} to {actual} — use .write_tx_retry(...) instead"
+            ));
+        }
+    }
+
+    for (path, actual) in &observed {
+        if !ratchet.contains_key(path.as_str()) {
+            violations.push(format!(
+                "{path}: {actual} locked .write_tx call(s) outside LEGACY_LOCKED_WRITE_TX_RATCHET — use .write_tx_retry(...) instead"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Locked `.write_tx` ratchet violations in marquee-core:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn strip_cfg_test_items_and_async_blocking_scanner_self_test() {
+    let sample = r#"
+use std::fs;
+
+#[cfg(test)]
+mod tests {
+    async fn test_ok() {
+        let _ = std::fs::read_to_string("/tmp/a");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    async fn test_unix_ok() {
+        let _ = std::fs::write("/tmp/b", b"x");
+    }
+}
+
+#[cfg(any(unix, test))]
+async fn prod_any_unix_or_test() {
+    let _ = fs::Permissions::from_mode(0o600);
+    let _ = tokio::task::spawn_blocking(std::fs::read_dir(".")).await;
+}
+
+#[cfg(not(test))]
+async fn prod_bad() {
+    let _ = std::fs::read_to_string("/tmp/c");
+    let _ = fs::write("/tmp/d", b"x");
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+async fn prod_ok() {
+    let _ = tokio::fs::read_to_string("/tmp/e").await;
+    let _ = std::fs::Permissions::from_mode(0o600);
+    let _ = tokio::task::spawn_blocking(|| std::fs::read_to_string("/tmp/f")).await;
+}
+"#;
+    let stripped = strip_cfg_test_items(&strip_comments(sample));
+    assert!(!stripped.contains("test_ok"));
+    assert!(!stripped.contains("test_unix_ok"));
+    assert!(stripped.contains("prod_any_unix_or_test"));
+    assert!(stripped.contains("prod_bad"));
+    assert!(stripped.contains("prod_ok"));
+
+    let hits = find_async_blocking_calls(&stripped);
+    let summary: Vec<(&str, &str)> = hits
+        .iter()
+        .map(|(_, f, c)| (f.as_str(), c.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("prod_any_unix_or_test", "std::fs::read_dir"),
+            ("prod_bad", "std::fs::read_to_string"),
+            ("prod_bad", "fs::write"),
+            ("prod_bad", "std::thread::sleep"),
+        ]
     );
 }

@@ -95,18 +95,18 @@ Versioned Git hooks in [`.githooks/`](./.githooks/) (enabled via `git config cor
 # Full local CI gate (UI audit/i18n/test/build, cargo-deny, trivy fs, clippy, rustdoc, nextest, OpenAPI parity)
 ./scripts/ci-check.sh
 
-# Fast local Rust inner loop (cargo-nextest, 15s slow-timeout)
-cargo nextest run -P fast --build-jobs 2 -p marquee-core -E 'test(foo)'
+# Fast local Rust inner loop (cargo-nextest, 15s slow-timeout; use --workspace -E to keep unified feature cache)
+cargo nextest run -P fast --workspace -E 'package(marquee-core) & test(foo)'
 
 # Full workspace CI test suite (SQLite + boundary/header/RBAC/OpenAPI guards)
-cargo nextest run -P ci --build-jobs 2 --workspace
+cargo nextest run -P ci --workspace
 
 # PostgreSQL 17 dual-DB parity (when TEST_POSTGRES_URL is set)
-cargo nextest run -P ci -p marquee-db -p marquee-core -p marquee-server
+cargo nextest run -P ci --workspace -E 'package(marquee-db) | (package(marquee-core) & (test(pg_concurrent_) | test(postgres_parity)))'
 
 # Lint, rustdoc & supply-chain checks
-cargo clippy -j 2 --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -j 2 --workspace --no-deps
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 
 # Regenerate OpenAPI & TypeScript schema after /api/v1/* DTO or route changes
@@ -130,6 +130,7 @@ Prevent giant rewrites by keeping every wave small and auditing incrementally **
   3. **Invalid / foreign / duplicate / empty IDs on every new API array:** `[999_999_999]`, `[other_parent_child_id]`, `[valid, valid]`, `[]` → `400`/`404`, never `500`.
   4. **Lock ordering across concurrent `write_tx`s on PostgreSQL:** single `acquire_tx_advisory_locks` call per `write_tx`, sorted+deduped IDs, `pg_concurrent_*` tests run by `scripts/ci-check.sh`.
   5. **Core ↔ Sidecar seams:** any sidecar capability/policy/FK attached to Core entities must hook into every Core mutation path via `hooks.rs`.
+- Automated CI guards in `crates/marquee-core/tests/sidecar_boundaries.rs` block `std::fs`/`std::thread::sleep` inside `async fn` and ratchet legacy locked `.write_tx(...)` calls toward `.write_tx_retry(...)`. `.githooks/pre-commit` (`scripts/ci-check.sh`) also warns when a staged non-test source file exceeds `800` lines (`MARQUEE_MAX_FILE_LINES`).
 
 - **Baseline:** Measured from the most recent `chore(audit):` commit (`git log -1 --format=%H --grep='^chore(audit):'`), **plus any uncommitted diff (`git diff HEAD` and untracked source files)**, excluding generated files (`ui/openapi.json`, `ui/src/api/schema.d.ts`, `Cargo.lock`, `ui/package-lock.json`).
 - **Thresholds (any single trigger trips the gate):**

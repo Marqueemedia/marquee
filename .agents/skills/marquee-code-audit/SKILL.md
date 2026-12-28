@@ -12,6 +12,7 @@ Use this runbook whenever the **Code Audit Gate** in `AGENTS.md` triggers (or wh
 
 - For **per-wave pre-commit checks** on a single small uncommitted wave (`>= 3` source files or `>= 200` insertions), use **`marquee-wave-review`** instead.
 - Prefer **vertical flow slices** (~500–2,000 lines, 5–15 files + direct seams; see `docs/CODEBASE_MAP.md` §8) rather than giant subsystem-wide or isolated single-file passes.
+- **Tiered Audit Depth:** Reserve deep/extra-high multi-agent passes for security/RBAC/auth, DB locking/migrations, destructive filesystem operations, and external compatibility boundaries. Use lightweight reviews, static guards, and live runtime/soak verification for read-only views and low-risk CRUD screens.
 
 ---
 
@@ -81,11 +82,11 @@ Inspect the diff `$BASE..HEAD` across only the touched crates/areas:
 
 ## 3. Run Guard Verification
 
-Run the fast guard tests matching the touched areas:
+Run the fast guard tests matching the touched areas (always pass `--workspace -E 'package(...)'` instead of `-p` to preserve Cargo's unified workspace feature fingerprint):
 
 ```bash
-cargo nextest run -P fast --build-jobs 2 -p marquee-core --test sidecar_boundaries
-cargo nextest run -P fast --build-jobs 2 -p marquee-server --test integration -E 'test(rbac_zero_escape) | test(openapi)'
+cargo nextest run -P fast --workspace -E 'package(marquee-core) & test(sidecar_boundaries)'
+cargo nextest run -P fast --workspace -E 'package(marquee-server) & (test(rbac_zero_escape) | test(openapi))'
 ```
 
 ---

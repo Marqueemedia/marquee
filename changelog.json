@@ -1,5 +1,23 @@
 [
   {
+    "version": "2.0.0-rc.30",
+    "date": "2026-12-28",
+    "title": "9-Slice Deep Security, Concurrency, MediaFS & Arr v3 Hardening",
+    "new": [],
+    "improved": [
+      "Hardened the acquisition, search, indexer, blocklist, and CDH pipelines with Move rollback safety, Submitting CAS, delayed-grab atomicity, infohash/protocol/Unicode blocklist parity, tier-override/anime scoring, ongoing-series RSS/sweep rollups, Prowlarr partial-error preservation, and GUID/param redaction",
+      "Hardened Radarr/Sonarr Arr v3 compatibility and RBAC across commands, calendar, filesystem confinement, media add/editor root moves, collection scoping, delayed queue pagination, Recyclarr quality/indexer parity, and strict bulk ID validation",
+      "Hardened auth, IAM, sessions, invites, requests, and backup control plane with live-DB anti-escalation and UserPrivilegeGuard, Forward-Auth proxy lockout guards, session revocation and provider reconciliation, 6-path pre-auth rate-limit cooldown, method-aware CSRF, and signed backup snapshots with restore RBAC/lockout",
+      "Hardened dual SQLite + PostgreSQL concurrency and migrations with canonical PG lock ordering and pg_concurrent_* tests, sorted multi-row locks, write_tx_retry, sqlite_rebuild TX safety, populated-FK down() parity, and automated static guards for blocking async FS and locked write_tx",
+      "Hardened media_fs, scanner, and importer pipelines with cross-device move/recycle-bin/bind-mount safety, detached sync import, bulk organize/exclusions RBAC, and faster parallelized local CI checks"
+    ],
+    "fixed": [
+      "Fixed mid-scan NAS unmount pruning in the library scanner and stale exclusion handling across scanner and importer flows",
+      "Fixed Forward-Auth login loops, auth modal secret retention, and double-submit races in auth and security UI modals",
+      "Fixed destructive Move rollback data loss, bulk organize cancellation/race bugs, and error-banner tab unmounting in media-management settings"
+    ]
+  },
+  {
     "version": "2.0.0-rc.29",
     "date": "2026-12-27",
     "title": "Full Acquisition Pipeline Hardening, Metadata Parity & Schema m0032",
