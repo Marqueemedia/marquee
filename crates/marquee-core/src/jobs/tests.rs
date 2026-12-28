@@ -473,6 +473,25 @@ impl JobHandler for PanickingHandler {
     }
 }
 
+async fn wait_job_terminal(rt: &AppRuntime, job_id: JobId) -> JobView {
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(5);
+    loop {
+        let view = rt.jobs.get(job_id).await.unwrap();
+        if matches!(
+            view.state,
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled
+        ) {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for job {job_id} to reach terminal state (last state: {:?})",
+            view.state
+        );
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn panicking_handler_fails_instead_of_requeueing_as_shutdown() {
     let (_dir, rt) = temp_runtime().await;
@@ -493,9 +512,9 @@ async fn panicking_handler_fails_instead_of_requeueing_as_shutdown() {
         .await
         .unwrap();
     rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let view = wait_job_terminal(&rt, enq.job_id).await;
     assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
 
-    let view = rt.jobs.get(enq.job_id).await.unwrap();
     assert_eq!(view.state, JobState::Failed);
     let err_msg = view.error_message.unwrap_or_default();
     assert!(err_msg.contains("panicked"));
@@ -521,9 +540,9 @@ async fn failing_job_redacts_secrets_in_error_message_and_schedule_last_message(
 
     let enq = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
     rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let view = wait_job_terminal(&rt, enq.job_id).await;
     assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
 
-    let view = rt.jobs.get(enq.job_id).await.unwrap();
     assert_eq!(view.state, JobState::Failed);
     let err_msg = view.error_message.unwrap_or_default();
     assert!(
@@ -571,9 +590,9 @@ async fn ok_result_and_progress_redact_secrets_in_db_and_sse() {
 
     let enq = rt.jobs.trigger_schedule_now("rss_sync", None).await.unwrap();
     rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    let view = wait_job_terminal(&rt, enq.job_id).await;
     assert!(rt.shutdown_gracefully(StdDuration::from_secs(5)).await);
 
-    let view = rt.jobs.get(enq.job_id).await.unwrap();
     assert_eq!(view.state, JobState::Succeeded);
     let prog = view.progress_message.unwrap_or_default();
     assert!(
