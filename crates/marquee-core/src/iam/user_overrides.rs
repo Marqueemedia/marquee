@@ -94,12 +94,17 @@ impl IamService {
                     let actor =
                         resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref(), false)
                             .await?;
-                    if let Some(ref actor_ctx) = actor
-                        && !actor_ctx.permissions.contains("system.users")
-                    {
-                        return Err(CoreError::Forbidden(
-                            "Missing required permission 'system.users'".to_string(),
-                        ));
+                    if let Some(ref actor_ctx) = actor {
+                        if !actor_ctx.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
+                        if actor_id == Some(id) && !actor_ctx.is_effective_admin {
+                            return Err(CoreError::Forbidden(
+                                "Cannot modify your own permission overrides".to_string(),
+                            ));
+                        }
                     }
 
                     let existing = users::Entity::find_by_id(&uid_str)
@@ -194,6 +199,24 @@ impl IamService {
                         }
                         .insert(tx)
                         .await?;
+                    }
+                    // Re-verify sidecar effective privileges against the post-override principal
+                    // (catches Grant("requests.auto_approve") activating auto_approve: None grants).
+                    if let Some(ref actor_ctx) = actor
+                        && !actor_ctx.is_effective_admin
+                        && actor_id != Some(id)
+                        && let Some(ref live_principal) = actor_ctx.principal
+                    {
+                        let post_principal = load_principal_conn(tx, &existing).await?;
+                        for guard in &privilege_guards {
+                            guard
+                                .ensure_actor_can_manage_target_user_tx(
+                                    tx,
+                                    live_principal,
+                                    &post_principal,
+                                )
+                                .await?;
+                        }
                     }
                     record_audit_tx(
                         tx,

@@ -890,4 +890,92 @@ impl UserPrivilegeGuard for RequestUserPrivilegeGuard {
 
         Ok(())
     }
+
+    async fn ensure_actor_can_manage_role_policy_tx(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        live_actor: &AuthPrincipal,
+        role_id: i64,
+        effective_role_permissions: &BTreeSet<String>,
+    ) -> Result<(), CoreError> {
+        if live_actor.is_effective_admin() {
+            return Ok(());
+        }
+
+        let grant_rows = role_request_profile_grants::Entity::find()
+            .filter(role_request_profile_grants::Column::RoleId.eq(role_id))
+            .all(tx)
+            .await?;
+        let role_quota = role_request_quotas::Entity::find_by_id(role_id)
+            .one(tx)
+            .await?
+            .map(|q| role_quota_to_spec(&q))
+            .unwrap_or_default();
+
+        let role_has_global_auto = effective_role_permissions.contains("requests.auto_approve");
+        let role_is_unlimited = effective_role_permissions.contains("requests.unlimited");
+
+        if !grant_rows.is_empty() && !is_unrestricted_manager(live_actor) {
+            let mut needed_by_mt: BTreeMap<MediaType, Vec<(QualityProfileId, bool)>> =
+                BTreeMap::new();
+            for g in &grant_rows {
+                if let Ok(mt) = MediaType::from_str(&g.media_type) {
+                    let eff_auto = g.auto_approve.unwrap_or(role_has_global_auto);
+                    needed_by_mt
+                        .entry(mt)
+                        .or_default()
+                        .push((QualityProfileId::new(g.quality_profile_id), eff_auto));
+                }
+            }
+            for (mt, entries) in needed_by_mt {
+                let (actor_grants, _) =
+                    resolve_principal_profile_grants_conn(tx, live_actor, mt).await?;
+                let actor_map: HashMap<QualityProfileId, bool> = actor_grants
+                    .into_iter()
+                    .map(|g| (g.quality_profile_id, g.auto_approve))
+                    .collect();
+                for (pid, eff_auto) in entries {
+                    let Some(&actor_auto) = actor_map.get(&pid) else {
+                        return Err(CoreError::Forbidden(format!(
+                            "Cannot manage a role holding {} quality profile {} you do not hold",
+                            mt.as_str(),
+                            pid.as_i64()
+                        )));
+                    };
+                    if eff_auto && !actor_auto {
+                        return Err(CoreError::Forbidden(format!(
+                            "Cannot manage a role holding auto-approve on {} quality profile {} you do not hold",
+                            mt.as_str(),
+                            pid.as_i64()
+                        )));
+                    }
+                }
+            }
+        }
+
+        if !is_unlimited_quota(live_actor) {
+            if role_is_unlimited {
+                return Err(CoreError::Forbidden(
+                    "Cannot manage a role granting unlimited request quota without 'requests.unlimited' permission"
+                        .to_string(),
+                ));
+            }
+            let req_settings: RequestSettings = self
+                .config_store
+                .get_json_tx(tx, CONFIG_KEY_REQUESTS_SETTINGS)
+                .await?
+                .unwrap_or_default();
+            let role_limits = resolve_effective_quotas(
+                false,
+                req_settings.quota_defaults(),
+                &[role_quota],
+                None,
+            );
+            let actor_limits =
+                compute_effective_quota_limits_conn(tx, live_actor, &req_settings).await?;
+            ensure_quota_limits_within_actor(role_limits, actor_limits, "manage a role holding")?;
+        }
+
+        Ok(())
+    }
 }

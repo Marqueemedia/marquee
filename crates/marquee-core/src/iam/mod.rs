@@ -11,6 +11,7 @@
 pub(crate) mod anti_escalation;
 pub(crate) mod contracts;
 mod roles;
+mod roles_auth_refs;
 mod sessions_audit;
 mod user_overrides;
 mod user_views;

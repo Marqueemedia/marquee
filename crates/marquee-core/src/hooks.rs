@@ -9,6 +9,8 @@
 //! Invariants: all hooks execute inside the caller's existing `DatabaseTransaction` — hooks must
 //! never perform external network I/O or slow disk I/O inside `tx`.
 
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
@@ -56,6 +58,18 @@ pub trait UserPrivilegeGuard: Send + Sync {
         _tx: &DatabaseTransaction,
         _live_actor: &AuthPrincipal,
         _target_principal: &AuthPrincipal,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Verify that `live_actor` may edit or delete a role given its existing/post-update
+    /// expanded RBAC permissions and any sidecar policies attached to `role_id`.
+    async fn ensure_actor_can_manage_role_policy_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _live_actor: &AuthPrincipal,
+        _role_id: i64,
+        _effective_role_permissions: &BTreeSet<String>,
     ) -> Result<(), CoreError> {
         Ok(())
     }

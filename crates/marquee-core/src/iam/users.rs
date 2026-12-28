@@ -159,6 +159,26 @@ impl IamService {
                         .await?;
                     }
 
+                    // Re-verify sidecar effective privileges against the newly created principal
+                    // (catches auto_approve: None inheritance when combined with requests.auto_approve).
+                    if let Some(actor) =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref(), false)
+                            .await?
+                        && !actor.is_effective_admin
+                        && let Some(ref live_principal) = actor.principal
+                    {
+                        let post_principal = load_principal_conn(tx, &row).await?;
+                        for guard in &privilege_guards {
+                            guard
+                                .ensure_actor_can_manage_target_user_tx(
+                                    tx,
+                                    live_principal,
+                                    &post_principal,
+                                )
+                                .await?;
+                        }
+                    }
+
                     record_audit_tx(
                         tx,
                         actor_str.as_deref(),
@@ -466,6 +486,25 @@ impl IamService {
                                         .eq(PermissionEffect::Deny.as_str()),
                                 )
                                 .exec(tx)
+                                .await?;
+                        }
+                    }
+
+                    // Re-verify sidecar effective privileges against the post-mutation principal
+                    // (catches preserved IdP roles + existing user grants + newly assigned roles).
+                    if let Some(ref actor_ctx) = actor
+                        && !actor_ctx.is_effective_admin
+                        && actor_id != Some(id)
+                        && let Some(ref live_principal) = actor_ctx.principal
+                    {
+                        let post_principal = load_principal_conn(tx, &updated).await?;
+                        for guard in &privilege_guards {
+                            guard
+                                .ensure_actor_can_manage_target_user_tx(
+                                    tx,
+                                    live_principal,
+                                    &post_principal,
+                                )
                                 .await?;
                         }
                     }

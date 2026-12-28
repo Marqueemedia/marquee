@@ -135,14 +135,55 @@ impl IamService {
         let sid_str = session_id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
+        let privilege_guards = self.user_privilege_guards.clone();
         let token_hash = self
             .db
             .write_tx(|tx| {
                 let sid_str = sid_str.clone();
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: Admin role -> users sorted (target + actor).
+                    let _ = lock_admin_role_tx(tx).await?;
+                    let peek_uid = sessions::Entity::find_by_id(&sid_str)
+                        .select_only()
+                        .column(sessions::Column::UserId)
+                        .into_tuple::<String>()
+                        .one(tx)
+                        .await?;
+
+                    // Lock relevant users before reloading actor/target to avoid PG TOCTOU.
+                    let mut lock_uids = Vec::with_capacity(2);
+                    if let Some(ref puid) = peek_uid
+                        && let Ok(parsed) = puid.parse::<UserId>()
+                    {
+                        lock_uids.push(parsed);
+                    }
+                    if let Some(aid) = actor_id {
+                        lock_uids.push(aid);
+                    }
+                    if !lock_uids.is_empty() {
+                        lock_users_sorted_tx(tx, &lock_uids).await?;
+                    }
+
+                    // Authorize callers without `expected_user_id` before leaking session 404s.
+                    if expected_user_id.is_none()
+                        && let Some(actor) = resolve_actor_context_tx(
+                            tx,
+                            actor_id,
+                            actor_perms_cap.as_ref(),
+                            false,
+                        )
+                        .await?
+                        && !actor.permissions.contains("system.users")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Missing required permission 'system.users'".to_string(),
+                        ));
+                    }
+
                     let row = sessions::Entity::find_by_id(&sid_str)
                         .one(tx)
                         .await?
@@ -191,6 +232,19 @@ impl IamService {
                                 &target_principal.permissions,
                                 "Cannot revoke a session for a user who holds permissions you do not hold",
                             )?;
+                            if !actor.is_effective_admin
+                                && let Some(ref live_principal) = actor.principal
+                            {
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_manage_target_user_tx(
+                                            tx,
+                                            live_principal,
+                                            &target_principal,
+                                        )
+                                        .await?;
+                                }
+                            }
                         }
                     }
 
@@ -292,6 +346,7 @@ impl IamService {
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
         let hooks = self.identity_hooks.clone();
+        let privilege_guards = self.user_privilege_guards.clone();
 
         let provider = self
             .db
@@ -300,6 +355,7 @@ impl IamService {
                 let actor_str = actor_str.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let hooks = hooks.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> target/actor users sorted by id.
@@ -310,6 +366,22 @@ impl IamService {
                     }
                     lock_users_sorted_tx(tx, &lock_uids).await?;
 
+                    // Authorize acting user BEFORE target existence lookup to avoid leaking 404s.
+                    let actor = resolve_actor_context_tx(
+                        tx,
+                        actor_id,
+                        actor_perms_cap.as_ref(),
+                        false,
+                    )
+                    .await?;
+                    if let Some(ref actor_ctx) = actor
+                        && !actor_ctx.permissions.contains("system.users")
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Missing required permission 'system.users'".to_string(),
+                        ));
+                    }
+
                     let target_user = users::Entity::find_by_id(&uid_str)
                         .one(tx)
                         .await?
@@ -317,31 +389,34 @@ impl IamService {
                             CoreError::NotFound(format!("User {target_user_id} not found"))
                         })?;
 
-                    if let Some(actor) = resolve_actor_context_tx(
-                        tx,
-                        actor_id,
-                        actor_perms_cap.as_ref(),
-                        false,
-                    )
-                    .await?
-                    {
-                        if !actor.permissions.contains("system.users") {
-                            return Err(CoreError::Forbidden(
-                                "Missing required permission 'system.users'".to_string(),
-                            ));
-                        }
+                    if let Some(ref actor_ctx) = actor {
                         let target_principal = load_principal_conn(tx, &target_user).await?;
-                        if principal_is_system_admin(&target_principal) && !actor.is_effective_admin
+                        if principal_is_system_admin(&target_principal)
+                            && !actor_ctx.is_effective_admin
                         {
                             return Err(CoreError::Forbidden(
                                 "Only Admins can revoke identities for a system Admin user".into(),
                             ));
                         }
                         ensure_perms_subset(
-                            &actor.permissions,
+                            &actor_ctx.permissions,
                             &target_principal.permissions,
                             "Cannot revoke an identity for a user who holds permissions you do not hold",
                         )?;
+                        if actor_id != Some(target_user_id)
+                            && !actor_ctx.is_effective_admin
+                            && let Some(ref live_principal) = actor_ctx.principal
+                        {
+                            for guard in &privilege_guards {
+                                guard
+                                    .ensure_actor_can_manage_target_user_tx(
+                                        tx,
+                                        live_principal,
+                                        &target_principal,
+                                    )
+                                    .await?;
+                            }
+                        }
                     }
 
                     let ident = user_identities::Entity::find()

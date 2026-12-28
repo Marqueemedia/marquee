@@ -3657,3 +3657,663 @@ async fn pg_concurrent_iam_user_role_and_auth_settings_lock_ordering() {
     .await
     .expect("cleanup pg temp admin B");
 }
+
+#[tokio::test]
+async fn wave6a_iam_role_override_and_session_privilege_guards() {
+    use marquee_domain::{
+        MediaType, PermissionEffect, QuotaOverrideSpec, RoleProfileGrantSpec,
+        UserProfileGrantOverrideSpec, VirtualMediaType,
+    };
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
+    let (runtime, _dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    let movie_profiles: Vec<_> = runtime
+        .quality
+        .list_profiles()
+        .await
+        .expect("list profiles")
+        .into_iter()
+        .filter(|p| matches!(p.media_type, VirtualMediaType::Movie | VirtualMediaType::Any))
+        .collect();
+    assert!(movie_profiles.len() >= 2);
+    let basic_pid = movie_profiles[0].id;
+    let vip_pid = movie_profiles[1].id;
+
+    runtime
+        .requests
+        .update_settings(marquee_core::UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(2),
+            movie_window_days: Some(7),
+            tv_limit: Some(2),
+            tv_window_days: Some(7),
+            tv_quota_mode: None,
+            allow_requester_note: None,
+            auto_search_on_approve: None,
+        })
+        .await
+        .expect("tighten global defaults");
+
+    // Non-Admin manager with global requests.auto_approve + explicit auto_approve=Some(false) on basic_pid.
+    let mgr_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "Wave6AMgr".to_string(),
+                description: None,
+                permissions: vec![
+                    "system.users".to_string(),
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create mgr role");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            mgr_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_pid,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set mgr policy");
+    let mgr = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w6a_mgr".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("MgrPass123!".to_string())),
+                role_ids: vec![mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create mgr");
+
+    // Role holding requests.auto_approve + basic_pid with auto_approve: None (resolves to true!).
+    let inherit_auto_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "InheritAuto".to_string(),
+                description: None,
+                permissions: vec![
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create InheritAuto");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            inherit_auto_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_pid,
+                    auto_approve: None,
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set InheritAuto policy");
+
+    // 1. create_user with InheritAuto must fail post-mutation UserPrivilegeGuard check.
+    let err = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w6a_esc1".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("EscPass123!".to_string())),
+                role_ids: vec![inherit_auto_role.id],
+                disabled: false,
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("create_user with auto_approve:None + requests.auto_approve must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 2. Role without requests.auto_approve + basic_pid(auto_approve: None) -> Grant override escalates -> blocked!
+    let plain_inherit_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "PlainInherit".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create PlainInherit");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            plain_inherit_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: basic_pid,
+                    auto_approve: None,
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set PlainInherit policy");
+    let plain_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w6a_plain".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("PlainPass123!".to_string())),
+                role_ids: vec![plain_inherit_role.id],
+                disabled: false,
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create plain_user");
+    let err = runtime
+        .iam
+        .set_user_permission_overrides_with_actor_permissions(
+            plain_user.id,
+            vec![marquee_core::PermissionOverrideInput {
+                permission: "requests.auto_approve".to_string(),
+                effect: PermissionEffect::Grant,
+            }],
+            Some(mgr.id),
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("Granting requests.auto_approve onto auto_approve:None user must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 3. update_user combining PlainInherit + AutoOnlyRole (empty grants) -> post-mutation check blocks it.
+    let auto_only_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "AutoOnly".to_string(),
+                description: None,
+                permissions: vec!["requests.auto_approve".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create AutoOnly");
+    let err = runtime
+        .iam
+        .update_user(
+            plain_user.id,
+            marquee_core::UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: Some(vec![plain_inherit_role.id, auto_only_role.id]),
+                disabled: None,
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("update_user combining roles to activate auto_approve:None must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 4. Non-Admin CANNOT self-grant permission overrides.
+    let err = runtime
+        .iam
+        .set_user_permission_overrides_with_actor_permissions(
+            mgr.id,
+            vec![marquee_core::PermissionOverrideInput {
+                permission: "library.view".to_string(),
+                effect: PermissionEffect::Grant,
+            }],
+            Some(mgr.id),
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin self-override must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 5. Non-Admin CANNOT edit their own held role, built-in role, or auth-settings-referenced role.
+    let err = runtime
+        .iam
+        .update_role(
+            mgr_role.id,
+            marquee_core::SaveRoleInput {
+                name: "Wave6AMgr".to_string(),
+                description: Some("tampered".to_string()),
+                permissions: vec!["system.users".to_string()],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin editing self-held role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    let viewer_role = runtime
+        .iam
+        .list_roles()
+        .await
+        .expect("list roles")
+        .into_iter()
+        .find(|r| r.name == "Viewer")
+        .expect("Viewer role");
+    let err = runtime
+        .iam
+        .update_role(
+            viewer_role.id,
+            marquee_core::SaveRoleInput {
+                name: "Viewer".to_string(),
+                description: Some("tampered".to_string()),
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin editing built-in role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 6. Non-Admin CANNOT update/delete VIP role holding unheld profile, nor add auto_approve to PlainInherit.
+    let vip_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "Wave6AVip".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string(), "requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create Wave6AVip");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            vip_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: vip_pid,
+                    auto_approve: Some(true),
+                }],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(2),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(2),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set VIP policy");
+    let err = runtime
+        .iam
+        .update_role(
+            vip_role.id,
+            marquee_core::SaveRoleInput {
+                name: "Wave6AVip".to_string(),
+                description: Some("tampered".to_string()),
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin updating VIP role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+    let err = runtime
+        .iam
+        .delete_role(vip_role.id, Some(mgr.id), marquee_core::AuditContext::default())
+        .await
+        .expect_err("non-Admin deleting VIP role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+    let err = runtime
+        .iam
+        .update_role(
+            plain_inherit_role.id,
+            marquee_core::SaveRoleInput {
+                name: "PlainInherit".to_string(),
+                description: None,
+                permissions: vec![
+                    "library.view".to_string(),
+                    "requests.create".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("adding requests.auto_approve to auto_approve:None role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 7. Non-Admin CANNOT update a custom role referenced in settings.auth.
+    let auth_ref_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "AuthRefRole".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create AuthRefRole");
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let val = json!({ "oidc": { "default_role": "AuthRefRole" } }).to_string();
+                let now = chrono::Utc::now().fixed_offset();
+                if marquee_db::entities::settings::Entity::find_by_id(
+                    marquee_core::CONFIG_KEY_AUTH,
+                )
+                .one(tx)
+                .await?
+                .is_some()
+                {
+                    let mut am = marquee_db::entities::settings::ActiveModel {
+                        key: Set(marquee_core::CONFIG_KEY_AUTH.to_string()),
+                        ..Default::default()
+                    };
+                    am.value_text = Set(val);
+                    am.updated_at = Set(now);
+                    am.update(tx).await?;
+                } else {
+                    marquee_db::entities::settings::ActiveModel {
+                        key: Set(marquee_core::CONFIG_KEY_AUTH.to_string()),
+                        value_text: Set(val),
+                        encrypted: Set(false),
+                        schema_version: Set(1),
+                        updated_at: Set(now),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("seed settings.auth");
+    let err = runtime
+        .iam
+        .update_role(
+            auth_ref_role.id,
+            marquee_core::SaveRoleInput {
+                name: "AuthRefRoleRenamed".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin renaming settings.auth role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 8. Non-Admin CANNOT revoke_session or revoke_user_identity on an elevated user.
+    let vip_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w6a_vip_user".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("VipPass123!".to_string())),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create vip_user");
+    runtime
+        .requests
+        .put_user_policy_for_actor(
+            &admin,
+            vip_user.id,
+            marquee_core::UpdateUserRequestPolicyInput {
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: vip_pid,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(true),
+                }],
+                quota_override: QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: None,
+                    tv_limit: None,
+                    tv_window_days: None,
+                },
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("grant vip_user elevated policy");
+    let (_vip_principal, vip_token) = runtime
+        .auth
+        .login_local("w6a_vip_user", "VipPass123!", None, None)
+        .await
+        .expect("login vip_user");
+    let vip_sid = runtime
+        .iam
+        .session_id_for_token(&vip_token)
+        .await
+        .expect("session_id lookup")
+        .expect("session exists");
+    let ident_id = runtime
+        .db
+        .write_tx(|tx| {
+            let uid = vip_user.id.to_string();
+            Box::pin(async move {
+                let now = chrono::Utc::now().fixed_offset();
+                let row = marquee_db::entities::user_identities::ActiveModel {
+                    user_id: Set(uid),
+                    provider: Set("plex".to_string()),
+                    provider_issuer: Set(String::new()),
+                    provider_subject: Set("plex-vip-subj".to_string()),
+                    metadata_json: Set(Some("{}".to_string())),
+                    access_token_enc: Set(None),
+                    token_updated_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>(marquee_domain::UserIdentityId::new(row.id))
+            })
+        })
+        .await
+        .expect("seed plex identity");
+
+    let err = runtime
+        .iam
+        .revoke_session(vip_sid, None, Some(mgr.id), marquee_core::AuditContext::default())
+        .await
+        .expect_err("non-Admin revoking elevated user's session must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    let err = runtime
+        .iam
+        .revoke_user_identity_with_actor_permissions(
+            vip_user.id,
+            ident_id,
+            Some(mgr.id),
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin revoking elevated user's identity must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 9. Cross-role auto_approve: None escalation via update_role("Helper") must be Forbidden.
+    let helper_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "Wave6AHelper".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create Helper role");
+    let _puppet = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w6a_puppet".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("PuppetPass123!".to_string())),
+                role_ids: vec![plain_inherit_role.id, helper_role.id],
+                disabled: false,
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create puppet with PlainInherit + Helper");
+    let err = runtime
+        .iam
+        .update_role(
+            helper_role.id,
+            marquee_core::SaveRoleInput {
+                name: "Wave6AHelper".to_string(),
+                description: None,
+                permissions: vec![
+                    "library.view".to_string(),
+                    "requests.auto_approve".to_string(),
+                ],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("cross-role auto_approve:None activation via update_role must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 10. Non-Admin CANNOT rename a custom role onto a dangling settings.auth role reference.
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let val = json!({ "oidc": { "default_role": "DanglingIdpRole" } }).to_string();
+                let mut am = marquee_db::entities::settings::ActiveModel {
+                    key: Set(marquee_core::CONFIG_KEY_AUTH.to_string()),
+                    ..Default::default()
+                };
+                am.value_text = Set(val);
+                am.updated_at = Set(chrono::Utc::now().fixed_offset());
+                am.update(tx).await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("seed dangling settings.auth role");
+    let err = runtime
+        .iam
+        .update_role(
+            helper_role.id,
+            marquee_core::SaveRoleInput {
+                name: "DanglingIdpRole".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(mgr.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("renaming custom role onto dangling settings.auth ref must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+
+    // 11. Caller without system.users gets 403 (not 404) when probing unknown session IDs.
+    let err = runtime
+        .iam
+        .revoke_session(
+            marquee_domain::SessionId::new_v4(),
+            None,
+            Some(vip_user.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("unknown session probe without system.users must be Forbidden");
+    assert!(matches!(err, marquee_core::CoreError::Forbidden(_)));
+}
