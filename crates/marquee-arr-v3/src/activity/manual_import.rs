@@ -13,10 +13,13 @@ use axum::Json;
 use serde_json::{Value, json};
 
 use marquee_core::{
-    AppRuntime, AuditContext, AuthPrincipal, ImportFileRequest, ImportMode,
+    AppRuntime, AuditContext, AuthPrincipal, ImportFileRequest, ImportMode, QueueEntryView,
 };
 use marquee_domain::quality::ScoreContext;
-use marquee_domain::{EpisodeId, MediaType, QualityProfileId, VersionTargetId};
+use marquee_domain::{
+    DownloadProtocol, DownloadState, EpisodeId, MediaType, QualityProfileId, TrackedDownloadId,
+    VersionTargetId,
+};
 
 use crate::media::{
     arr_languages_from_parsed, arr_quality_payload, format_target_episodes_arr,
@@ -70,6 +73,7 @@ pub async fn manual_import_scan(
     if resolved_folder.is_none()
         && let Some(ref dl_id) = download_id_param
     {
+        principal.require_permission("queue.view")?;
         let queue = runtime.acquisition.list_queue().await?;
         let matched = queue.into_iter().find(|entry| {
             entry.item.external_id.eq_ignore_ascii_case(dl_id)
@@ -83,21 +87,29 @@ pub async fn manual_import_scan(
                 "Queue item for downloadId '{dl_id}' not found"
             )));
         };
-        if let Some(ref td) = entry.tracked_download
-            && let Some(tid) = td.version_target_id
-        {
-            if scope != ArrScope::Unified {
-                let sm = load_target_scope_map_for_ids(&runtime, std::iter::once(tid)).await?;
-                if !sm
-                    .get(&tid.as_i64())
-                    .is_some_and(|&(lib_id, mt)| scope.allows_library(lib_id, mt))
-                {
-                    return Err(ArrError::not_found(format!(
-                        "Queue item for downloadId '{dl_id}' not found"
-                    )));
-                }
+        if scope != ArrScope::Unified {
+            let Some(ref td) = entry.tracked_download else {
+                return Err(ArrError::not_found(format!(
+                    "Queue item for downloadId '{dl_id}' not found"
+                )));
+            };
+            let Some(tid) = td.version_target_id else {
+                return Err(ArrError::not_found(format!(
+                    "Queue item for downloadId '{dl_id}' not found"
+                )));
+            };
+            let sm = load_target_scope_map_for_ids(&runtime, std::iter::once(tid)).await?;
+            if !sm
+                .get(&tid.as_i64())
+                .is_some_and(|&(lib_id, mt)| scope.allows_library(lib_id, mt))
+            {
+                return Err(ArrError::not_found(format!(
+                    "Queue item for downloadId '{dl_id}' not found"
+                )));
             }
             queue_target_id = Some(tid);
+        } else if let Some(ref td) = entry.tracked_download {
+            queue_target_id = td.version_target_id;
         }
         resolved_folder = entry
             .item
@@ -327,6 +339,43 @@ fn parse_import_mode(raw: Option<&str>) -> Result<ImportMode, ArrError> {
     }
 }
 
+struct ValidatedManualImportItem {
+    target_id: i64,
+    is_movie: bool,
+    delegate_tracked_id: Option<TrackedDownloadId>,
+    req: ImportFileRequest,
+}
+
+fn parse_strict_episode_ids(raw: Option<&Value>) -> Result<Vec<EpisodeId>, ArrError> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| ArrError::bad_request("episodeIds must be an array of positive integers"))?;
+    if arr.len() > 500 {
+        return Err(ArrError::bad_request(
+            "episodeIds cannot exceed 500 entries",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(arr.len());
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(id) = entry.as_i64().filter(|&id| id > 0) else {
+            return Err(ArrError::bad_request(
+                "episodeIds entries must be positive integers",
+            ));
+        };
+        if seen.insert(id) {
+            out.push(EpisodeId::new(id));
+        }
+    }
+    Ok(out)
+}
+
 pub(super) async fn execute_manual_import_batch(
     runtime: &AppRuntime,
     scope: ArrScope,
@@ -343,7 +392,23 @@ pub(super) async fn execute_manual_import_batch(
     }
     let fallback_mode = parse_import_mode(default_import_mode)?;
 
-    let mut validated_requests = Vec::with_capacity(items.len());
+    let any_download_id = items.iter().any(|item| {
+        item.as_object()
+            .and_then(|o| o.get("downloadId"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    let (queue_entries, media_cfg): (Option<Vec<QueueEntryView>>, Option<_>) = if any_download_id {
+        principal.require_permission("queue.view")?;
+        let queue = runtime.acquisition.list_queue().await?;
+        let cfg = runtime.importer.get_media_management_config().await?;
+        (Some(queue), Some(cfg))
+    } else {
+        (None, None)
+    };
+
+    let mut valid_episodes_by_media: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut validated_requests: Vec<ValidatedManualImportItem> = Vec::with_capacity(items.len());
     for item in items {
         let obj = item
             .as_object()
@@ -393,7 +458,7 @@ pub(super) async fn execute_manual_import_batch(
                 return Err(ArrError::bad_request("movieId or seriesId is required"));
             }
         };
-        let _ = load_scoped_target_and_item(
+        let (_target_detail, media_item) = load_scoped_target_and_item(
             runtime,
             scope,
             VersionTargetId::new(target_id),
@@ -401,23 +466,37 @@ pub(super) async fn execute_manual_import_batch(
             if is_movie { "Movie" } else { "Series" },
         )
         .await?;
-        let episode_ids: Vec<EpisodeId> = obj
-            .get("episodeIds")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_i64)
-                    .filter(|&id| id > 0)
-                    .map(EpisodeId::new)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if episode_ids.len() > 500 {
+        let episode_ids = parse_strict_episode_ids(obj.get("episodeIds"))?;
+        if is_movie && !episode_ids.is_empty() {
             return Err(ArrError::bad_request(
-                "episodeIds cannot exceed 500 entries",
+                "episodeIds must be empty for movie manual imports",
             ));
         }
-        let mode = match obj.get("importMode") {
+        if !is_movie && episode_ids.is_empty() {
+            return Err(ArrError::bad_request(
+                "episodeIds is required for series manual imports",
+            ));
+        }
+        if !episode_ids.is_empty() {
+            let allowed_eps = valid_episodes_by_media
+                .entry(media_item.id.as_i64())
+                .or_insert_with(|| {
+                    media_item
+                        .seasons
+                        .iter()
+                        .flat_map(|s| s.episodes.iter().map(|e| e.id.as_i64()))
+                        .collect()
+                });
+            for eid in &episode_ids {
+                if !allowed_eps.contains(&eid.as_i64()) {
+                    return Err(ArrError::not_found(format!(
+                        "Episode {} not found for series target {target_id}",
+                        eid.as_i64()
+                    )));
+                }
+            }
+        }
+        let requested_mode = match obj.get("importMode") {
             None | Some(Value::Null) => fallback_mode,
             Some(v) => {
                 let raw = v.as_str().ok_or_else(|| {
@@ -430,9 +509,102 @@ pub(super) async fn execute_manual_import_batch(
             .get("replaceExisting")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if replace_existing || matches!(mode, ImportMode::Move | ImportMode::Auto) {
+        if replace_existing || matches!(requested_mode, ImportMode::Move | ImportMode::Auto) {
             principal.require_permission("library.delete")?;
         }
+
+        let download_id = match obj.get("downloadId") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_str().ok_or_else(|| {
+                    ArrError::bad_request("downloadId must be a string")
+                })?;
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+        };
+        let mut effective_mode = requested_mode;
+        let mut tracked_download_id = None;
+        let mut protocol = None;
+        let mut indexer_name = None;
+        let mut download_client_name = None;
+        let mut delegate_tracked_id = None;
+        if let Some(ref dl_id) = download_id {
+            let queue = queue_entries.as_deref().unwrap_or(&[]);
+            let Some(entry) = queue.iter().find(|entry| {
+                entry.item.external_id.eq_ignore_ascii_case(dl_id)
+                    || entry
+                        .tracked_download
+                        .as_ref()
+                        .is_some_and(|td| td.id.as_i64().to_string() == *dl_id)
+            }) else {
+                return Err(ArrError::not_found(format!(
+                    "Queue item for downloadId '{dl_id}' not found"
+                )));
+            };
+            if scope != ArrScope::Unified {
+                let Some(ref td) = entry.tracked_download else {
+                    return Err(ArrError::not_found(format!(
+                        "Queue item for downloadId '{dl_id}' not found"
+                    )));
+                };
+                let Some(tid) = td.version_target_id else {
+                    return Err(ArrError::not_found(format!(
+                        "Queue item for downloadId '{dl_id}' not found"
+                    )));
+                };
+                let sm = load_target_scope_map_for_ids(runtime, std::iter::once(tid)).await?;
+                if !sm
+                    .get(&tid.as_i64())
+                    .is_some_and(|&(lib_id, mt)| scope.allows_library(lib_id, mt))
+                {
+                    return Err(ArrError::not_found(format!(
+                        "Queue item for downloadId '{dl_id}' not found"
+                    )));
+                }
+            }
+            if let Some(ref td) = entry.tracked_download
+                && let Some(td_tid) = td.version_target_id
+                && td_tid.as_i64() != target_id
+            {
+                let td_target = runtime.targets.get_target(td_tid).await?;
+                if td_target.summary.media_item_id != media_item.id {
+                    return Err(ArrError::bad_request(format!(
+                        "downloadId '{dl_id}' belongs to a different media item than target {target_id}"
+                    )));
+                }
+            }
+            let resolved_proto = entry
+                .tracked_download
+                .as_ref()
+                .map(|td| td.protocol)
+                .unwrap_or(entry.item.protocol);
+            protocol = Some(resolved_proto);
+            tracked_download_id = entry.tracked_download.as_ref().map(|td| td.id);
+            indexer_name = entry
+                .tracked_download
+                .as_ref()
+                .and_then(|td| td.indexer_name.clone());
+            download_client_name = (!entry.item.client_name.trim().is_empty())
+                .then(|| entry.item.client_name.clone());
+            if requested_mode == ImportMode::Auto && resolved_proto == DownloadProtocol::Torrent {
+                let use_hardlinks = media_cfg.as_ref().is_some_and(|c| c.use_hardlinks);
+                effective_mode = if use_hardlinks {
+                    ImportMode::HardlinkOrCopy
+                } else {
+                    ImportMode::Copy
+                };
+            }
+            if let Some(ref td) = entry.tracked_download
+                && td.state == DownloadState::NeedsManualImport
+            {
+                principal.require_permission("queue.manage")?;
+                if requested_mode == ImportMode::Auto && replace_existing {
+                    delegate_tracked_id = Some(td.id);
+                }
+            }
+        }
+
         runtime
             .ensure_path_within_configured_roots(
                 principal,
@@ -440,48 +612,111 @@ pub(super) async fn execute_manual_import_batch(
                 "Importing files outside configured library root folders or remote path mappings requires system.settings permission",
             )
             .await?;
-        validated_requests.push((
+
+        let check_path = source_path.to_path_buf();
+        let file_ok = tokio::task::spawn_blocking(move || {
+            std::fs::symlink_metadata(&check_path)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false)
+        })
+        .await
+        .map_err(|e| ArrError::internal(format!("source path check failed: {e}")))?;
+        if !file_ok {
+            return Err(ArrError::bad_request(
+                "Manual import path must be an existing non-symlink regular file",
+            ));
+        }
+
+        validated_requests.push(ValidatedManualImportItem {
             target_id,
             is_movie,
-            ImportFileRequest {
+            delegate_tracked_id,
+            req: ImportFileRequest {
                 source_path: source_path.to_path_buf(),
                 version_target_id: VersionTargetId::new(target_id),
                 episode_ids,
-                mode,
+                mode: effective_mode,
                 replace_existing,
-                tracked_download_id: None,
+                tracked_download_id,
                 source_title: obj
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                protocol: None,
-                indexer_name: None,
-                download_client_name: None,
+                protocol,
+                indexer_name,
+                download_client_name,
             },
-        ));
+        });
+    }
+
+    let mut remaining_by_td: HashMap<i64, usize> = HashMap::new();
+    for item in &validated_requests {
+        if let Some(td_id) = item.req.tracked_download_id {
+            *remaining_by_td.entry(td_id.as_i64()).or_insert(0) += 1;
+        }
     }
 
     let mut results = Vec::with_capacity(validated_requests.len());
-    for (target_id, is_movie, req) in validated_requests {
-        let res = runtime.importer.import_file(req).await?;
-        results.push(json!({
-            "path": res.destination_path.to_string_lossy(),
-            "relativePath": res.relative_path,
-            "movieId": if is_movie { Some(target_id) } else { None },
-            "seriesId": if is_movie { None } else { Some(target_id) },
-            "mediaFileId": res.media_file.id.as_i64(),
-        }));
+    let mut first_err: Option<ArrError> = None;
+    for item in validated_requests {
+        let keep_open = if let Some(td_id) = item.req.tracked_download_id {
+            let rem = remaining_by_td.get_mut(&td_id.as_i64()).unwrap();
+            let more_after = *rem > 1;
+            *rem = rem.saturating_sub(1);
+            more_after
+        } else {
+            false
+        };
+        let import_res = if let Some(td_id) = item.delegate_tracked_id {
+            runtime
+                .acquisition
+                .manual_import_tracked_download_with_options(
+                    td_id,
+                    item.req.source_path,
+                    item.req.version_target_id,
+                    item.req.episode_ids,
+                    keep_open,
+                )
+                .await
+        } else {
+            runtime.importer.import_file(item.req).await
+        };
+        match import_res {
+            Ok(res) => {
+                results.push(json!({
+                    "path": res.destination_path.to_string_lossy(),
+                    "relativePath": res.relative_path,
+                    "movieId": if item.is_movie { Some(item.target_id) } else { None },
+                    "seriesId": if item.is_movie { None } else { Some(item.target_id) },
+                    "mediaFileId": res.media_file.id.as_i64(),
+                }));
+            }
+            Err(err) => {
+                first_err = Some(err.into());
+                break;
+            }
+        }
     }
-    let _ = runtime
-        .auth
-        .record_audit(
-            Some(principal.user_id),
-            "media.manual_import",
-            None,
-            audit_ctx,
-            Some(json!({ "count": results.len(), "via": "arr_v3", "scope": scope.scope_tag() })),
-        )
-        .await;
+    if !results.is_empty() {
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "media.manual_import",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "count": results.len(),
+                    "partial": first_err.is_some(),
+                    "via": "arr_v3",
+                    "scope": scope.scope_tag(),
+                })),
+            )
+            .await;
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(results)
 }
 

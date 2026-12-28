@@ -752,3 +752,622 @@ async fn arr_v3_audit_h8_h9_h10_m5_m6_m8_m9() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn arr_v3_slice1b_manual_import_rbac_download_id_and_root_confinement() {
+    use marquee_db::migration::sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (dir, runtime, app, admin, admin_key) =
+        boot_admin_env("arr_v3_slice1b.sqlite", ProxyConfig::default()).await;
+
+    let mut mm_cfg = runtime.importer.get_media_management_config().await.unwrap();
+    mm_cfg.use_hardlinks = false;
+    mm_cfg.use_ffprobe = false;
+    runtime
+        .importer
+        .update_media_management_config(mm_cfg)
+        .await
+        .unwrap();
+
+    let movie_lib = create_test_lib(&dir, &runtime, "Movies", "m_s1b", MediaType::Movie).await;
+    let tv_lib = create_test_lib(&dir, &runtime, "Series", "s_s1b", MediaType::Series).await;
+
+    let movie_item = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Slice1B Movie".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "918273".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let movie_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_item.id,
+            library_id: movie_lib.id,
+            root_folder_id: movie_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Slice1B Movie (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let show_a = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Slice1B Show A".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "818281".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            show_a.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2025-01-01".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    tvdb_id: None,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("A1".to_string()),
+                    overview: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let show_a_ep1 = runtime
+        .catalog
+        .get_item(show_a.id)
+        .await
+        .unwrap()
+        .seasons[0]
+        .episodes[0]
+        .id
+        .as_i64();
+    let show_a_target = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show_a.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Slice1B Show A (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let show_b = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Slice1B Show B".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "818282".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            show_b.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2025-01-01".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    tvdb_id: None,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("B1".to_string()),
+                    overview: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(45),
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let show_b_ep1 = runtime
+        .catalog
+        .get_item(show_b.id)
+        .await
+        .unwrap()
+        .seasons[0]
+        .episodes[0]
+        .id
+        .as_i64();
+
+    // 1. Root-confinement bypass guard: seed_relocate_path = "/{category}" and "/etc/{category}"
+    // must NEVER allow a non-system.settings principal to access files outside configured roots.
+    let dl_dir = dir.path().join("torrents_s1b");
+    let outside_dir = dir.path().join("outside_s1b");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("secret.mkv");
+    std::fs::write(&outside_file, b"outside").unwrap();
+    let torrent_movie = dl_dir.join("Slice1B.Movie.2025.1080p.WEB-DL.mkv");
+    std::fs::write(&torrent_movie, b"torrent-movie-bytes").unwrap();
+    let ep_file_a = dl_dir.join("Slice1B.Show.A.S01E01.1080p.WEB-DL.mkv");
+    std::fs::write(&ep_file_a, b"ep-a-bytes").unwrap();
+    let ep_file_b = dl_dir.join("Slice1B.Show.A.S01E01.Alt.1080p.WEB-DL.mkv");
+    std::fs::write(&ep_file_b, b"ep-b-bytes").unwrap();
+
+    let qbit_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("v5.0.3"))
+        .mount(&qbit_srv)
+        .await;
+    let dl_dir_str = dl_dir.to_string_lossy().to_string();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "name": "Slice1B.Movie.2025.1080p.WEB-DL",
+                "size": 19,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 0,
+                "state": "uploading",
+                "category": "movies",
+                "content_path": torrent_movie.to_string_lossy().to_string(),
+                "save_path": dl_dir_str
+            },
+            {
+                "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "name": "Untracked.Release.2025",
+                "size": 19,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 0,
+                "state": "uploading",
+                "category": "other",
+                "content_path": dl_dir_str,
+                "save_path": dl_dir_str
+            }
+        ])))
+        .mount(&qbit_srv)
+        .await;
+
+    let dc = runtime
+        .acquisition
+        .create_download_client(marquee_core::SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Slice1BQbit".to_string(),
+            client_type: marquee_domain::DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: Some("/{category}".to_string()),
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let etc_rejected = runtime
+        .acquisition
+        .create_download_client(marquee_core::SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Slice1BEtc".to_string(),
+            client_type: marquee_domain::DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:1".to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 2,
+            enabled: false,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: Some("/etc/{category}".to_string()),
+            tag_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(etc_rejected, Err(marquee_core::CoreError::Validation { .. })),
+        "expected Validation rejecting /etc/{{category}}, got {etc_rejected:?}"
+    );
+    // Also simulate a legacy DB row with seed_relocate_path = "/etc/{category}" for defense in depth.
+    let now_legacy = chrono::Utc::now().fixed_offset();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::download_clients::ActiveModel {
+                    name: Set("Slice1BLegacyEtc".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:1".to_string()),
+                    priority: Set(2),
+                    enabled: Set(false),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    add_paused: Set(false),
+                    ignore_tls_errors: Set(false),
+                    seed_relocate_path: Set(Some("/etc/{category}".to_string())),
+                    created_at: Set(now_legacy),
+                    updated_at: Set(now_legacy),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let non_settings_principal = marquee_core::AuthPrincipal {
+        user_id: admin.user_id,
+        username: admin.username.clone(),
+        email: None,
+        roles: vec![],
+        permissions: vec![
+            "library.view".to_string(),
+            "library.manage".to_string(),
+            "library.delete".to_string(),
+        ]
+        .into_iter()
+        .collect(),
+        auth_method: marquee_core::AuthMethod::ApiKey { scoped: false },
+        api_key_id: None,
+        session_token_hash: None,
+        session_provider: None,
+        session_subject: None,
+        credential_expires_at: None,
+        auth_epoch: 0,
+    };
+    let confined = runtime
+        .ensure_path_within_configured_roots(&non_settings_principal, &outside_file, "forbidden")
+        .await;
+    assert!(
+        matches!(confined, Err(marquee_core::CoreError::Forbidden(_))),
+        "expected Forbidden for outside path with seed_relocate_path='/{{category}}', got {confined:?}"
+    );
+
+    // Add RPM for dl_dir and insert tracked download in NeedsManualImport for the torrent movie.
+    runtime
+        .acquisition
+        .create_remote_path_mapping(marquee_core::SaveRemotePathMappingInput {
+            host: "*".to_string(),
+            remote_path: dl_dir.to_string_lossy().to_string(),
+            local_path: dl_dir.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().fixed_offset();
+    let td_id = runtime
+        .db
+        .write_tx(|tx| {
+            let cid = dc.id.as_i64();
+            let mid = movie_item.id.as_i64();
+            let tid = movie_target.summary.id.as_i64();
+            Box::pin(async move {
+                let td = marquee_db::entities::tracked_downloads::ActiveModel {
+                    client_id: Set(Some(cid)),
+                    external_id: Set(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Slice1B.Movie.2025.1080p.WEB-DL".to_string()),
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(tid)),
+                    state: Set(marquee_domain::DownloadState::NeedsManualImport
+                        .as_str()
+                        .to_string()),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, marquee_core::CoreError>(td.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    // 2. GET /api/v3/manualimport?downloadId=... requires queue.view and fails closed on scope.
+    let (_, manage_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "ManageOnlyNoQueue",
+            Some(vec!["library.manage".into(), "library.delete".into()]),
+        )
+        .await
+        .unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/api/v3/manualimport?downloadId=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        Some(&manage_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/manualimport?downloadId=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2b. Non-queue.manage caller cannot attach NeedsManualImport downloadId even with Copy.
+    let (_, no_q_manage_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "NoQueueManage",
+            Some(vec![
+                "queue.view".into(),
+                "library.manage".into(),
+                "library.delete".into(),
+            ]),
+        )
+        .await
+        .unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/manualimport",
+        Some(&no_q_manage_key),
+        Some(json!([{
+            "path": torrent_movie.to_string_lossy().to_string(),
+            "movieId": movie_target.summary.id.as_i64(),
+            "downloadId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "importMode": "Copy"
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2c. Cross-media-item downloadId hijack is rejected with 400 Bad Request.
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/api/v3/manualimport",
+        Some(&admin_key),
+        Some(json!([{
+            "path": ep_file_a.to_string_lossy().to_string(),
+            "seriesId": show_a_target.summary.id.as_i64(),
+            "episodeIds": [show_a_ep1],
+            "downloadId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "importMode": "Copy"
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. POST /api/v3/manualimport with torrent downloadId + importMode="Auto" copies (does not move!)
+    // and records tracked_download_id + protocol="torrent" in activity_history.
+    let (st, body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/manualimport",
+        Some(&admin_key),
+        Some(json!([{
+            "path": torrent_movie.to_string_lossy().to_string(),
+            "movieId": movie_target.summary.id.as_i64(),
+            "downloadId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "importMode": "Auto"
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unexpected response: {body}");
+    assert!(torrent_movie.exists(), "torrent Auto import MUST copy, not move");
+    let td_after = marquee_db::entities::tracked_downloads::Entity::find_by_id(td_id)
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        td_after.state,
+        marquee_domain::DownloadState::Imported.as_str()
+    );
+    let hist_rows = marquee_db::entities::activity_history::Entity::find()
+        .filter(marquee_db::entities::activity_history::Column::TrackedDownloadId.eq(td_id))
+        .all(runtime.db.read().conn())
+        .await
+        .unwrap();
+    assert!(!hist_rows.is_empty());
+    assert_eq!(hist_rows[0].protocol.as_deref(), Some("torrent"));
+
+    // 4. Strict 4-case episodeIds validation + atomic batch pre-validation.
+    let sid = show_a_target.summary.id.as_i64();
+    for (bad_eps, expected) in [
+        (json!([999_999_999]), StatusCode::NOT_FOUND),
+        (json!([show_b_ep1]), StatusCode::NOT_FOUND),
+        (json!(["bad"]), StatusCode::BAD_REQUEST),
+        (json!([0]), StatusCode::BAD_REQUEST),
+        (json!([-1]), StatusCode::BAD_REQUEST),
+        (json!("not-an-array"), StatusCode::BAD_REQUEST),
+        (json!([]), StatusCode::BAD_REQUEST),
+    ] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/sonarr/api/v3/manualimport",
+            Some(&admin_key),
+            Some(json!([{
+                "path": ep_file_a.to_string_lossy().to_string(),
+                "seriesId": sid,
+                "episodeIds": bad_eps,
+                "importMode": "Copy"
+            }])),
+        )
+        .await;
+        assert_eq!(st, expected, "episodeIds={bad_eps}");
+    }
+    // Movie rejects non-empty episodeIds.
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/manualimport",
+        Some(&admin_key),
+        Some(json!([{
+            "path": torrent_movie.to_string_lossy().to_string(),
+            "movieId": movie_target.summary.id.as_i64(),
+            "episodeIds": [show_a_ep1],
+            "importMode": "Copy"
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Atomic batch pre-validation: item 0 is valid Move, item 1 has foreign episodeId -> item 0 untouched.
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/manualimport",
+        Some(&admin_key),
+        Some(json!([
+            {
+                "path": ep_file_a.to_string_lossy().to_string(),
+                "seriesId": sid,
+                "episodeIds": [show_a_ep1],
+                "importMode": "Move"
+            },
+            {
+                "path": ep_file_b.to_string_lossy().to_string(),
+                "seriesId": sid,
+                "episodeIds": [show_b_ep1],
+                "importMode": "Move"
+            }
+        ])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(ep_file_a.exists(), "item 0 must NOT be moved when item 1 fails pre-validation");
+
+    // Duplicate valid episodeIds are deduplicated and succeed via ManualImport command.
+    let (st, cmd_body) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/command",
+        Some(&admin_key),
+        Some(json!({
+            "name": "ManualImport",
+            "files": [{
+                "path": ep_file_a.to_string_lossy().to_string(),
+                "seriesId": sid,
+                "episodeIds": [show_a_ep1, show_a_ep1],
+                "importMode": "Copy"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "unexpected command body: {cmd_body}");
+}
