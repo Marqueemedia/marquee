@@ -87,28 +87,58 @@ async fn failed_api_key_and_bearer_rate_limiting_spans_v1_and_v3_without_throttl
     assert_eq!(res_v3_429.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(res_v3_429.headers().contains_key(header::RETRY_AFTER));
 
-    // Valid authenticated traffic from the SAME rate-limited IP is NEVER throttled (both v1 and v3).
-    let mut req_v1_ok = Request::builder()
+    // Once an IP trips the failed-credential quota, the 60s pre-auth cooldown rejects further
+    // API-key attempts from that IP (v1 and v3) with 429 + Retry-After before touching ReadDb.
+    let mut req_v1_blocked = Request::builder()
         .method(Method::GET)
         .uri("/api/v1/dashboard")
         .header("x-api-key", &valid_key)
         .body(Body::empty())
         .unwrap();
-    req_v1_ok.extensions_mut().insert(ConnectInfo(peer_v4));
-    let res_v1_ok = app.clone().oneshot(req_v1_ok).await.unwrap();
-    assert_eq!(res_v1_ok.status(), StatusCode::OK);
+    req_v1_blocked.extensions_mut().insert(ConnectInfo(peer_v4));
+    let res_v1_blocked = app.clone().oneshot(req_v1_blocked).await.unwrap();
+    assert_eq!(res_v1_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res_v1_blocked.headers().contains_key(header::RETRY_AFTER));
 
-    let mut req_v3_ok = Request::builder()
+    let mut req_v3_blocked = Request::builder()
         .method(Method::GET)
         .uri("/api/v3/system/status")
         .header("x-api-key", &valid_key)
         .body(Body::empty())
         .unwrap();
-    req_v3_ok.extensions_mut().insert(ConnectInfo(peer_v6_mapped));
-    let res_v3_ok = app.clone().oneshot(req_v3_ok).await.unwrap();
-    assert_eq!(res_v3_ok.status(), StatusCode::OK);
+    req_v3_blocked
+        .extensions_mut()
+        .insert(ConnectInfo(peer_v6_mapped));
+    let res_v3_blocked = app.clone().oneshot(req_v3_blocked).await.unwrap();
+    assert_eq!(res_v3_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res_v3_blocked.headers().contains_key(header::RETRY_AFTER));
 
-    // A different IP is unaffected and still gets 401 on its first invalid attempt.
+    // A different IP is unaffected: valid keys succeed (200) on both v1 and v3, and its first
+    // invalid attempt still returns 401.
+    let mut req_other_v1_ok = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/dashboard")
+        .header("x-api-key", &valid_key)
+        .body(Body::empty())
+        .unwrap();
+    req_other_v1_ok
+        .extensions_mut()
+        .insert(ConnectInfo(other_peer));
+    let res_other_v1_ok = app.clone().oneshot(req_other_v1_ok).await.unwrap();
+    assert_eq!(res_other_v1_ok.status(), StatusCode::OK);
+
+    let mut req_other_v3_ok = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v3/system/status")
+        .header("x-api-key", &valid_key)
+        .body(Body::empty())
+        .unwrap();
+    req_other_v3_ok
+        .extensions_mut()
+        .insert(ConnectInfo(other_peer));
+    let res_other_v3_ok = app.clone().oneshot(req_other_v3_ok).await.unwrap();
+    assert_eq!(res_other_v3_ok.status(), StatusCode::OK);
+
     let mut req_other = Request::builder()
         .method(Method::GET)
         .uri("/api/v1/dashboard")
