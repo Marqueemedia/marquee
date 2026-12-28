@@ -31,11 +31,15 @@ use chrono::Utc;
 use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_db::entities::{
     active_download_claims, download_client_tags, download_clients, indexers,
-    tracked_download_episodes, tracked_downloads, version_target_tags, version_targets,
+    pending_delayed_grab_episodes, pending_delayed_grabs, tracked_download_episodes,
+    tracked_downloads, version_target_tags, version_targets,
 };
 use marquee_domain::parser::parse_release_name;
-use marquee_domain::quality::resolve_quality_name;
-use marquee_domain::{DownloadClientId, DownloadProtocol, DownloadState, IndexerId, TagId};
+use marquee_domain::quality::{QualityProfile, resolve_quality_name};
+use marquee_domain::{
+    DelayedGrabState, DownloadClientId, DownloadProtocol, DownloadState, EpisodeId, IndexerId,
+    PreferredProtocol, TagId,
+};
 use marquee_integrations::http::configured_env_proxy_url;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set};
 
@@ -46,7 +50,25 @@ use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 use super::{AcquisitionService, SQL_IN_CHUNK_SIZE, clean_opt, validate_required_name};
 use finalize::GrabFinalizeContext;
 use submit::{SubmitClientError, category_for_media_type, load_client_tag_names, sanitize_info_hash};
-use validation::load_and_validate_target_and_episodes;
+use types::model_to_delayed_view;
+use validation::{
+    DelayedHoldCandidate, episodes_overlap, load_and_validate_target_and_episodes,
+    should_keep_existing_delayed_hold,
+};
+
+pub(super) struct ImmediateHoldCheck {
+    pub(super) domain_prof: Option<QualityProfile>,
+    pub(super) cand_tier_rank: usize,
+    pub(super) cf_score: i32,
+    pub(super) global_override: Option<DownloadProtocol>,
+    pub(super) effective_pref: PreferredProtocol,
+    pub(super) protocol: DownloadProtocol,
+}
+
+enum StepAOutcome {
+    Claimed(Box<tracked_downloads::Model>, Box<download_clients::Model>),
+    KeptExistingDelayed(Box<PendingDelayedGrabView>),
+}
 
 impl AcquisitionService {
     /// Unified grab entry point used by interactive search, RSS sync, sweeps, and delayed release processing.
@@ -65,6 +87,34 @@ impl AcquisitionService {
         source_pending_grab_id: Option<i64>,
         enforce_concurrency_cap: bool,
     ) -> Result<TrackedDownloadView, CoreError> {
+        match self
+            .grab_release_checked(req, source_pending_grab_id, enforce_concurrency_cap, None)
+            .await?
+        {
+            GrabOutcome::Grabbed(td) => Ok(td),
+            GrabOutcome::Delayed(_) => Err(CoreError::Conflict(
+                "A superior pending delayed grab already exists".to_string(),
+            )),
+        }
+    }
+
+    pub(super) async fn grab_release_or_keep_superior_hold(
+        &self,
+        req: GrabReleaseRequest,
+        immediate_hold_check: ImmediateHoldCheck,
+    ) -> Result<GrabOutcome, CoreError> {
+        let enforce_concurrency_cap = !req.bypass_delay;
+        self.grab_release_checked(req, None, enforce_concurrency_cap, Some(immediate_hold_check))
+            .await
+    }
+
+    async fn grab_release_checked(
+        &self,
+        req: GrabReleaseRequest,
+        source_pending_grab_id: Option<i64>,
+        enforce_concurrency_cap: bool,
+        immediate_hold_check: Option<ImmediateHoldCheck>,
+    ) -> Result<GrabOutcome, CoreError> {
         if crate::media_fs::load_media_management_config(&self.config_store)
             .await?
             .read_only_mode
@@ -236,7 +286,8 @@ impl AcquisitionService {
         let mut claim_keys = claim_keys;
         claim_keys.sort();
         claim_keys.dedup();
-        let (tracked_row, live_primary_client) = self
+        let immediate_hold_check = immediate_hold_check.map(std::sync::Arc::new);
+        let step_a = self
             .db
             .write_tx_retry(|tx| {
                 let claim_keys = claim_keys.clone();
@@ -250,13 +301,13 @@ impl AcquisitionService {
                 let cf_score = req.custom_format_score;
                 let size_bytes = req.size_bytes;
                 let fallback_triggered = req.fallback_triggered;
+                let immediate_hold_check = immediate_hold_check.clone();
                 Box::pin(async move {
                     if max_concurrent_cap.is_some() {
                         acquire_tx_advisory_locks(tx, &["acquisition:concurrency_cap"]).await?;
                     }
-                    // Canonical lock order: download_clients (SHARE) -> version_targets (UPDATE).
-                    // Serializes with `delete_download_client` so the client cannot be deleted
-                    // concurrently leaving this active tracked_download with client_id = NULL.
+                    // Canonical lock order: download_clients (SHARE) -> version_targets (UPDATE)
+                    // -> pending_delayed_grabs (UPDATE).
                     let Some(live_client) = download_clients::Entity::find_by_id(primary_client_id)
                         .lock_shared_pg(tx)
                         .one(tx)
@@ -290,6 +341,106 @@ impl AcquisitionService {
                         return Err(CoreError::NotFound(format!(
                             "Version target {target_id_raw} not found"
                         )));
+                    }
+                    // Re-verify source delayed grab is still Pending so cancelled/superseded
+                    // delayed grabs never submit to a download client.
+                    if let Some(src_id) = source_pending_grab_id {
+                        let Some(src_row) = pending_delayed_grabs::Entity::find_by_id(src_id)
+                            .lock_exclusive_pg(tx)
+                            .one(tx)
+                            .await?
+                        else {
+                            return Err(CoreError::Conflict(format!(
+                                "Delayed grab {src_id} no longer exists"
+                            )));
+                        };
+                        if src_row.state != DelayedGrabState::Pending.as_str() {
+                            return Err(CoreError::Conflict(format!(
+                                "Delayed grab {src_id} is no longer pending (state: '{}')",
+                                src_row.state
+                            )));
+                        }
+                    }
+                    // Re-verify overlapping pending holds inside the locked write TX so an
+                    // immediate grab whose delay elapsed cannot preempt a concurrent superior hold.
+                    if let Some(chk) = immediate_hold_check.as_deref() {
+                        let existing_pending = pending_delayed_grabs::Entity::find()
+                            .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target_id_raw))
+                            .filter(
+                                pending_delayed_grabs::Column::State
+                                    .eq(DelayedGrabState::Pending.as_str()),
+                            )
+                            .order_by_asc(pending_delayed_grabs::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .all(tx)
+                            .await?;
+                        if !existing_pending.is_empty() {
+                            let existing_ids: Vec<i64> =
+                                existing_pending.iter().map(|p| p.id).collect();
+                            let mut existing_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+                            for chunk in existing_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                                for j in pending_delayed_grab_episodes::Entity::find()
+                                    .filter(
+                                        pending_delayed_grab_episodes::Column::PendingGrabId
+                                            .is_in(chunk.iter().copied()),
+                                    )
+                                    .all(tx)
+                                    .await?
+                                {
+                                    existing_ep_map
+                                        .entry(j.pending_grab_id)
+                                        .or_default()
+                                        .push(j.episode_id);
+                                }
+                            }
+                            for prev in existing_pending {
+                                let mut prev_eps =
+                                    existing_ep_map.remove(&prev.id).unwrap_or_default();
+                                prev_eps.sort_unstable();
+                                if !episodes_overlap(&prev_eps, &ep_ids_raw) {
+                                    continue;
+                                }
+                                let prev_rank = chk
+                                    .domain_prof
+                                    .as_ref()
+                                    .and_then(|p| {
+                                        prev.quality
+                                            .as_deref()
+                                            .and_then(|q| {
+                                                marquee_domain::quality::effective_quality_rank(
+                                                    &p.qualities,
+                                                    q,
+                                                )
+                                            })
+                                    })
+                                    .unwrap_or(usize::MAX);
+                                let prev_cf = prev.custom_format_score.unwrap_or(0);
+                                let prev_proto = prev.protocol.parse::<DownloadProtocol>().ok();
+                                if should_keep_existing_delayed_hold(
+                                    DelayedHoldCandidate {
+                                        protocol: prev_proto,
+                                        quality_rank: prev_rank,
+                                        cf_score: prev_cf,
+                                        episode_count: prev_eps.len(),
+                                    },
+                                    DelayedHoldCandidate {
+                                        protocol: Some(chk.protocol),
+                                        quality_rank: chk.cand_tier_rank,
+                                        cf_score: chk.cf_score,
+                                        episode_count: ep_ids_raw.len(),
+                                    },
+                                    chk.global_override,
+                                    chk.effective_pref,
+                                ) {
+                                    return Ok::<_, CoreError>(StepAOutcome::KeptExistingDelayed(
+                                        Box::new(model_to_delayed_view(
+                                            prev,
+                                            prev_eps.into_iter().map(EpisodeId::new).collect(),
+                                        )),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     if let Some(cap) = max_concurrent_cap {
                         let active_count = tracked_downloads::Entity::find()
@@ -389,10 +540,18 @@ impl AcquisitionService {
                             })?;
                     }
 
-                    Ok::<_, CoreError>((row, live_client))
+                    Ok::<_, CoreError>(StepAOutcome::Claimed(
+                        Box::new(row),
+                        Box::new(live_client),
+                    ))
                 })
             })
             .await?;
+
+        let (tracked_row, live_primary_client) = match step_a {
+            StepAOutcome::Claimed(row, client) => (*row, *client),
+            StepAOutcome::KeptExistingDelayed(view) => return Ok(GrabOutcome::Delayed(*view)),
+        };
 
         // Step B: Submit download outside any DB transaction, failing over across eligible
         // unpinned clients on deterministic client rejection errors.
@@ -579,7 +738,9 @@ impl AcquisitionService {
         // Step C: Finalize state in a short write_tx_retry. Never clear claims on ambiguous
         // post-send timeouts so `recover_stale_submitting` can reconcile against the client.
         if succeeded {
-            self.finalize_grab_success(&ctx, submitted_ext_id).await
+            self.finalize_grab_success(&ctx, submitted_ext_id)
+                .await
+                .map(GrabOutcome::Grabbed)
         } else if let Some(err) = ambiguous_submit_err {
             self.events.publish(DomainEvent::QueueUpdated);
             Err(err)

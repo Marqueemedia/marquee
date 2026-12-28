@@ -256,7 +256,7 @@ impl AcquisitionService {
         let row_id = id.as_i64();
         let affected = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let reason = reason.clone();
                 Box::pin(async move {
                     let mut upd = pending_delayed_grabs::Entity::update_many()
@@ -305,7 +305,7 @@ impl AcquisitionService {
         let next_after_fixed = next_grab_after.fixed_offset();
         let row_id = id.as_i64();
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     let mut upd = pending_delayed_grabs::Entity::update_many()
                         .col_expr(
