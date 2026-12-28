@@ -97,6 +97,7 @@ impl ExternalAuthService {
         let actor_str = actor_id.map(|u| u.to_string());
         let meta_json = build_identity_metadata_json(&external_username, external_email.as_deref());
         let hooks = self.identity_hooks.clone();
+        let privilege_guards = self.user_privilege_guards.clone();
 
         let (user_id, username, email, role_names, ident_created_at, reassigned_from) = self
             .db
@@ -111,6 +112,7 @@ impl ExternalAuthService {
                 let meta_json = meta_json.clone();
                 let actor_str = actor_str.clone();
                 let hooks = hooks.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> actor user (and target/prev before lockout checks).
@@ -168,6 +170,19 @@ impl ExternalAuthService {
                                 &target_principal.permissions,
                                 "Cannot link an external identity to a user with permissions you do not hold",
                             )?;
+                            if !actor_ctx.is_effective_admin
+                                && let Some(ref live_principal) = actor_ctx.principal
+                            {
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_manage_target_user_tx(
+                                            tx,
+                                            live_principal,
+                                            &target_principal,
+                                        )
+                                        .await?;
+                                }
+                            }
                         }
                         user
                     } else if mode == "create" {
@@ -201,6 +216,19 @@ impl ExternalAuthService {
                                 &role_perms,
                                 "Cannot create an external user with a role holding permissions you do not hold",
                             )?;
+                            if !actor_ctx.is_effective_admin
+                                && let Some(ref live_principal) = actor_ctx.principal
+                            {
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_assign_roles_tx(
+                                            tx,
+                                            live_principal,
+                                            &[role_row.id],
+                                        )
+                                        .await?;
+                                }
+                            }
                         }
 
                         let candidate =
@@ -270,6 +298,34 @@ impl ExternalAuthService {
                                         &prev_principal.permissions,
                                         "Cannot reassign an external identity from a user with permissions you do not hold",
                                     )?;
+                                    if !actor_ctx.is_effective_admin
+                                        && let Some(ref live_principal) = actor_ctx.principal
+                                    {
+                                        for guard in &privilege_guards {
+                                            guard
+                                                .ensure_actor_can_manage_target_user_tx(
+                                                    tx,
+                                                    live_principal,
+                                                    &prev_principal,
+                                                )
+                                                .await?;
+                                        }
+                                    }
+                                }
+                                if actor_id.is_some_and(|aid| aid.to_string() == prev_user.id) {
+                                    let policy = load_auth_login_policy_tx(tx).await?;
+                                    if !user_has_usable_login_tx(
+                                        tx,
+                                        &prev_user,
+                                        &policy,
+                                        Some(existing_ident.id),
+                                    )
+                                    .await?
+                                    {
+                                        return Err(CoreError::Conflict(
+                                            "Cannot reassign your only usable login method".into(),
+                                        ));
+                                    }
                                 }
                                 ensure_not_last_admin_if_sole_identity_tx(
                                     tx,
@@ -434,6 +490,7 @@ impl ExternalAuthService {
         let subject = validate_subject(external_id, "external_id")?;
         let actor_str = actor_id.map(|u| u.to_string());
         let hooks = self.identity_hooks.clone();
+        let privilege_guards = self.user_privilege_guards.clone();
         let revoked_uid = self
             .db
             .write_tx(|tx| {
@@ -441,6 +498,7 @@ impl ExternalAuthService {
                 let subject = subject.clone();
                 let actor_str = actor_str.clone();
                 let hooks = hooks.clone();
+                let privilege_guards = privilege_guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> actor/target users.
@@ -489,6 +547,34 @@ impl ExternalAuthService {
                                 &target_principal.permissions,
                                 "Cannot revoke an external identity for a user with permissions you do not hold",
                             )?;
+                            if !actor_ctx.is_effective_admin
+                                && let Some(ref live_principal) = actor_ctx.principal
+                            {
+                                for guard in &privilege_guards {
+                                    guard
+                                        .ensure_actor_can_manage_target_user_tx(
+                                            tx,
+                                            live_principal,
+                                            &target_principal,
+                                        )
+                                        .await?;
+                                }
+                            }
+                        }
+                        if actor_id.is_some_and(|aid| aid.to_string() == target_user.id) {
+                            let policy = load_auth_login_policy_tx(tx).await?;
+                            if !user_has_usable_login_tx(
+                                tx,
+                                &target_user,
+                                &policy,
+                                Some(existing.id),
+                            )
+                            .await?
+                            {
+                                return Err(CoreError::Conflict(
+                                    "Cannot revoke your only usable login method".into(),
+                                ));
+                            }
                         }
                         ensure_not_last_admin_if_sole_identity_tx(tx, &target_user, existing.id)
                             .await?;

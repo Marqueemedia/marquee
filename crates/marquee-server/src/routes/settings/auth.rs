@@ -427,10 +427,11 @@ async fn update_auth(
         ));
     }
     let oidc_secret_updated = body.oidc_client_secret.is_some();
+    let env_trusted_proxies = state.proxy.snapshot().has_env_trusted_proxies();
     let (updated, forward_auth_revoked) = state
         .runtime
         .settings
-        .update_auth_for_actor_context_with_revocation(
+        .update_auth_for_actor_context_with_proxy(
             UpdateAuthSettingsInput {
                 settings: AuthSettings {
                     local_auth_enabled: body.local_auth_enabled,
@@ -444,6 +445,7 @@ async fn update_auth(
             },
             Some(principal.user_id),
             Some(&principal.permissions),
+            env_trusted_proxies,
         )
         .await?;
     // Flush cached OIDC discovery & JWKS immediately so issuer/client edits take effect right away (FED-06).

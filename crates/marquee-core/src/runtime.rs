@@ -304,13 +304,12 @@ impl AppRuntime {
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
         // auth/RBAC/identity operations strictly one-way onto Core contracts.
         let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
+        let request_privilege_guard = Arc::new(RequestUserPrivilegeGuard::new(config_store.clone()));
         let iam = IamService::new(db.clone(), auth.clone())
             .with_config_store(config_store.clone())
             .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard::new(config_store.clone())))
             .with_iam_lifecycle_hook(Arc::new(InviteIamLifecycleHook::new(config_store.clone())))
-            .with_user_privilege_guard(Arc::new(RequestUserPrivilegeGuard::new(
-                config_store.clone(),
-            )))
+            .with_user_privilege_guard(request_privilege_guard.clone())
             .with_identity_hook(watchlist_identity_hook.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),
@@ -321,6 +320,7 @@ impl AppRuntime {
         )
         .with_config_store(config_store.clone())
         .with_media_servers(media_servers.clone())
+        .with_user_privilege_guard(request_privilege_guard)
         .with_identity_hook(watchlist_identity_hook);
 
         let requests = RequestService::new(

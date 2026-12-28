@@ -397,10 +397,25 @@ impl SettingsService {
     /// `update_update_branch` writes.
     pub async fn update_general_preserving_branch(
         &self,
+        input: GeneralSettings,
+    ) -> Result<GeneralSettings, CoreError> {
+        self.update_general_preserving_branch_for_actor_with_proxy(input, None, false)
+            .await
+    }
+
+    /// Atomically updates `GeneralSettings` while preserving `update_branch` and verifying that
+    /// clearing `trusted_proxies` (when no env `TRUSTED_PROXIES` fallback is active) cannot lock
+    /// out all active Admins relying solely on Forward-Auth.
+    pub async fn update_general_preserving_branch_for_actor_with_proxy(
+        &self,
         mut input: GeneralSettings,
+        actor_id: Option<marquee_domain::UserId>,
+        env_trusted_proxies_configured: bool,
     ) -> Result<GeneralSettings, CoreError> {
         validate_and_normalize_general_settings(&mut input)?;
         let config = self.config.clone();
+        let check_forward_auth_lockout =
+            actor_id.is_some() && !env_trusted_proxies_configured && input.trusted_proxies.is_empty();
         let persisted = self
             .config
             .db()
@@ -408,8 +423,40 @@ impl SettingsService {
                 let config = config.clone();
                 let mut next = input.clone();
                 Box::pin(async move {
+                    let admin_role = if check_forward_auth_lockout {
+                        // Canonical PG lock order: Admin role -> settings(auth) -> advisory lock.
+                        let ar = crate::iam::anti_escalation::lock_admin_role_tx(tx).await?;
+                        let _ = crate::iam::anti_escalation::lock_settings_auth_tx(tx).await?;
+                        ar
+                    } else {
+                        None
+                    };
                     let lock_key = format!("setting:{CONFIG_KEY_GENERAL}");
                     acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+                    if check_forward_auth_lockout
+                        && let Some(ref ar) = admin_role
+                    {
+                        let auth_settings: super::AuthSettings = config
+                            .get_json_tx(tx, super::CONFIG_KEY_AUTH)
+                            .await?
+                            .unwrap_or_default();
+                        if auth_settings.forward_auth.enabled {
+                            super::auth::ensure_active_admin_has_usable_login_tx(
+                                tx,
+                                ar,
+                                &auth_settings,
+                                false,
+                            )
+                            .await
+                            .map_err(|err| match err {
+                                CoreError::Validation { .. } => CoreError::validation(
+                                    "Cannot clear trusted_proxies while Forward-Auth is the only usable Admin login method",
+                                    Some("trusted_proxies"),
+                                ),
+                                other => other,
+                            })?;
+                        }
+                    }
                     if let Some(existing) = config
                         .get_json_tx::<GeneralSettings>(tx, CONFIG_KEY_GENERAL)
                         .await?

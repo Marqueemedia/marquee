@@ -371,6 +371,7 @@ pub(crate) async fn ensure_active_admin_has_usable_login_tx(
     tx: &sea_orm::DatabaseTransaction,
     admin_role: &roles::Model,
     next_settings: &AuthSettings,
+    trusted_proxies_configured: bool,
 ) -> Result<(), CoreError> {
     let admin_ids: Vec<String> = user_roles::Entity::find()
         .filter(user_roles::Column::RoleId.eq(admin_role.id))
@@ -392,7 +393,10 @@ pub(crate) async fn ensure_active_admin_has_usable_login_tx(
         return Ok(());
     }
 
-    let next_policy = crate::auth::AuthLoginPolicySnapshot::from_auth_settings(next_settings);
+    let next_policy = crate::auth::AuthLoginPolicySnapshot::from_auth_settings_with_proxy(
+        next_settings,
+        trusted_proxies_configured,
+    );
     let oidc_group_maps_admin = !next_settings.oidc.group_claim.trim().is_empty()
         && next_settings
             .oidc
@@ -501,9 +505,23 @@ impl SettingsService {
     /// deleted (caller must invalidate `SessionStore` post-commit).
     pub async fn update_auth_for_actor_context_with_revocation(
         &self,
+        input: UpdateAuthSettingsInput,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<(AuthSettingsView, bool), CoreError> {
+        self.update_auth_for_actor_context_with_proxy(input, actor_id, actor_permissions, false)
+            .await
+    }
+
+    /// Updates auth settings atomically inside `write_tx`, accounting for whether
+    /// `TRUSTED_PROXIES` is configured via environment fallback (combined with DB
+    /// `settings.general.trusted_proxies` inside `tx`) when evaluating Forward-Auth lockout.
+    pub async fn update_auth_for_actor_context_with_proxy(
+        &self,
         mut input: UpdateAuthSettingsInput,
         actor_id: Option<UserId>,
         actor_permissions: Option<&std::collections::BTreeSet<String>>,
+        env_trusted_proxies_configured: bool,
     ) -> Result<(AuthSettingsView, bool), CoreError> {
         let owned_role_checks = validate_and_normalize_auth_settings(&mut input.settings)?;
         let incoming_secret = input
@@ -568,7 +586,19 @@ impl SettingsService {
                     if actor_id.is_some()
                         && let Some(ref ar) = admin_role
                     {
-                        ensure_active_admin_has_usable_login_tx(tx, ar, &next_settings).await?;
+                        let general: super::GeneralSettings = config_store
+                            .get_json_tx(tx, super::CONFIG_KEY_GENERAL)
+                            .await?
+                            .unwrap_or_default();
+                        let trusted_proxies_configured =
+                            env_trusted_proxies_configured || !general.trusted_proxies.is_empty();
+                        ensure_active_admin_has_usable_login_tx(
+                            tx,
+                            ar,
+                            &next_settings,
+                            trusted_proxies_configured,
+                        )
+                        .await?;
                     }
 
                     let found_roles: std::collections::HashMap<String, roles::Model> =

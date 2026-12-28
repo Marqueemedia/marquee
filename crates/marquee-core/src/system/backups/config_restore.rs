@@ -349,7 +349,10 @@ impl SystemService {
 
                         if let Some(ref next_auth) = restored_auth_cfg {
                             if let Some(ref ar) = admin_role {
-                                ensure_active_admin_has_usable_login_tx(tx, ar, next_auth).await?;
+                                // Backup restore does not observe server env `TRUSTED_PROXIES`, so
+                                // treat Forward-Auth as usable if enabled in the restored snapshot.
+                                ensure_active_admin_has_usable_login_tx(tx, ar, next_auth, true)
+                                    .await?;
                             }
                             let prev_auth: AuthSettings = config_store
                                 .get_json_tx(tx, CONFIG_KEY_AUTH)

@@ -82,6 +82,13 @@ impl ProxyConfigHandle {
     }
 }
 
+impl ProxyConfig {
+    /// Returns `true` when `TRUSTED_PROXIES` environment fallback is non-empty.
+    pub fn has_env_trusted_proxies(&self) -> bool {
+        !self.env_trusted_proxies.is_empty()
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         let frame_ancestors = "'self'".to_string();

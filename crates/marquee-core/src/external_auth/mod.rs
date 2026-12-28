@@ -33,7 +33,7 @@ use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
-use crate::hooks::IdentityLifecycleHook;
+use crate::hooks::{IdentityLifecycleHook, UserPrivilegeGuard};
 use crate::media_servers::MediaServerService;
 use crate::settings::SettingsService;
 
@@ -194,6 +194,7 @@ pub struct ExternalAuthService {
     plex_link_pins: Cache<i64, PendingPlexLinkPin>,
     plex_api_base: String,
     identity_hooks: Vec<Arc<dyn IdentityLifecycleHook>>,
+    user_privilege_guards: Vec<Arc<dyn UserPrivilegeGuard>>,
 }
 
 impl ExternalAuthService {
@@ -232,6 +233,7 @@ impl ExternalAuthService {
                 .build(),
             plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
             identity_hooks: Vec::new(),
+            user_privilege_guards: Vec::new(),
         }
     }
 
@@ -247,6 +249,13 @@ impl ExternalAuthService {
 
     pub fn with_identity_hook(mut self, hook: Arc<dyn IdentityLifecycleHook>) -> Self {
         self.identity_hooks.push(hook);
+        self
+    }
+
+    /// Registers a sidecar [`UserPrivilegeGuard`] enforcing non-RBAC privilege anti-escalation
+    /// across external user grants, reassignments, and revocations.
+    pub fn with_user_privilege_guard(mut self, guard: Arc<dyn UserPrivilegeGuard>) -> Self {
+        self.user_privilege_guards.push(guard);
         self
     }
 

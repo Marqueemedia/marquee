@@ -4459,3 +4459,341 @@ async fn pg_concurrent_revoke_invite_and_delete_user() {
     .await
     .expect("cleanup pg permanent admin");
 }
+
+#[tokio::test]
+async fn wave7a_forward_auth_trusted_proxies_lockout_and_external_grant_privilege_guard() {
+    let (runtime, _dir) = boot_runtime().await;
+    let admin = runtime
+        .auth
+        .initial_setup(
+            marquee_core::SetupRequest {
+                username: "w7a_admin".into(),
+                email: None,
+                password: secrecy::SecretString::from("StrongPass123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup")
+        .0;
+
+    // 1. Forward-Auth without trusted_proxies (DB empty, env=false) MUST NOT count as a usable
+    //    Admin login when disabling local_auth_enabled.
+    let mut fa_only = marquee_core::AuthSettings {
+        local_auth_enabled: false,
+        ..Default::default()
+    };
+    fa_only.forward_auth.enabled = true;
+    fa_only.forward_auth.auto_provision = true;
+    fa_only.forward_auth.default_role = "Admin".to_string();
+
+    let err = runtime
+        .settings
+        .update_auth_for_actor_context_with_proxy(
+            marquee_core::UpdateAuthSettingsInput {
+                settings: fa_only.clone(),
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+        )
+        .await
+        .expect_err("forward-auth with empty trusted_proxies must not prevent local lockout");
+    assert!(
+        matches!(err, marquee_core::CoreError::Validation { .. }),
+        "expected validation error, got {err:?}"
+    );
+
+    // 2. Once trusted_proxies is configured in DB GeneralSettings, the same auth update succeeds.
+    let mut gen_with_proxy = runtime.settings.get_general().await.expect("get general");
+    gen_with_proxy.trusted_proxies = vec!["127.0.0.1/32".to_string()];
+    runtime
+        .settings
+        .update_general_preserving_branch_for_actor_with_proxy(
+            gen_with_proxy.clone(),
+            Some(admin.user_id),
+            false,
+        )
+        .await
+        .expect("set trusted_proxies");
+
+    runtime
+        .settings
+        .update_auth_for_actor_context_with_proxy(
+            marquee_core::UpdateAuthSettingsInput {
+                settings: fa_only.clone(),
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+        )
+        .await
+        .expect("forward-auth with configured trusted_proxies should succeed");
+
+    // 3. Clearing trusted_proxies via GeneralSettings while Forward-Auth is the sole Admin login
+    //    (and env fallback is false) MUST be rejected with Validation on `trusted_proxies`.
+    let mut gen_empty = gen_with_proxy.clone();
+    gen_empty.trusted_proxies.clear();
+    let clear_err = runtime
+        .settings
+        .update_general_preserving_branch_for_actor_with_proxy(
+            gen_empty.clone(),
+            Some(admin.user_id),
+            false,
+        )
+        .await
+        .expect_err("clearing trusted_proxies while forward-auth is sole Admin login must fail");
+    assert!(
+        matches!(
+            clear_err,
+            marquee_core::CoreError::Validation {
+                field: Some(ref f),
+                ..
+            } if f == "trusted_proxies"
+        ),
+        "expected validation on trusted_proxies, got {clear_err:?}"
+    );
+
+    // 4. With env_trusted_proxies = true, clearing DB trusted_proxies is allowed.
+    runtime
+        .settings
+        .update_general_preserving_branch_for_actor_with_proxy(
+            gen_empty,
+            Some(admin.user_id),
+            true,
+        )
+        .await
+        .expect("env TRUSTED_PROXIES fallback allows clearing DB trusted_proxies");
+
+    // Re-enable local + Plex auth for the ExternalAuthService UserPrivilegeGuard checks below.
+    let mut plex_auth = marquee_core::AuthSettings::default();
+    plex_auth.plex.enabled = true;
+    runtime
+        .settings
+        .update_auth(marquee_core::UpdateAuthSettingsInput {
+            settings: plex_auth,
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("enable local + plex auth");
+
+    // 5. ExternalAuthService UserPrivilegeGuard: non-Admin with system.settings + system.users
+    //    but capped request quota cannot link/create/revoke a higher-request-privilege user/role.
+    let manager_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "W7ADelegatedManager".into(),
+                description: None,
+                permissions: vec![
+                    "system.settings".into(),
+                    "system.users".into(),
+                    "requests.create".into(),
+                ],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create manager role");
+    let vip_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "W7AVipRequester".into(),
+                description: None,
+                permissions: vec!["requests.create".into()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create vip role");
+
+    // Cap manager_role to 1 movie / 7d, give vip_role unlimited (0) quota.
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            manager_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![],
+                quota: marquee_domain::QuotaOverrideSpec {
+                    movie_limit: Some(1),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(1),
+                    tv_window_days: Some(7),
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set manager quota");
+    runtime
+        .requests
+        .put_role_policy_for_actor(
+            &admin,
+            vip_role.id,
+            marquee_core::UpdateRoleRequestPolicyInput {
+                profile_grants: vec![],
+                quota: marquee_domain::QuotaOverrideSpec {
+                    movie_limit: Some(0),
+                    movie_window_days: None,
+                    tv_limit: Some(0),
+                    tv_window_days: None,
+                },
+            },
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("set vip unlimited quota");
+
+    let manager_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w7a_manager".into(),
+                email: None,
+                password: None,
+                role_ids: vec![manager_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create manager user");
+    let vip_user = runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "w7a_vip".into(),
+                email: None,
+                password: Some(secrecy::SecretString::from("StrongPass123!".to_string())),
+                role_ids: vec![vip_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create vip user");
+
+    // 5a. Non-Admin manager cannot link an external Plex ID to vip_user (higher request quota).
+    let link_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-vip-takeover".into(),
+                external_username: "attacker".into(),
+                external_email: None,
+                mode: "link".into(),
+                marquee_user_id: Some(vip_user.id.to_string()),
+                role: None,
+            },
+            Some(manager_user.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin must not link external identity to higher-request-privilege user");
+    assert!(
+        matches!(link_err, marquee_core::CoreError::Forbidden(_)),
+        "expected Forbidden on link, got {link_err:?}"
+    );
+
+    // 5b. Non-Admin manager cannot create an external user with vip_role (unlimited quota).
+    let create_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-vip-create".into(),
+                external_username: "attacker2".into(),
+                external_email: None,
+                mode: "create".into(),
+                marquee_user_id: None,
+                role: Some(vip_role.name.clone()),
+            },
+            Some(manager_user.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin must not create external user with higher-request-privilege role");
+    assert!(
+        matches!(create_err, marquee_core::CoreError::Forbidden(_)),
+        "expected Forbidden on create, got {create_err:?}"
+    );
+
+    // 5c. Admin links Plex ID to vip_user -> succeeds; non-Admin manager cannot revoke it.
+    runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-vip-legit".into(),
+                external_username: "vip_plex".into(),
+                external_email: None,
+                mode: "link".into(),
+                marquee_user_id: Some(vip_user.id.to_string()),
+                role: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("admin link vip_user");
+
+    let revoke_err = runtime
+        .external_auth
+        .revoke_external_user_access(
+            "plex",
+            "plex-vip-legit",
+            Some(manager_user.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("non-Admin must not revoke identity of higher-request-privilege user");
+    assert!(
+        matches!(revoke_err, marquee_core::CoreError::Forbidden(_)),
+        "expected Forbidden on revoke, got {revoke_err:?}"
+    );
+
+    // 5d. Self-lockout protection: manager_user has no local password, only a linked Plex identity;
+    //     revoking their own sole usable login identity must fail with 409 Conflict.
+    runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-mgr-sole".into(),
+                external_username: "mgr_plex".into(),
+                external_email: None,
+                mode: "link".into(),
+                marquee_user_id: Some(manager_user.id.to_string()),
+                role: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("admin link manager_user sole plex identity");
+
+    let self_lockout_err = runtime
+        .external_auth
+        .revoke_external_user_access(
+            "plex",
+            "plex-mgr-sole",
+            Some(manager_user.id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("revoking own sole usable login identity must fail with Conflict");
+    assert!(
+        matches!(self_lockout_err, marquee_core::CoreError::Conflict(_)),
+        "expected Conflict on self-lockout, got {self_lockout_err:?}"
+    );
+}

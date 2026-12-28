@@ -31,6 +31,15 @@ pub(crate) struct AuthLoginPolicySnapshot {
 
 impl AuthLoginPolicySnapshot {
     pub fn from_auth_settings(cfg: &crate::settings::AuthSettings) -> Self {
+        Self::from_auth_settings_with_proxy(cfg, true)
+    }
+
+    /// Builds a usable-login snapshot where Forward-Auth counts as usable only when
+    /// `cfg.forward_auth.enabled && trusted_proxies_configured`.
+    pub fn from_auth_settings_with_proxy(
+        cfg: &crate::settings::AuthSettings,
+        trusted_proxies_configured: bool,
+    ) -> Self {
         let oidc_issuer = if cfg.oidc.enabled
             && !cfg.oidc.issuer_url.trim().is_empty()
             && !cfg.oidc.client_id.trim().is_empty()
@@ -59,7 +68,7 @@ impl AuthLoginPolicySnapshot {
             oidc_issuer,
             plex_usable,
             jellyfin_issuer,
-            forward_auth_enabled: cfg.forward_auth.enabled,
+            forward_auth_enabled: cfg.forward_auth.enabled && trusted_proxies_configured,
         }
     }
 

@@ -284,7 +284,11 @@ async fn update_general(
     let updated = state
         .runtime
         .settings
-        .update_general_preserving_branch(next_settings)
+        .update_general_preserving_branch_for_actor_with_proxy(
+            next_settings,
+            Some(principal.user_id),
+            proxy_snap.has_env_trusted_proxies(),
+        )
         .await?;
     let reloaded_proxy = state.proxy.reload_from_general(&updated);
     if reloaded_proxy.trusted_proxies != proxy_snap.trusted_proxies {
