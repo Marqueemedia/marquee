@@ -13,7 +13,7 @@
 #   MARQUEE_SKIP_PG=1        Skip local PostgreSQL parity tests
 #   MARQUEE_SKIP_OPENAPI=1   Skip OpenAPI/TypeScript parity check
 #   MARQUEE_SKIP_TRIVY=1     Skip trivy filesystem scan
-#   MARQUEE_BUILD_JOBS=4          Parallel build jobs for cargo nextest (default: 4)
+#   MARQUEE_BUILD_JOBS=4          Parallel build jobs for cargo nextest (default: auto, 4..8)
 #   MARQUEE_WAVE_WARN_LINES=1500  Warn when staged handwritten insertions reach this count
 #   MARQUEE_WAVE_MAX_LINES=2500   Block commit when staged handwritten insertions reach this count
 #   MARQUEE_WAVE_WARN_FILES=20    Warn when staged handwritten source files reach this count
@@ -46,7 +46,26 @@ SKIP_TESTS="${MARQUEE_SKIP_TESTS:-0}"
 SKIP_PG="${MARQUEE_SKIP_PG:-0}"
 SKIP_OPENAPI="${MARQUEE_SKIP_OPENAPI:-0}"
 SKIP_TRIVY="${MARQUEE_SKIP_TRIVY:-0}"
-BUILD_JOBS="${MARQUEE_BUILD_JOBS:-4}"
+default_build_jobs() {
+  local cpus=""
+  if command -v nproc >/dev/null 2>&1; then
+    cpus="$(nproc 2>/dev/null || true)"
+  elif command -v getconf >/dev/null 2>&1; then
+    cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
+  if ! [[ "$cpus" =~ ^[0-9]+$ ]] || [ "$cpus" -le 0 ]; then
+    cpus=4
+  fi
+  local jobs=$((cpus / 2))
+  if [ "$jobs" -lt 4 ]; then
+    jobs=4
+  elif [ "$jobs" -gt 8 ]; then
+    jobs=8
+  fi
+  printf '%s\n' "$jobs"
+}
+
+BUILD_JOBS="${MARQUEE_BUILD_JOBS:-$(default_build_jobs)}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -248,21 +267,29 @@ run_pre_commit() {
 }
 
 run_openapi_parity() {
+  local verified_by_nextest="${1:-0}"
   ensure_ui_deps
   local tmp_dir
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/marquee-openapi.XXXXXX")"
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp_dir'" RETURN
 
-  step "OpenAPI & TypeScript schema parity"
-  cargo run --locked -q -p marquee-server --bin marquee -- openapi -o "$tmp_dir/openapi.json"
-  (cd "$REPO_ROOT/ui" && npx --no-install openapi-typescript "$tmp_dir/openapi.json" -o "$tmp_dir/schema.d.ts")
-
   local drift=0
-  if ! diff -u "$REPO_ROOT/ui/openapi.json" "$tmp_dir/openapi.json" >/dev/null; then
-    warn "ui/openapi.json is out of sync with marquee-server!"
-    drift=1
+  local source_spec="$REPO_ROOT/ui/openapi.json"
+  if [ "$verified_by_nextest" -eq 1 ]; then
+    step "TypeScript schema parity (ui/openapi.json already verified by nextest)"
+  else
+    step "OpenAPI & TypeScript schema parity"
+    cargo run --locked -q -p marquee-server --bin marquee -- openapi -o "$tmp_dir/openapi.json"
+    source_spec="$tmp_dir/openapi.json"
+    if ! diff -u "$REPO_ROOT/ui/openapi.json" "$tmp_dir/openapi.json" >/dev/null; then
+      warn "ui/openapi.json is out of sync with marquee-server!"
+      drift=1
+    fi
   fi
+
+  (cd "$REPO_ROOT/ui" && npx --no-install openapi-typescript "$source_spec" -o "$tmp_dir/schema.d.ts")
+
   if ! diff -u "$REPO_ROOT/ui/src/api/schema.d.ts" "$tmp_dir/schema.d.ts" >/dev/null; then
     warn "ui/src/api/schema.d.ts is out of sync with ui/openapi.json!"
     drift=1
@@ -277,6 +304,10 @@ run_openapi_parity() {
 EPHEMERAL_PG_BIN=""
 EPHEMERAL_PG_TMP=""
 EPHEMERAL_PG_DATA=""
+CI_BG_TMP=""
+BG_PIDS=()
+BG_NAMES=()
+BG_LOGS=()
 
 cleanup_ephemeral_pg() {
   if [ -n "$EPHEMERAL_PG_DATA" ] && [ -n "$EPHEMERAL_PG_BIN" ] && [ -x "$EPHEMERAL_PG_BIN/pg_ctl" ]; then
@@ -288,7 +319,31 @@ cleanup_ephemeral_pg() {
   EPHEMERAL_PG_DATA=""
   EPHEMERAL_PG_TMP=""
 }
-trap cleanup_ephemeral_pg EXIT INT TERM
+
+cleanup_bg_jobs() {
+  local pid
+  if [ "${#BG_PIDS[@]}" -gt 0 ]; then
+    for pid in "${BG_PIDS[@]}"; do
+      kill "$pid" >/dev/null 2>&1 || true
+    done
+    for pid in "${BG_PIDS[@]}"; do
+      wait "$pid" >/dev/null 2>&1 || true
+    done
+    BG_PIDS=()
+    BG_NAMES=()
+    BG_LOGS=()
+  fi
+  if [ -n "$CI_BG_TMP" ] && [ -d "$CI_BG_TMP" ]; then
+    rm -rf "$CI_BG_TMP"
+  fi
+  CI_BG_TMP=""
+}
+
+cleanup_all() {
+  cleanup_bg_jobs
+  cleanup_ephemeral_pg
+}
+trap cleanup_all EXIT INT TERM
 
 find_postgres_bin_dir() {
   if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1; then
@@ -401,32 +456,63 @@ run_pre_push_or_full() {
     need_openapi=1
   fi
 
-  # 1. UI Audit, i18n, Unit Tests & Production Build
+  # Validate required commands upfront so missing tools fail immediately.
   if [ "$need_ui" -eq 1 ]; then
     ensure_ui_deps
-    step "UI audit, i18n, unit tests & build"
+  fi
+  if [ "$need_deny" -eq 1 ]; then
+    require_cmd cargo-deny "Install with: cargo install --locked cargo-deny"
+  fi
+  if [ "$SKIP_TRIVY" -ne 1 ]; then
+    require_cmd trivy "Install Trivy v0.77.0 into ~/.local/bin/trivy"
+  fi
+  if [ "$need_rust" -eq 1 ]; then
+    require_cmd cargo "Install Rust toolchain via rustup."
+  fi
+
+  # Defer `vite build` on warm trees when Rust checks run so updating `ui/dist`
+  # mtimes does not invalidate `rust-embed` right before clippy/doc/nextest.
+  local defer_vite_build=0
+  if [ "$need_ui" -eq 1 ] && [ "$need_rust" -eq 1 ] && [ -f "$REPO_ROOT/ui/dist/index.html" ]; then
+    defer_vite_build=1
+  fi
+
+  CI_BG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/marquee-ci-bg.XXXXXX")"
+  BG_PIDS=()
+  BG_NAMES=()
+  BG_LOGS=()
+
+  # 1-3. Run independent non-Rust checks in parallel with Rust clippy/doc.
+  if [ "$need_ui" -eq 1 ]; then
+    local ui_log="$CI_BG_TMP/ui.log"
+    step "Starting in background: UI audit, i18n, unit tests & typecheck"
     (
       cd "$REPO_ROOT/ui"
       npm audit --omit=dev --audit-level=high
       npm run i18n:check
       npm test
-      npm run build
-    )
-    ok "UI checks passed"
+      npm run typecheck
+      if [ "$defer_vite_build" -eq 0 ]; then
+        npx --no-install vite build
+      fi
+    ) >"$ui_log" 2>&1 &
+    BG_PIDS+=("$!")
+    BG_NAMES+=("UI checks")
+    BG_LOGS+=("$ui_log")
   fi
 
-  # 2. Rust Supply-Chain (cargo-deny)
   if [ "$need_deny" -eq 1 ]; then
-    require_cmd cargo-deny "Install with: cargo install --locked cargo-deny"
-    step "Rust supply-chain check (cargo-deny)"
-    cargo deny check bans advisories sources licenses
-    ok "cargo-deny passed"
+    local deny_log="$CI_BG_TMP/cargo-deny.log"
+    step "Starting in background: Rust supply-chain check (cargo-deny)"
+    cargo deny check bans advisories sources licenses >"$deny_log" 2>&1 &
+    BG_PIDS+=("$!")
+    BG_NAMES+=("cargo-deny")
+    BG_LOGS+=("$deny_log")
   fi
 
-  # 3. Filesystem Vulnerability & Secret Scan (Trivy)
   if [ "$SKIP_TRIVY" -ne 1 ]; then
-    require_cmd trivy "Install Trivy v0.77.0 into ~/.local/bin/trivy"
-    step "Security scan (trivy fs: vuln & secret)"
+    local trivy_log="$CI_BG_TMP/trivy.log"
+    step "Starting in background: Security scan (trivy fs: vuln & secret)"
     trivy fs \
       --scanners vuln,secret \
       --severity CRITICAL,HIGH \
@@ -436,13 +522,14 @@ run_pre_push_or_full() {
       --skip-dirs ui/node_modules \
       --skip-dirs node_modules \
       --exit-code 1 \
-      .
-    ok "Trivy filesystem scan passed"
+      . >"$trivy_log" 2>&1 &
+    BG_PIDS+=("$!")
+    BG_NAMES+=("Trivy filesystem scan")
+    BG_LOGS+=("$trivy_log")
   fi
 
-  # 4. Rust Clippy & Rustdoc
+  # 4. Rust Clippy & Rustdoc (foreground while background checks execute)
   if [ "$need_rust" -eq 1 ]; then
-    require_cmd cargo "Install Rust toolchain via rustup."
     step "Rust clippy (--workspace --all-targets -- -D warnings)"
     cargo clippy --workspace --all-targets -- -D warnings
     step "Rustdoc (RUSTDOCFLAGS=-D warnings)"
@@ -450,22 +537,64 @@ run_pre_push_or_full() {
     ok "Rust clippy & rustdoc passed"
   fi
 
+  # Reap parallel background checks before starting nextest / PG parity.
+  local bg_failed=0
+  local i pid name log rc
+  for i in "${!BG_PIDS[@]}"; do
+    pid="${BG_PIDS[$i]}"
+    name="${BG_NAMES[$i]}"
+    log="${BG_LOGS[$i]}"
+    rc=0
+    wait "$pid" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      ok "${name} passed"
+    else
+      warn "${name} failed (exit ${rc}):"
+      cat "$log" >&2 || true
+      bg_failed=1
+    fi
+  done
+  BG_PIDS=()
+  BG_NAMES=()
+  BG_LOGS=()
+  if [ -n "$CI_BG_TMP" ] && [ -d "$CI_BG_TMP" ]; then
+    rm -rf "$CI_BG_TMP"
+  fi
+  CI_BG_TMP=""
+  if [ "$bg_failed" -ne 0 ]; then
+    fail "One or more parallel CI checks failed."
+  fi
+
   # 5. Rust Nextest (SQLite)
+  local openapi_verified_by_nextest=0
   if [ "$need_tests" -eq 1 ] && [ "$SKIP_TESTS" -ne 1 ]; then
     require_cmd cargo-nextest "Install with: cargo install --locked cargo-nextest"
     step "Rust test suite (cargo nextest -P ci --build-jobs ${BUILD_JOBS})"
-    cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace
+    if [ "$SKIP_OPENAPI" -eq 1 ]; then
+      cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace \
+        -E 'not test(committed_openapi_json_matches_live_spec)'
+    else
+      cargo nextest run -P ci --build-jobs "$BUILD_JOBS" --workspace
+      openapi_verified_by_nextest=1
+    fi
     ok "Rust SQLite test suite passed"
   fi
 
   # 6. OpenAPI & TypeScript Schema Parity
   if [ "$need_openapi" -eq 1 ] && [ "$SKIP_OPENAPI" -ne 1 ]; then
-    run_openapi_parity
+    run_openapi_parity "$openapi_verified_by_nextest"
   fi
 
   # 7. Local PostgreSQL Dual-DB Parity (ephemeral temp instance if TEST_POSTGRES_URL is unset)
   if [ "$need_pg" -eq 1 ] && [ "$SKIP_TESTS" -ne 1 ] && [ "$SKIP_PG" -ne 1 ]; then
     run_postgres_parity
+  fi
+
+  # 8. Deferred UI production build (avoids invalidating `rust-embed` before Rust checks)
+  if [ "$defer_vite_build" -eq 1 ]; then
+    step "UI production build (vite build)"
+    (cd "$REPO_ROOT/ui" && npx --no-install vite build)
+    ok "UI production build passed"
   fi
 
   local elapsed

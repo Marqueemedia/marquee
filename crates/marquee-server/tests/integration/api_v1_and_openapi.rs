@@ -12,6 +12,44 @@ async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
     boot_test_env("api_v1_openapi.sqlite").await
 }
 
+#[test]
+fn committed_openapi_json_matches_live_spec() {
+    let openapi_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/openapi.json");
+    let committed = std::fs::read_to_string(&openapi_path).unwrap_or_else(|e| {
+        panic!("Failed to read {}: {e}", openapi_path.display());
+    });
+    let live = serde_json::to_string_pretty(&marquee_server::openapi_document())
+        .expect("Failed to serialize live OpenAPI document");
+    if committed != live {
+        let mut first_diff = None;
+        for (idx, (c_line, l_line)) in committed.lines().zip(live.lines()).enumerate() {
+            if c_line != l_line {
+                first_diff = Some(format!(
+                    "first diff at line {}: committed={c_line:?}, live={l_line:?}",
+                    idx + 1
+                ));
+                break;
+            }
+        }
+        let detail = first_diff.unwrap_or_else(|| {
+            let c_lines = committed.lines().count();
+            let l_lines = live.lines().count();
+            if c_lines != l_lines {
+                format!("line count mismatch: committed={c_lines}, live={l_lines}")
+            } else {
+                format!(
+                    "trailing newline mismatch: committed_ends_with_nl={}, live_ends_with_nl={}",
+                    committed.ends_with('\n'),
+                    live.ends_with('\n')
+                )
+            }
+        });
+        panic!(
+            "ui/openapi.json is out of sync with marquee_server::openapi_document() ({detail}). Run: cargo run -p marquee-server -- openapi -o ui/openapi.json && (cd ui && npm run api:gen)"
+        );
+    }
+}
+
 #[tokio::test]
 async fn openapi_spec_covers_all_v1_route_groups() {
     let (_dir, _rt, app) = test_env().await;
