@@ -26,9 +26,9 @@ pub(in crate::importer) use self::rollback_and_retire::{
 };
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_group_fallback,
-    check_minimum_free_space, ensure_within_root, is_case_only_same_file, normalize_rel_path,
-    resolve_chown_group, resolve_target_base_dir,
+    TransferMode, TransferOutcome, atomic_move_noreplace_with_group_fallback,
+    atomic_transfer_file_with_group_fallback, check_minimum_free_space, ensure_within_root,
+    is_case_only_same_file, normalize_rel_path, resolve_chown_group, resolve_target_base_dir,
 };
 
 pub(super) struct TransferredExtra {
@@ -67,6 +67,7 @@ pub(super) struct PrepareTransferInput {
     pub(super) size_bytes: i64,
     pub(super) transfer_mode: TransferMode,
     pub(super) superseded_entries: Vec<(i64, String)>,
+    pub(super) replace_sibling_paths: Vec<PathBuf>,
     pub(super) cfg: MediaManagementConfig,
     pub(super) compiled_hygiene: CompiledHygienePolicy,
 }
@@ -112,10 +113,25 @@ pub(super) async fn prepare_and_transfer_import(
     input: PrepareTransferInput,
 ) -> Result<PreparedImportTransfer, CoreError> {
     tokio::task::spawn_blocking(move || {
-        let (target_dir, is_standalone_file) =
+        let (mut target_dir, mut is_standalone_file) =
             resolve_target_base_dir(&input.root_path, &input.target_folder_rel)?;
-        let (old_target_dir, _) =
+        let (old_target_dir, old_is_standalone) =
             resolve_target_base_dir(&input.old_root_path, &input.old_folder_rel)?;
+        // When relocating a standalone movie file to a new root where the old filename does not
+        // yet exist, `resolve_target_base_dir` cannot see `is_file()`. Preserve standalone mode
+        // and target the parent directory so we never create a bogus `.mkv/` directory.
+        if old_is_standalone && !is_standalone_file {
+            let rel_parent = Path::new(&input.target_folder_rel)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty());
+            let dest_parent = match rel_parent {
+                Some(p) if p.is_absolute() => p.to_path_buf(),
+                Some(p) => input.root_path.join(p),
+                None => input.root_path.clone(),
+            };
+            target_dir = ensure_within_root(&input.root_path, &dest_parent)?;
+            is_standalone_file = true;
+        }
         let cross_device = is_cross_device_transfer(&input.source_path, &target_dir);
         let extra_space_bytes =
             required_extra_space_bytes(input.transfer_mode, input.size_bytes, cross_device);
@@ -145,6 +161,11 @@ pub(super) async fn prepare_and_transfer_import(
                 other_superseded_ids.push(fid);
                 replaced_rel_paths.push(rel);
             }
+        }
+        // Include replaced sibling Target B's files in collision/backup detection (without adding
+        // them to Target A's `superseded_ids`/`replaced_rel_paths`).
+        for sib_abs in input.replace_sibling_paths {
+            superseded_paths_abs.insert(sib_abs);
         }
 
         let (dest_abs, mut final_rel_path) = resolve_non_colliding_destination(
@@ -265,19 +286,34 @@ fn transfer_primary_and_sidecars(
             let mut rollback_failures = Vec::new();
             if let Some((bak, orig)) = &same_path_backup
                 && bak.exists()
-                && let Err(rb_err) = atomic_transfer_file(bak, orig, TransferMode::Move, None)
             {
-                tracing::error!(
-                    source_path = %bak.display(),
-                    dest_path = %orig.display(),
-                    error = %rb_err,
-                    "Failed restoring primary backup after import transfer failure"
-                );
-                rollback_failures.push(format!(
-                    "restore backup '{}' -> '{}': {rb_err}",
-                    bak.display(),
-                    orig.display()
-                ));
+                if std::fs::symlink_metadata(orig).is_ok() {
+                    let msg = format!(
+                        "restore backup '{}' -> '{}' skipped because destination already exists (backup preserved)",
+                        bak.display(),
+                        orig.display()
+                    );
+                    tracing::error!(
+                        source_path = %bak.display(),
+                        dest_path = %orig.display(),
+                        "{msg}"
+                    );
+                    rollback_failures.push(msg);
+                } else if let Err(rb_err) =
+                    atomic_move_noreplace_with_group_fallback(bak, orig, None, None)
+                {
+                    tracing::error!(
+                        source_path = %bak.display(),
+                        dest_path = %orig.display(),
+                        error = %rb_err,
+                        "Failed restoring primary backup after import transfer failure"
+                    );
+                    rollback_failures.push(format!(
+                        "restore backup '{}' -> '{}': {rb_err}",
+                        bak.display(),
+                        orig.display()
+                    ));
+                }
             }
             return Err(append_rollback_warning(err, &rollback_failures));
         }

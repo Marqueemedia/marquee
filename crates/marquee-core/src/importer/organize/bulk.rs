@@ -5,10 +5,9 @@
 //! Invariants: re-acquires per-target lock and reloads fresh `ctx` before applying each changed target;
 //! logs bulk outbox errors and emits `DomainEvent::MediaUpdated` for every renamed media item.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-use marquee_db::acquire_tx_advisory_locks;
-use marquee_db::entities::{media_items, version_targets};
+use marquee_db::entities::{libraries, media_items, version_targets};
 use marquee_domain::quality::QualityProfile;
 use marquee_domain::{LibraryId, MediaItemId, QualityProfileId, VersionTargetId};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -17,11 +16,8 @@ use serde_json::json;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::jobs::JobContext;
-use crate::media_fs::{
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, hash_dedup_key,
-    load_media_management_config,
-};
-use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
+use crate::media_fs::{OUTBOX_TOPIC_NOTIFICATION_DISPATCH, load_media_management_config};
+use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
 use super::super::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
@@ -34,7 +30,144 @@ const BULK_PREVIEW_CHUNK_SIZE: usize = 100;
 const BULK_APPLY_CHUNK_SIZE: usize = 100;
 const MAX_STORED_BULK_FAILURES: usize = 200;
 
+const MAX_BULK_SEARCH_LEN: usize = 256;
+
 impl ImportService {
+    /// Validates bulk organize scope (`library_id`, `target_ids`, `exclude_target_ids`, `search`)
+    /// so non-positive, empty, nonexistent, or cross-library IDs fail with `400`/`404`.
+    pub async fn validate_bulk_organize_scope(
+        &self,
+        library_id: Option<LibraryId>,
+        target_ids: Option<&[VersionTargetId]>,
+        exclude_target_ids: &[VersionTargetId],
+        search: Option<&str>,
+    ) -> Result<(), CoreError> {
+        if let Some(s) = search
+            && (s.chars().any(char::is_control) || s.chars().count() > MAX_BULK_SEARCH_LEN)
+        {
+            return Err(CoreError::validation(
+                format!("search must be at most {MAX_BULK_SEARCH_LEN} characters and contain no control characters"),
+                Some("search"),
+            ));
+        }
+
+        let conn = self.db.read().conn();
+        if let Some(lid) = library_id {
+            if lid.as_i64() <= 0 {
+                return Err(CoreError::validation(
+                    "library_id must be a positive integer",
+                    Some("library_id"),
+                ));
+            }
+            let exists = libraries::Entity::find_by_id(lid.as_i64())
+                .one(conn)
+                .await?
+                .is_some();
+            if !exists {
+                return Err(CoreError::NotFound(format!(
+                    "Library {} not found",
+                    lid.as_i64()
+                )));
+            }
+        }
+
+        if let Some(ids) = target_ids {
+            if ids.is_empty() {
+                return Err(CoreError::validation(
+                    "target_ids cannot be empty when specified",
+                    Some("target_ids"),
+                ));
+            }
+            let mut deduped = Vec::with_capacity(ids.len());
+            for id in ids {
+                if id.as_i64() <= 0 {
+                    return Err(CoreError::validation(
+                        "target_ids entries must be positive integers",
+                        Some("target_ids"),
+                    ));
+                }
+                deduped.push(id.as_i64());
+            }
+            deduped.sort_unstable();
+            deduped.dedup();
+            let mut found = HashMap::with_capacity(deduped.len());
+            for chunk in deduped.chunks(250) {
+                for t in version_targets::Entity::find()
+                    .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?
+                {
+                    found.insert(t.id, t.library_id);
+                }
+            }
+            for id in deduped {
+                match found.get(&id) {
+                    None => {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {id} not found"
+                        )));
+                    }
+                    Some(&t_lib) if library_id.is_some_and(|lid| t_lib != lid.as_i64()) => {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Version target {id} does not belong to library {}",
+                                library_id.unwrap().as_i64()
+                            ),
+                            Some("target_ids"),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        if !exclude_target_ids.is_empty() {
+            let mut deduped = Vec::with_capacity(exclude_target_ids.len());
+            for id in exclude_target_ids {
+                if id.as_i64() <= 0 {
+                    return Err(CoreError::validation(
+                        "exclude_target_ids entries must be positive integers",
+                        Some("exclude_target_ids"),
+                    ));
+                }
+                deduped.push(id.as_i64());
+            }
+            deduped.sort_unstable();
+            deduped.dedup();
+            let mut found = HashMap::with_capacity(deduped.len());
+            for chunk in deduped.chunks(250) {
+                for t in version_targets::Entity::find()
+                    .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?
+                {
+                    found.insert(t.id, t.library_id);
+                }
+            }
+            for id in deduped {
+                match found.get(&id) {
+                    None => {
+                        return Err(CoreError::NotFound(format!(
+                            "Excluded version target {id} not found"
+                        )));
+                    }
+                    Some(&t_lib) if library_id.is_some_and(|lid| t_lib != lid.as_i64()) => {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Excluded version target {id} does not belong to library {}",
+                                library_id.unwrap().as_i64()
+                            ),
+                            Some("exclude_target_ids"),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     async fn resolve_bulk_organize_target_ids(
         &self,
         library_id: Option<LibraryId>,
@@ -42,6 +175,8 @@ impl ImportService {
         exclude_target_ids: &[VersionTargetId],
         search: Option<&str>,
     ) -> Result<Vec<i64>, CoreError> {
+        self.validate_bulk_organize_scope(library_id, target_ids, exclude_target_ids, search)
+            .await?;
         let conn = self.db.read().conn();
         let exclude_set: HashSet<i64> = exclude_target_ids.iter().map(|id| id.as_i64()).collect();
 
@@ -312,7 +447,6 @@ impl ImportService {
         let mut failed_targets = 0usize;
         let mut cancelled = false;
         let mut failures: Vec<BulkOrganizeTargetFailure> = Vec::new();
-        let mut touched_roots: BTreeMap<i64, (i64, String)> = BTreeMap::new();
         let mut renamed_media_item_ids: HashSet<i64> = HashSet::new();
 
         'outer: for chunk in candidate_ids.chunks(BULK_APPLY_CHUNK_SIZE) {
@@ -370,6 +504,7 @@ impl ImportService {
                         if !fresh_preview.iter().any(|p| p.changed) {
                             return Ok((fresh_ctx, None));
                         }
+                        let root_path_for_outbox = fresh_ctx.root_folder.path.clone();
                         let report = self
                             .apply_organize_locked_target(
                                 &fresh_ctx,
@@ -377,6 +512,7 @@ impl ImportService {
                                 &cfg,
                                 false,
                                 false,
+                                Some(root_path_for_outbox.as_str()),
                             )
                             .await?;
                         Ok::<_, CoreError>((fresh_ctx, Some(report)))
@@ -389,14 +525,6 @@ impl ImportService {
                                 renamed_targets += 1;
                                 renamed_files += report.renamed_count;
                                 renamed_media_item_ids.insert(fresh_ctx.media_item.id);
-                                touched_roots
-                                    .entry(fresh_ctx.root_folder.id)
-                                    .or_insert_with(|| {
-                                        (
-                                            fresh_ctx.target.library_id,
-                                            fresh_ctx.root_folder.path.clone(),
-                                        )
-                                    });
                             }
                             skipped_files += report.skipped_count;
                         }
@@ -430,78 +558,39 @@ impl ImportService {
             }
         }
 
-        if !touched_roots.is_empty() || renamed_files > 0 {
-            let roots_to_refresh: Vec<(i64, String)> = touched_roots.into_values().collect();
-            if let Err(err) = self
+        if renamed_files > 0
+            && let Err(err) = self
                 .db
                 .write_tx_retry(|tx| {
-                    let roots = roots_to_refresh.clone();
                     Box::pin(async move {
-                        let dedup_entries: Vec<(i64, String, String)> = roots
-                            .into_iter()
-                            .map(|(library_id, root_path)| {
-                                let dk = hash_dedup_key("refresh_bulk_organize", &root_path);
-                                (library_id, root_path, dk)
-                            })
-                            .collect();
-                        let lock_keys: Vec<String> = dedup_entries
-                            .iter()
-                            .filter_map(|(_, _, dk)| {
-                                OutboxDispatcher::dedup_lock_key(
-                                    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
-                                    Some(dk.as_str()),
-                                )
-                            })
-                            .collect();
-                        let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
-                        acquire_tx_advisory_locks(tx, &lock_refs).await?;
-                        for (library_id, root_path, dk) in dedup_entries {
-                            OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
-                                tx,
-                                OutboxEventInput {
-                                    topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                    dedup_key: Some(dk),
-                                    payload: json!({
-                                        "event": "rename",
-                                        "library_id": LibraryId::new(library_id),
-                                        "path": root_path,
-                                    }),
-                                },
-                                MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
-                            )
-                            .await?;
-                        }
-                        if renamed_files > 0 {
-                            OutboxDispatcher::enqueue_in_tx(
-                                tx,
-                                OutboxEventInput {
-                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                                    dedup_key: None,
-                                    payload: json!({
-                                        "event": "rename",
-                                        "title": "Bulk Organize Completed",
-                                        "message": format!(
-                                            "Renamed {renamed_files} file(s) across {renamed_targets} title(s)"
-                                        ),
-                                        "renamed": renamed_files,
-                                        "renamed_targets": renamed_targets,
-                                    }),
-                                },
-                            )
-                            .await?;
-                        }
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                dedup_key: None,
+                                payload: json!({
+                                    "event": "rename",
+                                    "title": "Bulk Organize Completed",
+                                    "message": format!(
+                                        "Renamed {renamed_files} file(s) across {renamed_targets} title(s)"
+                                    ),
+                                    "renamed": renamed_files,
+                                    "renamed_targets": renamed_targets,
+                                }),
+                            },
+                        )
+                        .await?;
                         Ok::<(), CoreError>(())
                     })
                 })
                 .await
-            {
-                tracing::warn!(
-                    error = %err,
-                    renamed_files,
-                    renamed_targets,
-                    "Failed enqueueing bulk organize refresh/notification outbox events"
-                );
-            }
+        {
+            tracing::warn!(
+                error = %err,
+                renamed_files,
+                renamed_targets,
+                "Failed enqueueing bulk organize notification outbox event"
+            );
         }
 
         for mid in renamed_media_item_ids {

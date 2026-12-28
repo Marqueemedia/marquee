@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use marquee_db::entities::{
-    activity_history, libraries, media_file_episodes, media_files, version_targets,
+    activity_history, libraries, media_file_episodes, media_files, tracked_downloads,
+    version_targets,
 };
+use sea_orm::PaginatorTrait;
 use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
@@ -136,6 +138,24 @@ impl ImportService {
                             "Version target {} not found",
                             input.target_id
                         )));
+                    }
+                    // Re-verify inside the write TX after locking `version_targets FOR UPDATE`
+                    // that a replaced sibling target did not acquire an active download during
+                    // the ffprobe / disk-transfer window.
+                    if let Some((_, _, _, _, _, Some(rep_id))) = input.reloc_tx_info {
+                        let active_dl_count = tracked_downloads::Entity::find()
+                            .filter(tracked_downloads::Column::VersionTargetId.eq(rep_id))
+                            .filter(
+                                tracked_downloads::Column::State
+                                    .is_in(super::super::relocation::ACTIVE_DOWNLOAD_STATES),
+                            )
+                            .count(tx)
+                            .await?;
+                        if active_dl_count > 0 {
+                            return Err(CoreError::Conflict(format!(
+                                "Cannot replace sibling target {rep_id} because it has {active_dl_count} active download(s)"
+                            )));
+                        }
                     }
 
                     let mut sorted_ep_ids = input.ep_ids_raw;

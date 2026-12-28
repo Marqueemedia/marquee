@@ -2491,3 +2491,203 @@ async fn organize_and_scan_clear_polluted_codec_release_group_while_preserving_r
         .expect("media file row should remain");
     assert_eq!(refreshed.release_group, None);
 }
+
+#[tokio::test]
+async fn wave9b_bulk_organize_validation_empty_scan_and_filtered_ids() {
+    use marquee_domain::{LibraryId, MediaFileId, VersionTargetId};
+    use std::collections::HashSet;
+
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+
+    let root1 = dir.path().join("movies1");
+    let root2 = dir.path().join("movies2");
+    let empty_dir = dir.path().join("empty_dl");
+    std::fs::create_dir_all(&root1).unwrap();
+    std::fs::create_dir_all(&root2).unwrap();
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    let lib1 = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies 1".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root1.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let lib2 = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies 2".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root2.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Wave9B Movie".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let vt1 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib1.id,
+            root_folder_id: lib1.root_folders[0].id,
+            folder_path: "Wave9B Movie (2024)".to_string(),
+            label: "HD".to_string(),
+            edition: None,
+            quality_profile_id: Some(movie_prof),
+            preferred_language: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let vt2 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib2.id,
+            root_folder_id: lib2.root_folders[0].id,
+            folder_path: "Wave9B Movie (2024)".to_string(),
+            label: "4K".to_string(),
+            edition: None,
+            quality_profile_id: Some(movie_prof),
+            preferred_language: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Empty `target_ids`, non-positive, nonexistent, foreign-library, and control-char search must fail.
+    assert!(matches!(
+        rt.importer
+            .validate_bulk_organize_scope(Some(lib1.id), Some(&[]), &[], None)
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        rt.importer
+            .validate_bulk_organize_scope(
+                Some(lib1.id),
+                Some(&[VersionTargetId::new(0)]),
+                &[],
+                None
+            )
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        rt.importer
+            .validate_bulk_organize_scope(
+                Some(lib1.id),
+                Some(&[VersionTargetId::new(999_999_999)]),
+                &[],
+                None
+            )
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        rt.importer
+            .validate_bulk_organize_scope(Some(lib1.id), Some(&[vt2.summary.id]), &[], None)
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        rt.importer
+            .validate_bulk_organize_scope(Some(LibraryId::new(999_999_999)), None, &[], None)
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        rt.importer
+            .validate_bulk_organize_scope(Some(lib1.id), None, &[], Some("bad\0search"))
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    // Valid scope succeeds.
+    rt.importer
+        .validate_bulk_organize_scope(Some(lib1.id), Some(&[vt1.summary.id]), &[], None)
+        .await
+        .unwrap();
+
+    // `apply_organize_filtered` rejects foreign/nonexistent media_file_id.
+    let mut bad_fids = HashSet::new();
+    bad_fids.insert(MediaFileId::new(999_999_999));
+    assert!(matches!(
+        rt.importer
+            .apply_organize_filtered(vt1.summary.id, Some(&bad_fids))
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // `scan_manual_import` on an empty dir validates `version_target_id` first.
+    assert!(matches!(
+        rt.importer
+            .scan_manual_import(&empty_dir, Some(VersionTargetId::new(999_999_999)), false)
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+}

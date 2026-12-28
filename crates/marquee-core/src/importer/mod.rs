@@ -707,7 +707,7 @@ impl ImportService {
 
         let _ = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let source_title = source_title.clone();
                 let protocol = protocol.clone();
                 let indexer_name = indexer_name.clone();
@@ -748,6 +748,14 @@ impl ImportService {
                     Ok::<_, CoreError>(())
                 })
             })
-            .await;
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    target_id,
+                    media_item_id,
+                    error = %err,
+                    "Failed recording import_failed activity history event"
+                );
+            });
     }
 }

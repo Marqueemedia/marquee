@@ -212,15 +212,15 @@ impl ImportService {
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Manual import scan panicked: {e}")))??;
 
-        if files.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let hygiene_policy = load_hygiene_policy(&self.config_store).await?;
+        // Validate version_target_id BEFORE returning early on an empty directory.
         let conn = self.db.read().conn();
-
-        // Preload target/media context for matching.
         let fixed_target = if let Some(tid) = version_target_id {
+            if tid.as_i64() <= 0 {
+                return Err(CoreError::validation(
+                    "version_target_id must be a positive integer",
+                    Some("version_target_id"),
+                ));
+            }
             let Some(t) = version_targets::Entity::find_by_id(tid.as_i64())
                 .one(conn)
                 .await?
@@ -237,6 +237,12 @@ impl ImportService {
         } else {
             None
         };
+
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let hygiene_policy = load_hygiene_policy(&self.config_store).await?;
 
         let mut items_by_title: HashMap<String, Vec<(media_items::Model, Option<i64>)>> =
             HashMap::new();

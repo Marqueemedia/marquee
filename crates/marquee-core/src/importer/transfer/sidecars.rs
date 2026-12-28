@@ -16,8 +16,7 @@ use uuid::Uuid;
 
 use super::TransferredExtra;
 use crate::media_fs::{
-    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_group_fallback,
-    ensure_within_root, is_case_only_same_file, is_ignored_video_extra_filename,
+    TransferMode, TransferOutcome, atomic_transfer_file_with_group_fallback, ensure_within_root, is_case_only_same_file, is_ignored_video_extra_filename,
     is_probable_sample_filename, normalize_rel_path,
 };
 
@@ -316,15 +315,25 @@ pub(super) fn transfer_sidecars(
             Err(_) => {
                 if let Some((bak, orig)) = overwritten_backup
                     && bak.exists()
-                    && let Err(rb_err) =
-                        atomic_transfer_file(&bak, &orig, TransferMode::Move, None)
                 {
-                    tracing::error!(
-                        source_path = %bak.display(),
-                        dest_path = %orig.display(),
-                        error = %rb_err,
-                        "Failed restoring overwritten sidecar backup after sidecar transfer failure"
-                    );
+                    if std::fs::symlink_metadata(&orig).is_ok() {
+                        tracing::error!(
+                            source_path = %bak.display(),
+                            dest_path = %orig.display(),
+                            "Skipped restoring sidecar backup because destination already exists (backup preserved)"
+                        );
+                    } else if let Err(rb_err) =
+                        crate::media_fs::atomic_move_noreplace_with_group_fallback(
+                            &bak, &orig, None, None,
+                        )
+                    {
+                        tracing::error!(
+                            source_path = %bak.display(),
+                            dest_path = %orig.display(),
+                            error = %rb_err,
+                            "Failed restoring overwritten sidecar backup after sidecar transfer failure"
+                        );
+                    }
                 }
             }
         }

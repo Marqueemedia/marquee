@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use marquee_domain::hygiene::CompiledHygienePolicy;
 use marquee_domain::{EpisodeId, QualityProfileId, TrackedDownloadId, VersionTargetId};
+use sea_orm::EntityTrait;
 
 use self::commit::ImportCommitInput;
 use self::validation::{
@@ -65,6 +66,41 @@ impl ImportService {
         let mut size_bytes =
             validate_source_file(&req.source_path, self.data_dir.as_deref()).await?;
         let mut ctx = self.load_target_context(req.version_target_id).await?;
+        if let Some(td_id) = req.tracked_download_id {
+            let conn = self.db.read().conn();
+            let td = marquee_db::entities::tracked_downloads::Entity::find_by_id(td_id.as_i64())
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Tracked download {} not found", td_id.as_i64()))
+                })?;
+            if td.media_item_id.is_some_and(|mid| mid != ctx.media_item.id) {
+                return Err(CoreError::validation(
+                    format!(
+                        "Tracked download {} belongs to a different media item",
+                        td_id.as_i64()
+                    ),
+                    Some("tracked_download_id"),
+                ));
+            }
+            if let Some(tid) = td.version_target_id
+                && tid != ctx.target.id
+            {
+                let same_media_item = marquee_db::entities::version_targets::Entity::find_by_id(tid)
+                    .one(conn)
+                    .await?
+                    .is_some_and(|t| t.media_item_id == ctx.media_item.id);
+                if !same_media_item {
+                    return Err(CoreError::validation(
+                        format!(
+                            "Tracked download {} belongs to a target for a different media item",
+                            td_id.as_i64()
+                        ),
+                        Some("tracked_download_id"),
+                    ));
+                }
+            }
+        }
         let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
         let src_file_name = self.enforce_hygiene(&ctx, &req, &compiled_hygiene).await?;
 
@@ -119,6 +155,12 @@ impl ImportService {
             .unwrap_or(&src_file_name);
         let file_runtime_mins =
             resolve_import_runtime_mins(&matched_episodes, ctx.media_item.runtime_mins);
+        let eff_profile = profile.as_ref().map(|p| {
+            marquee_domain::quality::effective_profile_for_target_language(
+                p,
+                ctx.target.preferred_language.as_deref(),
+            )
+        });
         let mut meta = extract_file_metadata_with_context(
             &src_file_name,
             Some(orig_name),
@@ -128,7 +170,7 @@ impl ImportService {
             &[],
             ctx.media_item.year,
             probed.as_ref(),
-            profile.as_ref(),
+            eff_profile.as_deref(),
             Some(ruleset.as_ref()),
         );
 
@@ -167,6 +209,12 @@ impl ImportService {
             };
             let re_file_runtime_mins =
                 resolve_import_runtime_mins(&matched_episodes, ctx.media_item.runtime_mins);
+            let re_eff_profile = profile.as_ref().map(|p| {
+                marquee_domain::quality::effective_profile_for_target_language(
+                    p,
+                    ctx.target.preferred_language.as_deref(),
+                )
+            });
             meta = extract_file_metadata_with_context(
                 &src_file_name,
                 Some(orig_name),
@@ -176,7 +224,7 @@ impl ImportService {
                 &[],
                 ctx.media_item.year,
                 probed.as_ref(),
-                profile.as_ref(),
+                re_eff_profile.as_deref(),
                 Some(ruleset.as_ref()),
             );
             old_root_path = PathBuf::from(&ctx.root_folder.path);
@@ -230,6 +278,16 @@ impl ImportService {
             .map(|(_, v)| v)
             .unwrap_or_default();
 
+        let replace_sibling_paths: Vec<PathBuf> = relocation
+            .as_ref()
+            .map(|r| {
+                r.replace_sibling_files
+                    .iter()
+                    .map(|(abs, _)| abs.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let prepared = prepare_and_transfer_import(PrepareTransferInput {
             root_path: root_path.clone(),
             old_root_path: old_root_path.clone(),
@@ -240,6 +298,7 @@ impl ImportService {
             size_bytes,
             transfer_mode,
             superseded_entries,
+            replace_sibling_paths,
             cfg: cfg.clone(),
             compiled_hygiene,
         })
@@ -434,7 +493,7 @@ impl ImportService {
 /// Sums positive per-episode runtimes across `matched_episodes` (falling back to
 /// `fallback_item_runtime` per episode) so full-file MB/min checks account for double-length
 /// premieres and multi-episode files without dividing `size_bytes`.
-fn resolve_import_runtime_mins(
+pub(super) fn resolve_import_runtime_mins(
     matched_episodes: &[marquee_db::entities::episodes::Model],
     fallback_item_runtime: Option<i32>,
 ) -> Option<i32> {

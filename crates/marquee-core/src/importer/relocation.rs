@@ -17,7 +17,7 @@ use marquee_domain::{
 };
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
-const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
+pub(crate) const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
     "submitting",
     "queued",
     "downloading",

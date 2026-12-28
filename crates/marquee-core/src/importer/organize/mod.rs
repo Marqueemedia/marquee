@@ -65,6 +65,7 @@ impl ImportService {
         cfg: &MediaManagementConfig,
         enqueue_per_file_refresh: bool,
         emit_media_updated: bool,
+        bulk_refresh_root: Option<&str>,
     ) -> Result<OrganizeApplyReport, CoreError> {
         let root_path = PathBuf::from(&ctx.root_folder.path);
         let folder_rel = ctx.target.folder_path.clone();
@@ -101,6 +102,7 @@ impl ImportService {
                     &planned_moves,
                     updated_standalone_folder_path.as_deref(),
                     enqueue_per_file_refresh,
+                    bulk_refresh_root,
                 )
                 .await;
 
@@ -195,10 +197,26 @@ impl ImportService {
         let mut preview =
             compute_organize_preview_items(&preview_cfg, &ctx, profile.as_ref(), ruleset.as_ref());
         if let Some(allowed) = file_ids {
+            let existing_ids: HashSet<i64> = ctx.existing_files.iter().map(|f| f.id).collect();
+            for fid in allowed {
+                if fid.as_i64() <= 0 {
+                    return Err(CoreError::validation(
+                        "file_ids entries must be positive integers",
+                        Some("file_ids"),
+                    ));
+                }
+                if !existing_ids.contains(&fid.as_i64()) {
+                    return Err(CoreError::NotFound(format!(
+                        "Media file {} not found on version target {}",
+                        fid.as_i64(),
+                        target_id.as_i64()
+                    )));
+                }
+            }
             preview.retain(|item| allowed.contains(&item.media_file_id));
         }
 
-        self.apply_organize_locked_target(&ctx, preview, &cfg, true, true)
+        self.apply_organize_locked_target(&ctx, preview, &cfg, true, true, None)
             .await
     }
 
@@ -212,6 +230,7 @@ impl ImportService {
         planned_moves: &[PlannedOrganizeMove],
         updated_standalone_folder_path: Option<&str>,
         enqueue_media_server_refresh: bool,
+        bulk_refresh_root: Option<&str>,
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
         let mut moves_for_tx = planned_moves.to_vec();
@@ -219,6 +238,7 @@ impl ImportService {
         let standalone_path = updated_standalone_folder_path.map(str::to_string);
         let title_owned = media_title.to_string();
         let mut refresh_dirs_pre: BTreeSet<String> = BTreeSet::new();
+        let mut refresh_entries_pre: Vec<(String, String)> = Vec::new();
         if enqueue_media_server_refresh {
             for mv in &moves_for_tx {
                 refresh_dirs_pre.insert(mv.dest_parent_str.clone());
@@ -226,14 +246,17 @@ impl ImportService {
                     refresh_dirs_pre.insert(mv.old_parent_str.clone());
                 }
             }
+            refresh_entries_pre = refresh_dirs_pre
+                .into_iter()
+                .map(|dir_str| {
+                    let dk = hash_dedup_key("refresh", &dir_str);
+                    (dir_str, dk)
+                })
+                .collect();
+        } else if let Some(root_str) = bulk_refresh_root {
+            let dk = hash_dedup_key("refresh_bulk_organize", root_str);
+            refresh_entries_pre.push((root_str.to_string(), dk));
         }
-        let refresh_entries_pre: Vec<(String, String)> = refresh_dirs_pre
-            .into_iter()
-            .map(|dir_str| {
-                let dk = hash_dedup_key("refresh", &dir_str);
-                (dir_str, dk)
-            })
-            .collect();
 
         self.db
             .write_tx_retry(|tx| {
@@ -360,7 +383,7 @@ impl ImportService {
                         .await?;
                     }
 
-                    if enqueue_media_server_refresh {
+                    if enqueue_media_server_refresh || !refresh_entries.is_empty() {
                         for (dir_str, dk) in refresh_entries {
                             OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                                 tx,
@@ -379,7 +402,7 @@ impl ImportService {
                             )
                             .await?;
                         }
-                        if renamed_len > 0 {
+                        if enqueue_media_server_refresh && renamed_len > 0 {
                             OutboxDispatcher::enqueue_in_tx(
                                 tx,
                                 OutboxEventInput {

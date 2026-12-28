@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, atomic_move_noreplace_with_group_fallback, atomic_transfer_file,
-    ensure_within_root, is_case_only_same_file, normalize_rel_path, resolve_target_base_dir,
+    atomic_move_noreplace_with_group_fallback, ensure_within_root, is_case_only_same_file,
+    normalize_rel_path, resolve_target_base_dir,
 };
 
 use super::super::OrganizePreviewItem;
@@ -207,10 +207,24 @@ fn run_two_phase_moves(
             let mut rb_failures = Vec::new();
             for &done_idx in staged.iter().rev() {
                 let done_mv = &moves[done_idx];
-                if let Err(rb_err) = atomic_transfer_file(
+                if std::fs::symlink_metadata(&done_mv.src_abs).is_ok() {
+                    let msg = format!(
+                        "restore '{}' -> '{}' skipped because destination already exists (temp file preserved)",
+                        done_mv.tmp_abs.display(),
+                        done_mv.src_abs.display()
+                    );
+                    tracing::error!(
+                        tmp = %done_mv.tmp_abs.display(),
+                        src = %done_mv.src_abs.display(),
+                        "{msg}"
+                    );
+                    rb_failures.push(msg);
+                    continue;
+                }
+                if let Err(rb_err) = atomic_move_noreplace_with_group_fallback(
                     &done_mv.tmp_abs,
                     &done_mv.src_abs,
-                    TransferMode::Move,
+                    None,
                     None,
                 ) {
                     tracing::error!(
@@ -249,9 +263,18 @@ fn run_two_phase_moves(
                     ));
                     // Put the collided file back into its temp slot before rolling back.
                     let mut rb_failures = Vec::new();
-                    if let Err(rb_err) =
-                        atomic_transfer_file(&actual_dest, &tmp_abs, TransferMode::Move, None)
-                    {
+                    if std::fs::symlink_metadata(&tmp_abs).is_ok() {
+                        rb_failures.push(format!(
+                            "restore collided '{}' -> '{}' skipped because temp slot already exists",
+                            actual_dest.display(),
+                            tmp_abs.display()
+                        ));
+                    } else if let Err(rb_err) = atomic_move_noreplace_with_group_fallback(
+                        &actual_dest,
+                        &tmp_abs,
+                        None,
+                        None,
+                    ) {
                         tracing::error!(
                             src = %actual_dest.display(),
                             tmp = %tmp_abs.display(),
@@ -270,25 +293,31 @@ fn run_two_phase_moves(
                     rb_failures.extend(rollback_two_phase(&rollback_pairs));
                     for &rem_idx in staged.iter().skip(finalized.len()).rev() {
                         let rem_mv = &moves[rem_idx];
-                        if std::fs::symlink_metadata(&rem_mv.tmp_abs).is_ok()
-                            && let Err(rb_err) = atomic_transfer_file(
+                        if std::fs::symlink_metadata(&rem_mv.tmp_abs).is_ok() {
+                            if std::fs::symlink_metadata(&rem_mv.src_abs).is_ok() {
+                                rb_failures.push(format!(
+                                    "restore '{}' -> '{}' skipped because destination already exists (temp file preserved)",
+                                    rem_mv.tmp_abs.display(),
+                                    rem_mv.src_abs.display()
+                                ));
+                            } else if let Err(rb_err) = atomic_move_noreplace_with_group_fallback(
                                 &rem_mv.tmp_abs,
                                 &rem_mv.src_abs,
-                                TransferMode::Move,
                                 None,
-                            )
-                        {
-                            tracing::error!(
-                                tmp = %rem_mv.tmp_abs.display(),
-                                src = %rem_mv.src_abs.display(),
-                                error = %rb_err,
-                                "Failed restoring staged organize temp file after collision rollback"
-                            );
-                            rb_failures.push(format!(
-                                "restore '{}' -> '{}': {rb_err}",
-                                rem_mv.tmp_abs.display(),
-                                rem_mv.src_abs.display()
-                            ));
+                                None,
+                            ) {
+                                tracing::error!(
+                                    tmp = %rem_mv.tmp_abs.display(),
+                                    src = %rem_mv.src_abs.display(),
+                                    error = %rb_err,
+                                    "Failed restoring staged organize temp file after collision rollback"
+                                );
+                                rb_failures.push(format!(
+                                    "restore '{}' -> '{}': {rb_err}",
+                                    rem_mv.tmp_abs.display(),
+                                    rem_mv.src_abs.display()
+                                ));
+                            }
                         }
                     }
                     return Err(append_rollback_warning(err, &rb_failures));
@@ -313,25 +342,31 @@ fn run_two_phase_moves(
                 let mut rb_failures = rollback_two_phase(&rollback_pairs);
                 for &rem_idx in staged.iter().skip(finalized.len()).rev() {
                     let rem_mv = &moves[rem_idx];
-                    if std::fs::symlink_metadata(&rem_mv.tmp_abs).is_ok()
-                        && let Err(rb_err) = atomic_transfer_file(
+                    if std::fs::symlink_metadata(&rem_mv.tmp_abs).is_ok() {
+                        if std::fs::symlink_metadata(&rem_mv.src_abs).is_ok() {
+                            rb_failures.push(format!(
+                                "restore '{}' -> '{}' skipped because destination already exists (temp file preserved)",
+                                rem_mv.tmp_abs.display(),
+                                rem_mv.src_abs.display()
+                            ));
+                        } else if let Err(rb_err) = atomic_move_noreplace_with_group_fallback(
                             &rem_mv.tmp_abs,
                             &rem_mv.src_abs,
-                            TransferMode::Move,
                             None,
-                        )
-                    {
-                        tracing::error!(
-                            tmp = %rem_mv.tmp_abs.display(),
-                            src = %rem_mv.src_abs.display(),
-                            error = %rb_err,
-                            "Failed restoring staged organize temp file during Phase 2 rollback"
-                        );
-                        rb_failures.push(format!(
-                            "restore '{}' -> '{}': {rb_err}",
-                            rem_mv.tmp_abs.display(),
-                            rem_mv.src_abs.display()
-                        ));
+                            None,
+                        ) {
+                            tracing::error!(
+                                tmp = %rem_mv.tmp_abs.display(),
+                                src = %rem_mv.src_abs.display(),
+                                error = %rb_err,
+                                "Failed restoring staged organize temp file during Phase 2 rollback"
+                            );
+                            rb_failures.push(format!(
+                                "restore '{}' -> '{}': {rb_err}",
+                                rem_mv.tmp_abs.display(),
+                                rem_mv.src_abs.display()
+                            ));
+                        }
                     }
                 }
                 return Err(append_rollback_warning(err, &rb_failures));
@@ -369,7 +404,7 @@ pub(super) fn rollback_two_phase(moves: &[PlannedOrganizeMove]) -> Vec<String> {
     let mut staged_indices = Vec::new();
     for (idx, mv) in moves.iter().enumerate() {
         if std::fs::symlink_metadata(&mv.src_abs).is_ok() {
-            match atomic_transfer_file(&mv.src_abs, &mv.tmp_abs, TransferMode::Move, None) {
+            match atomic_move_noreplace_with_group_fallback(&mv.src_abs, &mv.tmp_abs, None, None) {
                 Ok(_) => staged_indices.push(idx),
                 Err(err) => {
                     tracing::error!(
@@ -389,21 +424,36 @@ pub(super) fn rollback_two_phase(moves: &[PlannedOrganizeMove]) -> Vec<String> {
     }
     for idx in staged_indices {
         let mv = &moves[idx];
-        if std::fs::symlink_metadata(&mv.tmp_abs).is_ok()
-            && let Err(err) =
-                atomic_transfer_file(&mv.tmp_abs, &mv.dest_abs, TransferMode::Move, None)
-        {
-            tracing::error!(
-                tmp = %mv.tmp_abs.display(),
-                dest = %mv.dest_abs.display(),
-                error = %err,
-                "Failed finalizing organize rollback move"
-            );
-            failures.push(format!(
-                "finalize rollback '{}' -> '{}': {err}",
-                mv.tmp_abs.display(),
-                mv.dest_abs.display()
-            ));
+        if std::fs::symlink_metadata(&mv.tmp_abs).is_ok() {
+            if std::fs::symlink_metadata(&mv.dest_abs).is_ok() {
+                let msg = format!(
+                    "finalize rollback '{}' -> '{}' skipped because destination was not vacated (temp file preserved)",
+                    mv.tmp_abs.display(),
+                    mv.dest_abs.display()
+                );
+                tracing::error!(
+                    tmp = %mv.tmp_abs.display(),
+                    dest = %mv.dest_abs.display(),
+                    "{msg}"
+                );
+                failures.push(msg);
+                continue;
+            }
+            if let Err(err) =
+                atomic_move_noreplace_with_group_fallback(&mv.tmp_abs, &mv.dest_abs, None, None)
+            {
+                tracing::error!(
+                    tmp = %mv.tmp_abs.display(),
+                    dest = %mv.dest_abs.display(),
+                    error = %err,
+                    "Failed finalizing organize rollback move"
+                );
+                failures.push(format!(
+                    "finalize rollback '{}' -> '{}': {err}",
+                    mv.tmp_abs.display(),
+                    mv.dest_abs.display()
+                ));
+            }
         }
     }
     failures
@@ -619,7 +669,58 @@ pub(super) fn relocate_matching_sidecars_batch(
                 error = %err,
                 "Failed finalizing sidecar move during organize; attempting restore"
             );
-            let _ = atomic_transfer_file(&sm.tmp_abs, &sm.src_abs, TransferMode::Move, None);
+            if std::fs::symlink_metadata(&sm.src_abs).is_ok() {
+                tracing::error!(
+                    tmp = %sm.tmp_abs.display(),
+                    src = %sm.src_abs.display(),
+                    "Skipped restoring sidecar temp file because source path already exists (temp file preserved)"
+                );
+            } else if let Err(rb_err) = atomic_move_noreplace_with_group_fallback(
+                &sm.tmp_abs,
+                &sm.src_abs,
+                None,
+                None,
+            ) {
+                tracing::error!(
+                    tmp = %sm.tmp_abs.display(),
+                    src = %sm.src_abs.display(),
+                    error = %rb_err,
+                    "Failed restoring sidecar temp file during organize"
+                );
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_two_phase_never_overwrites_unvacated_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("A.mkv");
+        let tmp_rb = tmp.path().join(".marquee-rb-0");
+        let dest = tmp.path().join("B.mkv");
+        std::fs::write(&src, b"file-at-A").unwrap();
+        std::fs::write(&dest, b"surviving-file-at-B").unwrap();
+
+        let mv = PlannedOrganizeMove {
+            media_file_id: 1,
+            old_rel: "B.mkv".to_string(),
+            new_rel: "A.mkv".to_string(),
+            src_abs: src.clone(),
+            tmp_abs: tmp_rb.clone(),
+            dest_abs: dest.clone(),
+            old_parent_str: tmp.path().to_string_lossy().into_owned(),
+            dest_parent_str: tmp.path().to_string_lossy().into_owned(),
+        };
+
+        let failures = rollback_two_phase(&[mv]);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("not vacated"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"surviving-file-at-B");
+        assert_eq!(std::fs::read(&tmp_rb).unwrap(), b"file-at-A");
+        assert!(!src.exists());
     }
 }

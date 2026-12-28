@@ -79,16 +79,26 @@ pub(super) fn compute_organize_preview_items(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&file.relative_path);
 
+        let file_runtime_mins = super::super::import_flow::resolve_import_runtime_mins(
+            &matched_eps,
+            ctx.media_item.runtime_mins,
+        );
+        let eff_profile = profile.map(|p| {
+            marquee_domain::quality::effective_profile_for_target_language(
+                p,
+                ctx.target.preferred_language.as_deref(),
+            )
+        });
         let mut meta = extract_file_metadata_with_context(
             &file.relative_path,
             Some(fallback_name),
             file.size_bytes,
-            ctx.media_item.runtime_mins,
+            file_runtime_mins,
             ctx.media_item.original_language.as_deref(),
             &indexer_flags,
             ctx.media_item.year,
             probed.as_ref(),
-            profile,
+            eff_profile.as_deref(),
             Some(ruleset),
         );
 
