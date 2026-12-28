@@ -578,3 +578,48 @@ impl DownloadClient for HttpDownloadClient {
         }
     }
 }
+
+/// Returns `true` when an error from `DownloadClient::add` indicates an ambiguous post-send
+/// transport failure (read timeout, body reset, or pre-header socket close after dispatch)
+/// rather than a deterministic rejection (connect/DNS/builder/redirect/HTTP status error).
+pub fn is_ambiguous_download_add_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if req_err.is_connect()
+                || req_err.is_builder()
+                || req_err.is_redirect()
+                || req_err.is_status()
+            {
+                return false;
+            }
+            if req_err.is_timeout() || req_err.is_body() || req_err.is_decode() {
+                return true;
+            }
+            if req_err.is_request() {
+                let lower = req_err.to_string().to_ascii_lowercase();
+                if lower.contains("incomplete message")
+                    || lower.contains("connection closed before message completed")
+                    || lower.contains("connection reset")
+                    || lower.contains("unexpected eof")
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::TimedOut
+            )
+        {
+            return true;
+        }
+    }
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("incomplete message")
+        || lower.contains("connection closed before message completed")
+}

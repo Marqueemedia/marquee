@@ -7,11 +7,11 @@
 //! classifies permanent URL/SSRF errors via `marquee_integrations::downloads`.
 
 use marquee_db::entities::{download_client_tags, download_clients, tags};
-use marquee_domain::DownloadProtocol;
+use marquee_domain::{DownloadClientType, DownloadProtocol};
 use marquee_integrations::downloads::{
     AddDownloadRequest, ResolvedNzbPayload, ResolvedTorrentPayload, extract_magnet_infohash,
-    extract_torrent_infohash, is_permanent_download_url_error, resolve_nzb_payload_with_proxy,
-    resolve_torrent_payload_with_proxy,
+    extract_torrent_infohash, is_ambiguous_download_add_error, is_permanent_download_url_error,
+    resolve_nzb_payload_with_proxy, resolve_torrent_payload_with_proxy,
 };
 use marquee_integrations::http::redact_secrets_in_text;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -80,6 +80,11 @@ pub(super) fn category_for_media_type(client_row: &download_clients::Model, medi
         "anime" => client_row.category_anime.clone(),
         _ => client_row.category_tv.clone(),
     }
+}
+
+pub(super) enum SubmitClientError {
+    Deterministic(CoreError),
+    Ambiguous(CoreError),
 }
 
 pub(super) struct ResolvedGrabPayload {
@@ -192,8 +197,39 @@ impl AcquisitionService {
         seed_ratio_limit: Option<f64>,
         seed_time_limit_mins: Option<i32>,
         published_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<Option<String>, CoreError> {
-        let client = self.build_client_adapter(client_row)?;
+    ) -> Result<Option<String>, SubmitClientError> {
+        // Refuse unprefetched HTTP URLs on Blackhole adapters so `blackhole::add_download`
+        // never performs a second unproxied fetch bypassing `indexer.use_proxy = true`.
+        match client_row.client_type.parse::<DownloadClientType>().ok() {
+            Some(DownloadClientType::TorrentBlackhole)
+                if payload.torrent_bytes.is_none()
+                    && !payload
+                        .final_url
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("magnet:") =>
+            {
+                return Err(SubmitClientError::Deterministic(CoreError::External(
+                    format!(
+                        "Download client '{}' requires prefetched torrent bytes or a magnet link (refusing unproxied URL fetch)",
+                        client_row.name
+                    ),
+                )));
+            }
+            Some(DownloadClientType::UsenetBlackhole) if payload.nzb_bytes.is_none() => {
+                return Err(SubmitClientError::Deterministic(CoreError::External(
+                    format!(
+                        "Download client '{}' requires prefetched NZB bytes (refusing unproxied URL fetch)",
+                        client_row.name
+                    ),
+                )));
+            }
+            _ => {}
+        }
+
+        let client = self
+            .build_client_adapter(client_row)
+            .map_err(SubmitClientError::Deterministic)?;
 
         let mut options: marquee_domain::DownloadClientOptions =
             serde_json::from_str(&client_row.options_json).unwrap_or_default();
@@ -217,11 +253,16 @@ impl AcquisitionService {
             })
             .await
             .map_err(|e| {
-                CoreError::External(format!(
+                let core_err = CoreError::External(format!(
                     "Download client '{}' rejected grab: {}",
                     client_row.name,
                     redact_secrets_in_text(&e.to_string())
-                ))
+                ));
+                if is_ambiguous_download_add_error(&e) {
+                    SubmitClientError::Ambiguous(core_err)
+                } else {
+                    SubmitClientError::Deterministic(core_err)
+                }
             })?;
 
         let raw_ext_id = add_res

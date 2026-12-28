@@ -3188,3 +3188,709 @@ async fn whole_series_auto_search_queries_each_monitored_season_separately() {
     assert!(recorded.contains(&"1".to_string()));
     assert!(recorded.contains(&"2".to_string()));
 }
+
+#[tokio::test]
+async fn wave2a_finalize_grab_cas_blocks_resurrection_and_preserves_reconciled_state() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use wiremock::Request;
+    use wiremock::Respond;
+
+    struct HookResponder {
+        db: marquee_db::DbPools,
+        target_state: &'static str,
+        clear_claims: bool,
+        status: u16,
+    }
+    impl Respond for HookResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let db = self.db.clone();
+            let target_state = self.target_state;
+            let clear_claims = self.clear_claims;
+            let handle = tokio::runtime::Handle::current();
+            let _ = std::thread::spawn(move || {
+                handle.block_on(async move {
+                    db.write_tx(|tx| {
+                        Box::pin(async move {
+                            let rows = marquee_db::entities::tracked_downloads::Entity::find()
+                                .filter(
+                                    marquee_db::entities::tracked_downloads::Column::State
+                                        .eq(DownloadState::Submitting.as_str()),
+                                )
+                                .all(tx)
+                                .await?;
+                            for row in rows {
+                                if clear_claims {
+                                    marquee_db::entities::active_download_claims::Entity::delete_many()
+                                        .filter(
+                                            marquee_db::entities::active_download_claims::Column::TrackedDownloadId
+                                                .eq(row.id),
+                                        )
+                                        .exec(tx)
+                                        .await?;
+                                }
+                                let mut active: marquee_db::entities::tracked_downloads::ActiveModel =
+                                    row.into();
+                                active.state = sea_orm::Set(target_state.to_string());
+                                active.update(tx).await?;
+                            }
+                            Ok::<_, CoreError>(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+                });
+            })
+            .join();
+            ResponseTemplate::new(self.status).set_body_string(if self.status == 200 {
+                "Ok."
+            } else {
+                "Fails."
+            })
+        }
+    }
+
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2a_cas");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    // 1. Concurrent Submitting -> Failed during Step B: finalize_grab_success MUST return Conflict
+    // and MUST NOT resurrect the failed download back to Queued.
+    let qbit1 = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit1, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(HookResponder {
+            db: rt.db.clone(),
+            target_state: DownloadState::Failed.as_str(),
+            clear_claims: true,
+            status: 200,
+        })
+        .mount(&qbit1)
+        .await;
+    let c1 = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitCAS1".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit1.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "CAS.Fail.2025.1080p.WEB-DL-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(c1.id),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)), "got {err:?}");
+    let rows = marquee_db::entities::tracked_downloads::Entity::find()
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, DownloadState::Failed.as_str());
+
+    // 2. Concurrent Submitting -> Queued during Step B: finalize_grab_failure MUST NOT overwrite
+    // the reconciled Queued state back to Failed or delete its active_download_claims.
+    let qbit2 = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit2, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(HookResponder {
+            db: rt.db.clone(),
+            target_state: DownloadState::Queued.as_str(),
+            clear_claims: false,
+            status: 500,
+        })
+        .mount(&qbit2)
+        .await;
+    let c2 = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitCAS2".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit2.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 2,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "CAS.Reconciled.2025.1080p.WEB-DL-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(c2.id),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::External(_)), "got {err:?}");
+    let td2 = marquee_db::entities::tracked_downloads::Entity::find()
+        .filter(marquee_db::entities::tracked_downloads::Column::ReleaseTitle.eq("CAS.Reconciled.2025.1080p.WEB-DL-GRP"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td2.state, DownloadState::Queued.as_str());
+    let claims = marquee_db::entities::active_download_claims::Entity::find()
+        .filter(marquee_db::entities::active_download_claims::Column::TrackedDownloadId.eq(td2.id))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(!claims.is_empty(), "reconciled claims must be preserved");
+}
+
+#[tokio::test]
+async fn wave2a_ambiguous_client_error_preserves_submitting_claims_and_skips_failover() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2a_ambig");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    // Client 1: responds normally to auth/version, then truncates body mid-stream on /torrents/add
+    // to trigger an ambiguous post-send `reqwest::Error::is_body()`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("/api/v2/torrents/add") {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nOk")
+                    .await;
+                let _ = sock.shutdown().await;
+                drop(sock);
+                break;
+            } else if req.contains("/api/v2/auth/login") {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.")
+                    .await;
+            } else {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nv5.0.3")
+                    .await;
+            }
+        }
+    });
+
+    // Client 2: healthy secondary failover client — MUST NOT be called!
+    let qbit2 = MockServer::start().await;
+    let c2_hits = Arc::new(AtomicUsize::new(0));
+    let c2_hits_clone = c2_hits.clone();
+    mount_qbit_auth_and_version(&qbit2, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(move |_req: &wiremock::Request| {
+            c2_hits_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_string("Ok.")
+        })
+        .mount(&qbit2)
+        .await;
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitAmbigPrimary".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: format!("http://{addr}"),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitAmbigSecondary".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit2.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 2,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Ambig.2025.1080p.WEB-DL-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::External(_)), "got {err:?}");
+    let _ = server_task.await;
+    assert_eq!(c2_hits.load(Ordering::SeqCst), 0, "must NOT fail over on ambiguous transport error");
+
+    let td = marquee_db::entities::tracked_downloads::Entity::find()
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td.state, DownloadState::Submitting.as_str());
+    let claims = marquee_db::entities::active_download_claims::Entity::find()
+        .filter(marquee_db::entities::active_download_claims::Column::TrackedDownloadId.eq(td.id))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(!claims.is_empty(), "submitting claims must survive ambiguous error for recovery");
+}
+
+#[tokio::test]
+async fn wave2a_secondary_failover_skips_disabled_client_and_updates_client_id() {
+    use sea_orm::EntityTrait;
+    use wiremock::{Request, Respond};
+
+    struct DisableSecondResponder {
+        db: marquee_db::DbPools,
+        client_id: i64,
+    }
+    impl Respond for DisableSecondResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let db = self.db.clone();
+            let cid = self.client_id;
+            let handle = tokio::runtime::Handle::current();
+            let _ = std::thread::spawn(move || {
+                handle.block_on(async move {
+                    db.write_tx(|tx| {
+                        Box::pin(async move {
+                            if let Some(row) =
+                                marquee_db::entities::download_clients::Entity::find_by_id(cid)
+                                    .one(tx)
+                                    .await?
+                            {
+                                let mut active: marquee_db::entities::download_clients::ActiveModel =
+                                    row.into();
+                                active.enabled = sea_orm::Set(false);
+                                active.update(tx).await?;
+                            }
+                            Ok::<_, CoreError>(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+                });
+            })
+            .join();
+            ResponseTemplate::new(500).set_body_string("primary down")
+        }
+    }
+
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2a_failover");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    let qbit1 = MockServer::start().await;
+    let qbit2 = MockServer::start().await;
+    let qbit3 = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit1, "v5.0.3").await;
+    mount_qbit_auth_and_version(&qbit2, "v5.0.3").await;
+    mount_qbit_auth_and_version(&qbit3, "v5.0.3").await;
+
+    let c2 = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitFailoverDisabledMidFlight".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit2.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 2,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let c3 = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitFailoverHealthy".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit3.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 3,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(DisableSecondResponder {
+            db: rt.db.clone(),
+            client_id: c2.id.as_i64(),
+        })
+        .mount(&qbit1)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit3)
+        .await;
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitFailoverPrimary".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit1.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let td = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Failover.2025.1080p.WEB-DL-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(td.client_id, c3.id);
+    assert_eq!(td.state, DownloadState::Queued);
+}
+
+#[tokio::test]
+async fn wave2a_blackhole_refuses_unproxied_fallback_when_prefetch_yields_no_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2a_bh");
+    let watch_dir = dir.path().join("watch_w2a_bh");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    let tracker_srv = MockServer::start().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    Mock::given(method("GET"))
+        .and(path("/dl/html.torrent"))
+        .respond_with(move |_req: &wiremock::Request| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<html>login required</html>")
+        })
+        .mount(&tracker_srv)
+        .await;
+
+    let bh = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "TorrentBH".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: watch_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "BH.NoBytes.2025.1080p.WEB-DL-GRP".into(),
+            download_url: format!("{}/dl/html.torrent", tracker_srv.uri()),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(bh.id),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("refusing unproxied URL fetch"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "blackhole MUST NOT perform a second unproxied fetch"
+    );
+}
+
+#[tokio::test]
+async fn wave2a_finalize_grab_survives_concurrent_target_deletion_without_fk_500() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use wiremock::{Request, Respond};
+
+    struct DeleteTargetResponder {
+        db: marquee_db::DbPools,
+        target_id: i64,
+        status: u16,
+    }
+    impl Respond for DeleteTargetResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let db = self.db.clone();
+            let tid = self.target_id;
+            let handle = tokio::runtime::Handle::current();
+            let _ = std::thread::spawn(move || {
+                handle.block_on(async move {
+                    db.write_tx(|tx| {
+                        Box::pin(async move {
+                            marquee_db::entities::version_targets::Entity::delete_by_id(tid)
+                                .exec(tx)
+                                .await?;
+                            Ok::<_, CoreError>(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+                });
+            })
+            .join();
+            ResponseTemplate::new(self.status).set_body_string("fail")
+        }
+    }
+
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies_w2a_del");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    let qbit = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(DeleteTargetResponder {
+            db: rt.db.clone(),
+            target_id: target.summary.id.as_i64(),
+            status: 500,
+        })
+        .mount(&qbit)
+        .await;
+    let c = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "qBitTargetDeleted".into(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let err = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "DeletedTarget.2025.1080p.WEB-DL-GRP".into(),
+            download_url: "magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(c.id),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::External(_)), "got {err:?}");
+    let td = marquee_db::entities::tracked_downloads::Entity::find()
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td.state, DownloadState::Failed.as_str());
+    let claims = marquee_db::entities::active_download_claims::Entity::find()
+        .filter(marquee_db::entities::active_download_claims::Column::TrackedDownloadId.eq(td.id))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(claims.is_empty(), "claims must be cleaned up even after concurrent target delete");
+}
