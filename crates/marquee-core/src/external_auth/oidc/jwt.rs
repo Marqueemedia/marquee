@@ -33,6 +33,9 @@ pub(super) struct OidcClaims {
     pub email_verified: Option<bool>,
     #[serde(default)]
     pub nonce: Option<String>,
+    /// Numeric `iat` claim (optional on `/userinfo` JSON, strictly required on `id_token`s).
+    #[serde(default)]
+    pub iat: Option<f64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -140,6 +143,15 @@ impl ExternalAuthService {
         }
         if token_data.claims.nonce.as_deref() != Some(expected_nonce) {
             return Err(CoreError::Unauthorized("OIDC nonce mismatch".into()));
+        }
+        let max_iat = (chrono::Utc::now().timestamp() + 300) as f64;
+        match token_data.claims.iat {
+            Some(iat) if iat.is_finite() && iat >= 0.0 && iat <= max_iat => {}
+            _ => {
+                return Err(CoreError::Unauthorized(
+                    "OIDC id_token iat claim is missing, invalid, or too far in the future".into(),
+                ));
+            }
         }
         // OIDC Core §3.1.3.7 rules 4-5:
         // - If `azp` is present at all (single or multi-audience), it must match client_id.
@@ -331,5 +343,20 @@ mod tests {
         assert!(is_allowed_asymmetric_jws_alg(Algorithm::EdDSA));
         assert!(!is_allowed_asymmetric_jws_alg(Algorithm::HS256));
         assert!(!is_allowed_asymmetric_jws_alg(Algorithm::HS512));
+    }
+
+    #[test]
+    fn oidc_claims_iat_deserialization_rejects_strings_and_allows_userinfo_omission() {
+        let userinfo: OidcClaims = serde_json::from_value(json!({ "sub": "user-1" })).unwrap();
+        assert_eq!(userinfo.iat, None);
+
+        let valid: OidcClaims =
+            serde_json::from_value(json!({ "sub": "user-1", "iat": 1_700_000_000 })).unwrap();
+        assert_eq!(valid.iat, Some(1_700_000_000.0));
+
+        assert!(
+            serde_json::from_value::<OidcClaims>(json!({ "sub": "user-1", "iat": "1700000000" }))
+                .is_err()
+        );
     }
 }

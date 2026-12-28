@@ -215,10 +215,12 @@ impl AppRuntime {
             .with_events(events.clone())
             .with_target_hook(request_target_hook.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
+        let invite_iam_hook = Arc::new(InviteIamLifecycleHook::new(config_store.clone()));
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
             .with_http_resilience(http_resilience.clone())
             .with_metadata_relay_url(metadata_relay_url)
-            .with_metadata_relay_token(metadata_relay_token);
+            .with_metadata_relay_token(metadata_relay_token)
+            .with_iam_lifecycle_hook(invite_iam_hook.clone());
         let artwork = ArtworkService::new(
             db.clone(),
             config_store.clone(),
@@ -298,7 +300,8 @@ impl AppRuntime {
         )
         .with_http_factory(http_factory.clone())
         .with_events(events.clone())
-        .with_sessions(auth.sessions().clone());
+        .with_sessions(auth.sessions().clone())
+        .with_iam_lifecycle_hook(invite_iam_hook.clone());
         let read_models = ReadModelService::new(db.clone(), settings.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
@@ -308,7 +311,7 @@ impl AppRuntime {
         let iam = IamService::new(db.clone(), auth.clone())
             .with_config_store(config_store.clone())
             .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard::new(config_store.clone())))
-            .with_iam_lifecycle_hook(Arc::new(InviteIamLifecycleHook::new(config_store.clone())))
+            .with_iam_lifecycle_hook(invite_iam_hook)
             .with_user_privilege_guard(request_privilege_guard.clone())
             .with_identity_hook(watchlist_identity_hook.clone());
         let external_auth = ExternalAuthService::new(

@@ -408,22 +408,48 @@ impl SettingsService {
     /// out all active Admins relying solely on Forward-Auth.
     pub async fn update_general_preserving_branch_for_actor_with_proxy(
         &self,
+        input: GeneralSettings,
+        actor_id: Option<marquee_domain::UserId>,
+        env_trusted_proxies_configured: bool,
+    ) -> Result<GeneralSettings, CoreError> {
+        self.update_general_preserving_branch_for_actor_context_with_proxy(
+            input,
+            actor_id,
+            None,
+            true,
+            false,
+            env_trusted_proxies_configured,
+        )
+        .await
+    }
+
+    /// Atomically updates `GeneralSettings` while enforcing live-DB actor permissions (requiring
+    /// `system.settings`, plus an interactive effective-Admin session with `system.users` whenever
+    /// `public_url`, `trusted_proxies`, or `frame_ancestors` change relative to live persisted state)
+    /// and Forward-Auth lockout protection inside a single `write_tx_retry`.
+    pub async fn update_general_preserving_branch_for_actor_context_with_proxy(
+        &self,
         mut input: GeneralSettings,
         actor_id: Option<marquee_domain::UserId>,
+        actor_permissions: Option<&std::collections::BTreeSet<String>>,
+        actor_is_session: bool,
+        actor_is_scoped_key: bool,
         env_trusted_proxies_configured: bool,
     ) -> Result<GeneralSettings, CoreError> {
         validate_and_normalize_general_settings(&mut input)?;
         let config = self.config.clone();
-        let check_forward_auth_lockout =
-            actor_id.is_some() && !env_trusted_proxies_configured && input.trusted_proxies.is_empty();
+        let actor_perms_cap = actor_permissions.cloned();
+        let need_lockout_locks = actor_id.is_some()
+            || (!env_trusted_proxies_configured && input.trusted_proxies.is_empty());
         let persisted = self
             .config
             .db()
             .write_tx_retry(|tx| {
                 let config = config.clone();
                 let mut next = input.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 Box::pin(async move {
-                    let admin_role = if check_forward_auth_lockout {
+                    let admin_role = if need_lockout_locks {
                         // Canonical PG lock order: Admin role -> settings(auth) -> advisory lock.
                         let ar = crate::iam::anti_escalation::lock_admin_role_tx(tx).await?;
                         let _ = crate::iam::anti_escalation::lock_settings_auth_tx(tx).await?;
@@ -433,6 +459,54 @@ impl SettingsService {
                     };
                     let lock_key = format!("setting:{CONFIG_KEY_GENERAL}");
                     acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+
+                    let existing = config
+                        .get_json_tx::<GeneralSettings>(tx, CONFIG_KEY_GENERAL)
+                        .await?;
+                    let existing_ref = existing.as_ref();
+                    let security_fields_changed = match existing_ref {
+                        Some(ex) => {
+                            next.public_url.trim() != ex.public_url.trim()
+                                || next.trusted_proxies != ex.trusted_proxies
+                                || next.frame_ancestors.trim() != ex.frame_ancestors.trim()
+                        }
+                        None => {
+                            !next.public_url.trim().is_empty()
+                                || !next.trusted_proxies.is_empty()
+                                || next.frame_ancestors.trim() != "'self'"
+                        }
+                    };
+
+                    if let Some(aid) = actor_id {
+                        let actor = crate::iam::resolve_actor_context_tx(
+                            tx,
+                            Some(aid),
+                            actor_perms_cap.as_ref(),
+                            actor_is_scoped_key,
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::Forbidden("Actor account is disabled or missing".into())
+                        })?;
+                        if !actor.permissions.contains("system.settings") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.settings'".into(),
+                            ));
+                        }
+                        if security_fields_changed
+                            && (!actor_is_session
+                                || !actor.is_effective_admin
+                                || !actor.permissions.contains("system.users"))
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Modifying reverse-proxy or framing security settings requires an interactive Admin session with 'system.users'".into(),
+                            ));
+                        }
+                    }
+
+                    let check_forward_auth_lockout = actor_id.is_some()
+                        && !env_trusted_proxies_configured
+                        && !next.trusted_proxies.iter().any(|s| !s.trim().is_empty());
                     if check_forward_auth_lockout
                         && let Some(ref ar) = admin_role
                     {
@@ -441,7 +515,7 @@ impl SettingsService {
                             .await?
                             .unwrap_or_default();
                         if auth_settings.forward_auth.enabled {
-                            super::auth::ensure_active_admin_has_usable_login_tx(
+                            super::auth_reconcile::ensure_active_admin_has_usable_login_tx(
                                 tx,
                                 ar,
                                 &auth_settings,
@@ -457,11 +531,8 @@ impl SettingsService {
                             })?;
                         }
                     }
-                    if let Some(existing) = config
-                        .get_json_tx::<GeneralSettings>(tx, CONFIG_KEY_GENERAL)
-                        .await?
-                    {
-                        next.update_branch = existing.update_branch;
+                    if let Some(ex) = existing {
+                        next.update_branch = ex.update_branch;
                     }
                     config
                         .upsert_json_tx(tx, CONFIG_KEY_GENERAL, &next, SCHEMA_VERSION)

@@ -148,6 +148,7 @@ pub struct SystemService {
     pub(super) last_health_fingerprint: Arc<Mutex<Option<String>>>,
     pub(super) events: Option<EventBus>,
     pub(super) sessions: Option<SessionStore>,
+    pub(super) iam_lifecycle_hooks: Vec<Arc<dyn crate::hooks::IamLifecycleHook>>,
 }
 
 impl SystemService {
@@ -179,7 +180,16 @@ impl SystemService {
             last_health_fingerprint: Arc::new(Mutex::new(None)),
             events: None,
             sessions: None,
+            iam_lifecycle_hooks: Vec::new(),
         }
+    }
+
+    pub fn with_iam_lifecycle_hook(
+        mut self,
+        hook: Arc<dyn crate::hooks::IamLifecycleHook>,
+    ) -> Self {
+        self.iam_lifecycle_hooks.push(hook);
+        self
     }
 
     pub fn with_events(mut self, events: EventBus) -> Self {

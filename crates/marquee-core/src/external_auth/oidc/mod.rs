@@ -425,7 +425,10 @@ impl ExternalAuthService {
         let group_claim_key = cfg.oidc.group_claim.trim();
         let needs_userinfo_groups = !cfg.oidc.group_role_map.is_empty()
             && !group_claim_key.is_empty()
-            && !id_claims.extra.contains_key(group_claim_key);
+            && !id_claims
+                .extra
+                .get(group_claim_key)
+                .is_some_and(|v| !v.is_null());
 
         let claims: OidcClaims = if let Some(ref userinfo_url) = pending.userinfo_endpoint {
             if let Some(access_token) = non_empty_trimmed(token.access_token.as_deref()) {

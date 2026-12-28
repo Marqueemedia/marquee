@@ -284,9 +284,12 @@ async fn update_general(
     let updated = state
         .runtime
         .settings
-        .update_general_preserving_branch_for_actor_with_proxy(
+        .update_general_preserving_branch_for_actor_context_with_proxy(
             next_settings,
             Some(principal.user_id),
+            Some(&principal.permissions),
+            matches!(principal.auth_method, marquee_core::AuthMethod::Session),
+            principal.api_key_id.is_some(),
             proxy_snap.has_env_trusted_proxies(),
         )
         .await?;

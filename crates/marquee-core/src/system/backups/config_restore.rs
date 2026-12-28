@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use marquee_db::entities::{roles, root_folders, sessions, settings};
+use marquee_db::entities::{roles, root_folders, settings};
 use marquee_domain::UserId;
 use marquee_domain::naming::MediaManagementConfig;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -31,7 +31,7 @@ use crate::settings::{
     CONFIG_KEY_AUTOMATION, CONFIG_KEY_AUTOMATION_SECRETS, CONFIG_KEY_EMAIL,
     CONFIG_KEY_EMAIL_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA, CONFIG_KEY_METADATA_SECRETS,
     EmailSettings, GeneralSettings, MetadataSettings, ensure_active_admin_has_usable_login_tx,
-    forward_auth_change_revokes_sessions, sync_automation_schedules_tx,
+    reconcile_auth_settings_change_tx, sync_automation_schedules_tx,
 };
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, JOB_PLEX_WATCHLIST_SYNC, WatchlistSettings};
 
@@ -354,7 +354,8 @@ impl SystemService {
         }
         let all_lock_keys: Vec<String> = lock_keys_set.into_iter().collect();
 
-        let forward_auth_revoked = self
+        let iam_hooks = self.iam_lifecycle_hooks.clone();
+        let sessions_revoked = self
             .db
             .write_tx_retry(|tx| {
                 let rows = snapshot_rows.clone();
@@ -368,6 +369,7 @@ impl SystemService {
                 let restored_auto_cfg = restored_auto_cfg.clone();
                 let restored_prowlarr_base_url = restored_prowlarr_base_url.clone();
                 let prechecked_roots = prechecked_roots.clone();
+                let iam_hooks = iam_hooks.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> settings(auth) -> single sorted batch
                     // of all `setting:*` advisory locks BEFORE any settings reads or writes.
@@ -442,18 +444,10 @@ impl SystemService {
                         }
                     }
 
+                    let mut effective_tpc = env_trusted_proxies_configured;
                     // Enforce active-Admin usability (including Forward-Auth + trusted_proxies)
                     // whenever either `settings.auth` OR `settings.general` is restored.
-                    if (seen_auth || seen_general)
-                        && let Some(ref ar) = admin_role
-                    {
-                        let effective_auth = match restored_auth_cfg {
-                            Some(ref next) => next.clone(),
-                            None => config_store
-                                .get_json_tx(tx, CONFIG_KEY_AUTH)
-                                .await?
-                                .unwrap_or_default(),
-                        };
+                    if seen_auth || seen_general {
                         let effective_general = match restored_general_cfg {
                             Some(ref next) => next.clone(),
                             None => config_store
@@ -461,15 +455,27 @@ impl SystemService {
                                 .await?
                                 .unwrap_or_default(),
                         };
-                        let trusted_proxies_configured = env_trusted_proxies_configured
-                            || !effective_general.trusted_proxies.is_empty();
-                        ensure_active_admin_has_usable_login_tx(
-                            tx,
-                            ar,
-                            &effective_auth,
-                            trusted_proxies_configured,
-                        )
-                        .await?;
+                        effective_tpc = env_trusted_proxies_configured
+                            || effective_general
+                                .trusted_proxies
+                                .iter()
+                                .any(|s| !s.trim().is_empty());
+                        if let Some(ref ar) = admin_role {
+                            let effective_auth = match restored_auth_cfg {
+                                Some(ref next) => next.clone(),
+                                None => config_store
+                                    .get_json_tx(tx, CONFIG_KEY_AUTH)
+                                    .await?
+                                    .unwrap_or_default(),
+                            };
+                            ensure_active_admin_has_usable_login_tx(
+                                tx,
+                                ar,
+                                &effective_auth,
+                                effective_tpc,
+                            )
+                            .await?;
+                        }
                     }
 
                     let prev_auth_for_check = if restored_auth_cfg.is_some() {
@@ -485,13 +491,15 @@ impl SystemService {
                     if let (Some(prev_auth), Some(next_auth)) =
                         (prev_auth_for_check.as_ref(), restored_auth_cfg.as_ref())
                     {
-                        fa_revoked = forward_auth_change_revokes_sessions(prev_auth, next_auth);
-                        if fa_revoked {
-                            sessions::Entity::delete_many()
-                                .filter(sessions::Column::AuthProvider.eq("forward_auth"))
-                                .exec(tx)
-                                .await?;
-                        }
+                        fa_revoked = reconcile_auth_settings_change_tx(
+                            tx,
+                            admin_role.as_ref(),
+                            prev_auth,
+                            next_auth,
+                            effective_tpc,
+                            &iam_hooks,
+                        )
+                        .await?;
                     }
 
                     enforce_backup_secret_origin_bindings_tx(
@@ -562,7 +570,7 @@ impl SystemService {
             .await?;
 
         self.config.invalidate_all().await;
-        if forward_auth_revoked && let Some(ref sessions) = self.sessions {
+        if sessions_revoked && let Some(ref sessions) = self.sessions {
             sessions.invalidate_all().await;
         }
 

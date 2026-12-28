@@ -7,6 +7,7 @@
 //! catalog sync jobs (`crate::catalog::sync_jobs`).
 
 mod auth;
+mod auth_reconcile;
 mod automation;
 mod email;
 mod general;
@@ -24,9 +25,9 @@ use url::Url;
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 
-pub(crate) use self::auth::{
-    check_auth_secret_origin_binding, ensure_active_admin_has_usable_login_tx,
-    forward_auth_change_revokes_sessions,
+pub(crate) use self::auth::check_auth_secret_origin_binding;
+pub(crate) use self::auth_reconcile::{
+    ensure_active_admin_has_usable_login_tx, reconcile_auth_settings_change_tx,
 };
 pub use self::auth::{validate_and_normalize_auth_settings, validate_forward_auth_header_name};
 pub(crate) use self::automation::{
@@ -171,6 +172,7 @@ pub struct SettingsService {
     pub(super) shared_anime_client: AnimeClient,
     pub(super) metadata_relay_url: Arc<Option<String>>,
     pub(super) metadata_relay_token: Arc<Option<SecretString>>,
+    pub(super) iam_lifecycle_hooks: Vec<Arc<dyn crate::hooks::IamLifecycleHook>>,
 }
 
 impl SettingsService {
@@ -186,7 +188,16 @@ impl SettingsService {
             shared_anime_client,
             metadata_relay_url: Arc::new(None),
             metadata_relay_token: Arc::new(None),
+            iam_lifecycle_hooks: Vec::new(),
         }
+    }
+
+    pub fn with_iam_lifecycle_hook(
+        mut self,
+        hook: Arc<dyn crate::hooks::IamLifecycleHook>,
+    ) -> Self {
+        self.iam_lifecycle_hooks.push(hook);
+        self
     }
 
     pub(crate) fn config_store(&self) -> ConfigStore {

@@ -9,12 +9,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use marquee_db::entities::{roles, sessions, user_roles, users};
-use marquee_domain::{UserId, permissions::ROLE_ADMIN};
-use marquee_integrations::http::same_url_origin;
+use marquee_db::entities::roles;
+use marquee_domain::UserId;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::error::CoreError;
+
+use super::auth_reconcile::ensure_active_admin_has_usable_login_tx;
 
 use super::{
     AuthSecrets, AuthSettings, AuthSettingsView, CONFIG_KEY_AUTH, CONFIG_KEY_AUTH_SECRETS,
@@ -149,6 +150,12 @@ pub fn validate_and_normalize_auth_settings(
     if !settings.oidc.issuer_url.trim().is_empty() {
         settings.oidc.issuer_url =
             validate_clean_url(settings.oidc.issuer_url.trim(), "oidc.issuer_url")?;
+        if settings.oidc.issuer_url.len() > 512 {
+            return Err(CoreError::validation(
+                "oidc.issuer_url must be at most 512 characters",
+                Some("oidc.issuer_url"),
+            ));
+        }
     } else {
         settings.oidc.issuer_url.clear();
     }
@@ -196,6 +203,12 @@ pub fn validate_and_normalize_auth_settings(
     if !settings.jellyfin.server_url.trim().is_empty() {
         settings.jellyfin.server_url =
             validate_clean_url(settings.jellyfin.server_url.trim(), "jellyfin.server_url")?;
+        if settings.jellyfin.server_url.len() > 512 {
+            return Err(CoreError::validation(
+                "jellyfin.server_url must be at most 512 characters",
+                Some("jellyfin.server_url"),
+            ));
+        }
     } else {
         settings.jellyfin.server_url.clear();
     }
@@ -345,108 +358,19 @@ pub(crate) fn check_auth_secret_origin_binding(
         ));
     }
     match (prev_issuer, next_issuer) {
-        (Some(p), Some(n)) if same_url_origin(p, n) => Ok(false),
+        (Some(p), Some(n))
+            if crate::auth::normalize_provider_issuer(p)
+                == crate::auth::normalize_provider_issuer(n) =>
+        {
+            Ok(false)
+        }
         (None, None) => Ok(false),
         (Some(_), None) => Ok(true),
         (None, Some(_)) | (Some(_), Some(_)) => Err(CoreError::validation(
-            "Changing oidc.issuer_url origin requires providing a new oidc_client_secret or clearing it explicitly",
+            "Changing oidc.issuer_url requires providing a new oidc_client_secret or clearing it explicitly",
             Some("oidc_client_secret"),
         )),
     }
-}
-
-/// Returns `true` when `forward_auth` changes require revoking existing Forward-Auth sessions.
-pub(crate) fn forward_auth_change_revokes_sessions(prev: &AuthSettings, next: &AuthSettings) -> bool {
-    let prev_fa = &prev.forward_auth;
-    let next_fa = &next.forward_auth;
-    (prev_fa.enabled && !next_fa.enabled)
-        || (prev_fa.enabled
-            && (prev_fa.effective_headers() != next_fa.effective_headers()
-                || prev_fa.group_role_map != next_fa.group_role_map
-                || prev_fa.default_role != next_fa.default_role))
-}
-
-/// Ensures at least one active system `Admin` user retains a usable login method under `next_settings`.
-pub(crate) async fn ensure_active_admin_has_usable_login_tx(
-    tx: &sea_orm::DatabaseTransaction,
-    admin_role: &roles::Model,
-    next_settings: &AuthSettings,
-    trusted_proxies_configured: bool,
-) -> Result<(), CoreError> {
-    let admin_ids: Vec<String> = user_roles::Entity::find()
-        .filter(user_roles::Column::RoleId.eq(admin_role.id))
-        .all(tx)
-        .await?
-        .into_iter()
-        .map(|ur| ur.user_id)
-        .collect();
-    let active_admins = if admin_ids.is_empty() {
-        Vec::new()
-    } else {
-        users::Entity::find()
-            .filter(users::Column::Id.is_in(admin_ids))
-            .filter(users::Column::Disabled.eq(false))
-            .all(tx)
-            .await?
-    };
-    if active_admins.is_empty() {
-        return Ok(());
-    }
-
-    let next_policy = crate::auth::AuthLoginPolicySnapshot::from_auth_settings_with_proxy(
-        next_settings,
-        trusted_proxies_configured,
-    );
-    let oidc_group_maps_admin = !next_settings.oidc.group_claim.trim().is_empty()
-        && next_settings
-            .oidc
-            .group_role_map
-            .values()
-            .any(|r| r == ROLE_ADMIN);
-    let fa_group_maps_admin = !next_settings
-        .forward_auth
-        .effective_headers()
-        .2
-        .trim()
-        .is_empty()
-        && next_settings
-            .forward_auth
-            .group_role_map
-            .values()
-            .any(|r| r == ROLE_ADMIN);
-
-    let auto_provisions_admin = (next_policy.oidc_issuer.is_some()
-        && next_settings.oidc.auto_provision
-        && (next_settings.oidc.default_role == ROLE_ADMIN || oidc_group_maps_admin))
-        || (next_policy.plex_usable
-            && next_settings.plex.auto_provision
-            && next_settings.plex.default_role == ROLE_ADMIN)
-        || (next_policy.jellyfin_issuer.is_some()
-            && next_settings.jellyfin.auto_provision
-            && next_settings.jellyfin.default_role == ROLE_ADMIN)
-        || (next_policy.forward_auth_enabled
-            && next_settings.forward_auth.auto_provision
-            && (next_settings.forward_auth.default_role == ROLE_ADMIN || fa_group_maps_admin));
-
-    if auto_provisions_admin {
-        return Ok(());
-    }
-
-    for admin_user in &active_admins {
-        if crate::auth::user_has_usable_login_tx(tx, admin_user, &next_policy, None).await? {
-            return Ok(());
-        }
-    }
-
-    let field = if !next_settings.local_auth_enabled {
-        "local_auth_enabled"
-    } else {
-        "auth"
-    };
-    Err(CoreError::validation(
-        "This authentication configuration would leave zero active Admin accounts with a usable login method",
-        Some(field),
-    ))
 }
 
 impl SettingsService {
@@ -539,8 +463,9 @@ impl SettingsService {
         let next_settings = input.settings;
         let actor_perms_cap = actor_permissions.cloned();
         let config_store = self.config.clone();
+        let iam_hooks = self.iam_lifecycle_hooks.clone();
 
-        let (has_oidc_client_secret, secret_changed, forward_auth_revoked) = self
+        let (has_oidc_client_secret, secret_changed, sessions_revoked) = self
             .config
             .db()
             .write_tx_retry(|tx| {
@@ -550,6 +475,7 @@ impl SettingsService {
                 let incoming_secret = incoming_secret.clone();
                 let actor_perms_cap = actor_perms_cap.clone();
                 let config_store = config_store.clone();
+                let iam_hooks = iam_hooks.clone();
                 Box::pin(async move {
                     // Canonical PG lock order: Admin role -> settings(auth) -> advisory locks.
                     let admin_role = crate::iam::anti_escalation::lock_admin_role_tx(tx).await?;
@@ -583,15 +509,15 @@ impl SettingsService {
                         }
                     }
 
+                    let general: super::GeneralSettings = config_store
+                        .get_json_tx(tx, super::CONFIG_KEY_GENERAL)
+                        .await?
+                        .unwrap_or_default();
+                    let trusted_proxies_configured = env_trusted_proxies_configured
+                        || general.trusted_proxies.iter().any(|s| !s.trim().is_empty());
                     if actor_id.is_some()
                         && let Some(ref ar) = admin_role
                     {
-                        let general: super::GeneralSettings = config_store
-                            .get_json_tx(tx, super::CONFIG_KEY_GENERAL)
-                            .await?
-                            .unwrap_or_default();
-                        let trusted_proxies_configured =
-                            env_trusted_proxies_configured || !general.trusted_proxies.is_empty();
                         ensure_active_admin_has_usable_login_tx(
                             tx,
                             ar,
@@ -660,14 +586,15 @@ impl SettingsService {
                         secret_changed = true;
                     }
 
-                    let forward_auth_revoked =
-                        forward_auth_change_revokes_sessions(&prev_auth, &next_settings);
-                    if forward_auth_revoked {
-                        sessions::Entity::delete_many()
-                            .filter(sessions::Column::AuthProvider.eq("forward_auth"))
-                            .exec(tx)
-                            .await?;
-                    }
+                    let sessions_revoked = super::auth_reconcile::reconcile_auth_settings_change_tx(
+                        tx,
+                        admin_role.as_ref(),
+                        &prev_auth,
+                        &next_settings,
+                        trusted_proxies_configured,
+                        &iam_hooks,
+                    )
+                    .await?;
 
                     config_store
                         .upsert_json_tx(tx, CONFIG_KEY_AUTH, &next_settings, SCHEMA_VERSION)
@@ -689,7 +616,7 @@ impl SettingsService {
                     Ok::<(bool, bool, bool), CoreError>((
                         has_secret,
                         secret_changed,
-                        forward_auth_revoked,
+                        sessions_revoked,
                     ))
                 })
             })
@@ -708,7 +635,7 @@ impl SettingsService {
                 settings: next_settings,
                 has_oidc_client_secret,
             },
-            forward_auth_revoked,
+            sessions_revoked,
         ))
     }
 }
@@ -789,5 +716,19 @@ mod tests {
         };
         assert!(check_auth_secret_origin_binding(&prev, &next, &secrets, false).is_err());
         assert!(!check_auth_secret_origin_binding(&prev, &next, &secrets, true).unwrap());
+
+        // Path change on same OIDC origin with stored secret must require re-supplying/clearing secret.
+        let mut next_path = prev.clone();
+        next_path.oidc.issuer_url = "https://idp.example.com/realm-b".to_string();
+        assert!(check_auth_secret_origin_binding(&prev, &next_path, &secrets, false).is_err());
+
+        // Oversized OIDC issuer / Jellyfin server URLs (> 512 chars) rejected.
+        let long_url = format!("https://example.com/{}", "a".repeat(500));
+        let mut long_oidc = AuthSettings::default();
+        long_oidc.oidc.issuer_url = long_url.clone();
+        assert!(validate_and_normalize_auth_settings(&mut long_oidc).is_err());
+        let mut long_jf = AuthSettings::default();
+        long_jf.jellyfin.server_url = long_url;
+        assert!(validate_and_normalize_auth_settings(&mut long_jf).is_err());
     }
 }

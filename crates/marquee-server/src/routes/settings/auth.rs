@@ -428,7 +428,7 @@ async fn update_auth(
     }
     let oidc_secret_updated = body.oidc_client_secret.is_some();
     let env_trusted_proxies = state.proxy.snapshot().has_env_trusted_proxies();
-    let (updated, forward_auth_revoked) = state
+    let (updated, sessions_revoked) = state
         .runtime
         .settings
         .update_auth_for_actor_context_with_proxy(
@@ -450,8 +450,8 @@ async fn update_auth(
         .await?;
     // Flush cached OIDC discovery & JWKS immediately so issuer/client edits take effect right away (FED-06).
     state.runtime.external_auth.clear_oidc_caches().await;
-    // Forward-Auth sessions were already deleted atomically inside `write_tx`; invalidate cache & SSE post-commit (M-17).
-    if forward_auth_revoked {
+    // Revoked provider sessions / role-reconciled user sessions were deleted inside `write_tx`; invalidate cache & SSE post-commit.
+    if sessions_revoked {
         state.runtime.auth.sessions().invalidate_all().await;
     }
     state

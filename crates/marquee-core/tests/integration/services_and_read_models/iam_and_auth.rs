@@ -2167,8 +2167,9 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             .unwrap()
     );
 
-    // Clear `group_role_map`: `verify_forward_auth_live_groups` MUST now return `false` while the
-    // stale `source = "forward_auth"` row still exists!
+    // Clear `group_role_map`: Wave 7C proactively removes stale `source = "forward_auth"` role
+    // rows atomically inside `update_auth`, and `verify_forward_auth_live_groups` still rejects
+    // any stale `source = "forward_auth"` row as defense-in-depth.
     let mut fa_cleared = fa_cfg.clone();
     fa_cleared.forward_auth.group_role_map.clear();
     let (_updated_fa, fa_revoked) = runtime
@@ -2185,6 +2186,37 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
         .unwrap();
     assert!(fa_revoked, "clearing group_role_map must revoke forward_auth sessions atomically");
     runtime.auth.sessions().invalidate_all().await;
+    let remaining_fa_rows = user_roles::Entity::find()
+        .filter(user_roles::Column::UserId.eq(fa_principal.user_id.to_string()))
+        .filter(user_roles::Column::Source.eq("forward_auth"))
+        .all(runtime.db.read().conn())
+        .await
+        .unwrap();
+    assert!(
+        remaining_fa_rows.is_empty(),
+        "clearing group_role_map must proactively prune stale forward_auth role rows"
+    );
+    // Defense-in-depth: if a stale `source = "forward_auth"` row ever exists while map is empty,
+    // `verify_forward_auth_live_groups` still rejects it.
+    let fa_uid_for_stale = fa_principal.user_id.to_string();
+    let delegate_rid = delegated_role.id.as_i64();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let uid = fa_uid_for_stale.clone();
+            Box::pin(async move {
+                user_roles::ActiveModel {
+                    user_id: Set(uid),
+                    role_id: Set(delegate_rid),
+                    source: Set("forward_auth".to_string()),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
     assert!(
         !runtime
             .external_auth
@@ -2193,6 +2225,22 @@ async fn security_audit_auth_lockout_forward_auth_unicode_and_redaction() {
             .unwrap(),
         "stale forward_auth role row must fail verify_forward_auth_live_groups when group_role_map is cleared"
     );
+    runtime
+        .db
+        .write_tx(|tx| {
+            let uid = fa_uid_for_stale.clone();
+            Box::pin(async move {
+                user_roles::Entity::delete_many()
+                    .filter(user_roles::Column::UserId.eq(uid))
+                    .filter(user_roles::Column::RoleId.eq(delegate_rid))
+                    .filter(user_roles::Column::Source.eq("forward_auth"))
+                    .exec(tx)
+                    .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
 
     // Clearing `group_role_map` via `update_auth` atomically revokes `forward_auth` sessions
     // inside `write_tx` (M-17), keeping `admin_local_token` intact.
@@ -5263,4 +5311,275 @@ async fn wave_7b_lockout_sessions_iam_and_api_key_hardening() {
         matches!(corrupt_err, CoreError::Internal(_)),
         "expected Internal on corrupt settings.auth, got {corrupt_err:?}"
     );
+}
+
+#[tokio::test]
+async fn wave_7c_auth_reconciliation_general_live_actor_and_oidc_checks() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use async_trait::async_trait;
+    use chrono::{Duration, Utc};
+    use marquee_core::{
+        CoreError, CreateUserInput, GeneralSettings, IamLifecycleHook, SaveRoleInput,
+        UpdateAuthSettingsInput,
+    };
+    use marquee_db::entities::{sessions, user_roles};
+    use marquee_domain::{SessionId, permissions::ROLE_ADMIN};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
+
+    struct CountingHook(Arc<AtomicUsize>);
+    #[async_trait]
+    impl IamLifecycleHook for CountingHook {
+        async fn after_user_updated_tx(
+            &self,
+            _tx: &DatabaseTransaction,
+            _user_id: marquee_domain::UserId,
+            _disabled: bool,
+        ) -> Result<(), CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let (runtime, _dir) = boot_runtime().await;
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let settings_svc = runtime
+        .settings
+        .clone()
+        .with_iam_lifecycle_hook(Arc::new(CountingHook(hook_hits.clone())));
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: secrecy::SecretString::from("StrongPassword123!".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    let custom_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "SyncedCustom".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create custom role");
+    let viewer_role = runtime
+        .iam
+        .list_roles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "Viewer" || (r.name != ROLE_ADMIN && r.name != "SyncedCustom"))
+        .expect("viewer role");
+    let oidc_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "oidc_alice".to_string(),
+                email: None,
+                password: Some(secrecy::SecretString::from("AlicePass123!".to_string())),
+                role_ids: vec![viewer_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create oidc_alice");
+
+    // 1. Enable OIDC, Plex, Jellyfin, and Forward-Auth with group mappings.
+    let mut cfg = settings_svc.get_auth().await.unwrap().settings;
+    cfg.oidc.enabled = true;
+    cfg.oidc.issuer_url = "https://idp.example.com/a".to_string();
+    cfg.oidc.client_id = "marquee".to_string();
+    cfg.oidc.group_claim = "groups".to_string();
+    cfg.oidc.group_role_map
+        .insert("grp-custom".to_string(), "SyncedCustom".to_string());
+    cfg.oidc.default_role = viewer_role.name.clone();
+    cfg.plex.enabled = true;
+    cfg.plex.require_server_access = true;
+    cfg.plex.allowed_machine_ids = vec!["m1".to_string(), "m2".to_string()];
+    cfg.plex.default_role = viewer_role.name.clone();
+    cfg.jellyfin.enabled = true;
+    cfg.jellyfin.server_url = "https://jf.example.com".to_string();
+    cfg.jellyfin.default_role = viewer_role.name.clone();
+    settings_svc
+        .update_auth_for_actor_context_with_proxy(
+            UpdateAuthSettingsInput {
+                settings: cfg.clone(),
+                oidc_client_secret: Some(secrecy::SecretString::from("secret-1".to_string())),
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+        )
+        .await
+        .expect("enable providers");
+
+    // Seed provider sessions and an OIDC-synced role (removing viewer_role so alice only holds oidc role).
+    let now = Utc::now().fixed_offset();
+    let exp = (Utc::now() + Duration::days(1)).fixed_offset();
+    let alice_uid_str = oidc_user.id.to_string();
+    let custom_rid = custom_role.id.as_i64();
+    let viewer_rid = viewer_role.id.as_i64();
+    runtime
+        .db
+        .write_tx(|tx| {
+            let alice_uid_str = alice_uid_str.clone();
+            Box::pin(async move {
+                user_roles::Entity::delete_many()
+                    .filter(user_roles::Column::UserId.eq(&alice_uid_str))
+                    .filter(user_roles::Column::RoleId.eq(viewer_rid))
+                    .exec(tx)
+                    .await?;
+                user_roles::ActiveModel {
+                    user_id: Set(alice_uid_str.clone()),
+                    role_id: Set(custom_rid),
+                    source: Set("oidc".to_string()),
+                }
+                .insert(tx)
+                .await?;
+                for prov in ["oidc", "plex", "jellyfin"] {
+                    sessions::ActiveModel {
+                        id: Set(SessionId::new_v4().to_string()),
+                        user_id: Set(alice_uid_str.clone()),
+                        token_hash: Set(format!("hash-{prov}")),
+                        auth_provider: Set(Some(prov.to_string())),
+                        expires_at: Set(exp),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // 2. Narrow OIDC (change issuer path -> requires new secret), tighten Plex, change Jellyfin URL.
+    let mut next_cfg = cfg.clone();
+    next_cfg.oidc.issuer_url = "https://idp.example.com/b".to_string();
+    next_cfg.oidc.group_role_map.clear();
+    next_cfg.plex.allowed_machine_ids = vec!["m1".to_string()];
+    next_cfg.jellyfin.server_url = "https://jf2.example.com".to_string();
+    let path_err = settings_svc
+        .update_auth_for_actor_context_with_proxy(
+            UpdateAuthSettingsInput {
+                settings: next_cfg.clone(),
+                oidc_client_secret: None,
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+        )
+        .await
+        .expect_err("changing oidc issuer path without new secret must fail");
+    assert!(matches!(path_err, CoreError::Validation { .. }));
+
+    let (_, revoked) = settings_svc
+        .update_auth_for_actor_context_with_proxy(
+            UpdateAuthSettingsInput {
+                settings: next_cfg,
+                oidc_client_secret: Some(secrecy::SecretString::from("secret-2".to_string())),
+            },
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false,
+        )
+        .await
+        .expect("update providers with new secret");
+    assert!(revoked, "provider change must report sessions_revoked=true");
+    assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+
+    let remaining_sessions = sessions::Entity::find()
+        .filter(sessions::Column::UserId.eq(&alice_uid_str))
+        .all(runtime.db.read().conn())
+        .await
+        .unwrap();
+    assert!(remaining_sessions.is_empty(), "oidc/plex/jellyfin sessions must be revoked");
+
+    let alice_roles = user_roles::Entity::find()
+        .filter(user_roles::Column::UserId.eq(&alice_uid_str))
+        .all(runtime.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(alice_roles.len(), 1);
+    assert_eq!(alice_roles[0].source, "manual");
+    assert_eq!(alice_roles[0].role_id, viewer_rid);
+
+    // 3. `settings/general`: live actor check blocks non-session security-field changes inside tx.
+    let g = GeneralSettings {
+        public_url: "https://marquee.example.com".to_string(),
+        ..Default::default()
+    };
+    let api_key_err = settings_svc
+        .update_general_preserving_branch_for_actor_context_with_proxy(
+            g.clone(),
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            false, // non-session API key
+            true,
+            false,
+        )
+        .await
+        .expect_err("non-session caller cannot change public_url");
+    assert!(matches!(api_key_err, CoreError::Forbidden(_)));
+
+    let session_ok = settings_svc
+        .update_general_preserving_branch_for_actor_context_with_proxy(
+            g,
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            true,
+            false,
+            false,
+        )
+        .await
+        .expect("admin session can change public_url");
+    assert_eq!(session_ok.public_url, "https://marquee.example.com");
+
+    // 4. `grants.rs` reads `jellyfin.server_url` inside tx cleanly (empty server_url fails Validation).
+    let mut empty_jf = settings_svc.get_auth().await.unwrap().settings;
+    empty_jf.jellyfin.enabled = false;
+    empty_jf.jellyfin.server_url.clear();
+    settings_svc
+        .update_auth(UpdateAuthSettingsInput {
+            settings: empty_jf,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    let grant_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "jellyfin",
+            marquee_core::GrantExternalUserInput {
+                external_id: "jf-1".into(),
+                external_username: "jfuser".into(),
+                external_email: None,
+                mode: "create".into(),
+                marquee_user_id: None,
+                role: Some(viewer_role.name.clone()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("jellyfin grant without server_url must fail validation");
+    assert!(matches!(grant_err, CoreError::Validation { .. }));
 }
