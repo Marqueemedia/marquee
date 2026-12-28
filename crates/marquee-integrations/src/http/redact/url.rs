@@ -74,12 +74,16 @@ fn percent_decode_component(raw: &str) -> String {
 }
 
 pub fn redact_additional_params(raw: &str) -> String {
-    raw.split('&')
+    raw.trim()
+        .trim_start_matches(['?', '&'])
+        .split('&')
         .filter(|part| !part.trim().is_empty())
         .map(|part| {
             if let Some((k, v)) = part.split_once('=') {
                 let raw_key = k.trim();
-                let decoded_key = percent_decode_component(raw_key).to_ascii_lowercase();
+                let decoded_key = percent_decode_component(&raw_key.replace('+', " "))
+                    .trim()
+                    .to_ascii_lowercase();
                 if SENSITIVE_KEYS.contains(&decoded_key.as_str()) {
                     format!("{raw_key}=REDACTED")
                 } else {
@@ -171,7 +175,7 @@ pub fn redact_url_secrets(raw: &str) -> String {
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
-            let lower = k.to_ascii_lowercase();
+            let lower = k.trim().to_ascii_lowercase();
             if SENSITIVE_KEYS.contains(&lower.as_str()) {
                 (k.into_owned(), "REDACTED".to_string())
             } else if (is_magnet && lower == "tr") || starts_with_url_scheme(&v) {

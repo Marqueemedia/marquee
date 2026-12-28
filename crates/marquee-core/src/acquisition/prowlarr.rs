@@ -11,9 +11,9 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use marquee_db::acquire_tx_advisory_locks;
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_db::entities::{indexers, settings};
-use marquee_domain::{DownloadClientId, FreeleechMode, IndexerId};
+use marquee_domain::{DownloadClientId, FreeleechMode};
 use marquee_integrations::http::{redact_secrets_in_text, same_url_origin};
 use marquee_integrations::indexers::{ProwlarrClient, is_prowlarr_proxy_url};
 use sea_orm::EntityTrait;
@@ -414,6 +414,10 @@ impl AcquisitionService {
                 let remote_caps = remote.capabilities;
                 if let Some(pos) = matched_idx {
                     let target_id = existing[pos].id;
+                    // Mark matched live indexers before attempting update so a partial failure
+                    // (e.g. origin-binding rejection or name swap conflict) never disables them
+                    // during the orphan sweep below.
+                    touched_indexer_ids.insert(target_id.as_i64());
                     match self.update_indexer(target_id, input).await {
                         Ok(updated) => {
                             if let Some(caps) = remote_caps
@@ -427,7 +431,6 @@ impl AcquisitionService {
                             }
                             summary.indexers_updated += 1;
                             synced_indexer_ids.insert(updated.id.as_i64());
-                            touched_indexer_ids.insert(updated.id.as_i64());
                             existing[pos] = updated;
                         }
                         Err(e) => summary.warnings.push(format!(
@@ -470,26 +473,41 @@ impl AcquisitionService {
                     .filter(|id| !touched_indexer_ids.contains(id))
                     .collect();
                 for orphan_id in orphans {
-                    let _ = self
+                    let res = self
                         .db
                         .write_tx(|tx| {
                             Box::pin(async move {
                                 use sea_orm::{ActiveModelTrait, Set};
                                 if let Some(row) = indexers::Entity::find_by_id(orphan_id)
+                                    .lock_exclusive_pg(tx)
                                     .one(tx)
                                     .await?
                                     && row.enabled
                                 {
+                                    let prev_key = caps_cache_key(&row);
                                     let mut am: indexers::ActiveModel = row.into();
                                     am.enabled = Set(false);
                                     am.updated_at = Set(Utc::now().fixed_offset());
                                     am.update(tx).await?;
+                                    return Ok::<_, CoreError>(Some(prev_key));
                                 }
-                                Ok::<_, CoreError>(())
+                                Ok::<_, CoreError>(None)
                             })
                         })
                         .await;
-                    let _ = IndexerId::new(orphan_id);
+                    match res {
+                        Ok(Some(prev_key)) => {
+                            self.indexer_caps_cache.invalidate(&prev_key).await;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                indexer_id = orphan_id,
+                                error = %redact_secrets_in_text(&err.to_string()),
+                                "Failed to disable orphaned Prowlarr indexer"
+                            );
+                        }
+                    }
                 }
             }
         }

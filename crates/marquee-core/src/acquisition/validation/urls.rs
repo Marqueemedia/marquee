@@ -83,7 +83,10 @@ pub(crate) fn validate_api_path(raw: Option<&str>) -> Result<String, CoreError> 
 }
 
 pub(crate) fn validate_additional_params(raw: Option<&str>) -> Result<Option<String>, CoreError> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(trimmed) = raw
+        .map(|s| s.trim().trim_start_matches(['?', '&']).trim())
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(None);
     };
     if trimmed.starts_with("enc:") {
@@ -148,6 +151,11 @@ mod tests {
         assert!(validate_api_path(Some("/torznab/api")).is_ok());
 
         assert!(validate_additional_params(Some("enc:v3:spoof")).is_err());
+        assert_eq!(
+            validate_additional_params(Some("?passkey=abc&freeleech=1")).unwrap(),
+            Some("passkey=abc&freeleech=1".to_string())
+        );
+        assert_eq!(validate_additional_params(Some("???&")).unwrap(), None);
         assert!(validate_additional_params(Some("freeleech=1")).is_ok());
 
         let long_rss = format!("https://tracker.example/rss?passkey={}", "a".repeat(2050));

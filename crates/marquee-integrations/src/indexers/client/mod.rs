@@ -446,55 +446,29 @@ async fn search_indexer_inner(
     // Stage 3: Generic `t=search` fallback for TV/Anime (including whole-series) and Movies.
     if items.is_empty()
         && search_type == "tvsearch"
+        && caps.is_none_or(|c| c.supports_search)
         && let Some(title) = trimmed_title
     {
-        if let Some((y, m, d)) = daily_parts {
-            let mut text_q = query.clone();
-            if text_q.categories.is_empty() {
-                text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
-            }
-            text_q.query = Some(format!("{title} {y} {m} {d}"));
-            items = run_indexer_query(
-                http,
-                resilience,
-                config,
-                "search",
-                &text_q,
-                true,
-                None,
-                true,
-            )
-            .await
-            .map_err(|e| map_indexer_err_redacted(e, config))?;
+        let tv_stage3_query = if let Some((y, m, d)) = daily_parts {
+            Some(format!("{title} {y} {m} {d}"))
         } else if let Some(season) = query.season.filter(|&s| s >= 0) {
-            let mut text_q = query.clone();
-            if text_q.categories.is_empty() {
-                text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
-            }
-            text_q.query = Some(if let Some(ep) = query.episode.filter(|&e| e >= 0) {
+            Some(if let Some(ep) = query.episode.filter(|&e| e >= 0) {
                 format!("{title} S{:02}E{:02}", season, ep)
             } else {
                 format!("{title} S{:02}", season)
-            });
-            items = run_indexer_query(
-                http,
-                resilience,
-                config,
-                "search",
-                &text_q,
-                true,
-                None,
-                true,
-            )
-            .await
-            .map_err(|e| map_indexer_err_redacted(e, config))?;
+            })
         } else if !has_tv_scope || tv_needs_generic_fallback {
+            Some(title.to_string())
+        } else {
+            None
+        };
+        if let Some(q_text) = tv_stage3_query {
             let mut text_q = query.clone();
             if text_q.categories.is_empty() {
                 text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
             }
-            text_q.query = Some(title.to_string());
-            items = run_indexer_query(
+            text_q.query = Some(q_text);
+            match run_indexer_query(
                 http,
                 resilience,
                 config,
@@ -505,7 +479,19 @@ async fn search_indexer_inner(
                 true,
             )
             .await
-            .map_err(|e| map_indexer_err_redacted(e, config))?;
+            {
+                Ok(extra) => items = extra,
+                Err(err) if tv_needs_generic_fallback => {
+                    return Err(map_indexer_err_redacted(err, config));
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        indexer_id = config.id,
+                        error = %map_indexer_err_redacted(err, config),
+                        "TV Stage-3 generic search fallback failed after typed stages succeeded; returning empty list"
+                    );
+                }
+            }
         }
 
         if let Some(abs_ep) = query.absolute_episode.filter(|&a| a > 0) {
@@ -527,20 +513,21 @@ async fn search_indexer_inner(
             .await
             {
                 Ok(abs_items) => merge_unique_releases(&mut items, abs_items),
-                Err(err) if items.is_empty() => {
+                Err(err) if items.is_empty() && tv_needs_generic_fallback => {
                     return Err(map_indexer_err_redacted(err, config));
                 }
                 Err(err) => {
                     tracing::debug!(
                         indexer_id = config.id,
                         error = %map_indexer_err_redacted(err, config),
-                        "Stage 3b absolute-episode anime query failed after earlier hits; keeping existing results"
+                        "Stage 3b absolute-episode anime query failed; keeping existing results"
                     );
                 }
             }
         }
     } else if items.is_empty()
         && search_type == "movie"
+        && caps.is_none_or(|c| c.supports_search)
         && let Some(title) = trimmed_title
     {
         let mut text_q = query.clone();

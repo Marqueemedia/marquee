@@ -742,6 +742,206 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
     assert!(!dc_after.remove_failed);
     assert!(dc_after.ignore_tls_errors);
 }
+
+#[tokio::test]
+async fn indexer_view_redacts_persisted_last_rss_guid_and_prowlarr_keeps_failed_update_enabled() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime().await;
+    let idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "RSS Secret GUID".to_string(),
+            protocol: IndexerProtocol::TorrentRss,
+            base_url: "https://tracker.example/rss".to_string(),
+            api_path: Some("/api".to_string()),
+            api_key: None,
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 10,
+            rate_limit_per_min: 30,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Simulate legacy plaintext secret persisted inside indexers.last_rss_guid.
+    rt.db
+        .write_tx(|tx| {
+            let iid = idx.id.as_i64();
+            Box::pin(async move {
+                use sea_orm::{ActiveModelTrait, Set};
+                let row = indexers::Entity::find_by_id(iid).one(tx).await?.unwrap();
+                let mut am: indexers::ActiveModel = row.into();
+                am.last_rss_guid = Set(Some(
+                    "https://tracker.example/dl?id=42&passkey=LEGACY_SECRET".to_string(),
+                ));
+                am.update(tx).await?;
+                Ok::<_, marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+    let view = rt.acquisition.get_indexer(idx.id).await.unwrap();
+    let guid = view.last_rss_guid.as_deref().unwrap_or("");
+    assert!(!guid.contains("LEGACY_SECRET"), "leaked guid: {guid}");
+    assert!(guid.contains("REDACTED"), "expected REDACTED in {guid}");
+
+    // Partial update failure during Prowlarr sync must NOT disable the matched live indexer.
+    let prowlarr_1 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Prowlarr",
+            "version": "1.25.0"
+        })))
+        .mount(&prowlarr_1)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&prowlarr_1)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1,
+                "name": "Prowlarr Live",
+                "enable": true,
+                "protocol": "torrent",
+                "priority": 10,
+                "tags": [],
+                "capabilities": { "categories": [{ "id": 2000, "name": "Movies" }] }
+            }
+        ])))
+        .mount(&prowlarr_1)
+        .await;
+    rt.acquisition
+        .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
+            base_url: prowlarr_1.uri(),
+            api_key: Some(secrecy::SecretString::from("prowlarr-key-a".to_string())),
+            sync_indexers: true,
+            sync_download_clients: false,
+            tag_filter: String::new(),
+        })
+        .await
+        .unwrap();
+    let first_sync = rt
+        .acquisition
+        .sync_prowlarr(None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(first_sync.indexers_created, 1);
+
+    let synced_idx = rt
+        .acquisition
+        .list_indexers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == "Prowlarr Live")
+        .unwrap();
+    rt.acquisition
+        .update_indexer(
+            synced_idx.id,
+            SaveIndexerInput {
+                name: synced_idx.name.clone(),
+                protocol: synced_idx.protocol,
+                base_url: synced_idx.base_url.clone(),
+                api_path: Some("/api".to_string()),
+                api_key: None,
+                categories: synced_idx.categories.clone(),
+                enabled: true,
+                enable_rss: true,
+                enable_interactive_search: true,
+                enable_automatic_search: true,
+                priority: 10,
+                rate_limit_per_min: 30,
+                minimum_seeders: 0,
+                use_proxy: false,
+                download_client_id: None,
+                additional_params: Some("extended=1".to_string()),
+                retention_days: None,
+                allow_insecure_tls: false,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::None,
+                skip_stalled_strikes: false,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Move Prowlarr to a new origin so update_indexer rejects reusing encrypted additional_params.
+    let prowlarr_2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Prowlarr",
+            "version": "1.25.0"
+        })))
+        .mount(&prowlarr_2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&prowlarr_2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 1,
+                "name": "Prowlarr Live",
+                "enable": true,
+                "protocol": "torrent",
+                "priority": 10,
+                "tags": [],
+                "capabilities": { "categories": [{ "id": 2000, "name": "Movies" }] }
+            }
+        ])))
+        .mount(&prowlarr_2)
+        .await;
+    rt.acquisition
+        .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
+            base_url: prowlarr_2.uri(),
+            api_key: Some(secrecy::SecretString::from("prowlarr-key-b".to_string())),
+            sync_indexers: true,
+            sync_download_clients: false,
+            tag_filter: String::new(),
+        })
+        .await
+        .unwrap();
+    let second_sync = rt
+        .acquisition
+        .sync_prowlarr(None, None, None, None)
+        .await
+        .unwrap();
+    assert!(!second_sync.warnings.is_empty());
+    let still_enabled = rt.acquisition.get_indexer(synced_idx.id).await.unwrap();
+    assert!(
+        still_enabled.enabled,
+        "failed update on a live remote Prowlarr indexer must not disable it as an orphan"
+    );
+}
 #[tokio::test]
 async fn delete_download_client_blocks_active_and_allows_terminal_tracked_downloads() {
     let (_dir, rt) = test_runtime().await;

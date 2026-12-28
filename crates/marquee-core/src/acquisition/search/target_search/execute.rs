@@ -13,7 +13,9 @@ use futures::future::join_all;
 use marquee_db::entities::indexers;
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::{FreeleechMode, IndexerId};
-use marquee_integrations::http::{redact_secrets_in_text, redact_url_secrets};
+use marquee_integrations::http::{
+    redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
+};
 use marquee_integrations::indexers::{IndexerClient, RawRelease, SearchQueryParams};
 
 use super::TargetEvalEnv;
@@ -291,7 +293,7 @@ impl AcquisitionService {
         EvaluatedReleaseView {
             indexer_id: IndexerId::new(idx_row.id),
             indexer_name: idx_row.name.clone(),
-            guid: rel.guid,
+            guid: redact_urls_in_text(&redact_secrets_in_text(&rel.guid)),
             title: rel.title,
             download_url: rel.download_url,
             download_url_redacted,

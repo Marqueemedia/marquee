@@ -392,3 +392,118 @@ async fn stage3_generic_search_respects_media_type_category_band_guard() {
         );
     }
 }
+
+#[test]
+fn parse_rss_xml_redacts_url_and_fallback_guid_secrets_but_preserves_opaque_guids() {
+    let xml = r#"
+    <rss><channel>
+      <item>
+        <title>Show.S01E01.1080p.WEB-DL-GRP</title>
+        <enclosure url="https://tracker.example/dl?id=1&amp;passkey=SECRET_PASSKEY" length="1000" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>Show.S01E02.1080p.WEB-DL-GRP</title>
+        <guid>https://tracker.example/details?apikey=SECRET_APIKEY&amp;id=2</guid>
+        <enclosure url="https://tracker.example/dl?id=2" length="1000" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>Show.S01E03.1080p.WEB-DL-GRP</title>
+        <guid>opaque-release-guid-12345</guid>
+        <enclosure url="https://tracker.example/dl?id=3" length="1000" type="application/x-bittorrent" />
+      </item>
+    </channel></rss>"#;
+    let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(!items[0].guid.contains("SECRET_PASSKEY"), "{}", items[0].guid);
+    assert!(items[0].guid.contains("REDACTED"), "{}", items[0].guid);
+    assert!(!items[1].guid.contains("SECRET_APIKEY"), "{}", items[1].guid);
+    assert!(items[1].guid.contains("REDACTED"), "{}", items[1].guid);
+    assert_eq!(items[2].guid, "opaque-release-guid-12345");
+}
+
+#[tokio::test]
+async fn tv_stage3_skips_when_supports_search_false_and_ignores_errors_after_typed_ok() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"<rss><channel></channel></rss>"#),
+        )
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("search unavailable"))
+        .mount(&srv)
+        .await;
+
+    let http = HttpClientFactory::new_default();
+    let resilience = HttpResilience::default();
+    let cfg = IndexerConfig {
+        id: "tv-stage3".into(),
+        name: "TV Stage 3".into(),
+        protocol: IndexerProtocol::Torznab,
+        base_url: srv.uri(),
+        api_path: Some("/api".into()),
+        api_key: None,
+        categories: vec![5000],
+        rate_limit_per_min: None,
+        additional_params: None,
+        retention_days: None,
+        allow_insecure_tls: false,
+        proxy_url: None,
+    };
+    let q = SearchQueryParams {
+        query: Some("Some Show".into()),
+        media_type: Some(MediaType::Series),
+        season: Some(1),
+        episode: Some(1),
+        ..Default::default()
+    };
+
+    // When caps advertise supports_search=false, Stage 3 t=search must never be called.
+    let no_search_caps = IndexerCapabilities {
+        server_title: None,
+        supports_search: false,
+        supports_movies: false,
+        supports_tv: true,
+        supports_anime: false,
+        categories: vec![],
+        search_params: vec![],
+        movie_search_params: vec![],
+        tv_search_params: vec!["q".into(), "season".into(), "ep".into()],
+    };
+    let hits = search_indexer_with_caps(&http, &resilience, &cfg, Some(&no_search_caps), &q)
+        .await
+        .unwrap();
+    assert!(hits.is_empty());
+    assert!(
+        srv.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.url.query().unwrap_or("").contains("t=search"))
+    );
+
+    // When Stage 1 tvsearch succeeded with Ok([]) and Stage 3 t=search fails, return Ok([]).
+    let with_search_caps = IndexerCapabilities {
+        server_title: None,
+        supports_search: true,
+        supports_movies: false,
+        supports_tv: true,
+        supports_anime: false,
+        categories: vec![],
+        search_params: vec!["q".into()],
+        movie_search_params: vec![],
+        tv_search_params: vec!["q".into(), "season".into(), "ep".into()],
+    };
+    let hits2 = search_indexer_with_caps(&http, &resilience, &cfg, Some(&with_search_caps), &q)
+        .await
+        .unwrap();
+    assert!(hits2.is_empty());
+}

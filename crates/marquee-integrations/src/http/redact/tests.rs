@@ -51,6 +51,17 @@ fn redacts_url_and_param_secrets() {
         "%61pikey=REDACTED&api%5Fkey=REDACTED&ok=1"
     );
     assert_eq!(
+        redact_additional_params("?passkey=my_secret&freeleech=1"),
+        "passkey=REDACTED&freeleech=1"
+    );
+    assert_eq!(
+        redact_additional_params("passkey+=my_secret&token%20=tok_secret&ok=1"),
+        "passkey+=REDACTED&token%20=REDACTED&ok=1"
+    );
+    let padded_url = redact_url_secrets("https://tracker.example/dl?passkey+=s1&token%20=s2&ok=1");
+    assert!(!padded_url.contains("s1") && !padded_url.contains("s2"), "{padded_url}");
+    assert!(padded_url.contains("ok=1"), "{padded_url}");
+    assert_eq!(
         redact_urls_in_text("Invalid token for https://discord.com/api/v10/webhooks/1/SECRET!"),
         "Invalid token for https://discord.com/api/v10/webhooks/1/REDACTED!"
     );

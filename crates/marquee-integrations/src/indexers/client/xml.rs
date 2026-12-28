@@ -15,7 +15,7 @@ use tracing::warn;
 use marquee_domain::{DownloadProtocol, IndexerProtocol};
 
 use crate::downloads::{extract_magnet_infohash, normalize_infohash};
-use crate::http::redact_secrets_in_text;
+use crate::http::{redact_secrets_in_text, redact_urls_in_text};
 use crate::indexers::{IndexerCapabilities, IndexerCategory, IndexerError, RawRelease};
 
 use super::query::{normalize_imdb_digits, push_unique_flag};
@@ -700,11 +700,12 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
         return None;
     }
 
-    let guid = if item.guid.trim().is_empty() {
+    let raw_guid = if item.guid.trim().is_empty() {
         download_url.clone()
     } else {
         item.guid
     };
+    let guid = redact_urls_in_text(&redact_secrets_in_text(&raw_guid));
 
     let info_url = sanitize_http_info_url(item.info_url);
 

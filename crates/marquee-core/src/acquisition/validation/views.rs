@@ -15,7 +15,9 @@ use marquee_domain::{
     RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::client_protocol;
-use marquee_integrations::http::redact_additional_params;
+use marquee_integrations::http::{
+    redact_additional_params, redact_secrets_in_text, redact_urls_in_text,
+};
 use serde_json::Value;
 
 use super::super::types::{
@@ -125,7 +127,9 @@ pub(crate) fn model_to_indexer_view(
         freeleech_mode,
         skip_stalled_strikes: r.skip_stalled_strikes,
         tag_ids,
-        last_rss_guid: r.last_rss_guid,
+        last_rss_guid: r
+            .last_rss_guid
+            .map(|g| redact_urls_in_text(&redact_secrets_in_text(&g))),
         last_rss_pub_date: r.last_rss_pub_date.map(|dt| dt.with_timezone(&Utc)),
         source: "manual".to_string(),
         created_at: r.created_at.with_timezone(&Utc),

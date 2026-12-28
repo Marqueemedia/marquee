@@ -21,7 +21,9 @@ use marquee_domain::{
     DownloadClientId, DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol,
     TagId, VersionTargetId,
 };
-use marquee_integrations::http::redact_url_secrets;
+use marquee_integrations::http::{
+    redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
+};
 
 use super::default_true;
 use crate::middleware::ServerState;
@@ -293,7 +295,7 @@ impl From<EvaluatedReleaseView> for EvaluatedReleaseResponse {
         Self {
             indexer_id: v.indexer_id,
             indexer_name: v.indexer_name,
-            guid: v.guid,
+            guid: redact_urls_in_text(&redact_secrets_in_text(&v.guid)),
             title: v.title,
             download_url_redacted: v.download_url_redacted,
             info_url: v.info_url.map(|u| redact_url_secrets(&u)),
