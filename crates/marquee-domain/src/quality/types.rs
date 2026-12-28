@@ -369,10 +369,16 @@ impl QualityProfile {
         let best_bonus = seadex_best_bonus.unwrap_or(3000);
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
             let preset = simple_cfg.anime_preset.as_deref().map(str::trim);
+            let is_dual_audio = preset.is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"));
             if seadex_active && simple_cfg.prefer_seadex {
-                return best_bonus.max(0);
+                let seadex_target = best_bonus.max(0);
+                return if is_dual_audio {
+                    2000 + seadex_target
+                } else {
+                    seadex_target
+                };
             }
-            if preset.is_some_and(|p| p.eq_ignore_ascii_case("dual_audio")) {
+            if is_dual_audio {
                 return 2000;
             }
             return 0;

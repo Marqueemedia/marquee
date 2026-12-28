@@ -16,7 +16,31 @@ use chrono::Utc;
 use marquee_db::entities::{download_blocklist, episodes, indexers, media_external_ids, media_files, media_items, version_targets};
 use marquee_domain::quality::{CompiledRuleset, QualityProfile, effective_profile_for_target_language};
 use marquee_domain::{DownloadProtocol, FreeleechMode, MediaType, PropersRepacksPolicy, QualityProfileId, TagId, VersionTargetId};
-use marquee_integrations::indexers::sanitize_indexer_search_query;
+use marquee_integrations::indexers::{SearchQueryParams, sanitize_indexer_search_query};
+
+fn clear_media_ids(params: &mut SearchQueryParams) {
+    params.imdb_id = None;
+    params.tmdb_id = None;
+    params.tvdb_id = None;
+    params.anidb_id = None;
+    params.anilist_id = None;
+}
+
+fn ok_fallback_indexers(
+    eligible_indexers: &[indexers::Model],
+    telemetry: &[IndexerSearchTelemetry],
+) -> Vec<indexers::Model> {
+    let ok_ids: HashSet<i64> = telemetry
+        .iter()
+        .filter(|t| t.status == "ok")
+        .map(|t| t.indexer_id.as_i64())
+        .collect();
+    eligible_indexers
+        .iter()
+        .filter(|idx| ok_ids.contains(&idx.id))
+        .cloned()
+        .collect()
+}
 
 use super::matching::ItemExternalIds;
 use super::query_and_rank::{ProtocolRanking, build_search_query_params, sort_evaluated_releases};
@@ -122,6 +146,12 @@ impl AcquisitionService {
         query_override: Option<&str>,
         persist_telemetry: bool,
     ) -> Result<TargetSearchResult, CoreError> {
+        if episode.is_some() && season.is_none() {
+            return Err(CoreError::validation(
+                "season is required when episode is specified",
+                Some("season"),
+            ));
+        }
         let now = Utc::now();
         let ctx = self
             .load_target_search_context(target_id, interactive, now)
@@ -194,9 +224,7 @@ impl AcquisitionService {
             query_params.query = Some(q.clone());
             query_params.raw_query = true;
             query_params.supplement_low_yield = false;
-            query_params.imdb_id = None;
-            query_params.tmdb_id = None;
-            query_params.tvdb_id = None;
+            clear_media_ids(&mut query_params);
             query_params.season = None;
             query_params.episode = None;
             query_params.air_date = None;
@@ -205,9 +233,15 @@ impl AcquisitionService {
         let mut query_used = custom_query
             .clone()
             .unwrap_or_else(|| ctx.item.title.clone());
+        let target_media_type = ctx.item.media_type.parse::<MediaType>().ok();
 
         let (raw_hits, mut indexer_errors, mut indexer_telemetry) = self
-            .query_eligible_indexers(&ctx.eligible_indexers, &query_params, persist_telemetry)
+            .query_eligible_indexers(
+                &ctx.eligible_indexers,
+                &query_params,
+                target_media_type,
+                persist_telemetry,
+            )
             .await;
         indexer_telemetry.extend(ctx.skipped_telemetry.iter().cloned());
 
@@ -234,7 +268,6 @@ impl AcquisitionService {
             .unwrap_or_default();
         let global_protocol_override = parse_protocol_preference(&auto_cfg.protocol_preference);
         let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
-        let target_media_type = ctx.item.media_type.parse::<MediaType>().ok();
         let active_delay_profile = select_delay_profile_for_media_type(
             &delay_profiles,
             &ctx.tag_ids,
@@ -307,33 +340,35 @@ impl AcquisitionService {
             && !evaluated.iter().any(|r| r.accepted)
             && let Some(ref text_q) = targeted_text_query
         {
-            let mut text_params = query_params.clone();
-            text_params.query = Some(text_q.clone());
-            text_params.supplement_low_yield = false;
-            text_params.imdb_id = None;
-            text_params.tmdb_id = None;
-            text_params.tvdb_id = None;
-            if ctx.item.media_type != "movie" {
-                text_params.season = None;
-                text_params.episode = None;
-                text_params.air_date = None;
-                text_params.absolute_episode = None;
-            }
-            if self
-                .run_fallback_text_search(
-                    &ctx.eligible_indexers,
-                    &text_params,
-                    &eval_env,
-                    &mut seen_hits,
-                    &mut seen_hashes,
-                    &mut evaluated,
-                    &mut indexer_errors,
-                    &mut indexer_telemetry,
-                    persist_telemetry,
-                )
-                .await
-            {
-                query_used = sanitize_indexer_search_query(text_q);
+            let fallback_indexers =
+                ok_fallback_indexers(&ctx.eligible_indexers, &indexer_telemetry);
+            if !fallback_indexers.is_empty() {
+                let mut text_params = query_params.clone();
+                text_params.query = Some(text_q.clone());
+                text_params.supplement_low_yield = false;
+                clear_media_ids(&mut text_params);
+                if ctx.item.media_type != "movie" {
+                    text_params.season = None;
+                    text_params.episode = None;
+                    text_params.air_date = None;
+                    text_params.absolute_episode = None;
+                }
+                if self
+                    .run_fallback_text_search(
+                        &fallback_indexers,
+                        &text_params,
+                        &eval_env,
+                        &mut seen_hits,
+                        &mut seen_hashes,
+                        &mut evaluated,
+                        &mut indexer_errors,
+                        &mut indexer_telemetry,
+                        persist_telemetry,
+                    )
+                    .await
+                {
+                    query_used = sanitize_indexer_search_query(text_q);
+                }
             }
         }
 
@@ -360,15 +395,18 @@ impl AcquisitionService {
                 }
             }
             for alias_title in alias_candidates {
+                let fallback_indexers =
+                    ok_fallback_indexers(&ctx.eligible_indexers, &indexer_telemetry);
+                if fallback_indexers.is_empty() {
+                    break;
+                }
                 let mut alias_params = query_params.clone();
                 alias_params.query = Some(alias_title.clone());
                 alias_params.supplement_low_yield = false;
-                alias_params.imdb_id = None;
-                alias_params.tmdb_id = None;
-                alias_params.tvdb_id = None;
+                clear_media_ids(&mut alias_params);
                 if self
                     .run_fallback_text_search(
-                        &ctx.eligible_indexers,
+                        &fallback_indexers,
                         &alias_params,
                         &eval_env,
                         &mut seen_hits,
@@ -403,6 +441,7 @@ impl AcquisitionService {
             season,
             episode,
             protocol_ranking,
+            auto_cfg.propers_repacks_policy,
         );
 
         let is_movie = ctx.item.media_type == MediaType::Movie.as_str();

@@ -40,6 +40,10 @@ pub struct ScoreContext<'a> {
     /// When `true`, skips evaluating Custom Formats whose profile score is `0` and
     /// `include_when_renaming == false` (hot-path optimization for bulk search/RSS/rollup passes).
     pub skip_unscored_cfs: bool,
+    /// Optional explicit quality tier name (e.g. persisted `media_files.quality_tier`) used in
+    /// place of `resolve_quality_name(&parsed)` so allow-list, rank, and MB/min size checks all
+    /// evaluate against the overridden tier consistently.
+    pub quality_tier_override: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
@@ -97,6 +101,7 @@ pub fn score_release_with_bad_groups(
         seadex_best_bonus: None,
         seadex_preferred_bonus: None,
         skip_unscored_cfs: false,
+        quality_tier_override: None,
     };
     score_release_with_context(raw_title, profile, ruleset, &ctx)
 }
@@ -131,7 +136,12 @@ fn score_parsed_release_owned(
     ruleset: &CompiledRuleset,
     ctx: &ScoreContext<'_>,
 ) -> ReleaseEvaluation {
-    let quality = resolve_quality_name(&parsed);
+    let quality = ctx
+        .quality_tier_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| resolve_quality_name(&parsed));
 
     let mut rejection_reasons = Vec::new();
 

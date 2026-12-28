@@ -12,7 +12,7 @@ use std::time::Instant;
 use futures::future::join_all;
 use marquee_db::entities::indexers;
 use marquee_domain::parser::parse_release_name;
-use marquee_domain::{FreeleechMode, IndexerId};
+use marquee_domain::{FreeleechMode, IndexerId, MediaType};
 use marquee_integrations::http::{
     redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
 };
@@ -32,6 +32,7 @@ impl AcquisitionService {
         &self,
         eligible_indexers: &'a [indexers::Model],
         query_params: &SearchQueryParams,
+        target_media_type: Option<MediaType>,
         persist_telemetry: bool,
     ) -> (
         Vec<(&'a indexers::Model, RawRelease)>,
@@ -51,6 +52,37 @@ impl AcquisitionService {
                 let client = match self.build_indexer_adapter(idx_row) {
                     Ok(c) => {
                         let cached_caps = self.resolve_indexer_caps(idx_row, &c).await;
+                        if let Some(ref caps) = cached_caps {
+                            let unsupported_movie = target_media_type == Some(MediaType::Movie)
+                                && !caps.supports_movies
+                                && !caps.supports_search;
+                            let unsupported_tv = matches!(
+                                target_media_type,
+                                Some(MediaType::Series | MediaType::Anime)
+                            ) && !caps.supports_tv
+                                && !caps.supports_search;
+                            if unsupported_movie || unsupported_tv {
+                                let label = if unsupported_movie {
+                                    "movie"
+                                } else {
+                                    "TV/anime"
+                                };
+                                return (
+                                    Vec::new(),
+                                    None,
+                                    IndexerSearchTelemetry {
+                                        indexer_id: IndexerId::new(idx_row.id),
+                                        indexer_name: idx_row.name.clone(),
+                                        status: "skipped".to_string(),
+                                        result_count: 0,
+                                        latency_ms: 0,
+                                        error: Some(format!(
+                                            "Skipped: indexer capabilities do not support {label} search"
+                                        )),
+                                    },
+                                );
+                            }
+                        }
                         c.with_capabilities(cached_caps)
                     }
                     Err(err) => {
@@ -258,7 +290,8 @@ impl AcquisitionService {
             eval_out.is_upgrade
         };
 
-        let ext_id_match = release_external_id_matches(&env.item_ext_ids, &rel);
+        let ext_id_match =
+            release_external_id_matches(&env.item_ext_ids, &rel, &env.ctx.item.media_type);
         if ext_id_match == Some(false) {
             reasons.push("Release external ID does not match media item".to_string());
         } else if ext_id_match.is_none()
@@ -320,6 +353,7 @@ impl AcquisitionService {
             is_upgrade: is_upgrade_candidate,
             matched_episode_ids: matched_eps,
             is_season_pack,
+            revision: (eval.parsed.revision.real, eval.parsed.revision.version),
         }
     }
 
@@ -337,7 +371,12 @@ impl AcquisitionService {
         persist_telemetry: bool,
     ) -> bool {
         let (extra_hits, extra_errors, extra_telemetry) = self
-            .query_eligible_indexers(eligible_indexers, params, persist_telemetry)
+            .query_eligible_indexers(
+                eligible_indexers,
+                params,
+                eval_env.target_media_type,
+                persist_telemetry,
+            )
             .await;
         indexer_errors.extend(extra_errors);
         for extra in extra_telemetry {

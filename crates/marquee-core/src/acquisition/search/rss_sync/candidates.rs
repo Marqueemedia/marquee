@@ -10,7 +10,9 @@ use std::collections::HashMap;
 
 use marquee_db::entities::{episodes, indexers};
 use marquee_domain::parser::parse_release_name;
-use marquee_domain::{DownloadProtocol, FreeleechMode, IndexerId, MediaType, VersionTargetId};
+use marquee_domain::{
+    DownloadProtocol, FreeleechMode, IndexerId, MediaType, PropersRepacksPolicy, VersionTargetId,
+};
 use marquee_integrations::indexers::RawRelease;
 
 use super::state::{RssLazyCache, RssSyncState};
@@ -42,6 +44,7 @@ pub(super) struct RssCandidateGrab {
     pub(super) preferred_size_delta_tenths: Option<u32>,
     pub(super) is_freeleech: bool,
     pub(super) seeders: Option<i32>,
+    pub(super) revision: (u8, u8),
     pub(super) grab_req: GrabReleaseRequest,
 }
 
@@ -66,8 +69,9 @@ impl AcquisitionService {
             return Ok(());
         }
         let parsed = parse_release_name(&rel.title);
+        let looks_like_tv = looks_like_tv_release(&parsed, &rel.categories);
         let mut candidate_item_ids = state.catalog.find_by_title(&parsed.title);
-        let ext_matched_ids = state.catalog.ext_lookup.find_matches(rel);
+        let ext_matched_ids = state.catalog.ext_lookup.find_matches(rel, looks_like_tv);
         candidate_item_ids.extend(ext_matched_ids.iter().copied());
         if candidate_item_ids.is_empty() {
             return Ok(());
@@ -79,7 +83,6 @@ impl AcquisitionService {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let looks_like_tv = looks_like_tv_release(&parsed, &rel.categories);
         for item_id in candidate_item_ids {
             let Some(item_targets) = state.targets_by_item.get(&item_id) else {
                 continue;
@@ -311,6 +314,7 @@ impl AcquisitionService {
                     preferred_size_delta_tenths: eval_out.eval.preferred_size_delta_tenths,
                     is_freeleech: rel.is_freeleech,
                     seeders: rel.seeders,
+                    revision: (parsed.revision.real, parsed.revision.version),
                     grab_req,
                 });
             }
@@ -323,8 +327,14 @@ impl AcquisitionService {
 pub(super) fn sort_rss_candidates(
     candidates: &mut [RssCandidateGrab],
     prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
+    propers_repacks_policy: PropersRepacksPolicy,
 ) {
     candidates.sort_by(|a, b| {
+        let rev_cmp = if propers_repacks_policy != PropersRepacksPolicy::DoNotPrefer {
+            b.revision.cmp(&a.revision)
+        } else {
+            std::cmp::Ordering::Equal
+        };
         b.prefers_protocol_override
             .cmp(&a.prefers_protocol_override)
             .then_with(|| b.is_season_pack.cmp(&a.is_season_pack))
@@ -334,6 +344,7 @@ pub(super) fn sort_rss_candidates(
                     .cmp(&b.quality_rank.unwrap_or(usize::MAX))
             })
             .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
+            .then(rev_cmp)
             .then_with(|| {
                 a.preferred_size_delta_tenths
                     .unwrap_or(u32::MAX)
@@ -384,6 +395,7 @@ mod tests {
             preferred_size_delta_tenths: Some(5),
             is_freeleech: false,
             seeders: Some(seeders),
+            revision: (0, 0),
             grab_req: GrabReleaseRequest {
                 version_target_id: VersionTargetId::new(target_id),
                 episode_ids: Vec::new(),
@@ -410,7 +422,7 @@ mod tests {
             cands.push(mk(i, i % 5 == 0, i % 2 == 0, (i % 3) as i32, (i % 7) as i32));
         }
         let fl_map = HashMap::new();
-        sort_rss_candidates(&mut cands, &fl_map);
+        sort_rss_candidates(&mut cands, &fl_map, PropersRepacksPolicy::DoNotPrefer);
         assert!(cands[0].prefers_protocol_override);
         assert!(
             cands
@@ -419,7 +431,7 @@ mod tests {
         );
 
         let mut prio_tie = vec![mk(1, false, false, 10, 500), mk(2, false, false, 1, 5)];
-        sort_rss_candidates(&mut prio_tie, &fl_map);
+        sort_rss_candidates(&mut prio_tie, &fl_map, PropersRepacksPolicy::DoNotPrefer);
         assert_eq!(prio_tie[0].target_id, 2);
     }
 }

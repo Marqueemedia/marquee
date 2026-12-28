@@ -20,7 +20,8 @@ use crate::quality::{QualityService, profile_view_to_domain};
 
 #[derive(Debug, Default)]
 pub(in crate::acquisition::search) struct ItemExternalIds {
-    pub(super) tmdb_ids: Vec<i32>,
+    pub(super) tmdb_movie_ids: Vec<i32>,
+    pub(super) tmdb_tv_ids: Vec<i32>,
     pub(super) tvdb_ids: Vec<i32>,
     pub(super) imdb_ids: Vec<String>,
 }
@@ -30,9 +31,14 @@ impl ItemExternalIds {
         let mut out = Self::default();
         for ext in rows {
             match ext.provider.as_str() {
-                "tmdb_movie" | "tmdb_tv" => {
+                "tmdb_movie" => {
                     if let Ok(v) = ext.external_id.trim().parse::<i32>() {
-                        out.tmdb_ids.push(v);
+                        out.tmdb_movie_ids.push(v);
+                    }
+                }
+                "tmdb_tv" => {
+                    if let Ok(v) = ext.external_id.trim().parse::<i32>() {
+                        out.tmdb_tv_ids.push(v);
                     }
                 }
                 "tvdb" => {
@@ -54,18 +60,40 @@ impl ItemExternalIds {
 
 #[derive(Debug, Default)]
 pub(in crate::acquisition::search) struct ExternalIdLookup {
-    pub(super) tmdb: HashMap<i32, Vec<i64>>,
+    pub(super) tmdb_movie: HashMap<i32, Vec<i64>>,
+    pub(super) tmdb_tv: HashMap<i32, Vec<i64>>,
     pub(super) tvdb: HashMap<i32, Vec<i64>>,
     pub(super) imdb: HashMap<String, Vec<i64>>,
 }
 
 impl ExternalIdLookup {
-    pub(in crate::acquisition::search) fn find_matches(&self, rel: &RawRelease) -> HashSet<i64> {
+    pub(in crate::acquisition::search) fn find_matches(
+        &self,
+        rel: &RawRelease,
+        looks_like_tv: bool,
+    ) -> HashSet<i64> {
         let mut out = HashSet::new();
-        if let Some(v) = rel.tmdb_id
-            && let Some(ids) = self.tmdb.get(&v)
-        {
-            out.extend(ids.iter().copied());
+        if let Some(v) = rel.tmdb_id {
+            let has_tv_cat = rel.categories.iter().any(|c| (5000..6000).contains(c));
+            let has_movie_cat = rel.categories.iter().any(|c| (2000..3000).contains(c));
+            let is_tv_typed = (has_tv_cat && !has_movie_cat) || looks_like_tv || rel.tvdb_id.is_some();
+            let is_movie_typed = has_movie_cat && !has_tv_cat;
+            if is_tv_typed && !is_movie_typed {
+                if let Some(ids) = self.tmdb_tv.get(&v) {
+                    out.extend(ids.iter().copied());
+                }
+            } else if is_movie_typed && !is_tv_typed {
+                if let Some(ids) = self.tmdb_movie.get(&v) {
+                    out.extend(ids.iter().copied());
+                }
+            } else {
+                if let Some(ids) = self.tmdb_movie.get(&v) {
+                    out.extend(ids.iter().copied());
+                }
+                if let Some(ids) = self.tmdb_tv.get(&v) {
+                    out.extend(ids.iter().copied());
+                }
+            }
         }
         if let Some(v) = rel.tvdb_id
             && let Some(ids) = self.tvdb.get(&v)
@@ -91,7 +119,11 @@ fn normalize_imdb_id(raw: &str) -> Option<String> {
     Some(digits.to_string())
 }
 
-pub(in crate::acquisition::search) fn release_external_id_matches(item: &ItemExternalIds, rel: &RawRelease) -> Option<bool> {
+pub(in crate::acquisition::search) fn release_external_id_matches(
+    item: &ItemExternalIds,
+    rel: &RawRelease,
+    media_type: &str,
+) -> Option<bool> {
     let mut compared = false;
     let mut any_match = false;
     if let Some(ref raw_imdb) = rel.imdb_id
@@ -103,11 +135,16 @@ pub(in crate::acquisition::search) fn release_external_id_matches(item: &ItemExt
             any_match = true;
         }
     }
+    let tmdb_ids = if media_type == "movie" {
+        &item.tmdb_movie_ids
+    } else {
+        &item.tmdb_tv_ids
+    };
     if let Some(v) = rel.tmdb_id
-        && !item.tmdb_ids.is_empty()
+        && !tmdb_ids.is_empty()
     {
         compared = true;
-        if item.tmdb_ids.contains(&v) {
+        if tmdb_ids.contains(&v) {
             any_match = true;
         }
     }
@@ -207,9 +244,23 @@ pub(in crate::acquisition::search) fn release_title_and_year_matches_item(
         {
             return true;
         }
+        if let Some(py) = parsed.year {
+            let rel_with_parsed_year = format!("{rel_norm} {py}");
+            if rel_with_parsed_year == *t {
+                return true;
+            }
+        }
         if let Some(y) = item_year {
             let with_year = format!("{t} {y}");
             if rel_norm == with_year {
+                return true;
+            }
+            let year_suffix = format!(" {y}");
+            if let Some(stripped) = t.strip_suffix(&year_suffix)
+                && !stripped.is_empty()
+                && parsed.year.is_none_or(|py| py == y)
+                && (rel_norm == stripped || rel_compact == stripped.replace(' ', ""))
+            {
                 return true;
             }
         }
@@ -260,6 +311,22 @@ impl CatalogMatchIndex {
                     .entry(format!("{norm} {y}"))
                     .or_default()
                     .push(item_id);
+                let year_suffix = format!(" {y}");
+                if let Some(stripped) = norm.strip_suffix(&year_suffix)
+                    && !stripped.is_empty()
+                {
+                    let stripped_compact = stripped.replace(' ', "");
+                    if stripped_compact.len() >= 4 {
+                        compact_alias_map
+                            .entry(stripped_compact)
+                            .or_default()
+                            .push(item_id);
+                    }
+                    alias_map
+                        .entry(stripped.to_string())
+                        .or_default()
+                        .push(item_id);
+                }
             }
             let compact = norm.replace(' ', "");
             if compact.len() >= 4 {
@@ -350,8 +417,11 @@ impl CatalogMatchIndex {
             }
             for (iid, rows) in ext_by_item_rows {
                 let parsed_ext = ItemExternalIds::from_rows(&rows);
-                for v in &parsed_ext.tmdb_ids {
-                    ext_lookup.tmdb.entry(*v).or_default().push(iid);
+                for v in &parsed_ext.tmdb_movie_ids {
+                    ext_lookup.tmdb_movie.entry(*v).or_default().push(iid);
+                }
+                for v in &parsed_ext.tmdb_tv_ids {
+                    ext_lookup.tmdb_tv.entry(*v).or_default().push(iid);
                 }
                 for v in &parsed_ext.tvdb_ids {
                     ext_lookup.tvdb.entry(*v).or_default().push(iid);
@@ -439,7 +509,7 @@ pub(in crate::acquisition::search) fn release_matches_item_constraints(
         return false;
     }
     if let Some(ext) = ext
-        && release_external_id_matches(ext, rel) == Some(false)
+        && release_external_id_matches(ext, rel, &item.media_type) == Some(false)
     {
         return false;
     }
@@ -615,5 +685,58 @@ mod tests {
             reason.as_deref().is_some_and(|r| r.contains("1984") && r.contains("2021")),
             "expected year mismatch rejection, got {reason:?}"
         );
+
+        // Year-suffixed TVDB reboot title matches release with stripped parsed.year
+        let dr_who = parse_release_name("Doctor.Who.2005.S01E01.1080p.WEB-DL-GRP");
+        assert!(
+            release_title_and_year_matches_item("series", "Doctor Who (2005)", Some(2005), &[], &dr_who)
+                .is_none()
+        );
+        let dr_who_no_year = parse_release_name("Doctor.Who.S01E01.1080p.WEB-DL-GRP");
+        assert!(
+            release_title_and_year_matches_item(
+                "series",
+                "Doctor Who (2005)",
+                Some(2005),
+                &[],
+                &dr_who_no_year
+            )
+            .is_none()
+        );
+
+        // Separate tmdb_movie vs tmdb_tv ID spaces prevent Movie 1396 colliding with TV 1396
+        let mut lookup = ExternalIdLookup::default();
+        lookup.tmdb_movie.insert(1396, vec![10]);
+        lookup.tmdb_tv.insert(1396, vec![20]);
+        let tv_rel = RawRelease {
+            guid: "g1".into(),
+            title: "Breaking.Bad.S01E01.1080p.WEB-DL".into(),
+            download_url: "https://tracker.example/dl/1".into(),
+            info_url: None,
+            protocol: marquee_domain::DownloadProtocol::Torrent,
+            size_bytes: None,
+            seeders: None,
+            leechers: None,
+            peers: None,
+            grabs: None,
+            info_hash: None,
+            imdb_id: None,
+            tmdb_id: Some(1396),
+            tvdb_id: None,
+            published_at: None,
+            age_hours: None,
+            is_freeleech: false,
+            download_volume_factor: None,
+            language: None,
+            categories: vec![],
+            flags: vec![],
+        };
+        let tv_hits = lookup.find_matches(&tv_rel, true);
+        assert!(tv_hits.contains(&20) && !tv_hits.contains(&10));
+        let movie_ext = ItemExternalIds {
+            tmdb_movie_ids: vec![1396],
+            ..Default::default()
+        };
+        assert_eq!(release_external_id_matches(&movie_ext, &tv_rel, "series"), None);
     }
 }

@@ -1208,6 +1208,59 @@ use crate::quality::{CustomFormat, FormatCondition, default_all_tiers};
             .iter()
             .find(|t| t.name == "WEBDL-1080p")
             .unwrap();
+        assert_eq!(tier.min_mb_per_min, Some(10.0));
+        assert_eq!(tier.max_mb_per_min, Some(50.0));
+
+        // Explicit quality_tier_override evaluates size bounds against the overridden tier,
+        // not the filename's parsed tier.
+        let mut override_profile = profile.clone();
+        override_profile.simple_config = None;
+        for q in &mut override_profile.qualities {
+            if q.name == "SD" {
+                q.allowed = true;
+                q.max_mb_per_min = Some(40.0);
+            } else if q.name == "Remux-1080p" {
+                q.allowed = true;
+                q.min_mb_per_min = Some(100.0);
+                q.max_mb_per_min = Some(400.0);
+            }
+        }
+        let remux_eval = score_release_with_context(
+            "Dune (2021).mkv",
+            &override_profile,
+            &rs,
+            &ScoreContext {
+                size_bytes: Some(25 * 1024 * 1024 * 1024),
+                runtime_mins: Some(120),
+                quality_tier_override: Some("Remux-1080p"),
+                ..Default::default()
+            },
+        );
+        assert!(
+            remux_eval.accepted,
+            "Remux-1080p override must not keep SD max_mb_per_min rejection: {:?}",
+            remux_eval.rejection_reasons
+        );
+        assert_eq!(remux_eval.quality, "Remux-1080p");
+
+        // Built-in dual_audio Anime Simple preset with prefer_seadex targets 2000 + seadex_best_bonus.
+        let dual_audio_profile = QualityProfile {
+            simple_config: Some(SimpleProfileConfig {
+                enabled: true,
+                prefer_seadex: true,
+                anime_preset: Some("dual_audio".to_string()),
+                ..Default::default()
+            }),
+            ..profile.clone()
+        };
+        assert_eq!(
+            dual_audio_profile.effective_cutoff_format_score_with_seadex_bonus(true, Some(2000)),
+            4000
+        );
+        assert_eq!(
+            dual_audio_profile.effective_cutoff_format_score_with_seadex_bonus(false, Some(2000)),
+            2000
+        );
         if let (Some(mn), Some(mx)) = (tier.min_mb_per_min, tier.max_mb_per_min) {
             assert!(mn <= mx, "inverted bounds after global clamping: {mn}..{mx}");
         }

@@ -443,6 +443,7 @@ impl AcquisitionService {
             seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
             seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
             skip_unscored_cfs: true,
+            quality_tier_override: None,
         };
         let cand_eval = marquee_domain::quality::score_release_with_context(
             &row.release_title,

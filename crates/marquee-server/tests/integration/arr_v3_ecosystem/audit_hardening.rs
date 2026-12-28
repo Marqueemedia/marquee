@@ -1595,6 +1595,7 @@ async fn arr_v3_slice2c_release_strict_ids_indexer_cache_bulk_queue_and_audit() 
                 is_upgrade: false,
                 matched_episode_ids: vec![],
                 is_season_pack: false,
+                revision: (0, 0),
             }],
         )
         .await;

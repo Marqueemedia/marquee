@@ -87,6 +87,9 @@ pub struct EvaluatedReleaseView {
     pub is_upgrade: bool,
     pub matched_episode_ids: Vec<EpisodeId>,
     pub is_season_pack: bool,
+    /// Release proper/repack `(real, version)` rank used internally for `PropersRepacksPolicy` tiebreaking.
+    #[serde(skip_serializing)]
+    pub revision: (u8, u8),
 }
 
 #[derive(Debug, Clone, Serialize)]

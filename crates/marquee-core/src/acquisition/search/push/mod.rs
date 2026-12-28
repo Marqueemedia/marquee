@@ -410,7 +410,7 @@ impl AcquisitionService {
             )]);
         }
 
-        let ext_matched_ids = scope.catalog.ext_lookup.find_matches(&raw_rel);
+        let ext_matched_ids = scope.catalog.ext_lookup.find_matches(&raw_rel, looks_like_tv);
         let mut candidate_item_ids: BTreeSet<i64> = if !ext_matched_ids.is_empty() {
             ext_matched_ids.iter().copied().collect()
         } else {

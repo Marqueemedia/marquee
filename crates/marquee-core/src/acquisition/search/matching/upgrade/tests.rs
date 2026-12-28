@@ -555,3 +555,107 @@ fn score_media_file_updates_quality_allowed_when_persisted_tier_overrides_clean_
         "persisted Bluray-1080p clean filename must not loop as disallowed HDTV-1080p"
     );
 }
+
+#[test]
+fn score_media_file_remux_override_applies_remux_size_bounds_without_downgrading() {
+    let mut qualities = default_all_tiers(true);
+    for q in &mut qualities {
+        if q.name == "WEBDL-1080p" {
+            q.max_mb_per_min = Some(137.3);
+        } else if q.name == "Remux-1080p" {
+            q.min_mb_per_min = Some(100.0);
+            q.max_mb_per_min = Some(400.0);
+        }
+    }
+    let profile = QualityProfile {
+        id: QualityProfileId::new(10),
+        name: "Movies".to_string(),
+        media_type: "movie".to_string(),
+        language: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "Remux-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities,
+        format_scores: BTreeMap::new(),
+        source: "custom".to_string(),
+        external_id: None,
+        simple_config: None,
+    };
+    let ruleset = CompiledRuleset::default();
+    let mut on_disk = make_media_file(2, "Dune (2021).mkv", 25 * 1024 * 1024 * 1024);
+    on_disk.resolution = Some("1080p".to_string());
+    on_disk.quality_source = None;
+    on_disk.quality_tier = Some("Remux-1080p".to_string());
+    let cand = score_release_with_context(
+        "Dune.2021.1080p.WEB-DL-GRP",
+        &profile,
+        &ruleset,
+        &ScoreContext {
+            size_bytes: Some(8 * 1024 * 1024 * 1024),
+            runtime_mins: Some(120),
+            ..Default::default()
+        },
+    );
+    let (ok, is_upg, _) = evaluate_upgrade_over_target(
+        &cand,
+        &UpgradeTargetContext {
+            matched_ep_ids: &[],
+            existing_files: &[on_disk],
+            file_ep_map: &HashMap::new(),
+            target_ep_mon: &HashMap::new(),
+            runtime_mins: Some(120),
+            ep_runtime_by_id: &HashMap::new(),
+            original_language: Some("en"),
+            release_year: Some(2021),
+            community_bad_groups: &[],
+            seadex_entry: None,
+            seadex_best_bonus: None,
+            seadex_preferred_bonus: None,
+            profile: &profile,
+            ruleset: &ruleset,
+            propers_repacks_policy: PropersRepacksPolicy::PreferAndUpgrade,
+        },
+    );
+    assert!(
+        !ok && !is_upg,
+        "25 GiB Remux-1080p file must not be downgraded to WEB-DL by stale WEBDL max_mb_per_min"
+    );
+}
+
+#[test]
+fn looks_like_tv_release_detects_anime_absolute_episode_and_partial_xem_keeps_unmapped_eps() {
+    let parsed_anime = marquee_domain::parser::parse_release_name(
+        "[SubsPlease] Trigun - 05 (1080p) [A1B2C3D4].mkv",
+    );
+    assert!(super::looks_like_tv_release(&parsed_anime, &[]));
+
+    let make_ep = |id: i64, abs_n: i32, scene_abs: Option<i32>| episodes::Model {
+        id,
+        media_item_id: 1,
+        season_id: 1,
+        season_number: 1,
+        episode_number: abs_n,
+        absolute_number: Some(abs_n),
+        scene_season_number: None,
+        scene_episode_number: None,
+        scene_absolute_number: scene_abs,
+        tvdb_id: None,
+        title: None,
+        overview: None,
+        air_date: None,
+        air_timestamp: None,
+        runtime_mins: None,
+    };
+    let eps = vec![
+        make_ep(1, 1, None),
+        make_ep(2, 2, None),
+        make_ep(3, 3, Some(4)),
+    ];
+    let batch = marquee_domain::parser::parse_release_name("[Group] Anime 01-04 [1080p]");
+    let (matched, is_pack) = match_release_to_item_episodes("anime", &batch, &eps);
+    let ids: Vec<i64> = matched.into_iter().map(|e| e.as_i64()).collect();
+    assert!(is_pack);
+    assert_eq!(ids, vec![1, 2, 3]);
+}

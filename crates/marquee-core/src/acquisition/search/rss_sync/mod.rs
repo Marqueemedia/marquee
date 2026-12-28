@@ -203,7 +203,11 @@ impl AcquisitionService {
             }
         }
 
-        sort_rss_candidates(&mut candidates, &state.prefer_freeleech_map);
+        sort_rss_candidates(
+            &mut candidates,
+            &state.prefer_freeleech_map,
+            state.propers_repacks_policy,
+        );
 
         let mut covered_movies: HashSet<i64> = HashSet::new();
         let mut covered_target_eps: HashSet<(i64, i64)> = HashSet::new();

@@ -137,7 +137,7 @@ mod tests {
             simple_config: Some(dual_cfg.clone()),
             ..base.clone()
         };
-        assert_eq!(anime_prof.effective_cutoff_format_score(), 3000);
+        assert_eq!(anime_prof.effective_cutoff_format_score(), 5000);
 
         let dual_no_seadex = QualityProfile {
             cutoff_quality: "Bluray-1080p".to_string(),

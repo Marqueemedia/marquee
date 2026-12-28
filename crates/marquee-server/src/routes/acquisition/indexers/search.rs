@@ -73,6 +73,12 @@ async fn search_indexers(
             "episode must be non-negative",
         ));
     }
+    if body.episode.is_some() && body.season.is_none() {
+        return Err(ApiError::validation(
+            "season",
+            "season is required when episode is specified",
+        ));
+    }
     if let Some(ref query) = body.query_override {
         if query.chars().any(char::is_control) || query.chars().count() > MAX_QUERY_OVERRIDE_LEN {
             return Err(ApiError::validation(

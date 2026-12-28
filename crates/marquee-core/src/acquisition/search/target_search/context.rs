@@ -208,6 +208,30 @@ impl AcquisitionService {
                 });
                 continue;
             }
+            if matches!(idx.protocol.as_str(), "newznab" | "torznab") {
+                let cats: Vec<i32> = serde_json::from_str(&idx.categories_json).unwrap_or_default();
+                if !cats.is_empty() {
+                    let compatible = if item.media_type == "movie" {
+                        cats.iter().any(|&c| (2000..3000).contains(&c) || c >= 100_000)
+                    } else {
+                        cats.iter().any(|&c| (5000..6000).contains(&c) || c >= 100_000)
+                    };
+                    if !compatible {
+                        skipped_telemetry.push(IndexerSearchTelemetry {
+                            indexer_id: IndexerId::new(idx.id),
+                            indexer_name: idx.name,
+                            status: "skipped".to_string(),
+                            result_count: 0,
+                            latency_ms: 0,
+                            error: Some(format!(
+                                "Skipped: configured categories do not include '{}' releases",
+                                item.media_type
+                            )),
+                        });
+                        continue;
+                    }
+                }
+            }
             tag_matched_indexers.push(idx);
         }
 

@@ -16,8 +16,8 @@ use marquee_db::entities::{episodes, media_files};
 use marquee_db::rollups::parse_file_with_metadata;
 use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::{
-    QualityProfile, ReleaseEvaluation, ScoreContext, effective_quality_rank,
-    is_upgrade_with_policy, score_parsed_release_with_context, score_release_with_context,
+    QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade_with_policy,
+    score_parsed_release_with_context, score_release_with_context,
 };
 use marquee_domain::{EpisodeId, PropersRepacksPolicy};
 use marquee_integrations::quality_sync::{SeaDexEntry, match_release_to_seadex};
@@ -46,19 +46,19 @@ pub(crate) fn match_release_to_item_episodes(
         };
 
         if !ep_nums.is_empty() {
-            let mut scene_matched = BTreeSet::new();
+            // Apply scene-first precedence per episode number so partial TheXEM mappings
+            // never drop unmapped episodes in a multi-episode release.
             for &ep_num in &ep_nums {
+                let mut scene_for_ep = Vec::new();
                 for ep in item_episodes {
                     if ep.scene_season_number == Some(s) && ep.scene_episode_number == Some(ep_num)
                     {
-                        scene_matched.insert(ep.id);
+                        scene_for_ep.push(ep.id);
                     }
                 }
-            }
-            if !scene_matched.is_empty() {
-                matched = scene_matched;
-            } else {
-                for &ep_num in &ep_nums {
+                if !scene_for_ep.is_empty() {
+                    matched.extend(scene_for_ep);
+                } else {
                     for ep in item_episodes {
                         if ep.season_number == s && ep.episode_number == ep_num {
                             matched.insert(ep.id);
@@ -114,18 +114,18 @@ pub(crate) fn match_release_to_item_episodes(
             if abs_end > abs_start || parsed.is_batch {
                 is_season_pack = true;
             }
-            let mut scene_matched = BTreeSet::new();
+            // Apply scene-first precedence per absolute number so partial TheXEM mappings
+            // never drop unmapped episodes from an anime batch release.
             for abs_num in abs_start..=abs_end {
+                let mut scene_for_abs = Vec::new();
                 for ep in item_episodes {
                     if ep.scene_absolute_number == Some(abs_num) {
-                        scene_matched.insert(ep.id);
+                        scene_for_abs.push(ep.id);
                     }
                 }
-            }
-            if !scene_matched.is_empty() {
-                matched = scene_matched;
-            } else {
-                for abs_num in abs_start..=abs_end {
+                if !scene_for_abs.is_empty() {
+                    matched.extend(scene_for_abs);
+                } else {
                     for ep in item_episodes {
                         if ep.absolute_number == Some(abs_num) {
                             matched.insert(ep.id);
@@ -219,6 +219,7 @@ pub(in crate::acquisition::search) fn candidate_eval_for_upgrade<'a>(
         seadex_best_bonus,
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
+        quality_tier_override: None,
     };
     let mut eval = score_release_with_context(raw_title, profile, ruleset, &ctx);
     eval.accepted = base_eval.accepted;
@@ -248,6 +249,18 @@ fn score_media_file(
     // quality_tier) so clean filenames like `Movie (2024).mkv` are not downgraded as SD.
     let parsed = parse_file_with_metadata(f);
     let seadex_match = seadex_entry.and_then(|entry| match_release_to_seadex(entry, None, &parsed));
+    let quality_tier_override = f
+        .quality_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tier| {
+            profile
+                .qualities
+                .iter()
+                .find(|q| q.name.eq_ignore_ascii_case(tier))
+                .map(|q| q.name.as_str())
+        });
     let ctx = ScoreContext {
         size_bytes: override_size_bytes
             .or_else(|| u64::try_from(f.size_bytes).ok().filter(|&s| s > 0)),
@@ -260,42 +273,9 @@ fn score_media_file(
         seadex_best_bonus,
         seadex_preferred_bonus,
         skip_unscored_cfs: true,
+        quality_tier_override,
     };
-    let mut eval = score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx);
-    if let Some(tier) = f
-        .quality_tier
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(q_item) = profile
-            .qualities
-            .iter()
-            .find(|q| q.name.eq_ignore_ascii_case(tier))
-    {
-        let tier_changed = !eval.quality.eq_ignore_ascii_case(&q_item.name);
-        eval.quality = q_item.name.clone();
-        eval.quality_rank = effective_quality_rank(&profile.qualities, &q_item.name);
-        if tier_changed {
-            eval.quality_allowed = q_item.allowed;
-            if q_item.allowed {
-                eval.rejection_reasons
-                    .retain(|r| !r.contains("is not allowed in profile"));
-            } else {
-                let msg = format!(
-                    "Quality '{}' is not allowed in profile '{}'",
-                    q_item.name, profile.name
-                );
-                if !eval.rejection_reasons.contains(&msg) {
-                    eval.rejection_reasons.push(msg);
-                }
-            }
-            eval.accepted = eval.rejection_reasons.is_empty();
-        } else if !q_item.allowed {
-            eval.quality_allowed = false;
-            eval.accepted = false;
-        }
-    }
-    eval
+    score_parsed_release_with_context(name, &parsed, profile, ruleset, &ctx)
 }
 
 fn pick_best_eval<'a>(
@@ -523,6 +503,7 @@ pub(in crate::acquisition::search) fn looks_like_tv_release(
     if parsed.season.is_some()
         || parsed.episode.is_some()
         || !parsed.episodes.is_empty()
+        || parsed.absolute_episode.is_some()
         || parsed.air_date.is_some()
         || parsed.is_batch
     {
