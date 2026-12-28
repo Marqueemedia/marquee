@@ -22,6 +22,7 @@ use super::discovery::clean_opt_len_str;
 use super::target_scan::TargetScanContext;
 use super::types::TargetScanReport;
 
+#[derive(Clone)]
 pub(super) struct PendingScanFile {
     pub(super) relative_path: String,
     pub(super) size_bytes: i64,

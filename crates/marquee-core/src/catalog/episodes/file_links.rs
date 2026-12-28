@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     episodes, media_file_episodes, media_files, media_items, version_targets,
 };
@@ -49,7 +50,7 @@ impl CatalogService {
 
         let media_item_id = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let unique_ep_ids = unique_ep_ids.clone();
                 Box::pin(async move {
                     let file = media_files::Entity::find_by_id(file_id.as_i64())
@@ -59,6 +60,7 @@ impl CatalogService {
                             CoreError::NotFound(format!("Media file {file_id} not found"))
                         })?;
                     let target = version_targets::Entity::find_by_id(file.version_target_id)
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {

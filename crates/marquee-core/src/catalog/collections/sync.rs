@@ -55,9 +55,9 @@ impl CatalogService {
         }
         let now = Utc::now().fixed_offset();
 
-        let cid = self
+        let (cid, deferred_artwork) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let tmdb_id = input.tmdb_id;
                 let overview_in = input.overview.clone();
                 let parts_in = validated_parts.clone();
@@ -65,14 +65,27 @@ impl CatalogService {
                 let poster_url = poster_url.clone();
                 let backdrop_url = backdrop_url.clone();
                 Box::pin(async move {
-                    let lock_key = format!("catalog:collection:{tmdb_id}");
-                    marquee_db::acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+                    let pre_cid: Option<i64> = collections::Entity::find()
+                        .select_only()
+                        .column(collections::Column::Id)
+                        .filter(collections::Column::TmdbId.eq(tmdb_id))
+                        .into_tuple::<i64>()
+                        .one(tx)
+                        .await?;
+                    let mut advisory_keys = vec![format!("catalog:collection:{tmdb_id}")];
+                    if let Some(id) = pre_cid {
+                        advisory_keys.push(crate::artwork::collection_artwork_lock_key(id));
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
                     let overview = clean_opt_text(overview_in);
 
                     let existing = collections::Entity::find()
                         .filter(collections::Column::TmdbId.eq(tmdb_id))
                         .one(tx)
                         .await?;
+                    let is_new_col = existing.is_none();
                     let col_row = if let Some(col) = existing {
                         let mut active: collections::ActiveModel = col.into();
                         active.title = Set(title);
@@ -106,14 +119,19 @@ impl CatalogService {
                         .await?
                     };
                     let cid = col_row.id;
-                    let _ = crate::artwork::sync_collection_artwork_in_tx(
-                        tx,
-                        cid,
-                        col_row.poster_url.as_deref(),
-                        col_row.backdrop_url.as_deref(),
-                        now,
-                    )
-                    .await?;
+                    let deferred_artwork = if is_new_col || pre_cid == Some(cid) {
+                        let _ = crate::artwork::sync_collection_artwork_unlocked_tx(
+                            tx,
+                            cid,
+                            col_row.poster_url.as_deref(),
+                            col_row.backdrop_url.as_deref(),
+                            now,
+                        )
+                        .await?;
+                        None
+                    } else {
+                        Some((cid, col_row.poster_url.clone(), col_row.backdrop_url.clone()))
+                    };
 
                     // Resolve matching movies already in the catalog by tmdb_movie ID.
                     let part_ids_str: Vec<String> = parts_in
@@ -243,10 +261,30 @@ impl CatalogService {
                         }
                     }
 
-                    Ok::<_, CoreError>(CollectionId::new(cid))
+                    Ok::<_, CoreError>((CollectionId::new(cid), deferred_artwork))
                 })
             })
             .await?;
+
+        if let Some((col_id, poster, backdrop)) = deferred_artwork {
+            self.db
+                .write_tx_retry(|tx| {
+                    let poster = poster.clone();
+                    let backdrop = backdrop.clone();
+                    Box::pin(async move {
+                        let _ = crate::artwork::sync_collection_artwork_in_tx(
+                            tx,
+                            col_id,
+                            poster.as_deref(),
+                            backdrop.as_deref(),
+                            now,
+                        )
+                        .await?;
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+        }
 
         self.notify_artwork_pending();
         self.get_collection(cid).await

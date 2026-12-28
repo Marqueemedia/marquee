@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use chrono::Utc;
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     libraries, media_request_seasons, media_requests, quality_profiles, root_folders,
     version_targets,
@@ -209,13 +210,14 @@ impl RequestService {
                 let now = Utc::now().fixed_offset();
                 let transitioned_to_failed = self
                     .db
-                    .write_tx(|tx| {
+                    .write_tx_retry(|tx| {
                         let reason = reason.clone();
                         Box::pin(async move {
                             let lock_key = format!("marquee:req:id:{}", request_id.as_i64());
                             marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
                             if let Some(row) =
                                 media_requests::Entity::find_by_id(request_id.as_i64())
+                                    .lock_exclusive_pg(tx)
                                     .one(tx)
                                     .await?
                             {
@@ -441,13 +443,30 @@ impl RequestService {
         let now = Utc::now().fixed_offset();
         let (final_status, sibling_events) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     let lock_key = format!("marquee:req:id:{req_id}");
                     marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
 
-                    let Some(row) = media_requests::Entity::find_by_id(req_id).one(tx).await?
-                    else {
+                    // Canonical PG lock order: advisory lock -> version_targets (FOR SHARE) ->
+                    // media_requests (ORDER BY id ASC FOR UPDATE) BEFORE updating req_id & reconciling.
+                    let _ = version_targets::Entity::find_by_id(target_id.as_i64())
+                        .lock_shared_pg(tx)
+                        .one(tx)
+                        .await?;
+                    let locked_requests = media_requests::Entity::find()
+                        .filter(
+                            sea_orm::Condition::any()
+                                .add(media_requests::Column::Id.eq(req_id))
+                                .add(
+                                    media_requests::Column::VersionTargetId.eq(target_id.as_i64()),
+                                ),
+                        )
+                        .order_by_asc(media_requests::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .all(tx)
+                        .await?;
+                    let Some(row) = locked_requests.into_iter().find(|r| r.id == req_id) else {
                         return Err(CoreError::NotFound(format!("Request {req_id} not found")));
                     };
                     let current = RequestStatus::from_str(&row.status)?;

@@ -10,8 +10,10 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use marquee_db::PgLockExt;
-use marquee_db::entities::{activity_history, media_file_episodes, media_files, version_targets};
+use marquee_db::entities::{
+    activity_history, libraries, media_file_episodes, media_files, version_targets,
+};
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{
@@ -79,6 +81,44 @@ impl ImportService {
                 let input = input.clone();
                 let target_hooks = target_hooks.clone();
                 Box::pin(async move {
+                    // Canonical PG lock order: single upfront outbox dedup advisory lock batch ->
+                    // libraries (sorted FOR SHARE) -> version_targets (sorted FOR UPDATE).
+                    let old_refresh_dk = input
+                        .old_refresh_path_str
+                        .as_deref()
+                        .map(|p| hash_dedup_key("ms_refresh:delete", p));
+                    let mut advisory_keys = Vec::new();
+                    if let Some(ref dk) = old_refresh_dk
+                        && let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                            OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                            Some(dk.as_str()),
+                        )
+                    {
+                        advisory_keys.push(lk);
+                    }
+                    if let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                        OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                        Some(input.refresh_dedup_key.as_str()),
+                    ) {
+                        advisory_keys.push(lk);
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+
+                    let mut lock_lib_ids = vec![input.old_library_id, input.library_id];
+                    if let Some((new_lib_id, _, _, _, _, _)) = input.reloc_tx_info {
+                        lock_lib_ids.push(new_lib_id);
+                    }
+                    lock_lib_ids.sort_unstable();
+                    lock_lib_ids.dedup();
+                    let _ = libraries::Entity::find()
+                        .filter(libraries::Column::Id.is_in(lock_lib_ids))
+                        .order_by_asc(libraries::Column::Id)
+                        .lock_shared_pg(tx)
+                        .all(tx)
+                        .await?;
+
                     let mut lock_target_ids = vec![input.target_id];
                     if let Some((_, _, _, _, _, Some(rep_id))) = input.reloc_tx_info {
                         lock_target_ids.push(rep_id);
@@ -316,12 +356,11 @@ impl ImportService {
                     .await?;
 
                     if let Some(ref old_path_str) = input.old_refresh_path_str {
-                        let old_dedup = hash_dedup_key("ms_refresh:delete", old_path_str);
-                        OutboxDispatcher::enqueue_in_tx_debounced(
+                        OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                dedup_key: Some(old_dedup),
+                                dedup_key: old_refresh_dk,
                                 payload: json!({
                                     "event": "delete",
                                     "library_id": LibraryId::new(input.old_library_id),
@@ -335,7 +374,7 @@ impl ImportService {
                         .await?;
                     }
 
-                    OutboxDispatcher::enqueue_in_tx_debounced(
+                    OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                         tx,
                         OutboxEventInput {
                             topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),

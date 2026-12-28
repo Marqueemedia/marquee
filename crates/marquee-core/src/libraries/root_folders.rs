@@ -136,12 +136,33 @@ impl LibraryService {
 
     pub async fn delete_root_folder(&self, root_folder_id: RootFolderId) -> Result<(), CoreError> {
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
-                    let Some(rf) = root_folders::Entity::find_by_id(root_folder_id.as_i64())
-                        .lock_exclusive_pg(tx)
+                    let Some(rf_peek) = root_folders::Entity::find_by_id(root_folder_id.as_i64())
                         .one(tx)
                         .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Root folder {} not found",
+                            root_folder_id.as_i64()
+                        )));
+                    };
+
+                    // Canonical PG lock order: lock parent `libraries` FOR SHARE, then all
+                    // `root_folders` in that library ORDER BY id ASC FOR UPDATE.
+                    let _ = libraries::Entity::find_by_id(rf_peek.library_id)
+                        .lock_shared_pg(tx)
+                        .one(tx)
+                        .await?;
+                    let locked_rfs = root_folders::Entity::find()
+                        .filter(root_folders::Column::LibraryId.eq(rf_peek.library_id))
+                        .order_by_asc(root_folders::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .all(tx)
+                        .await?;
+                    let Some(rf) = locked_rfs
+                        .into_iter()
+                        .find(|r| r.id == root_folder_id.as_i64())
                     else {
                         return Err(CoreError::NotFound(format!(
                             "Root folder {} not found",

@@ -63,7 +63,7 @@ impl CatalogService {
         let now = Utc::now().fixed_offset();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let input = input.clone();
                 let clean_title = clean_title.clone();
                 let validated_poster = validated_poster.clone();
@@ -71,6 +71,11 @@ impl CatalogService {
                 let clean_aliases = clean_aliases.clone();
                 let clean_genres = clean_genres.clone();
                 Box::pin(async move {
+                    let artwork_changed = validated_poster.is_some() || validated_backdrop.is_some();
+                    if artwork_changed {
+                        let art_lock = crate::artwork::media_artwork_lock_key(id.as_i64());
+                        marquee_db::acquire_tx_advisory_locks(tx, &[art_lock.as_str()]).await?;
+                    }
                     let Some(existing) = media_items::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -135,7 +140,6 @@ impl CatalogService {
                     if let Some(status_opt) = input.status {
                         active.status = Set(clean_status(status_opt.as_deref()));
                     }
-                    let artwork_changed = validated_poster.is_some() || validated_backdrop.is_some();
                     if let Some(poster) = validated_poster {
                         active.poster_url = Set(poster);
                     }
@@ -154,7 +158,7 @@ impl CatalogService {
                     active.updated_at = Set(now);
                     let updated_item = active.update(tx).await.map_err(map_catalog_db_err)?;
                     if artwork_changed {
-                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                        let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
                             tx,
                             updated_item.id,
                             updated_item.poster_url.as_deref(),

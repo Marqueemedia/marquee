@@ -5,7 +5,7 @@
 //! Does *not* own anime XEM/AniList correlation (`episodes::anime_correlation`) or file links.
 //! Invariant: acquires `catalog:media:{id}` lock; chunks inserts <=65/150 rows for SQLite bind safety.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -53,13 +53,29 @@ impl CatalogService {
         };
 
         let now_utc = Utc::now();
-        let summary = self
+        let (summary, deferred_season_artwork) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let seasons_in = seasons_in.clone();
                 let preloaded_ruleset = preloaded_ruleset.clone();
                 Box::pin(async move {
-                    sync_seasons_and_episodes_in_tx(
+                    let existing_season_ids: Vec<i64> = seasons::Entity::find()
+                        .select_only()
+                        .column(seasons::Column::Id)
+                        .filter(seasons::Column::MediaItemId.eq(media_item_id.as_i64()))
+                        .into_tuple::<i64>()
+                        .all(tx)
+                        .await?;
+                    let mut advisory_keys = Vec::with_capacity(1 + existing_season_ids.len());
+                    advisory_keys.push(format!("catalog:media:{}", media_item_id.as_i64()));
+                    for &sid in &existing_season_ids {
+                        advisory_keys.push(crate::artwork::season_artwork_lock_key(sid));
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+                    let prelocked: HashSet<i64> = existing_season_ids.into_iter().collect();
+                    sync_seasons_and_episodes_unlocked_tx(
                         tx,
                         media_item_id,
                         seasons_in,
@@ -67,10 +83,14 @@ impl CatalogService {
                         now_utc,
                         false,
                         false,
+                        &prelocked,
                     )
                     .await
                 })
             })
+            .await?;
+
+        sync_deferred_season_artwork(&self.db, deferred_season_artwork, now_utc.fixed_offset())
             .await?;
 
         self.notify_artwork_pending();
@@ -84,7 +104,46 @@ impl CatalogService {
 
 }
 
-pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
+/// Syncs deferred season artwork rows (for seasons concurrently inserted before this TX acquired
+/// `catalog:media:{id}`) in a dedicated `write_tx_retry` with one upfront sorted advisory lock batch.
+pub(in crate::catalog) async fn sync_deferred_season_artwork(
+    db: &marquee_db::DbPools,
+    deferred: Vec<(i64, Option<String>)>,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(), CoreError> {
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    db.write_tx_retry(|tx| {
+        let deferred = deferred.clone();
+        Box::pin(async move {
+            let lock_keys: Vec<String> = deferred
+                .iter()
+                .map(|(sid, _)| crate::artwork::season_artwork_lock_key(*sid))
+                .collect();
+            let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+            marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
+            for (sid, poster_url) in deferred {
+                let _ = crate::artwork::sync_season_artwork_unlocked_tx(
+                    tx,
+                    sid,
+                    poster_url.as_deref(),
+                    now,
+                )
+                .await?;
+            }
+            Ok::<(), CoreError>(())
+        })
+    })
+    .await
+}
+
+/// Caller must already hold `catalog:media:{media_item_id}` and `media_artwork:season:{sid}`
+/// advisory locks for all season IDs in `prelocked_season_ids`. Any pre-existing season not in
+/// `prelocked_season_ids` (concurrently inserted before lock acquisition) is returned in the
+/// second tuple element for safe post-commit artwork sync via [`sync_deferred_season_artwork`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::catalog) async fn sync_seasons_and_episodes_unlocked_tx(
     tx: &DatabaseTransaction,
     media_item_id: MediaItemId,
     seasons_in: Vec<UpsertSeasonInput>,
@@ -92,7 +151,8 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
     now_utc: DateTime<Utc>,
     prune_missing: bool,
     rescore_files: bool,
-) -> Result<EpisodeSyncSummary, CoreError> {
+    prelocked_season_ids: &HashSet<i64>,
+) -> Result<(EpisodeSyncSummary, Vec<(i64, Option<String>)>), CoreError> {
     let Some(item) = media_items::Entity::find_by_id(media_item_id.as_i64())
         .one(tx)
         .await?
@@ -110,10 +170,6 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
     }
 
     // Coalesce duplicate season_number / episode_number entries in caller input (last wins).
-    // Serialize episode sync for the same media item on PostgreSQL.
-    let lock_key = format!("catalog:media:{}", media_item_id.as_i64());
-    marquee_db::acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
-
     let mut deduped_seasons: BTreeMap<i32, UpsertSeasonInput> = BTreeMap::new();
     for season_in in seasons_in {
         let entry = deduped_seasons
@@ -173,6 +229,7 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
     let mut new_episodes: Vec<episodes::ActiveModel> = Vec::new();
     let mut incoming_season_nums: BTreeSet<i32> = BTreeSet::new();
     let mut incoming_ep_keys: BTreeSet<(i32, i32)> = BTreeSet::new();
+    let mut deferred_season_artwork: Vec<(i64, Option<String>)> = Vec::new();
 
     for season_in in deduped_seasons.into_values() {
         incoming_season_nums.insert(season_in.season_number);
@@ -180,45 +237,50 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
         let next_overview = clean_opt_text(season_in.overview);
         let next_poster = clean_opt_len(season_in.poster_url, MAX_IMAGE_URL_CHARS);
         let next_air_date = clean_opt_len(season_in.air_date, MAX_DATE_CHARS);
-        let season_row = if let Some(existing_s) = season_by_num.remove(&season_in.season_number) {
-            let changed = existing_s.name != next_name
-                || existing_s.overview != next_overview
-                || existing_s.poster_url != next_poster
-                || existing_s.air_date != next_air_date;
-            let current = if changed {
-                let mut active: seasons::ActiveModel = existing_s.into();
-                active.name = Set(next_name);
-                active.overview = Set(next_overview);
-                active.poster_url = Set(next_poster);
-                active.air_date = Set(next_air_date);
-                active.update(tx).await?
+        let (season_row, is_new_season) =
+            if let Some(existing_s) = season_by_num.remove(&season_in.season_number) {
+                let changed = existing_s.name != next_name
+                    || existing_s.overview != next_overview
+                    || existing_s.poster_url != next_poster
+                    || existing_s.air_date != next_air_date;
+                let current = if changed {
+                    let mut active: seasons::ActiveModel = existing_s.into();
+                    active.name = Set(next_name);
+                    active.overview = Set(next_overview);
+                    active.poster_url = Set(next_poster);
+                    active.air_date = Set(next_air_date);
+                    active.update(tx).await?
+                } else {
+                    existing_s
+                };
+                season_by_num.insert(current.season_number, current.clone());
+                (current, false)
             } else {
-                existing_s
+                let inserted = seasons::ActiveModel {
+                    media_item_id: Set(media_item_id.as_i64()),
+                    season_number: Set(season_in.season_number),
+                    name: Set(next_name),
+                    overview: Set(next_overview),
+                    poster_url: Set(next_poster),
+                    air_date: Set(next_air_date),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                season_by_num.insert(inserted.season_number, inserted.clone());
+                (inserted, true)
             };
-            season_by_num.insert(current.season_number, current.clone());
-            current
-        } else {
-            let inserted = seasons::ActiveModel {
-                media_item_id: Set(media_item_id.as_i64()),
-                season_number: Set(season_in.season_number),
-                name: Set(next_name),
-                overview: Set(next_overview),
-                poster_url: Set(next_poster),
-                air_date: Set(next_air_date),
-                ..Default::default()
-            }
-            .insert(tx)
+        if is_new_season || prelocked_season_ids.contains(&season_row.id) {
+            let _ = crate::artwork::sync_season_artwork_unlocked_tx(
+                tx,
+                season_row.id,
+                season_row.poster_url.as_deref(),
+                now_utc.fixed_offset(),
+            )
             .await?;
-            season_by_num.insert(inserted.season_number, inserted.clone());
-            inserted
-        };
-        let _ = crate::artwork::sync_season_artwork_in_tx(
-            tx,
-            season_row.id,
-            season_row.poster_url.as_deref(),
-            now_utc.fixed_offset(),
-        )
-        .await?;
+        } else {
+            deferred_season_artwork.push((season_row.id, season_row.poster_url.clone()));
+        }
         seasons_upserted += 1;
 
         for ep_in in season_in.episodes {
@@ -570,12 +632,15 @@ pub(in crate::catalog) async fn sync_seasons_and_episodes_in_tx(
         targets_recomputed += 1;
     }
 
-    Ok(EpisodeSyncSummary {
-        media_item_id,
-        seasons_upserted,
-        episodes_upserted,
-        target_episodes_added,
-        targets_recomputed,
-    })
+    Ok((
+        EpisodeSyncSummary {
+            media_item_id,
+            seasons_upserted,
+            episodes_upserted,
+            target_episodes_added,
+            targets_recomputed,
+        },
+        deferred_season_artwork,
+    ))
 }
 

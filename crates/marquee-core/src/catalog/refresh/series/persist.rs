@@ -6,13 +6,16 @@
 //! Invariant: publishes merge hook events strictly after `write_tx` commits.
 
 
+use std::collections::HashSet;
+
 use marquee_db::entities::{episodes, media_aliases, media_external_ids, seasons, series_details};
 use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType, SeriesType};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 
 use crate::catalog::CatalogService;
 use crate::catalog::episodes::{
-    apply_anime_episode_correlation_in_tx, sync_seasons_and_episodes_in_tx,
+    apply_anime_episode_correlation_in_tx, sync_deferred_season_artwork,
+    sync_seasons_and_episodes_unlocked_tx,
 };
 use crate::catalog::validation::{
     sync_aliases, sync_credits,
@@ -36,9 +39,10 @@ impl CatalogService {
     ) -> Result<MediaItemId, CoreError> {
         let target_hooks = self.target_hooks.clone();
         let original_id = input.id;
-        let (surviving_id, hook_events) = self
+        let persist_now = input.now;
+        let (surviving_id, hook_events, deferred_season_artwork) = self
             .db
-            .write_tx(move |tx| {
+            .write_tx_retry(move |tx| {
                 let target_hooks = target_hooks.clone();
                 let id = input.id;
                 let existing_mt = input.existing_media_type;
@@ -80,12 +84,33 @@ impl CatalogService {
                         )
                         .await?
                         {
-                            return Ok::<(MediaItemId, Vec<DomainEvent>), CoreError>((
-                                dest_id,
-                                hook_events,
-                            ));
+                            return Ok::<
+                                (MediaItemId, Vec<DomainEvent>, Vec<(i64, Option<String>)>),
+                                CoreError,
+                            >((dest_id, hook_events, Vec::new()));
                         }
                     }
+
+                    // Single upfront advisory lock batch for media item, its artwork slots, and
+                    // all pre-existing committed season artwork slots (after rematch merge check).
+                    let existing_season_ids: Vec<i64> = seasons::Entity::find()
+                        .select_only()
+                        .column(seasons::Column::Id)
+                        .filter(seasons::Column::MediaItemId.eq(id.as_i64()))
+                        .into_tuple::<i64>()
+                        .all(tx)
+                        .await?;
+                    let mut advisory_keys = Vec::with_capacity(2 + existing_season_ids.len());
+                    advisory_keys.push(format!("catalog:media:{}", id.as_i64()));
+                    advisory_keys.push(crate::artwork::media_artwork_lock_key(id.as_i64()));
+                    for &sid in &existing_season_ids {
+                        advisory_keys.push(crate::artwork::season_artwork_lock_key(sid));
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+                    let prelocked_season_ids: HashSet<i64> =
+                        existing_season_ids.into_iter().collect();
 
                     // Only reclaim 0-target ghost owners during explicit rematches so normal
                     // refreshes never delete freshly-upserted or requested 0-target items.
@@ -225,8 +250,9 @@ impl CatalogService {
                         sync_credits(tx, id.as_i64(), &credits).await?;
                     }
 
+                    let mut deferred_season_artwork = Vec::new();
                     if !seasons_input.is_empty() || is_rematch {
-                        sync_seasons_and_episodes_in_tx(
+                        let (_, deferred) = sync_seasons_and_episodes_unlocked_tx(
                             tx,
                             id,
                             seasons_input,
@@ -234,8 +260,10 @@ impl CatalogService {
                             now_utc,
                             full_sync_succeeded && !is_rematch,
                             rescore_files,
+                            &prelocked_season_ids,
                         )
                         .await?;
+                        deferred_season_artwork = deferred;
                     } else if rescore_files {
                         rescore_item_targets_in_tx(tx, id, preloaded_ruleset.clone(), true).await?;
                     }
@@ -254,10 +282,15 @@ impl CatalogService {
                         }
                     }
 
-                    Ok::<(MediaItemId, Vec<DomainEvent>), CoreError>((id, Vec::new()))
+                    Ok::<(MediaItemId, Vec<DomainEvent>, Vec<(i64, Option<String>)>), CoreError>((
+                        id,
+                        Vec::new(),
+                        deferred_season_artwork,
+                    ))
                 })
             })
             .await?;
+        sync_deferred_season_artwork(&self.db, deferred_season_artwork, persist_now).await?;
         for ev in hook_events {
             self.events.publish(ev);
         }

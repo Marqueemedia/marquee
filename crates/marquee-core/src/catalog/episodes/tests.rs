@@ -212,7 +212,7 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
     // S01E02 & S02 removed upstream.
     db.write_tx(|tx| {
         Box::pin(async move {
-            sync_seasons_and_episodes_in_tx(
+            sync_seasons_and_episodes_unlocked_tx(
                 tx,
                 show.id,
                 vec![UpsertSeasonInput {
@@ -239,8 +239,10 @@ async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only
                 Utc::now(),
                 true,
                 false,
+                &std::collections::HashSet::new(),
             )
             .await
+            .map(|(summary, _)| summary)
         })
     })
     .await

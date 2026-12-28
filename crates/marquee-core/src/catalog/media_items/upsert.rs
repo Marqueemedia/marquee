@@ -43,9 +43,9 @@ impl CatalogService {
         let genre_names = normalize_genres(&input.genres);
         let now = Utc::now().fixed_offset();
 
-        let (item_id, was_created) = self
+        let (item_id, was_created, deferred_artwork) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let input = input.clone();
                 let title = title.clone();
                 let sort_title = sort_title.clone();
@@ -55,10 +55,15 @@ impl CatalogService {
                 let aliases = aliases.clone();
                 let genre_names = genre_names.clone();
                 Box::pin(async move {
+                    let pre_resolved =
+                        resolve_existing_item_id(tx, MediaType::Movie, &ext_ids).await?;
                     let mut ext_keys: Vec<String> = ext_ids
                         .iter()
                         .map(|(p, eid)| format!("catalog:ext:{}:{eid}", p.as_str()))
                         .collect();
+                    if let Some(pre_id) = pre_resolved {
+                        ext_keys.push(crate::artwork::media_artwork_lock_key(pre_id));
+                    }
                     ext_keys.sort();
                     ext_keys.dedup();
                     let ext_refs: Vec<&str> = ext_keys.iter().map(String::as_str).collect();
@@ -78,7 +83,7 @@ impl CatalogService {
                         clean_opt_len(input.physical_release_date, MAX_DATE_CHARS);
                     let requested_collection_id = input.collection_id.map(CollectionId::as_i64);
 
-                    let (item_id, created, current_collection_id) =
+                    let (item_id, created, current_collection_id, deferred_artwork) =
                         if let Some(eid) = resolved_id {
                             let existing = media_items::Entity::find_by_id(eid)
                                 .one(tx)
@@ -123,15 +128,20 @@ impl CatalogService {
                             }
                             active.updated_at = Set(now);
                             active.update(tx).await.map_err(map_catalog_db_err)?;
-                            let _ = crate::artwork::sync_media_item_artwork_in_tx(
-                                tx,
-                                eid,
-                                eff_poster.as_deref(),
-                                eff_backdrop.as_deref(),
-                                now,
-                            )
-                            .await?;
-                            (eid, false, eff_col)
+                            let deferred = if pre_resolved == Some(eid) {
+                                let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
+                                    tx,
+                                    eid,
+                                    eff_poster.as_deref(),
+                                    eff_backdrop.as_deref(),
+                                    now,
+                                )
+                                .await?;
+                                None
+                            } else {
+                                Some((eid, eff_poster, eff_backdrop))
+                            };
+                            (eid, false, eff_col, deferred)
                         } else {
                             let inserted = media_items::ActiveModel {
                                 media_type: Set(MediaType::Movie.as_str().to_string()),
@@ -154,7 +164,7 @@ impl CatalogService {
                             .insert(tx)
                             .await
                             .map_err(map_catalog_db_err)?;
-                            let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                            let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
                                 tx,
                                 inserted.id,
                                 poster_url.as_deref(),
@@ -162,7 +172,7 @@ impl CatalogService {
                                 now,
                             )
                             .await?;
-                            (inserted.id, true, requested_collection_id)
+                            (inserted.id, true, requested_collection_id, None)
                         };
 
                     if let Some(existing_md) =
@@ -235,10 +245,30 @@ impl CatalogService {
                             .await?;
                     }
 
-                    Ok::<_, CoreError>((item_id, created))
+                    Ok::<_, CoreError>((item_id, created, deferred_artwork))
                 })
             })
             .await?;
+
+        if let Some((eid, poster, backdrop)) = deferred_artwork {
+            self.db
+                .write_tx_retry(|tx| {
+                    let poster = poster.clone();
+                    let backdrop = backdrop.clone();
+                    Box::pin(async move {
+                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                            tx,
+                            eid,
+                            poster.as_deref(),
+                            backdrop.as_deref(),
+                            now,
+                        )
+                        .await?;
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+        }
 
         self.notify_artwork_pending();
         self.events.publish(DomainEvent::MediaUpdated {
@@ -273,9 +303,9 @@ impl CatalogService {
         let genre_names = normalize_genres(&input.genres);
         let now = Utc::now().fixed_offset();
 
-        let (item_id, was_created) = self
+        let (item_id, was_created, deferred_artwork) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let input = input.clone();
                 let title = title.clone();
                 let sort_title = sort_title.clone();
@@ -285,10 +315,15 @@ impl CatalogService {
                 let aliases = aliases.clone();
                 let genre_names = genre_names.clone();
                 Box::pin(async move {
+                    let pre_resolved =
+                        resolve_existing_item_id(tx, input.media_type, &ext_ids).await?;
                     let mut ext_keys: Vec<String> = ext_ids
                         .iter()
                         .map(|(p, eid)| format!("catalog:ext:{}:{eid}", p.as_str()))
                         .collect();
+                    if let Some(pre_id) = pre_resolved {
+                        ext_keys.push(crate::artwork::media_artwork_lock_key(pre_id));
+                    }
                     ext_keys.sort();
                     ext_keys.dedup();
                     let ext_refs: Vec<&str> = ext_keys.iter().map(String::as_str).collect();
@@ -307,7 +342,7 @@ impl CatalogService {
                     let tmdb_episode_group_id =
                         clean_opt_len(input.tmdb_episode_group_id, MAX_EPISODE_GROUP_CHARS);
 
-                    let (item_id, created) = if let Some(eid) = resolved_id {
+                    let (item_id, created, deferred_artwork) = if let Some(eid) = resolved_id {
                         let existing = media_items::Entity::find_by_id(eid)
                             .one(tx)
                             .await?
@@ -362,15 +397,20 @@ impl CatalogService {
                         }
                         active.updated_at = Set(now);
                         active.update(tx).await.map_err(map_catalog_db_err)?;
-                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
-                            tx,
-                            eid,
-                            eff_poster.as_deref(),
-                            eff_backdrop.as_deref(),
-                            now,
-                        )
-                        .await?;
-                        (eid, false)
+                        let deferred = if pre_resolved == Some(eid) {
+                            let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
+                                tx,
+                                eid,
+                                eff_poster.as_deref(),
+                                eff_backdrop.as_deref(),
+                                now,
+                            )
+                            .await?;
+                            None
+                        } else {
+                            Some((eid, eff_poster, eff_backdrop))
+                        };
+                        (eid, false, deferred)
                     } else {
                         let inserted = media_items::ActiveModel {
                             media_type: Set(input.media_type.as_str().to_string()),
@@ -393,7 +433,7 @@ impl CatalogService {
                         .insert(tx)
                         .await
                         .map_err(map_catalog_db_err)?;
-                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                        let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
                             tx,
                             inserted.id,
                             poster_url.as_deref(),
@@ -401,7 +441,7 @@ impl CatalogService {
                             now,
                         )
                         .await?;
-                        (inserted.id, true)
+                        (inserted.id, true, None)
                     };
 
                     if let Some(existing_sd) =
@@ -453,10 +493,30 @@ impl CatalogService {
                         sync_genres(tx, item_id, &genre_names).await?;
                     }
 
-                    Ok::<_, CoreError>((item_id, created))
+                    Ok::<_, CoreError>((item_id, created, deferred_artwork))
                 })
             })
             .await?;
+
+        if let Some((eid, poster, backdrop)) = deferred_artwork {
+            self.db
+                .write_tx_retry(|tx| {
+                    let poster = poster.clone();
+                    let backdrop = backdrop.clone();
+                    Box::pin(async move {
+                        let _ = crate::artwork::sync_media_item_artwork_in_tx(
+                            tx,
+                            eid,
+                            poster.as_deref(),
+                            backdrop.as_deref(),
+                            now,
+                        )
+                        .await?;
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+        }
 
         self.notify_artwork_pending();
         self.events.publish(DomainEvent::MediaUpdated {

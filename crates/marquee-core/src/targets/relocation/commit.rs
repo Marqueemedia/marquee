@@ -11,14 +11,12 @@ use marquee_domain::{
     LibraryId, QualityProfileId, RootFolderId, RoutingRuleId, VersionTargetId,
 };
 use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
 use marquee_db::entities::{
-    activity_history, media_files,
-    version_target_tags, version_targets,
+    activity_history, libraries, media_files, version_target_tags, version_targets,
 };
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
 
 use crate::error::CoreError;
@@ -70,7 +68,7 @@ impl TargetService {
         let routed_by_override = req.routed_by_rule_id;
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let dest_folder_path = dest_folder_path.clone();
                 let dest_label = dest_label.clone();
                 let dest_edition = dest_edition.clone();
@@ -83,6 +81,65 @@ impl TargetService {
                 let target_hooks = self.target_hooks.clone();
 
                 Box::pin(async move {
+                    let emit_refresh = files_moved > 0 || old_abs_dir_str != new_abs_dir_str;
+                    let old_refresh_dk =
+                        emit_refresh.then(|| hash_dedup_key("ms_refresh:delete", &old_abs_dir_str));
+                    let new_refresh_dk =
+                        emit_refresh.then(|| hash_dedup_key("ms_refresh:import", &new_abs_dir_str));
+                    if emit_refresh {
+                        let mut advisory_keys = Vec::new();
+                        if let Some(ref dk) = old_refresh_dk
+                            && let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                                OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                                Some(dk.as_str()),
+                            )
+                        {
+                            advisory_keys.push(lk);
+                        }
+                        if let Some(ref dk) = new_refresh_dk
+                            && let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                                OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                                Some(dk.as_str()),
+                            )
+                        {
+                            advisory_keys.push(lk);
+                        }
+                        let advisory_refs: Vec<&str> =
+                            advisory_keys.iter().map(String::as_str).collect();
+                        acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+                    }
+
+                    // Canonical PG lock order: advisory locks -> libraries (sorted FOR SHARE) ->
+                    // version_targets (sorted FOR UPDATE) BEFORE sidecar replacement hooks.
+                    let mut lock_lib_ids = vec![old_library_id.as_i64(), dest_lib_id];
+                    lock_lib_ids.sort_unstable();
+                    lock_lib_ids.dedup();
+                    let _ = libraries::Entity::find()
+                        .filter(libraries::Column::Id.is_in(lock_lib_ids))
+                        .order_by_asc(libraries::Column::Id)
+                        .lock_shared_pg(tx)
+                        .all(tx)
+                        .await?;
+
+                    let mut lock_target_ids = vec![target_id];
+                    if let Some(rep_id) = replaced_id {
+                        lock_target_ids.push(rep_id.as_i64());
+                    }
+                    lock_target_ids.sort_unstable();
+                    lock_target_ids.dedup();
+                    let locked_targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::Id.is_in(lock_target_ids))
+                        .order_by_asc(version_targets::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .all(tx)
+                        .await?;
+                    let current = locked_targets
+                        .into_iter()
+                        .find(|t| t.id == target_id)
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("Version target {target_id} not found"))
+                        })?;
+
                     if let Some(ref tids) = clean_tags {
                         verify_tags_exist(tx, tids).await?;
                     }
@@ -104,13 +161,6 @@ impl TargetService {
                             .exec(tx)
                             .await?;
                     }
-
-                    let current = version_targets::Entity::find_by_id(target_id)
-                        .one(tx)
-                        .await?
-                        .ok_or_else(|| {
-                            CoreError::NotFound(format!("Version target {target_id} not found"))
-                        })?;
 
                     let effective_pid = current.quality_profile_id.map(QualityProfileId::new);
                     let profile = match effective_pid {
@@ -206,12 +256,12 @@ impl TargetService {
                     .await?;
 
                     // Dual media-server refresh outbox events when path changed or files moved.
-                    if files_moved > 0 || old_abs_dir_str != new_abs_dir_str {
-                        OutboxDispatcher::enqueue_in_tx_debounced(
+                    if emit_refresh {
+                        OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                dedup_key: Some(hash_dedup_key("ms_refresh:delete", &old_abs_dir_str)),
+                                dedup_key: old_refresh_dk,
                                 payload: serde_json::json!({
                                     "event": "delete",
                                     "library_id": old_library_id,
@@ -224,11 +274,11 @@ impl TargetService {
                         )
                         .await?;
 
-                        OutboxDispatcher::enqueue_in_tx_debounced(
+                        OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                dedup_key: Some(hash_dedup_key("ms_refresh:import", &new_abs_dir_str)),
+                                dedup_key: new_refresh_dk,
                                 payload: serde_json::json!({
                                     "event": "import",
                                     "library_id": LibraryId::new(dest_lib_id),

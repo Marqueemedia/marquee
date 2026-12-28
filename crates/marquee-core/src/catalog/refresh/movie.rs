@@ -154,7 +154,7 @@ impl CatalogService {
 
         let (surviving_id, hook_events) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let title = title.clone();
                 let original_title = original_title.clone();
                 let sort_title = sort_title.clone();
@@ -198,6 +198,15 @@ impl CatalogService {
                             hook_events,
                         ));
                     }
+
+                    // Single upfront advisory lock batch for media item + its artwork slots.
+                    let media_lock = format!("catalog:media:{}", id.as_i64());
+                    let art_lock = crate::artwork::media_artwork_lock_key(id.as_i64());
+                    marquee_db::acquire_tx_advisory_locks(
+                        tx,
+                        &[media_lock.as_str(), art_lock.as_str()],
+                    )
+                    .await?;
 
                     if is_rematch {
                         reclaim_orphaned_external_id_owners_in_tx(

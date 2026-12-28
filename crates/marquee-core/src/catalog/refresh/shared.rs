@@ -279,7 +279,7 @@ pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
     am.metadata_refresh_failed_at = Set(None);
     am.updated_at = Set(now);
     let updated = am.update(tx).await?;
-    let _ = crate::artwork::sync_media_item_artwork_in_tx(
+    let _ = crate::artwork::sync_media_item_artwork_unlocked_tx(
         tx,
         id.as_i64(),
         updated.poster_url.as_deref(),
@@ -287,7 +287,7 @@ pub(in crate::catalog::refresh) async fn apply_refreshed_media_item_fields(
         now,
     )
     .await?;
-    let _ = crate::artwork::sync_media_item_extra_artwork_in_tx(
+    let _ = crate::artwork::sync_media_item_extra_artwork_unlocked_tx(
         tx,
         id.as_i64(),
         fields.banner_url.as_deref(),

@@ -223,11 +223,14 @@ impl TargetService {
     }
 }
 
-pub(super) async fn record_import_exclusion_in_tx(
+/// Resolves positive TMDB/TVDB IDs for `item` and returns the canonical `catalog:exclusion:*`
+/// PG transaction advisory lock keys so callers can merge them into a single upfront
+/// `acquire_tx_advisory_locks` call before calling the `*_unlocked_tx` helpers.
+pub(super) async fn exclusion_lock_keys_for_item_tx(
     tx: &DatabaseTransaction,
     item: &media_items::Model,
-    now: chrono::DateTime<chrono::FixedOffset>,
-) -> Result<(), CoreError> {
+    include_both_tv_types: bool,
+) -> Result<(Option<i32>, Option<i32>, Vec<String>), CoreError> {
     let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
     let tmdb_provider = ExternalIdProvider::tmdb_for(media_type);
     let ext_rows = media_external_ids::Entity::find()
@@ -256,21 +259,43 @@ pub(super) async fn record_import_exclusion_in_tx(
     }
 
     if tmdb_id.is_none() && tvdb_id.is_none() {
-        return Ok(());
+        return Ok((None, None, Vec::new()));
     }
 
-    // Serialize exclusion lookup+insert per external ID on PostgreSQL so a concurrent unique
-    // violation never poisons the caller's active transaction (`25P02`).
+    let scope_types: Vec<&str> = if include_both_tv_types {
+        match media_type {
+            MediaType::Series | MediaType::Anime => vec!["anime", "series"],
+            MediaType::Movie => vec!["movie"],
+        }
+    } else {
+        vec![item.media_type.as_str()]
+    };
+
     let mut lock_keys: Vec<String> = Vec::new();
-    if let Some(tid) = tmdb_id {
-        lock_keys.push(format!("catalog:exclusion:{}:tmdb:{tid}", item.media_type));
-    }
-    if let Some(tvdb) = tvdb_id {
-        lock_keys.push(format!("catalog:exclusion:{}:tvdb:{tvdb}", item.media_type));
+    for mt in scope_types {
+        if let Some(tid) = tmdb_id {
+            lock_keys.push(format!("catalog:exclusion:{mt}:tmdb:{tid}"));
+        }
+        if let Some(tvdb) = tvdb_id {
+            lock_keys.push(format!("catalog:exclusion:{mt}:tvdb:{tvdb}"));
+        }
     }
     lock_keys.sort();
-    let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
-    marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
+    lock_keys.dedup();
+    Ok((tmdb_id, tvdb_id, lock_keys))
+}
+
+/// Caller must already hold the advisory locks returned by [`exclusion_lock_keys_for_item_tx`].
+pub(super) async fn record_import_exclusion_unlocked_tx(
+    tx: &DatabaseTransaction,
+    item: &media_items::Model,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(), CoreError> {
+    if tmdb_id.is_none() && tvdb_id.is_none() {
+        return Ok(());
+    }
 
     // Dual SQLite/PostgreSQL safe lookup before insert (avoids partial unique index ON CONFLICT pitfalls).
     let mut id_cond = Condition::any();
@@ -316,62 +341,24 @@ pub(super) async fn record_import_exclusion_in_tx(
     Ok(())
 }
 
-/// Removes any `import_exclusions` rows matching `item`'s media type and TMDB/TVDB IDs inside the
-/// caller's write transaction so manual / Arr v3 re-adds transparently unblock future list syncs.
-pub(super) async fn clear_import_exclusions_for_item_in_tx(
+/// Caller must already hold the advisory locks returned by
+/// `exclusion_lock_keys_for_item_tx(tx, item, true)`.
+pub(super) async fn clear_import_exclusions_for_item_unlocked_tx(
     tx: &DatabaseTransaction,
     item: &media_items::Model,
+    tmdb_id: Option<i32>,
+    tvdb_id: Option<i32>,
 ) -> Result<u64, CoreError> {
-    let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
-    let tmdb_provider = ExternalIdProvider::tmdb_for(media_type);
-    let ext_rows = media_external_ids::Entity::find()
-        .filter(media_external_ids::Column::MediaItemId.eq(item.id))
-        .filter(
-            media_external_ids::Column::Provider.is_in([
-                tmdb_provider.as_str().to_string(),
-                ExternalIdProvider::Tvdb.as_str().to_string(),
-            ]),
-        )
-        .all(tx)
-        .await?;
-
-    let mut tmdb_id = None;
-    let mut tvdb_id = None;
-    for ext in ext_rows {
-        if let Ok(parsed) = ext.external_id.trim().parse::<i32>()
-            && parsed > 0
-        {
-            if ext.provider == tmdb_provider.as_str() {
-                tmdb_id = Some(parsed);
-            } else if ext.provider == ExternalIdProvider::Tvdb.as_str() {
-                tvdb_id = Some(parsed);
-            }
-        }
-    }
-
     if tmdb_id.is_none() && tvdb_id.is_none() {
         return Ok(0);
     }
-
+    let media_type = item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series);
     // Sonarr v3 stores exclusions under "series" even for anime catalog items, while Marquee
     // deletions of anime targets store "anime"; match both types for non-movie items.
     let scope_types: Vec<&str> = match media_type {
         MediaType::Series | MediaType::Anime => vec!["anime", "series"],
         MediaType::Movie => vec!["movie"],
     };
-
-    let mut lock_keys: Vec<String> = Vec::new();
-    for mt in &scope_types {
-        if let Some(tid) = tmdb_id {
-            lock_keys.push(format!("catalog:exclusion:{mt}:tmdb:{tid}"));
-        }
-        if let Some(tvdb) = tvdb_id {
-            lock_keys.push(format!("catalog:exclusion:{mt}:tvdb:{tvdb}"));
-        }
-    }
-    lock_keys.sort();
-    let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
-    marquee_db::acquire_tx_advisory_locks(tx, &lock_refs).await?;
 
     let mut id_cond = Condition::any();
     if let Some(tid) = tmdb_id {

@@ -122,7 +122,8 @@ pub(super) async fn merge_media_items_in_tx(
     }
     let now = now_utc.fixed_offset();
 
-    // Sort lock keys ascending to prevent deadlocks on concurrent opposing merges.
+    // Sort lock keys ascending to prevent deadlocks on concurrent opposing merges and
+    // concurrent metadata refreshes / artwork backfills.
     let (lo, hi) = if source_id.as_i64() <= dest_id.as_i64() {
         (source_id.as_i64(), dest_id.as_i64())
     } else {
@@ -130,7 +131,13 @@ pub(super) async fn merge_media_items_in_tx(
     };
     let k_lo = format!("catalog:media:{lo}");
     let k_hi = format!("catalog:media:{hi}");
-    marquee_db::acquire_tx_advisory_locks(tx, &[&k_lo, &k_hi]).await?;
+    let a_lo = crate::artwork::media_artwork_lock_key(lo);
+    let a_hi = crate::artwork::media_artwork_lock_key(hi);
+    marquee_db::acquire_tx_advisory_locks(
+        tx,
+        &[k_lo.as_str(), k_hi.as_str(), a_lo.as_str(), a_hi.as_str()],
+    )
+    .await?;
 
     let source_item = media_items::Entity::find_by_id(source_id.as_i64())
         .one(tx)
@@ -150,21 +157,24 @@ pub(super) async fn merge_media_items_in_tx(
         )));
     }
 
-    let source_targets = version_targets::Entity::find()
-        .filter(version_targets::Column::MediaItemId.eq(source_id.as_i64()))
+    // Canonical PG lock order: lock all affected `version_targets` across both items in
+    // ascending ID order FOR UPDATE before moving targets or invoking sidecar hooks.
+    use marquee_db::PgLockExt;
+    let all_locked_targets = version_targets::Entity::find()
+        .filter(version_targets::Column::MediaItemId.is_in([source_id.as_i64(), dest_id.as_i64()]))
         .order_by_asc(version_targets::Column::Id)
+        .lock_exclusive_pg(tx)
         .all(tx)
         .await?;
+    let (source_targets, dest_targets): (Vec<_>, Vec<_>) = all_locked_targets
+        .into_iter()
+        .partition(|t| t.media_item_id == source_id.as_i64());
     if !source_targets.is_empty() && source_item.media_type != dest_item.media_type {
         return Err(CoreError::Conflict(format!(
             "Cannot merge '{}' media item with targets into '{}' media item",
             source_item.media_type, dest_item.media_type
         )));
     }
-    let dest_targets = version_targets::Entity::find()
-        .filter(version_targets::Column::MediaItemId.eq(dest_id.as_i64()))
-        .all(tx)
-        .await?;
 
     let mut used_labels_by_lib: HashMap<i64, HashSet<String>> = HashMap::new();
     for dt in &dest_targets {

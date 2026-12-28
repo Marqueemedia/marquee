@@ -112,7 +112,7 @@ impl TargetService {
 
         let (target_id, root_path) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let label = label.clone();
                 let folder_path = folder_path.clone();
                 let edition = edition.clone();
@@ -164,6 +164,24 @@ impl TargetService {
                     }
                     ensure_folder_within_root(&folder_path, &rf.path)?;
 
+                    // Acquire folder + exclusion advisory locks ONCE upfront BEFORE duplicate-label
+                    // and sibling-folder collision checks (prevents TOCTOU and chained advisory locks).
+                    let canon_folder = canonical_relative_folder_key(&folder_path, &rf.path);
+                    let will_clear_exclusions =
+                        matches!(input.source_kind, SourceKind::Manual | SourceKind::ArrApi);
+                    let (excl_tmdb, excl_tvdb, mut advisory_keys) = if will_clear_exclusions {
+                        crate::targets::exclusions::exclusion_lock_keys_for_item_tx(
+                            tx, &item, true,
+                        )
+                        .await?
+                    } else {
+                        (None, None, Vec::new())
+                    };
+                    advisory_keys.push(format!("target:folder:{}:{canon_folder}", rf.id));
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    marquee_db::acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+
                     // Pre-check duplicate (library_id, media_item_id, label) so conflicts map
                     // cleanly to 409 Conflict before hitting `uq_vt_library_media_label`.
                     let duplicate_label = version_targets::Entity::find()
@@ -203,16 +221,10 @@ impl TargetService {
 
                     // Reject cross-item folder collisions AND duplicate same-item targets under a
                     // different label with identical (edition, preferred_language, quality_profile_id).
-                    let canon_folder = canonical_relative_folder_key(&folder_path, &rf.path);
                     let norm_edition = edition.as_deref().map(|s| s.trim().to_ascii_lowercase());
                     let norm_lang = preferred_language.as_deref().map(|s| s.trim().to_ascii_lowercase());
                     let resolved_pid_raw = resolved_profile_id.map(QualityProfileId::as_i64);
-                    // Clear exclusions BEFORE locking `media_items` via `version_targets::insert`
-                    // so PG lock ordering matches `delete_target`/`delete_media_item` (`catalog:exclusion:*` -> `media_items`).
-                    let will_clear_exclusions =
-                        matches!(input.source_kind, SourceKind::Manual | SourceKind::ArrApi);
 
-                    let folder_lock_key = format!("target:folder:{}:{canon_folder}", rf.id);
                     type SiblingFolderRow = (
                         i64,
                         i64,
@@ -299,15 +311,14 @@ impl TargetService {
                         }
                     }
 
-                    // Acquire advisory locks in strict global order before `version_targets::insert`
-                    // (which locks `media_items` FOR KEY SHARE on PostgreSQL).
+                    // Clear exclusions before `version_targets::insert` using the upfront
+                    // advisory locks acquired at the top of the transaction.
                     if will_clear_exclusions {
-                        crate::targets::exclusions::clear_import_exclusions_for_item_in_tx(
-                            tx, &item,
+                        crate::targets::exclusions::clear_import_exclusions_for_item_unlocked_tx(
+                            tx, &item, excl_tmdb, excl_tvdb,
                         )
                         .await?;
                     }
-                    marquee_db::acquire_tx_advisory_locks(tx, &[folder_lock_key.as_str()]).await?;
 
                     let inserted = version_targets::ActiveModel {
                         media_item_id: Set(item.id),

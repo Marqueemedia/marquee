@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use marquee_db::entities::{activity_history, media_files, version_targets};
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{
     ActivityEventType, LibraryId, MediaFileId, MediaItemId, QualityProfileId, VersionTargetId,
@@ -213,13 +214,55 @@ impl ImportService {
         enqueue_media_server_refresh: bool,
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
-        let moves_for_tx = planned_moves.to_vec();
+        let mut moves_for_tx = planned_moves.to_vec();
+        moves_for_tx.sort_by_key(|mv| mv.media_file_id);
         let standalone_path = updated_standalone_folder_path.map(str::to_string);
         let title_owned = media_title.to_string();
+        let mut refresh_dirs_pre: BTreeSet<String> = BTreeSet::new();
+        if enqueue_media_server_refresh {
+            for mv in &moves_for_tx {
+                refresh_dirs_pre.insert(mv.dest_parent_str.clone());
+                if mv.old_parent_str != mv.dest_parent_str {
+                    refresh_dirs_pre.insert(mv.old_parent_str.clone());
+                }
+            }
+        }
+        let refresh_entries_pre: Vec<(String, String)> = refresh_dirs_pre
+            .into_iter()
+            .map(|dir_str| {
+                let dk = hash_dedup_key("refresh", &dir_str);
+                (dir_str, dk)
+            })
+            .collect();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
+                let moves_for_tx = moves_for_tx.clone();
+                let standalone_path = standalone_path.clone();
+                let title_owned = title_owned.clone();
+                let refresh_entries = refresh_entries_pre.clone();
                 Box::pin(async move {
+                    if !refresh_entries.is_empty() {
+                        let lock_keys: Vec<String> = refresh_entries
+                            .iter()
+                            .filter_map(|(_, dk)| {
+                                OutboxDispatcher::dedup_lock_key(
+                                    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                                    Some(dk.as_str()),
+                                )
+                            })
+                            .collect();
+                        let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+                        acquire_tx_advisory_locks(tx, &lock_refs).await?;
+                    }
+
+                    // Canonical PG lock order: lock parent `version_targets` FOR UPDATE before
+                    // mutating child `media_files` rows.
+                    let target_row_locked = version_targets::Entity::find_by_id(target_id_i64)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?;
+
                     let renamed_len = moves_for_tx.len();
                     let mut staged_rows: Vec<(&PlannedOrganizeMove, media_files::Model)> =
                         Vec::with_capacity(renamed_len);
@@ -254,8 +297,6 @@ impl ImportService {
                         let updated = active.update(tx).await?;
                         staged_rows.push((mv, updated));
                     }
-
-                    let mut refresh_dirs: BTreeSet<String> = BTreeSet::new();
 
                     // Phase 2: apply final destination relative paths, backfill `original_filename`
                     // when missing, and emit audit rows.
@@ -317,22 +358,15 @@ impl ImportService {
                             tx, hist.id, &ep_ids,
                         )
                         .await?;
-
-                        if enqueue_media_server_refresh {
-                            refresh_dirs.insert(mv.dest_parent_str.clone());
-                            if mv.old_parent_str != mv.dest_parent_str {
-                                refresh_dirs.insert(mv.old_parent_str.clone());
-                            }
-                        }
                     }
 
                     if enqueue_media_server_refresh {
-                        for dir_str in refresh_dirs {
-                            OutboxDispatcher::enqueue_in_tx_debounced(
+                        for (dir_str, dk) in refresh_entries {
+                            OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                    dedup_key: Some(hash_dedup_key("refresh", &dir_str)),
+                                    dedup_key: Some(dk),
                                     payload: json!({
                                         "event": "rename",
                                         "library_id": LibraryId::new(library_id),
@@ -367,10 +401,7 @@ impl ImportService {
                         }
                     }
                     if let Some(ref new_folder_path) = standalone_path
-                        && let Some(target_row) =
-                            version_targets::Entity::find_by_id(target_id_i64)
-                                .one(tx)
-                                .await?
+                        && let Some(target_row) = target_row_locked
                         && target_row.folder_path != *new_folder_path
                     {
                         let mut active: version_targets::ActiveModel = target_row.into();

@@ -53,6 +53,18 @@ fn owner_lock_key(
     }
 }
 
+pub(crate) fn media_artwork_lock_key(media_item_id: i64) -> String {
+    owner_lock_key(Some(media_item_id), None, None)
+}
+
+pub(crate) fn season_artwork_lock_key(season_id: i64) -> String {
+    owner_lock_key(None, Some(season_id), None)
+}
+
+pub(crate) fn collection_artwork_lock_key(collection_id: i64) -> String {
+    owner_lock_key(None, None, Some(collection_id))
+}
+
 /// Synchronizes `media_artwork` rows for a `media_items` owner's `poster` and `fanart` URLs
 /// inside the caller's write transaction. Returns `true` if any row became `pending`.
 pub(crate) async fn sync_media_item_artwork_in_tx(
@@ -62,9 +74,19 @@ pub(crate) async fn sync_media_item_artwork_in_tx(
     backdrop_url: Option<&str>,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
-    let lock_key = owner_lock_key(Some(media_item_id), None, None);
+    let lock_key = media_artwork_lock_key(media_item_id);
     acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+    sync_media_item_artwork_unlocked_tx(tx, media_item_id, poster_url, backdrop_url, now).await
+}
 
+/// Caller must already hold [`media_artwork_lock_key`] (or be inserting a brand-new uncommitted item).
+pub(crate) async fn sync_media_item_artwork_unlocked_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
     let mut pending_changed = false;
     for (kind, url_opt) in [
         (ArtworkKind::Poster, poster_url),
@@ -93,6 +115,7 @@ pub(crate) async fn sync_media_item_artwork_in_tx(
 /// Synchronizes optional `banner` and `clearlogo` `media_artwork` rows for a `media_items` owner.
 /// When `clear_missing` is `false` (normal refresh), `None` leaves the existing slot intact so a
 /// partial provider response never wipes a previously discovered banner or clearlogo.
+#[cfg(test)]
 pub(crate) async fn sync_media_item_extra_artwork_in_tx(
     tx: &DatabaseTransaction,
     media_item_id: i64,
@@ -101,9 +124,28 @@ pub(crate) async fn sync_media_item_extra_artwork_in_tx(
     clear_missing: bool,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
-    let lock_key = owner_lock_key(Some(media_item_id), None, None);
+    let lock_key = media_artwork_lock_key(media_item_id);
     acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+    sync_media_item_extra_artwork_unlocked_tx(
+        tx,
+        media_item_id,
+        banner_url,
+        clearlogo_url,
+        clear_missing,
+        now,
+    )
+    .await
+}
 
+/// Caller must already hold [`media_artwork_lock_key`].
+pub(crate) async fn sync_media_item_extra_artwork_unlocked_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    banner_url: Option<&str>,
+    clearlogo_url: Option<&str>,
+    clear_missing: bool,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
     let mut pending_changed = false;
     for (kind, url_opt) in [
         (ArtworkKind::Banner, banner_url),
@@ -133,15 +175,13 @@ pub(crate) async fn sync_media_item_extra_artwork_in_tx(
 }
 
 /// Synchronizes `media_artwork` for a `seasons` row's `poster` URL inside the caller's write TX.
-pub(crate) async fn sync_season_artwork_in_tx(
+/// Caller must already hold [`season_artwork_lock_key`] (or be inserting a brand-new uncommitted season).
+pub(crate) async fn sync_season_artwork_unlocked_tx(
     tx: &DatabaseTransaction,
     season_id: i64,
     poster_url: Option<&str>,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
-    let lock_key = owner_lock_key(None, Some(season_id), None);
-    acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
-
     let existing = media_artwork::Entity::find()
         .filter(media_artwork::Column::SeasonId.eq(season_id))
         .filter(media_artwork::Column::Kind.eq(ArtworkKind::Poster.as_str()))
@@ -226,9 +266,19 @@ pub(crate) async fn sync_collection_artwork_in_tx(
     backdrop_url: Option<&str>,
     now: DateTime<chrono::FixedOffset>,
 ) -> Result<bool, CoreError> {
-    let lock_key = owner_lock_key(None, None, Some(collection_id));
+    let lock_key = collection_artwork_lock_key(collection_id);
     acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+    sync_collection_artwork_unlocked_tx(tx, collection_id, poster_url, backdrop_url, now).await
+}
 
+/// Caller must already hold [`collection_artwork_lock_key`] (or be inserting a brand-new uncommitted collection).
+pub(crate) async fn sync_collection_artwork_unlocked_tx(
+    tx: &DatabaseTransaction,
+    collection_id: i64,
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+    now: DateTime<chrono::FixedOffset>,
+) -> Result<bool, CoreError> {
     let mut pending_changed = false;
     for (kind, url_opt) in [
         (ArtworkKind::Poster, poster_url),
@@ -391,9 +441,16 @@ impl ArtworkService {
                     .write_tx_retry(|tx| {
                         let chunk_vec = chunk_vec.clone();
                         Box::pin(async move {
+                            let lock_keys: Vec<String> = chunk_vec
+                                .iter()
+                                .map(|(id, _, _)| media_artwork_lock_key(*id))
+                                .collect();
+                            let lock_refs: Vec<&str> =
+                                lock_keys.iter().map(String::as_str).collect();
+                            acquire_tx_advisory_locks(tx, &lock_refs).await?;
                             let mut c = 0u64;
                             for (id, poster, backdrop) in chunk_vec {
-                                if sync_media_item_artwork_in_tx(
+                                if sync_media_item_artwork_unlocked_tx(
                                     tx,
                                     id,
                                     poster.as_deref(),
@@ -463,10 +520,22 @@ impl ArtworkService {
                         .write_tx_retry(|tx| {
                             let chunk_vec = chunk_vec.clone();
                             Box::pin(async move {
+                                let lock_keys: Vec<String> = chunk_vec
+                                    .iter()
+                                    .map(|(sid, _)| season_artwork_lock_key(*sid))
+                                    .collect();
+                                let lock_refs: Vec<&str> =
+                                    lock_keys.iter().map(String::as_str).collect();
+                                acquire_tx_advisory_locks(tx, &lock_refs).await?;
                                 let mut c = 0u64;
                                 for (sid, poster) in chunk_vec {
-                                    if sync_season_artwork_in_tx(tx, sid, poster.as_deref(), now)
-                                        .await?
+                                    if sync_season_artwork_unlocked_tx(
+                                        tx,
+                                        sid,
+                                        poster.as_deref(),
+                                        now,
+                                    )
+                                    .await?
                                     {
                                         c += 1;
                                     }
@@ -537,9 +606,16 @@ impl ArtworkService {
                     .write_tx_retry(|tx| {
                         let chunk_vec = chunk_vec.clone();
                         Box::pin(async move {
+                            let lock_keys: Vec<String> = chunk_vec
+                                .iter()
+                                .map(|(cid, _, _)| collection_artwork_lock_key(*cid))
+                                .collect();
+                            let lock_refs: Vec<&str> =
+                                lock_keys.iter().map(String::as_str).collect();
+                            acquire_tx_advisory_locks(tx, &lock_refs).await?;
                             let mut c = 0u64;
                             for (cid, poster, backdrop) in chunk_vec {
-                                if sync_collection_artwork_in_tx(
+                                if sync_collection_artwork_unlocked_tx(
                                     tx,
                                     cid,
                                     poster.as_deref(),

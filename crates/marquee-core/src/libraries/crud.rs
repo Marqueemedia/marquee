@@ -539,7 +539,7 @@ impl LibraryService {
 
         let hook_events = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let default_lock_key = default_lock_key.clone();
                 let target_hooks = target_hooks.clone();
                 Box::pin(async move {
@@ -558,11 +558,15 @@ impl LibraryService {
                     let was_default = existing.is_default;
                     let media_type_str = existing.media_type;
 
+                    // Canonical PG lock order: lock all affected `version_targets` in ascending
+                    // PK order FOR UPDATE before sidecar delete hooks touch `media_requests`.
                     let target_rows: Vec<(i64, i64)> = version_targets::Entity::find()
                         .select_only()
                         .column(version_targets::Column::Id)
                         .column(version_targets::Column::MediaItemId)
                         .filter(version_targets::Column::LibraryId.eq(id.as_i64()))
+                        .order_by_asc(version_targets::Column::Id)
+                        .lock_exclusive_pg(tx)
                         .into_tuple::<(i64, i64)>()
                         .all(tx)
                         .await?;

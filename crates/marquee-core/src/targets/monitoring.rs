@@ -16,6 +16,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
 };
 
+use marquee_db::PgLockExt;
 use marquee_db::entities::{episodes, version_target_episodes, version_targets};
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
 
@@ -185,11 +186,12 @@ impl TargetService {
 
         let media_item_id = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let raw_ep_ids = raw_ep_ids.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {

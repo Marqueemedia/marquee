@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use marquee_db::entities::{media_files, media_items, root_folders, version_targets};
+use marquee_db::{PgLockExt, acquire_tx_advisory_locks};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{LibraryId, MediaItemId, VersionTargetId};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use serde_json::json;
 
@@ -28,7 +30,7 @@ use crate::media_fs::{
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 
 use super::TargetService;
-use super::exclusions::record_import_exclusion_in_tx;
+use super::exclusions::{exclusion_lock_keys_for_item_tx, record_import_exclusion_unlocked_tx};
 
 const SQL_IN_CHUNK_SIZE: usize = 500;
 
@@ -119,7 +121,7 @@ impl TargetService {
 
         let hook_events = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
                 let precomputed_refresh_paths = precomputed_refresh_paths.clone();
                 Box::pin(async move {
@@ -133,31 +135,39 @@ impl TargetService {
                         )));
                     };
 
+                    // Acquire all advisory locks (exclusions + outbox refresh dedup keys) ONCE
+                    // upfront BEFORE locking `version_targets` or invoking sidecar delete hooks.
+                    let (excl_tmdb, excl_tvdb, mut advisory_keys) = if add_import_exclusion {
+                        exclusion_lock_keys_for_item_tx(tx, &item, false).await?
+                    } else {
+                        (None, None, Vec::new())
+                    };
+                    for path_str in precomputed_refresh_paths.values() {
+                        let dk = hash_dedup_key("ms_refresh:delete", path_str);
+                        if let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                            OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                            Some(dk.as_str()),
+                        ) {
+                            advisory_keys.push(lk);
+                        }
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+
+                    // Canonical PG lock order: lock `version_targets` ORDER BY id ASC FOR UPDATE
+                    // before sidecar `before_media_deleted_tx` hooks touch `media_requests`.
+                    let targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::MediaItemId.eq(item.id))
+                        .order_by_asc(version_targets::Column::Id)
+                        .lock_exclusive_pg(tx)
+                        .all(tx)
+                        .await?;
+
                     let mut hook_events = Vec::new();
                     for hook in &target_hooks {
                         hook_events
                             .extend(hook.before_media_deleted_tx(tx, MediaItemId::new(item.id)).await?);
-                    }
-
-                    let targets = version_targets::Entity::find()
-                        .filter(version_targets::Column::MediaItemId.eq(item.id))
-                        .all(tx)
-                        .await?;
-                    let rf_ids: Vec<i64> = targets
-                        .iter()
-                        .map(|t| t.root_folder_id)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    let mut rf_map: HashMap<i64, String> = HashMap::with_capacity(rf_ids.len());
-                    for chunk in rf_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                        for rf in root_folders::Entity::find()
-                            .filter(root_folders::Column::Id.is_in(chunk.to_vec()))
-                            .all(tx)
-                            .await?
-                        {
-                            rf_map.insert(rf.id, rf.path);
-                        }
                     }
 
                     // Snapshot tag_ids before cascade delete so tag-filtered media servers still
@@ -181,7 +191,8 @@ impl TargetService {
                     }
 
                     if add_import_exclusion {
-                        record_import_exclusion_in_tx(tx, &item, now).await?;
+                        record_import_exclusion_unlocked_tx(tx, &item, excl_tmdb, excl_tvdb, now)
+                            .await?;
                     }
 
                     media_items::Entity::delete_by_id(item.id).exec(tx).await?;
@@ -197,7 +208,7 @@ impl TargetService {
                     for t in &targets {
                         if let Some(path_str) = precomputed_refresh_paths.get(&t.id) {
                             let tag_ids = target_tags_map.remove(&t.id).unwrap_or_default();
-                            OutboxDispatcher::enqueue_in_tx_debounced(
+                            OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -302,11 +313,47 @@ impl TargetService {
 
         let (media_item_id, media_deleted, hook_events) = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
                 let refresh_path = precomputed_refresh_path.clone();
                 Box::pin(async move {
+                    let Some(target_peek) = version_targets::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let item_opt = media_items::Entity::find_by_id(target_peek.media_item_id)
+                        .one(tx)
+                        .await?;
+
+                    // Acquire all advisory locks (exclusions + outbox refresh dedup key) ONCE
+                    // upfront BEFORE locking `version_targets` FOR UPDATE or calling delete hooks.
+                    let (excl_tmdb, excl_tvdb, mut advisory_keys) = if add_import_exclusion
+                        && let Some(ref item) = item_opt
+                    {
+                        exclusion_lock_keys_for_item_tx(tx, item, false).await?
+                    } else {
+                        (None, None, Vec::new())
+                    };
+                    if let Some(ref path_str) = refresh_path {
+                        let dk = hash_dedup_key("ms_refresh:delete", path_str);
+                        if let Some(lk) = OutboxDispatcher::dedup_lock_key(
+                            OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                            Some(dk.as_str()),
+                        ) {
+                            advisory_keys.push(lk);
+                        }
+                    }
+                    let advisory_refs: Vec<&str> =
+                        advisory_keys.iter().map(String::as_str).collect();
+                    acquire_tx_advisory_locks(tx, &advisory_refs).await?;
+
                     let Some(target) = version_targets::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -328,7 +375,6 @@ impl TargetService {
                         .into_tuple()
                         .all(tx)
                         .await?;
-                    let item_opt = media_items::Entity::find_by_id(item_id).one(tx).await?;
                     let item_title = item_opt
                         .as_ref()
                         .map(|m| m.title.clone())
@@ -342,7 +388,8 @@ impl TargetService {
                     if add_import_exclusion
                         && let Some(ref item) = item_opt
                     {
-                        record_import_exclusion_in_tx(tx, item, now).await?;
+                        record_import_exclusion_unlocked_tx(tx, item, excl_tmdb, excl_tvdb, now)
+                            .await?;
                     }
 
                     version_targets::Entity::delete_by_id(id.as_i64())
@@ -365,7 +412,7 @@ impl TargetService {
                     }
 
                     if let Some(ref path_str) = refresh_path {
-                        OutboxDispatcher::enqueue_in_tx_debounced(
+                        OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                             tx,
                             OutboxEventInput {
                                 topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),

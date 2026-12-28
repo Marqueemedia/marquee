@@ -5,8 +5,9 @@
 //! Invariants: re-acquires per-target lock and reloads fresh `ctx` before applying each changed target;
 //! logs bulk outbox errors and emits `DomainEvent::MediaUpdated` for every renamed media item.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use marquee_db::acquire_tx_advisory_locks;
 use marquee_db::entities::{media_items, version_targets};
 use marquee_domain::quality::QualityProfile;
 use marquee_domain::{LibraryId, MediaItemId, QualityProfileId, VersionTargetId};
@@ -311,7 +312,7 @@ impl ImportService {
         let mut failed_targets = 0usize;
         let mut cancelled = false;
         let mut failures: Vec<BulkOrganizeTargetFailure> = Vec::new();
-        let mut touched_roots: HashMap<i64, (i64, String)> = HashMap::new();
+        let mut touched_roots: BTreeMap<i64, (i64, String)> = BTreeMap::new();
         let mut renamed_media_item_ids: HashSet<i64> = HashSet::new();
 
         'outer: for chunk in candidate_ids.chunks(BULK_APPLY_CHUNK_SIZE) {
@@ -433,18 +434,33 @@ impl ImportService {
             let roots_to_refresh: Vec<(i64, String)> = touched_roots.into_values().collect();
             if let Err(err) = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
                     let roots = roots_to_refresh.clone();
                     Box::pin(async move {
-                        for (library_id, root_path) in roots {
-                            OutboxDispatcher::enqueue_in_tx_debounced(
+                        let dedup_entries: Vec<(i64, String, String)> = roots
+                            .into_iter()
+                            .map(|(library_id, root_path)| {
+                                let dk = hash_dedup_key("refresh_bulk_organize", &root_path);
+                                (library_id, root_path, dk)
+                            })
+                            .collect();
+                        let lock_keys: Vec<String> = dedup_entries
+                            .iter()
+                            .filter_map(|(_, _, dk)| {
+                                OutboxDispatcher::dedup_lock_key(
+                                    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                                    Some(dk.as_str()),
+                                )
+                            })
+                            .collect();
+                        let lock_refs: Vec<&str> = lock_keys.iter().map(String::as_str).collect();
+                        acquire_tx_advisory_locks(tx, &lock_refs).await?;
+                        for (library_id, root_path, dk) in dedup_entries {
+                            OutboxDispatcher::enqueue_in_tx_debounced_unlocked(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                    dedup_key: Some(hash_dedup_key(
-                                        "refresh_bulk_organize",
-                                        &root_path,
-                                    )),
+                                    dedup_key: Some(dk),
                                     payload: json!({
                                         "event": "rename",
                                         "library_id": LibraryId::new(library_id),

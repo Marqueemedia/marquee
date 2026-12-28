@@ -35,6 +35,15 @@ pub(super) fn normalize_dedup_key(raw: Option<&str>) -> Option<String> {
 }
 
 impl OutboxDispatcher {
+    /// Returns the canonical PostgreSQL transaction advisory lock key for coalescing an outbox
+    /// event with `(topic, dedup_key)`. Callers that enqueue multiple debounced refresh events
+    /// inside one `write_tx` should collect these keys, acquire them once up front via
+    /// `acquire_tx_advisory_locks`, and call [`Self::enqueue_in_tx_debounced_unlocked`].
+    pub fn dedup_lock_key(topic: &str, dedup_key: Option<&str>) -> Option<String> {
+        let dk = normalize_dedup_key(dedup_key)?;
+        Some(format!("outbox_dedup:{topic}:{dk}"))
+    }
+
     pub async fn enqueue_in_tx(
         tx: &DatabaseTransaction,
         event: OutboxEventInput,
@@ -43,7 +52,11 @@ impl OutboxDispatcher {
         let payload_json = serde_json::to_string(&event.payload).unwrap_or_else(|_| "{}".to_string());
         let dedup_key = normalize_dedup_key(event.dedup_key.as_deref());
 
-        if let Some(ref dk) = dedup_key {
+        // Only media-server refresh events coalesce on `(topic, dedup_key)`; non-refresh topics
+        // always insert a fresh row so they must not acquire chained advisory locks mid-TX.
+        if event.topic == OUTBOX_TOPIC_MEDIA_SERVER_REFRESH
+            && let Some(ref dk) = dedup_key
+        {
             let lock_key = format!("outbox_dedup:{}:{dk}", event.topic);
             acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
         }
@@ -103,16 +116,27 @@ impl OutboxDispatcher {
         event: OutboxEventInput,
         debounce_secs: i64,
     ) -> Result<OutboxEventId, sea_orm::DbErr> {
+        if let Some(lock_key) = Self::dedup_lock_key(&event.topic, event.dedup_key.as_deref()) {
+            acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
+        }
+        Self::enqueue_in_tx_debounced_unlocked(tx, event, debounce_secs).await
+    }
+
+    /// Variant of [`Self::enqueue_in_tx_debounced`] for callers that already acquired the sorted
+    /// batch of [`Self::dedup_lock_key`] advisory locks up front inside the same transaction.
+    pub async fn enqueue_in_tx_debounced_unlocked(
+        tx: &DatabaseTransaction,
+        event: OutboxEventInput,
+        debounce_secs: i64,
+    ) -> Result<OutboxEventId, sea_orm::DbErr> {
         let now_utc = Utc::now();
         let now = now_utc.fixed_offset();
         let next_attempt_at = (now_utc + Duration::seconds(debounce_secs.max(0))).fixed_offset();
         let payload_json = serde_json::to_string(&event.payload).unwrap_or_else(|_| "{}".to_string());
         let dedup_key = normalize_dedup_key(event.dedup_key.as_deref());
 
-        if let Some(ref dk) = dedup_key {
-            let lock_key = format!("outbox_dedup:{}:{dk}", event.topic);
-            acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
-            if let Some(existing) = outbox_events::Entity::find()
+        if let Some(ref dk) = dedup_key
+            && let Some(existing) = outbox_events::Entity::find()
                 .filter(outbox_events::Column::Topic.eq(&event.topic))
                 .filter(outbox_events::Column::DedupKey.eq(dk.as_str()))
                 .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
@@ -120,26 +144,25 @@ impl OutboxDispatcher {
                 .order_by_desc(outbox_events::Column::Id)
                 .one(tx)
                 .await?
-            {
-                let existing_id = existing.id;
-                let res = outbox_events::Entity::update_many()
-                    .col_expr(
-                        outbox_events::Column::PayloadJson,
-                        Expr::value(payload_json.clone()),
-                    )
-                    .col_expr(
-                        outbox_events::Column::NextAttemptAt,
-                        Expr::value(next_attempt_at),
-                    )
-                    .col_expr(outbox_events::Column::CreatedAt, Expr::value(now))
-                    .filter(outbox_events::Column::Id.eq(existing_id))
-                    .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
-                    .filter(outbox_events::Column::Attempts.eq(0))
-                    .exec(tx)
-                    .await?;
-                if res.rows_affected > 0 {
-                    return Ok(OutboxEventId::new(existing_id));
-                }
+        {
+            let existing_id = existing.id;
+            let res = outbox_events::Entity::update_many()
+                .col_expr(
+                    outbox_events::Column::PayloadJson,
+                    Expr::value(payload_json.clone()),
+                )
+                .col_expr(
+                    outbox_events::Column::NextAttemptAt,
+                    Expr::value(next_attempt_at),
+                )
+                .col_expr(outbox_events::Column::CreatedAt, Expr::value(now))
+                .filter(outbox_events::Column::Id.eq(existing_id))
+                .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
+                .filter(outbox_events::Column::Attempts.eq(0))
+                .exec(tx)
+                .await?;
+            if res.rows_affected > 0 {
+                return Ok(OutboxEventId::new(existing_id));
             }
         }
 

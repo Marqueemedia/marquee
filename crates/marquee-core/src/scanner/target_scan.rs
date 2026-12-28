@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     episodes, media_file_episodes, media_files, media_items, root_folders,
     version_target_episodes, version_targets,
@@ -387,11 +388,17 @@ impl ScannerService {
         let ruleset_tx = Arc::clone(ruleset);
         let hook_events = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
+                let pruned_ids = pruned_ids.clone();
+                let unmonitor_ep_ids = unmonitor_ep_ids.clone();
+                let media_item_type = media_item_type.clone();
+                let profile_tx = profile_tx.clone();
+                let ruleset_tx = Arc::clone(&ruleset_tx);
                 Box::pin(async move {
                     let Some(target_row) =
                         version_targets::Entity::find_by_id(target_id.as_i64())
+                            .lock_exclusive_pg(tx)
                             .one(tx)
                             .await?
                     else {
@@ -688,11 +695,18 @@ impl ScannerService {
 
         let hook_events = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let target_hooks = self.target_hooks.clone();
+                let pending_upserts = pending_upserts.clone();
+                let pruned_ids = pruned_ids.clone();
+                let pruned_ep_ids = pruned_ep_ids.clone();
+                let media_item_type = media_item_type.clone();
+                let profile_tx = profile_tx.clone();
+                let ruleset_tx = Arc::clone(&ruleset_tx);
                 Box::pin(async move {
                     let Some(target_row) =
                         version_targets::Entity::find_by_id(target_id.as_i64())
+                            .lock_exclusive_pg(tx)
                             .one(tx)
                             .await?
                     else {
