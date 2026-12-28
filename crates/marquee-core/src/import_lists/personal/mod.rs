@@ -36,8 +36,11 @@ use super::validation::{
     validate_oauth_handle, validate_provider_config, validate_provider_secret,
 };
 use crate::auth::{AuthMethod, AuthPrincipal};
+use crate::config_store::ConfigStore;
 use crate::error::CoreError;
-use crate::iam::resolve_actor_context_tx;
+use crate::hooks::UserPrivilegeGuard;
+use crate::iam::{IamService, resolve_actor_context_tx};
+use crate::requests::RequestUserPrivilegeGuard;
 
 pub(super) const PERSONAL_MAX_ITEMS_PER_SYNC: i32 = 100;
 pub(super) const PERSONAL_MIN_SYNC_INTERVAL_MINUTES: i32 = 60;
@@ -249,6 +252,16 @@ impl ImportListService {
                     )
                     .await?;
                     ensure_personal_actor_perms(resolved.as_ref(), action)?;
+                    ensure_personal_request_delegation_safe_tx(
+                        tx,
+                        &store,
+                        actor_id,
+                        &actor_perms,
+                        actor_is_scoped_key,
+                        resolved.as_ref(),
+                        action,
+                    )
+                    .await?;
                     // Serialize concurrent creates per user under PostgreSQL READ COMMITTED.
                     let lock_key = format!("marquee:personal_list:user:{owner_uid_str}");
                     acquire_tx_advisory_locks(tx, &[&lock_key]).await?;
@@ -416,6 +429,7 @@ impl ImportListService {
 
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
+        let store = self.config_store();
         let actor_id = actor.user_id;
         let actor_perms = actor.permissions.clone();
         let actor_is_scoped_key = matches!(actor.auth_method, AuthMethod::ApiKey { scoped: true });
@@ -426,6 +440,7 @@ impl ImportListService {
         if let Err(err) = self
             .db
             .write_tx(|tx| {
+                let store = store.clone();
                 Box::pin(async move {
                     let resolved = resolve_actor_context_tx(
                         tx,
@@ -435,6 +450,16 @@ impl ImportListService {
                     )
                     .await?;
                     ensure_personal_actor_perms(resolved.as_ref(), action)?;
+                    ensure_personal_request_delegation_safe_tx(
+                        tx,
+                        &store,
+                        actor_id,
+                        &actor_perms,
+                        actor_is_scoped_key,
+                        resolved.as_ref(),
+                        action,
+                    )
+                    .await?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .filter(import_lists::Column::OwnerUserId.eq(actor_id.to_string()))
                         .lock_exclusive_pg(tx)
@@ -692,6 +717,42 @@ fn ensure_personal_actor_perms(
             "Auto-request personal lists require 'requests.create' or 'requests.manage' permission"
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+async fn ensure_personal_request_delegation_safe_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    store: &ConfigStore,
+    actor_id: marquee_domain::UserId,
+    actor_perms: &std::collections::BTreeSet<String>,
+    actor_is_scoped_key: bool,
+    resolved: Option<&crate::iam::anti_escalation::ResolvedActor>,
+    action: ImportListAction,
+) -> Result<(), CoreError> {
+    if action != ImportListAction::CreateRequest || !actor_is_scoped_key {
+        return Ok(());
+    }
+    let Some(actor_ctx) = resolved else {
+        return Err(CoreError::Forbidden(
+            "Managing personal import lists requires an active user".to_string(),
+        ));
+    };
+    let target_principal = IamService::validate_actor_delegates_to_user_tx(
+        tx,
+        Some(actor_id),
+        Some(actor_perms),
+        actor_is_scoped_key,
+        actor_id,
+        &["requests.create", "requests.manage"],
+        "Account does not hold 'requests.create' or 'requests.manage' permission",
+        &[],
+    )
+    .await?;
+    if let Some(ref live_principal) = actor_ctx.principal {
+        RequestUserPrivilegeGuard::new(store.clone())
+            .ensure_actor_can_manage_target_user_tx(tx, live_principal, &target_principal)
+            .await?;
     }
     Ok(())
 }

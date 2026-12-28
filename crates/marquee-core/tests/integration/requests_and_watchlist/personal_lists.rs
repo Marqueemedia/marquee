@@ -1389,3 +1389,158 @@ async fn import_list_security_audit_regressions() {
         "update without library.delete must reject RemoveAndKeepFiles: {up_err:?}"
     );
 }
+
+#[tokio::test]
+async fn scoped_api_key_cannot_create_or_update_personal_create_request_list() {
+    let (_dir, rt) = test_runtime_without_ffprobe("personal_scoped_guard.sqlite", false).await;
+    let (admin, _requester, _role_id) = setup_admin_and_requester(&rt).await;
+
+    // Create a scoped Admin API key carrying lists.personal + requests.create, but missing
+    // requests.auto_approve / full Admin privilege.
+    let (_, raw_key) = rt
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "Scoped Personal List Key",
+            Some(vec![
+                "lists.personal".to_string(),
+                "requests.create".to_string(),
+            ]),
+        )
+        .await
+        .expect("create scoped api key");
+    let scoped = rt
+        .auth
+        .authenticate_api_key(&raw_key)
+        .await
+        .expect("authenticate scoped api key");
+
+    // Scoped key MUST be rejected on create_personal with CreateRequest.
+    let create_err = rt
+        .import_lists
+        .create_personal(
+            CreatePersonalImportListInput {
+                name: "Scoped Auto Request".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: sample_tmdb_config(101),
+                secret_override: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 10,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+            },
+            &scoped,
+        )
+        .await
+        .expect_err("scoped API key must not create personal CreateRequest list");
+    assert!(matches!(create_err, CoreError::Forbidden(_)));
+
+    // Scoped key CAN create a BrowseOnly list, then MUST be rejected when switching it to CreateRequest.
+    let browse_list = rt
+        .import_lists
+        .create_personal(
+            CreatePersonalImportListInput {
+                name: "Scoped Browse Only".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: false,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::Movie,
+                config: sample_tmdb_config(102),
+                secret_override: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 10,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+            },
+            &scoped,
+        )
+        .await
+        .expect("scoped key may create BrowseOnly personal list");
+
+    let update_err = rt
+        .import_lists
+        .update_personal(
+            browse_list.id,
+            UpdatePersonalImportListInput {
+                name: "Scoped Escalate".to_string(),
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: sample_tmdb_config(102),
+                secret_override: None,
+                clear_secret: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 10,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+            },
+            &scoped,
+        )
+        .await
+        .expect_err("scoped API key must not switch personal list to CreateRequest");
+    assert!(matches!(update_err, CoreError::Forbidden(_)));
+
+    // Interactive Session principal succeeds on both create_personal and update_personal (CreateRequest).
+    let created = rt
+        .import_lists
+        .create_personal(
+            CreatePersonalImportListInput {
+                name: "Session Auto Request".to_string(),
+                provider: ImportListProviderType::Tmdb,
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: sample_tmdb_config(103),
+                secret_override: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 10,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+            },
+            &admin,
+        )
+        .await
+        .expect("interactive session may create personal CreateRequest list");
+    assert_eq!(created.action, ImportListAction::CreateRequest);
+
+    let updated = rt
+        .import_lists
+        .update_personal(
+            browse_list.id,
+            UpdatePersonalImportListInput {
+                name: "Session Auto Request Update".to_string(),
+                enabled: false,
+                action: ImportListAction::CreateRequest,
+                media_filter: ImportListMediaFilter::Movie,
+                config: sample_tmdb_config(102),
+                secret_override: None,
+                clear_secret: None,
+                oauth_grant_id: None,
+                show_on_discover: false,
+                discover_sort_order: 10,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 20,
+                sync_interval_minutes: 60,
+            },
+            &admin,
+        )
+        .await
+        .expect("interactive session may switch personal list to CreateRequest");
+    assert_eq!(updated.action, ImportListAction::CreateRequest);
+}
