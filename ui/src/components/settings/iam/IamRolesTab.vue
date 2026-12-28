@@ -13,12 +13,20 @@ import {
   summarizeRoleGrants,
 } from '@/components/settings/requests/policyHelpers';
 
-const props = defineProps<{
-  roles: RoleResponse[];
-  rolePolicyById?: Map<string, RoleRequestPolicyResponse>;
-  profileNameMap?: Map<string, string>;
-  canWritePolicies?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    roles: RoleResponse[];
+    rolePolicyById?: Map<string, RoleRequestPolicyResponse>;
+    profileNameMap?: Map<string, string>;
+    canWriteIam?: boolean;
+    canManageRole?: (role: RoleResponse) => boolean;
+    canEditRolePolicy?: (policy: RoleRequestPolicyResponse) => boolean;
+    canWritePolicies?: boolean;
+  }>(),
+  {
+    canWriteIam: true,
+  },
+);
 
 const emit = defineEmits<{
   create: [];
@@ -36,7 +44,13 @@ function policyFor(roleId: number | string): RoleRequestPolicyResponse | null {
 <template>
   <section class="space-y-3">
     <div class="flex justify-end">
-      <button type="button" class="btn btn-primary" @click="emit('create')">
+      <button
+        type="button"
+        class="btn btn-primary"
+        :disabled="!canWriteIam"
+        :title="!canWriteIam ? 'Disabled in Read-Only Safe Mode' : undefined"
+        @click="emit('create')"
+      >
         <Plus class="h-3.5 w-3.5" />
         <span>Add Role</span>
       </button>
@@ -73,7 +87,13 @@ function policyFor(roleId: number | string): RoleRequestPolicyResponse | null {
           </div>
           <div class="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
-              v-if="canWritePolicies && policyFor(r.id) && r.name !== 'Admin' && r.permissions.includes('requests.create')"
+              v-if="
+                canWritePolicies &&
+                policyFor(r.id) &&
+                r.name !== 'Admin' &&
+                r.permissions.includes('requests.create') &&
+                (canEditRolePolicy ? canEditRolePolicy(policyFor(r.id)!) : true)
+              "
               type="button"
               class="btn btn-sm"
               @click="emit('edit-policy', policyFor(r.id)!)"
@@ -81,7 +101,13 @@ function policyFor(roleId: number | string): RoleRequestPolicyResponse | null {
               <Pencil class="h-3 w-3" />
               <span>Edit Policy</span>
             </button>
-            <button type="button" class="btn btn-sm" title="Clone role" @click="emit('clone', r)">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="!canWriteIam"
+              :title="!canWriteIam ? 'Disabled in Read-Only Safe Mode' : 'Clone role'"
+              @click="emit('clone', r)"
+            >
               <Copy class="h-3.5 w-3.5" />
               <span>Clone</span>
             </button>
@@ -89,6 +115,8 @@ function policyFor(roleId: number | string): RoleRequestPolicyResponse | null {
               <button
                 type="button"
                 class="btn btn-sm"
+                :disabled="!canWriteIam || (canManageRole ? !canManageRole(r) : false)"
+                :title="!canWriteIam ? 'Disabled in Read-Only Safe Mode' : canManageRole && !canManageRole(r) ? 'Cannot edit a role you hold or lacking permissions' : `Edit role ${r.name}`"
                 :aria-label="`Edit role ${r.name}`"
                 @click="emit('edit', r)"
               >
@@ -97,6 +125,8 @@ function policyFor(roleId: number | string): RoleRequestPolicyResponse | null {
               <button
                 type="button"
                 class="btn btn-sm text-err"
+                :disabled="!canWriteIam || (canManageRole ? !canManageRole(r) : false)"
+                :title="!canWriteIam ? 'Disabled in Read-Only Safe Mode' : canManageRole && !canManageRole(r) ? 'Cannot delete a role you hold or lacking permissions' : `Delete role ${r.name}`"
                 :aria-label="`Delete role ${r.name}`"
                 @click="emit('delete', r)"
               >

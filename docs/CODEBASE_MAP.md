@@ -117,7 +117,7 @@ Keep work, pre-commit reviews (`marquee-wave-review`), and incremental audits sc
 | `acquisition:grab-and-delay` | `grab/submit`, `grab/delayed`, `pending_delayed_grabs` lock order, retries & client pinning |
 | `acquisition:history-and-blocklist` | `acquisition/history/`, blocklist, episode join tables, `marquee-arr-v3` history/blocklist, ID-array validation |
 | `acquisition:search-and-indexers` | `acquisition/search/`, `integrations/indexers/client`, `InteractiveReleasePickerModal.vue` |
-| `iam:users-roles-and-policy-seams` | `iam/{users,roles,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`), sidecar policy/invite/delegation callers |
+| `iam:users-roles-and-policy-seams` *(done — Slice 6)* | `iam/{users,roles,roles_auth_refs,user_overrides}`, `hooks.rs` (`UserPrivilegeGuard`, `RoleDeleteGuard`, `IamLifecycleHook`), sidecar policy/invite/delegation callers |
 | `iam:sessions-keys-and-lockout` | `iam/sessions_audit`, `auth/{sessions,api_keys,lockout}`, `routes/security.rs`, `middleware/extractors.rs` |
 | `db:migrations-and-pg-locks` | Latest migration `up()`/`down()` with populated FK children, `sqlite_rebuild.rs`, Postgres lock-order & `pg_concurrent_*` tests |
 | `media:scanner-and-importer` | `scanner/`, `importer/organize/`, `media_fs/`, destructive/alternate file-ops & error-injection tests |

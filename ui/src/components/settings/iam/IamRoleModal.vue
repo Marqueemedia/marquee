@@ -59,6 +59,7 @@ function togglePerm(p: string): void {
 }
 
 async function saveRole(): Promise<void> {
+  if (saving.value) return;
   if (!form.name.trim()) {
     modalError.value = 'Role name is required.';
     return;

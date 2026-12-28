@@ -97,14 +97,17 @@ async function saveNewUser(): Promise<void> {
       draft.plex_auto_request_tv;
 
     if (hasPolicy) {
+      const movieLimit = parseOptionalInt(draft.movie_limit);
+      const tvLimit = parseOptionalInt(draft.tv_limit);
       try {
         await putUserRequestPolicy(String(created.id), {
           profile_overrides: draft.profileOverrides,
           quota_override: {
-            movie_limit: parseOptionalInt(draft.movie_limit),
-            movie_window_days: parseOptionalInt(draft.movie_window_days),
-            tv_limit: parseOptionalInt(draft.tv_limit),
-            tv_window_days: parseOptionalInt(draft.tv_window_days),
+            movie_limit: movieLimit,
+            movie_window_days:
+              movieLimit === null ? null : parseOptionalInt(draft.movie_window_days),
+            tv_limit: tvLimit,
+            tv_window_days: tvLimit === null ? null : parseOptionalInt(draft.tv_window_days),
           },
           plex_auto_request_movies: draft.plex_auto_request_movies,
           plex_auto_request_tv: draft.plex_auto_request_tv,
@@ -121,6 +124,7 @@ async function saveNewUser(): Promise<void> {
     }
 
     emit('created', `Created user "${created.username}".`);
+    emit('close');
   } catch (err) {
     modalError.value = errorMessage(err, 'Failed to create user.');
   } finally {

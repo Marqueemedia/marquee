@@ -179,6 +179,7 @@ async function beginPlexAccept(): Promise<void> {
 }
 
 async function submitLocal(): Promise<void> {
+  if (submittingLocal.value || plexPolling.value) return;
   actionError.value = '';
   if (password.value !== confirmPassword.value) {
     actionError.value = 'Passwords do not match.';
@@ -254,9 +255,9 @@ onMounted(() => void loadInvite());
               <strong class="font-semibold">{{ invite.target_plex_username || 'your Plex account' }}</strong>.
             </template>
             <template v-else>
-              Personal invite for
+              Personal invite reserved for Plex user
               <strong class="font-semibold">{{ invite.target_plex_username || 'your Plex account' }}</strong>.
-              Create a local password below — your Plex account will be linked automatically for future Plex sign-in.
+              Plex authentication is currently disabled — ask your server admin to enable Plex sign-in to redeem this invite.
             </template>
           </div>
 

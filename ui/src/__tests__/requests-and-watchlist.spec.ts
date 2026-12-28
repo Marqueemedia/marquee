@@ -76,6 +76,7 @@ vi.mock('@/api/requests', () => ({
   getInviteEmailStatus: vi.fn().mockResolvedValue({
     smtp_configured: false,
     public_url_configured: false,
+    public_url: null,
   }),
   listInvites: (...a: unknown[]) => mockListInvites(...a),
   createInvite: (...a: unknown[]) => mockCreateInvite(...a),

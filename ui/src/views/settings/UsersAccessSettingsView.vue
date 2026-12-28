@@ -73,7 +73,11 @@ const {
   canGrantPermission,
   canAssignRole,
   canManageTargetUser,
+  canEditUserRequestPolicy,
+  canManageRole,
+  canEditRolePolicy,
   isSelfUser,
+  isActorAdmin,
   loadAll,
   loadPlexUsers,
   saveGeneral,
@@ -124,6 +128,8 @@ async function handleEntitySaved(message: string): Promise<void> {
         :users="users"
         :is-self-user="isSelfUser"
         :can-manage-user="canManageTargetUser"
+        :can-edit-user-request-policy="canEditUserRequestPolicy"
+        :can-write-iam="canManageIamUsersWrite"
         :user-policy-by-id="userPolicyById"
         :role-policy-by-id="rolePolicyById"
         :profile-name-map="profileNameMap"
@@ -180,6 +186,9 @@ async function handleEntitySaved(message: string): Promise<void> {
         :roles="roles"
         :role-policy-by-id="rolePolicyById"
         :profile-name-map="profileNameMap"
+        :can-write-iam="canManageIamUsersWrite"
+        :can-manage-role="canManageRole"
+        :can-edit-role-policy="canEditRolePolicy"
         :can-write-policies="canWritePolicies"
         @create="openCreateRole"
         @clone="openCloneRole"
@@ -205,7 +214,7 @@ async function handleEntitySaved(message: string): Promise<void> {
                 </p>
               </div>
               <button
-                v-if="canWritePolicies"
+                v-if="canEditRolePolicy(rp)"
                 type="button"
                 class="btn btn-sm shrink-0"
                 @click="editingRolePolicy = rp"
@@ -256,6 +265,7 @@ async function handleEntitySaved(message: string): Promise<void> {
       :user="editingUser"
       :roles="roles"
       :is-self="Boolean(editingUser && isSelfUser(editingUser.id))"
+      :is-actor-admin="isActorAdmin"
       :can-assign-role="canAssignRole"
       :can-grant-permission="canGrantPermission"
       @close="userModalOpen = false; editingUser = null"
@@ -281,7 +291,7 @@ async function handleEntitySaved(message: string): Promise<void> {
       :role-policy-by-id="rolePolicyById"
       :tv-quota-mode="generalForm.tv_quota_mode"
       @close="addRequesterOpen = false"
-      @created="handleEntitySaved"
+      @created="(msg) => { addRequesterOpen = false; void handleEntitySaved(msg); }"
       @partial-error="(msg) => { addRequesterOpen = false; feedback = ''; error = msg; void loadAll(); }"
     />
 
@@ -290,7 +300,7 @@ async function handleEntitySaved(message: string): Promise<void> {
       :profiles="profiles"
       :tv-quota-mode="generalForm.tv_quota_mode"
       @close="editingRolePolicy = null"
-      @saved="(name) => handleEntitySaved('Updated request policy for role \'' + name + '\'.')"
+      @saved="(name) => { editingRolePolicy = null; void handleEntitySaved('Updated request policy for role \'' + name + '\'.'); }"
     />
 
     <UserRequestPolicyModal
@@ -299,7 +309,7 @@ async function handleEntitySaved(message: string): Promise<void> {
       :role-policy-by-id="rolePolicyById"
       :tv-quota-mode="generalForm.tv_quota_mode"
       @close="editingUserPolicy = null"
-      @saved="(username) => handleEntitySaved('Updated request access for \'' + username + '\'.')"
+      @saved="(username) => { editingUserPolicy = null; void handleEntitySaved('Updated request access for \'' + username + '\'.'); }"
     />
 
     <BulkPlexImportModal

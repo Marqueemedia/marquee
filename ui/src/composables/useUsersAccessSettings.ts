@@ -122,6 +122,7 @@ export function useUsersAccessSettings() {
 
   // Anti-escalation helpers (fail closed when principal is absent)
   const isActorAdmin = computed(() => Boolean(auth.principal?.roles?.includes('Admin')));
+  const actorRoles = computed(() => new Set(auth.principal?.roles ?? []));
   const actorPermissions = computed(() => new Set(auth.principal?.permissions ?? []));
 
   function canGrantPermission(perm: string): boolean {
@@ -144,6 +145,31 @@ export function useUsersAccessSettings() {
 
   function isSelfUser(userId: string): boolean {
     return Boolean(auth.principal?.user_id && auth.principal.user_id === userId);
+  }
+
+  function canEditUserRequestPolicy(u: UserResponse): boolean {
+    if (!canWritePolicies.value || !canManageTargetUser(u)) return false;
+    return !isSelfUser(u.id) || isActorAdmin.value;
+  }
+
+  function canManageRole(r: RoleResponse): boolean {
+    if (!canManageIamUsersWrite.value) return false;
+    if (isActorAdmin.value) return !isBuiltInRole(r);
+    return (
+      !isBuiltInRole(r) &&
+      !actorRoles.value.has(r.name) &&
+      r.permissions.every((p) => actorPermissions.value.has(p))
+    );
+  }
+
+  function canEditRolePolicy(rp: RoleRequestPolicyResponse): boolean {
+    if (!canWritePolicies.value) return false;
+    if (isActorAdmin.value) return rp.role_name !== 'Admin';
+    return (
+      rp.role_name !== 'Admin' &&
+      !actorRoles.value.has(rp.role_name) &&
+      rp.permissions.every((p) => actorPermissions.value.has(p))
+    );
   }
 
   const requesterRolePolicies = computed(() =>
@@ -322,19 +348,25 @@ export function useUsersAccessSettings() {
   }
 
   async function saveGeneral(): Promise<void> {
-    if (savingGeneral.value) return;
+    if (!canEditRequestSettings.value || savingGeneral.value) return;
+    const rawMovie = String(generalForm.movie_limit ?? '').trim();
+    const rawTv = String(generalForm.tv_limit ?? '').trim();
+    if (rawMovie === '' || rawTv === '') {
+      error.value = 'Enter a numeric limit (or choose Unlimited) for both Movie and TV defaults.';
+      return;
+    }
     savingGeneral.value = true;
     error.value = '';
     feedback.value = '';
     try {
       await updateRequestSettings({
         enabled: generalForm.enabled,
-        movie_limit: Math.max(0, Math.trunc(Number(generalForm.movie_limit) || 0)),
+        movie_limit: Math.max(0, Math.trunc(Number(rawMovie))),
         movie_window_days: Math.max(
           1,
           Math.min(365, Math.trunc(Number(generalForm.movie_window_days) || 7)),
         ),
-        tv_limit: Math.max(0, Math.trunc(Number(generalForm.tv_limit) || 0)),
+        tv_limit: Math.max(0, Math.trunc(Number(rawTv))),
         tv_window_days: Math.max(
           1,
           Math.min(365, Math.trunc(Number(generalForm.tv_window_days) || 7)),
@@ -358,7 +390,7 @@ export function useUsersAccessSettings() {
   }
 
   async function importDiscoveredPlexUser(u: ExternalServerUserResponse): Promise<void> {
-    if (importingPlexId.value) return;
+    if (!canImportPlex.value || importingPlexId.value) return;
     importingPlexId.value = u.external_id;
     error.value = '';
     feedback.value = '';
@@ -390,7 +422,7 @@ export function useUsersAccessSettings() {
   }
 
   async function confirmDelete(): Promise<void> {
-    if (!deleteTarget.value) return;
+    if (!canManageIamUsersWrite.value || deleting.value || !deleteTarget.value) return;
     const target = deleteTarget.value;
     deleting.value = true;
     deleteError.value = null;
@@ -410,30 +442,33 @@ export function useUsersAccessSettings() {
   }
 
   function openCreateUser(): void {
+    if (!canManageIamUsersWrite.value) return;
     editingUser.value = null;
     userModalOpen.value = true;
   }
 
   function openEditUser(u: UserResponse): void {
-    if (!canManageTargetUser(u)) return;
+    if (!canManageIamUsersWrite.value || !canManageTargetUser(u)) return;
     editingUser.value = u;
     userModalOpen.value = true;
   }
 
   function openCreateRole(): void {
+    if (!canManageIamUsersWrite.value) return;
     editingRole.value = null;
     cloningRole.value = null;
     roleModalOpen.value = true;
   }
 
   function openCloneRole(r: RoleResponse): void {
+    if (!canManageIamUsersWrite.value) return;
     editingRole.value = null;
     cloningRole.value = r;
     roleModalOpen.value = true;
   }
 
   function openEditRole(r: RoleResponse): void {
-    if (isBuiltInRole(r)) return;
+    if (!canManageRole(r)) return;
     editingRole.value = r;
     cloningRole.value = null;
     roleModalOpen.value = true;
@@ -489,7 +524,11 @@ export function useUsersAccessSettings() {
     canGrantPermission,
     canAssignRole,
     canManageTargetUser,
+    canEditUserRequestPolicy,
+    canManageRole,
+    canEditRolePolicy,
     isSelfUser,
+    isActorAdmin,
     loadAll,
     loadPlexUsers,
     saveGeneral,

@@ -35,6 +35,7 @@ const props = defineProps<{
   user: UserResponse | null;
   roles: RoleResponse[];
   isSelf: boolean;
+  isActorAdmin?: boolean;
   canAssignRole: (role: RoleResponse) => boolean;
   canGrantPermission: (perm: string) => boolean;
 }>();
@@ -183,7 +184,7 @@ onBeforeUnmount(() => {
 });
 
 function toggleRoleId(r: RoleResponse): void {
-  if (!props.canAssignRole(r)) return;
+  if ((props.isSelf && !props.isActorAdmin) || !props.canAssignRole(r)) return;
   const id = String(r.id);
   const idx = form.role_ids.indexOf(id);
   if (idx >= 0) form.role_ids.splice(idx, 1);
@@ -220,6 +221,7 @@ async function handleUnlinkIdentity(ident: UserIdentityResponse): Promise<void> 
 }
 
 async function saveUser(): Promise<void> {
+  if (saving.value) return;
   if (!form.username.trim()) {
     modalError.value = 'Username is required.';
     return;
@@ -302,7 +304,7 @@ async function saveUser(): Promise<void> {
         role="status"
       >
         <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
-        <span>You are editing your own account. Disabling yourself is blocked to prevent self-lockout.</span>
+        <span>You are editing your own account. Disabling yourself is blocked to prevent self-lockout.<template v-if="!isActorAdmin"> Non-Admin users cannot change their own role assignments or permission overrides.</template></span>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -347,8 +349,8 @@ async function saveUser(): Promise<void> {
             type="button"
             class="px-2.5 py-1 text-xs font-mono border rounded-chip cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             :class="form.role_ids.includes(String(r.id)) ? 'border-accent bg-accent text-accent-fg' : 'border-border bg-bg text-muted'"
-            :disabled="!canAssignRole(r)"
-            :title="!canAssignRole(r) ? 'Requires holding all permissions in this role (or Admin for system roles)' : r.name"
+            :disabled="(isSelf && !isActorAdmin) || !canAssignRole(r)"
+            :title="isSelf && !isActorAdmin ? 'Non-Admin users cannot modify their own role assignments' : !canAssignRole(r) ? 'Requires holding all permissions in this role (or Admin for system roles)' : r.name"
             @click="toggleRoleId(r)"
           >
             {{ r.name }}
@@ -385,7 +387,8 @@ async function saveUser(): Promise<void> {
             <select
               v-model="form.overrides[p.key]"
               class="field w-auto max-w-full text-base sm:text-xs py-1"
-              :disabled="!canGrantPermission(p.key)"
+              :disabled="(isSelf && !isActorAdmin) || !canGrantPermission(p.key)"
+              :title="isSelf && !isActorAdmin ? 'Non-Admin users cannot modify their own permission overrides' : !canGrantPermission(p.key) ? 'Requires holding this permission' : p.label"
               :aria-label="`Override for ${p.label}`"
             >
               <option value="default">Inherit Role</option>

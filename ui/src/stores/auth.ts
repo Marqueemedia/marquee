@@ -250,8 +250,11 @@ export const useAuthStore = defineStore('auth', () => {
     return user;
   }
 
-  /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth). */
+  /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth, Invite). */
   function adoptPrincipal(user: PrincipalResponse): void {
+    if ((principal.value && principal.value.user_id !== user.user_id) || demoPreview.value) {
+      clearSessionState();
+    }
     const epoch = ++sessionEpoch;
     initialized.value = true;
     principal.value = user;

@@ -30,23 +30,30 @@ import {
   type EffectiveProfilesSummary,
 } from '@/components/settings/requests/policyHelpers';
 
-const props = defineProps<{
-  users: UserResponse[];
-  isSelfUser: (userId: string) => boolean;
-  canManageUser: (user: UserResponse) => boolean;
-  userPolicyById?: Map<string, UserRequestPolicyResponse>;
-  rolePolicyById?: Map<string, RoleRequestPolicyResponse>;
-  profileNameMap?: Map<string, string>;
-  canEditPolicies?: boolean;
-  canWritePolicies?: boolean;
-  canImportPlex?: boolean;
-  activeInvitesCount?: number;
-  unlinkedPlexUsers?: ExternalServerUserResponse[];
-  requesterRoleNames?: string[];
-  plexRoleSelection?: Record<string, string>;
-  loadingPlexUsers?: boolean;
-  importingPlexId?: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    users: UserResponse[];
+    isSelfUser: (userId: string) => boolean;
+    canManageUser: (user: UserResponse) => boolean;
+    canEditUserRequestPolicy?: (user: UserResponse) => boolean;
+    canWriteIam?: boolean;
+    userPolicyById?: Map<string, UserRequestPolicyResponse>;
+    rolePolicyById?: Map<string, RoleRequestPolicyResponse>;
+    profileNameMap?: Map<string, string>;
+    canEditPolicies?: boolean;
+    canWritePolicies?: boolean;
+    canImportPlex?: boolean;
+    activeInvitesCount?: number;
+    unlinkedPlexUsers?: ExternalServerUserResponse[];
+    requesterRoleNames?: string[];
+    plexRoleSelection?: Record<string, string>;
+    loadingPlexUsers?: boolean;
+    importingPlexId?: string | null;
+  }>(),
+  {
+    canWriteIam: true,
+  },
+);
 
 const emit = defineEmits<{
   create: [];
@@ -128,7 +135,13 @@ function profilesFor(policy: UserRequestPolicyResponse): EffectiveProfilesSummar
             {{ activeInvitesCount }}
           </span>
         </button>
-        <button type="button" class="btn btn-primary btn-sm" @click="emit('create')">
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="!canWriteIam"
+          :title="!canWriteIam ? 'Disabled in Read-Only Safe Mode' : undefined"
+          @click="emit('create')"
+        >
           <Plus class="h-3.5 w-3.5" />
           <span>Add User</span>
         </button>
@@ -218,7 +231,12 @@ function profilesFor(policy: UserRequestPolicyResponse): EffectiveProfilesSummar
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           <button
-            v-if="canWritePolicies && policyFor(u.id) && !u.roles.includes('Admin')"
+            v-if="
+              canWritePolicies &&
+              policyFor(u.id) &&
+              !u.roles.includes('Admin') &&
+              (canEditUserRequestPolicy ? canEditUserRequestPolicy(u) : true)
+            "
             type="button"
             class="btn btn-sm"
             :title="`Edit request policy for ${u.username}`"
@@ -229,8 +247,8 @@ function profilesFor(policy: UserRequestPolicyResponse): EffectiveProfilesSummar
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="!canManageUser(u)"
-            :title="!canManageUser(u) ? 'Requires holding all permissions of this user (or Admin)' : `Edit user ${u.username}`"
+            :disabled="!canWriteIam || !canManageUser(u)"
+            :title="!canWriteIam ? 'Disabled in Read-Only Safe Mode' : !canManageUser(u) ? 'Requires holding all permissions of this user (or Admin)' : `Edit user ${u.username}`"
             @click="emit('edit', u)"
           >
             <Pencil class="h-3.5 w-3.5" />
@@ -239,13 +257,15 @@ function profilesFor(policy: UserRequestPolicyResponse): EffectiveProfilesSummar
           <button
             type="button"
             class="btn btn-sm text-err"
-            :disabled="isSelfUser(u.id) || !canManageUser(u)"
+            :disabled="!canWriteIam || isSelfUser(u.id) || !canManageUser(u)"
             :title="
-              isSelfUser(u.id)
-                ? 'You cannot delete your own active account'
-                : !canManageUser(u)
-                  ? 'Requires holding all permissions of this user (or Admin)'
-                  : `Delete user ${u.username}`
+              !canWriteIam
+                ? 'Disabled in Read-Only Safe Mode'
+                : isSelfUser(u.id)
+                  ? 'You cannot delete your own active account'
+                  : !canManageUser(u)
+                    ? 'Requires holding all permissions of this user (or Admin)'
+                    : `Delete user ${u.username}`
             "
             :aria-label="`Delete user ${u.username}`"
             @click="emit('delete', u)"

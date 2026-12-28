@@ -542,6 +542,7 @@ export const useShellStore = defineStore('shell', () => {
     pendingRequestsCount.value = 0;
     myPendingRequestsCount.value = 0;
     lastMainRoute.value = '/';
+    lastSettingsRoute.value = '';
     settingsFilterQuery.value = '';
     pageContext.value = null;
     pageContextPath = null;

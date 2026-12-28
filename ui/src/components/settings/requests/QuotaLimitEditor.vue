@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { Film, Tv } from 'lucide-vue-next';
 import type { TvQuotaMode } from '@/api/requests';
 
@@ -39,44 +39,84 @@ function resolveMode(rawLimit: string | number): BucketMode {
   return 'custom';
 }
 
-const movieMode = computed<BucketMode>(() => resolveMode(props.movieLimit));
-const tvMode = computed<BucketMode>(() => resolveMode(props.tvLimit));
+// Keep active mode in local state so clearing a custom numeric input (Backspace) never unmounts
+// the input or flips Global Defaults to Unlimited (0). Sync only on external prop changes.
+const movieMode = ref<BucketMode>(resolveMode(props.movieLimit));
+const tvMode = ref<BucketMode>(resolveMode(props.tvLimit));
+let lastEmittedMovieLimit: string | number | null = null;
+let lastEmittedTvLimit: string | number | null = null;
+
+watch(
+  () => props.movieLimit,
+  (val) => {
+    const expected = lastEmittedMovieLimit;
+    lastEmittedMovieLimit = null;
+    if (expected !== null && String(val) === String(expected)) {
+      return;
+    }
+    movieMode.value = resolveMode(val);
+  },
+);
+
+watch(
+  () => props.tvLimit,
+  (val) => {
+    const expected = lastEmittedTvLimit;
+    lastEmittedTvLimit = null;
+    if (expected !== null && String(val) === String(expected)) {
+      return;
+    }
+    tvMode.value = resolveMode(val);
+  },
+);
 
 const tvUnitPlural = computed(() => (props.tvQuotaMode === 'season' ? 'seasons' : 'shows'));
 const tvUnitSingular = computed(() => (props.tvQuotaMode === 'season' ? 'season' : 'show'));
 
 function setMovieMode(mode: BucketMode): void {
   if (props.disabled) return;
+  movieMode.value = mode;
   if (mode === 'inherit') {
+    lastEmittedMovieLimit = !Object.is(props.movieLimit, '') ? '' : null;
     emit('update:movieLimit', '');
     emit('update:movieWindowDays', '');
   } else if (mode === 'unlimited') {
-    emit('update:movieLimit', props.allowInherit ? '0' : 0);
+    const val = props.allowInherit ? '0' : 0;
+    lastEmittedMovieLimit = !Object.is(props.movieLimit, val) ? val : null;
+    emit('update:movieLimit', val);
     if (props.allowInherit) {
       emit('update:movieWindowDays', '');
     }
   } else {
     const curLimit = Number(props.movieLimit);
     const curDays = Number(props.movieWindowDays);
-    emit('update:movieLimit', Number.isFinite(curLimit) && curLimit > 0 ? curLimit : 5);
+    const nextLimit = Number.isFinite(curLimit) && curLimit > 0 ? curLimit : 5;
+    lastEmittedMovieLimit = !Object.is(props.movieLimit, nextLimit) ? nextLimit : null;
+    emit('update:movieLimit', nextLimit);
     emit('update:movieWindowDays', Number.isFinite(curDays) && curDays >= 1 ? curDays : 7);
   }
 }
 
 function setTvMode(mode: BucketMode): void {
   if (props.disabled) return;
+  tvMode.value = mode;
   if (mode === 'inherit') {
+    lastEmittedTvLimit = !Object.is(props.tvLimit, '') ? '' : null;
     emit('update:tvLimit', '');
     emit('update:tvWindowDays', '');
   } else if (mode === 'unlimited') {
-    emit('update:tvLimit', props.allowInherit ? '0' : 0);
+    const val = props.allowInherit ? '0' : 0;
+    lastEmittedTvLimit = !Object.is(props.tvLimit, val) ? val : null;
+    emit('update:tvLimit', val);
     if (props.allowInherit) {
       emit('update:tvWindowDays', '');
     }
   } else {
     const curLimit = Number(props.tvLimit);
     const curDays = Number(props.tvWindowDays);
-    emit('update:tvLimit', Number.isFinite(curLimit) && curLimit > 0 ? curLimit : 3);
+    const nextLimit = Number.isFinite(curLimit) && curLimit > 0 ? curLimit : 3;
+    lastEmittedTvLimit = !Object.is(props.tvLimit, nextLimit) ? nextLimit : null;
+    emit('update:tvLimit', nextLimit);
     emit('update:tvWindowDays', Number.isFinite(curDays) && curDays >= 1 ? curDays : 7);
   }
 }
@@ -109,10 +149,14 @@ function onNumberInput(
   target: 'movieLimit' | 'movieWindowDays' | 'tvLimit' | 'tvWindowDays',
 ): void {
   const raw = (ev.target as HTMLInputElement).value;
-  if (target === 'movieLimit') emit('update:movieLimit', raw);
-  else if (target === 'movieWindowDays') emit('update:movieWindowDays', raw);
-  else if (target === 'tvLimit') emit('update:tvLimit', raw);
-  else emit('update:tvWindowDays', raw);
+  if (target === 'movieLimit') {
+    lastEmittedMovieLimit = !Object.is(props.movieLimit, raw) ? raw : null;
+    emit('update:movieLimit', raw);
+  } else if (target === 'movieWindowDays') emit('update:movieWindowDays', raw);
+  else if (target === 'tvLimit') {
+    lastEmittedTvLimit = !Object.is(props.tvLimit, raw) ? raw : null;
+    emit('update:tvLimit', raw);
+  } else emit('update:tvWindowDays', raw);
 }
 </script>
 
