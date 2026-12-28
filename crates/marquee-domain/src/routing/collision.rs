@@ -170,22 +170,37 @@ pub fn assess_target_collision(
     let empty_proposed_with_edition_collision =
         trimmed_proposed.is_empty() && clean_edition.is_some() && !hard_collisions.is_empty();
 
+    const MAX_LABEL_CHARS: usize = 64;
+    let clamp_with_suffix = |base: &str, suffix: &str| -> String {
+        let suffix_len = suffix.chars().count();
+        if suffix_len >= MAX_LABEL_CHARS {
+            return suffix.chars().take(MAX_LABEL_CHARS).collect::<String>().trim().to_string();
+        }
+        let max_base = MAX_LABEL_CHARS - suffix_len;
+        let truncated_base: String = base.chars().take(max_base).collect::<String>();
+        let trimmed_base = truncated_base.trim_end();
+        format!("{trimmed_base}{suffix}")
+    };
+
     let suggested_label = if label_taken(base_label) || default_shared_collision {
         let mut candidate = None;
         if let Some(ed) = clean_edition {
             let ed_cand = if normalize_label(base_label) == "default" {
-                ed.to_string()
+                ed.chars().take(MAX_LABEL_CHARS).collect::<String>().trim().to_string()
             } else {
-                format!("{base_label} ({ed})")
+                clamp_with_suffix(base_label, &format!(" ({ed})"))
             };
-            if !label_taken(&ed_cand) && normalize_label(&ed_cand) != "default" {
+            if !ed_cand.is_empty()
+                && !label_taken(&ed_cand)
+                && normalize_label(&ed_cand) != "default"
+            {
                 candidate = Some(ed_cand);
             }
         }
         if candidate.is_none() {
             for n in 2..=99 {
-                let numbered = format!("{base_label} ({n})");
-                if !label_taken(&numbered) {
+                let numbered = clamp_with_suffix(base_label, &format!(" ({n})"));
+                if !numbered.is_empty() && !label_taken(&numbered) {
                     candidate = Some(numbered);
                     break;
                 }
@@ -193,7 +208,7 @@ pub fn assess_target_collision(
         }
         candidate
     } else if empty_proposed_with_edition_collision {
-        Some(base_label.to_string())
+        Some(base_label.chars().take(MAX_LABEL_CHARS).collect::<String>().trim().to_string())
     } else {
         None
     };

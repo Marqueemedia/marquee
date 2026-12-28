@@ -46,38 +46,11 @@ use crate::targets::types::{
     CreateVersionTargetInput, TargetListFilter, VersionTargetDetail, VersionTargetSummary,
 };
 use crate::targets::validation::{
-    clean_opt_len, dedup_tag_ids, ensure_folder_within_root, load_target_episodes,
-    load_target_files, load_target_tags, load_targets_tags_map, model_to_target_summary,
-    validate_folder_path, validate_label, validate_preferred_language, verify_tags_exist,
+    canonical_relative_folder_key, clean_opt_len, dedup_tag_ids, ensure_folder_within_root,
+    load_target_episodes, load_target_files, load_target_tags, load_targets_tags_map,
+    model_to_target_summary, validate_folder_path, validate_label, validate_preferred_language,
+    verify_tags_exist,
 };
-
-
-fn canonical_relative_folder_key(folder_path: &str, root_path: &str) -> String {
-    let clean = |raw: &str| {
-        let mut parts = Vec::new();
-        let replaced = raw.trim().replace('\\', "/");
-        for seg in replaced.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            parts.push(seg);
-        }
-        parts.join("/")
-    };
-    let root_norm = clean(root_path);
-    let mut folder_norm = clean(folder_path);
-    if !root_norm.is_empty() {
-        let root_lc = root_norm.to_ascii_lowercase();
-        let folder_lc = folder_norm.to_ascii_lowercase();
-        if folder_lc == root_lc {
-            folder_norm.clear();
-        } else if let Some(rest) = folder_lc.strip_prefix(&format!("{root_lc}/")) {
-            let start = folder_norm.len() - rest.len();
-            folder_norm = folder_norm[start..].to_string();
-        }
-    }
-    folder_norm.to_ascii_lowercase()
-}
 
 impl TargetService {
 

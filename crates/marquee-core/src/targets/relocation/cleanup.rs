@@ -16,7 +16,7 @@ use crate::media_fs::{
 };
 
 use super::ReplacedTargetFiles;
-use super::disk::{collect_matching_sidecars, paths_refer_to_same_file};
+use super::rollback::{collect_matching_sidecars, paths_refer_to_same_file};
 
 fn is_non_symlink_dir_within_root(dir: &Path, stop_at_root: &Path) -> bool {
     std::fs::symlink_metadata(dir)
@@ -286,7 +286,9 @@ pub(super) async fn post_commit_move_cleanup(
 
 #[cfg(test)]
 mod tests {
-    use super::super::disk::{append_rollback_warning, rollback_transferred_pairs};
+    use super::super::rollback::{
+        append_rollback_warning, collect_matching_sidecars, rollback_transferred_pairs,
+    };
     use super::*;
     use crate::error::CoreError;
 

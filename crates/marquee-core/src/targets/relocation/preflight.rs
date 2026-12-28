@@ -2,35 +2,36 @@
 //!
 //! Owns `TargetService::preflight_move` and `resolve_move_collision` for `ReplaceExisting`/`KeepBoth`.
 //! Does *not* transfer files on disk (`relocation::disk`) or commit DB updates (`relocation::commit`).
-//! Invariant: reads exclusively from `ReadDb` and verifies root-folder containment before moving.
+//! Invariant: reads exclusively from `ReadDb`, verifies root-folder containment, checks sibling and
+//! cross-item folder collisions, validates referenced tags/rules, and enforces 5-state download
+//! guards on replaced siblings.
 
 use std::path::PathBuf;
 
 use marquee_domain::routing::{SiblingTargetInfo, assess_target_collision};
-use marquee_domain::{
-    CollisionLevel,
-    VersionFolderLayout,
-};
-use sea_orm::{
-    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-};
+use marquee_domain::{CollisionLevel, VersionFolderLayout};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
 
 use marquee_db::entities::{
-    libraries, media_files, media_items, root_folders, tracked_downloads, version_targets,
+    libraries, library_routing_rules, media_files, media_items, root_folders, tracked_downloads,
+    version_targets,
 };
 
+use super::{
+    MOVE_BLOCKING_DOWNLOAD_STATES, MovePreflight, REPLACE_BLOCKING_DOWNLOAD_STATES,
+    ReplacedTargetFiles, remap_folder_path_for_dest_root, sibling_to_info,
+};
 use crate::error::CoreError;
 use crate::media_fs::{
-    check_minimum_free_space,
-    load_media_management_config, resolve_target_dir_async,
+    check_minimum_free_space, load_media_management_config, resolve_target_dir_async,
 };
 use crate::targets::types::{MoveCollisionAction, MoveTargetRequest};
 use crate::targets::validation::{
-    clean_opt_len, dedup_tag_ids, ensure_folder_within_root, validate_folder_path, validate_label,
+    canonical_relative_folder_key, clean_opt_len, dedup_tag_ids, ensure_folder_within_root,
+    validate_folder_path, validate_label, verify_tags_exist_conn,
 };
 use crate::targets::{MAX_BATCH_INPUT, TargetService};
-use super::{MOVE_BLOCKING_DOWNLOAD_STATES, MovePreflight, ReplacedTargetFiles, remap_folder_path_for_dest_root, sibling_to_info};
 
 impl TargetService {
     pub(super) async fn preflight_move(
@@ -131,19 +132,31 @@ impl TargetService {
         }
 
         let clean_tags = req.new_tag_ids.clone().map(dedup_tag_ids);
-        if clean_tags
-            .as_ref()
-            .is_some_and(|t| t.len() > MAX_BATCH_INPUT)
+        if let Some(ref tids) = clean_tags {
+            if tids.len() > MAX_BATCH_INPUT {
+                return Err(CoreError::validation(
+                    format!("new_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                    Some("new_tag_ids"),
+                ));
+            }
+            verify_tags_exist_conn(conn, tids).await?;
+        }
+
+        if let Some(Some(rid)) = req.routed_by_rule_id
+            && library_routing_rules::Entity::find_by_id(rid.as_i64())
+                .one(conn)
+                .await?
+                .is_none()
         {
-            return Err(CoreError::validation(
-                format!("new_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
-                Some("new_tag_ids"),
-            ));
+            return Err(CoreError::NotFound(format!(
+                "Routing rule {} not found",
+                rid.as_i64()
+            )));
         }
 
         let initial_label = match req.new_label.as_deref() {
             Some(l) => validate_label(l)?,
-            None => target.label.clone(),
+            None => validate_label(&target.label)?,
         };
         let dest_edition = match &req.new_edition {
             Some(ed) => clean_opt_len(ed.clone(), 128),
@@ -151,11 +164,11 @@ impl TargetService {
         };
         let initial_folder_path = match req.dest_folder_path.as_deref() {
             Some(p) => validate_folder_path(p)?,
-            None => remap_folder_path_for_dest_root(
+            None => validate_folder_path(&remap_folder_path_for_dest_root(
                 &target.folder_path,
                 &old_rf.path,
                 &dest_rf.path,
-            ),
+            ))?,
         };
         ensure_folder_within_root(&initial_folder_path, &dest_rf.path)?;
 
@@ -171,7 +184,24 @@ impl TargetService {
             initial_folder_path,
         )
         .await?;
+        let dest_label = validate_label(&dest_label)?;
+        let dest_folder_path = validate_folder_path(&dest_folder_path)?;
         ensure_folder_within_root(&dest_folder_path, &dest_rf.path)?;
+
+        // Reject moving into a folder already owned by a *different* media item in `dest_rf`.
+        let canon_dest_folder = canonical_relative_folder_key(&dest_folder_path, &dest_rf.path);
+        let foreign_targets = version_targets::Entity::find()
+            .filter(version_targets::Column::RootFolderId.eq(dest_rf.id))
+            .filter(version_targets::Column::MediaItemId.ne(target.media_item_id))
+            .all(conn)
+            .await?;
+        if foreign_targets.iter().any(|other| {
+            canonical_relative_folder_key(&other.folder_path, &dest_rf.path) == canon_dest_folder
+        }) {
+            return Err(CoreError::Conflict(
+                "Destination folder is already owned by a different media item".to_string(),
+            ));
+        }
 
         let total_file_bytes: u64 = owned_files
             .iter()
@@ -201,6 +231,7 @@ impl TargetService {
         Ok(MovePreflight {
             cfg,
             target,
+            item_media_type: item.media_type,
             old_root_path,
             dest_root_path,
             old_target_dir,
@@ -215,7 +246,6 @@ impl TargetService {
             replaced_target,
         })
     }
-
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,14 +286,14 @@ pub(super) async fn resolve_move_collision(
                     replace_target_id.as_i64()
                 )));
             };
-            let rep_active_imports = tracked_downloads::Entity::find()
+            let rep_active_downloads = tracked_downloads::Entity::find()
                 .filter(tracked_downloads::Column::VersionTargetId.eq(rep_model.id))
-                .filter(tracked_downloads::Column::State.is_in(MOVE_BLOCKING_DOWNLOAD_STATES))
+                .filter(tracked_downloads::Column::State.is_in(REPLACE_BLOCKING_DOWNLOAD_STATES))
                 .count(conn)
                 .await?;
-            if rep_active_imports > 0 {
+            if rep_active_downloads > 0 {
                 return Err(CoreError::Conflict(format!(
-                    "Cannot replace destination target {} while an import or relocation is in progress",
+                    "Cannot replace destination target {} while an active or queued download exists",
                     rep_model.id
                 )));
             }
@@ -360,4 +390,3 @@ pub(super) async fn resolve_move_collision(
 
     Ok((dest_label, dest_folder_path, replaced_target))
 }
-

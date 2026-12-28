@@ -44,7 +44,8 @@ use crate::iam::{
     SessionCleanupJobHandler,
 };
 use crate::import_lists::{
-    ImportListService, ImportListSyncJobHandler, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
+    ImportListService, ImportListSyncJobHandler, ImportListTargetLifecycleHook,
+    JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
 };
 use crate::importer::{
     CrossSeedOutboxHandler, ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
@@ -208,6 +209,7 @@ impl AppRuntime {
             .with_config_store(config_store.clone())
             .with_http(http_factory.clone(), http_resilience.clone());
         let request_target_hook = Arc::new(RequestTargetLifecycleHook);
+        let import_list_target_hook = Arc::new(ImportListTargetLifecycleHook);
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone())
             .with_data_dir(data_dir.clone())
@@ -245,7 +247,8 @@ impl AppRuntime {
         .with_jobs(jobs.clone())
         .with_artwork(artwork.clone())
         .with_target_locks(target_locks.clone())
-        .with_target_hook(request_target_hook.clone());
+        .with_target_hook(request_target_hook.clone())
+        .with_target_hook(import_list_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let scanner = ScannerService::new(
@@ -259,7 +262,8 @@ impl AppRuntime {
             ffprobe_semaphore.clone(),
         )
         .with_target_locks(target_locks.clone())
-        .with_target_hook(request_target_hook.clone());
+        .with_target_hook(request_target_hook.clone())
+        .with_target_hook(import_list_target_hook.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -271,7 +275,8 @@ impl AppRuntime {
         .with_artwork(artwork.clone())
         .with_data_dir(data_dir.clone())
         .with_target_locks(target_locks)
-        .with_target_hook(request_target_hook);
+        .with_target_hook(request_target_hook)
+        .with_target_hook(import_list_target_hook);
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),

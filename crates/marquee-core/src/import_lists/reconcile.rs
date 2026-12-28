@@ -210,5 +210,67 @@ impl ImportListService {
         }
         Ok(())
     }
+}
 
+/// Core-to-Sidecar hook preserving `import_list_managed_targets` provenance when
+/// `ReplaceExisting` replaces a sibling version target.
+///
+/// Registered onto `TargetService` and `ImportService` during `AppRuntime` bootstrap so Core
+/// modules never import `import_list_managed_targets` directly.
+pub struct ImportListTargetLifecycleHook;
+
+#[async_trait::async_trait]
+impl crate::hooks::TargetLifecycleHook for ImportListTargetLifecycleHook {
+    async fn on_target_replaced_tx(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        replaced_target_id: VersionTargetId,
+        new_target_id: VersionTargetId,
+        _new_library_id: marquee_domain::LibraryId,
+    ) -> Result<Vec<crate::events::DomainEvent>, CoreError> {
+        use marquee_db::PgLockExt;
+        use sea_orm::QueryOrder;
+        use sea_orm::sea_query::OnConflict;
+
+        let rows = import_list_managed_targets::Entity::find()
+            .filter(
+                import_list_managed_targets::Column::VersionTargetId
+                    .eq(replaced_target_id.as_i64()),
+            )
+            .order_by_asc(import_list_managed_targets::Column::ImportListId)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cloned: Vec<import_list_managed_targets::ActiveModel> = rows
+            .into_iter()
+            .map(|r| import_list_managed_targets::ActiveModel {
+                import_list_id: Set(r.import_list_id),
+                version_target_id: Set(new_target_id.as_i64()),
+                media_type: Set(r.media_type),
+                tmdb_id: Set(r.tmdb_id),
+                added_at: Set(r.added_at),
+            })
+            .collect();
+        for chunk in cloned.chunks(400) {
+            match import_list_managed_targets::Entity::insert_many(chunk.to_vec())
+                .on_conflict(
+                    OnConflict::columns([
+                        import_list_managed_targets::Column::ImportListId,
+                        import_list_managed_targets::Column::VersionTargetId,
+                    ])
+                    .do_nothing()
+                    .to_owned(),
+                )
+                .exec(tx)
+                .await
+            {
+                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Vec::new())
+    }
 }

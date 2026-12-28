@@ -461,3 +461,32 @@ fn resolve_proposed_label_honors_precedence_and_explicit_override() {
     );
     assert_eq!(resolve_proposed_label(None, None, None, false), "Default");
 }
+
+#[test]
+fn assess_target_collision_clamps_suggested_label_to_64_chars() {
+    let long_label = "A".repeat(50);
+    let long_edition = "B".repeat(40);
+    let sibling = SiblingTargetInfo {
+        version_target_id: VersionTargetId::new(1),
+        root_folder_id: RootFolderId::new(1),
+        folder_path: "Film (2024)".to_string(),
+        label: long_label.clone(),
+        edition: None,
+    };
+    let res = assess_target_collision(
+        &[sibling],
+        None,
+        RootFolderId::new(1),
+        "Film (2024)",
+        &long_label,
+        Some(&long_edition),
+        VersionFolderLayout::SharedFolder,
+    );
+    let suggested = res.suggested_label.expect("expected suggested_label");
+    assert!(
+        suggested.chars().count() <= 64,
+        "suggested label must fit VARCHAR(64), got {} chars: {suggested}",
+        suggested.chars().count()
+    );
+    assert_ne!(suggested, long_label);
+}

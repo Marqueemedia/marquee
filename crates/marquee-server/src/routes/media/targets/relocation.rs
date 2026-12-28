@@ -1,7 +1,8 @@
 //! Cross-library version target move HTTP handler (`POST /targets/{id}/move`).
 //!
-//! Validates destination paths, enforces `library.delete` on `ReplaceExisting` collisions,
-//! checks `read_only_mode`, enqueues `JOB_TARGET_MOVE`, and emits detailed audit entries.
+//! Validates IDs/bounds/paths, enforces `library.delete` on `ReplaceExisting` collisions,
+//! runs read-only relocation preflight, rejects conflicting in-flight moves with `409 Conflict`,
+//! enqueues `JOB_TARGET_MOVE`, and emits audit entries.
 //! Does *not* execute file moves inline (handled asynchronously by `marquee-core::targets`).
 
 use std::path::{Component, Path as FsPath};
@@ -13,9 +14,10 @@ use axum::{
     http::StatusCode,
 };
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use marquee_core::jobs::target_move_dedup_key;
-use marquee_core::{EnqueueJobRequest, JOB_TARGET_MOVE, MoveTargetRequest};
+use marquee_core::{CoreError, EnqueueJobRequest, JOB_TARGET_MOVE, MoveTargetRequest};
 use marquee_domain::{QueueClass, VersionTargetId};
 
 use super::super::{MAX_TAG_IDS, validate_vec_bound};
@@ -40,6 +42,7 @@ use crate::routes::routing::MoveCollisionActionBody;
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -53,11 +56,62 @@ pub(super) async fn move_target(
     state
         .check_ops_rate_limit("media.target_move", principal.user_id)
         .await?;
+    if id <= 0 {
+        return Err(ApiError::validation("id", "Target ID must be a positive integer"));
+    }
+    if body.dest_library_id.as_i64() <= 0 {
+        return Err(ApiError::validation(
+            "dest_library_id",
+            "dest_library_id must be a positive integer",
+        ));
+    }
+    if body.dest_root_folder_id.as_i64() <= 0 {
+        return Err(ApiError::validation(
+            "dest_root_folder_id",
+            "dest_root_folder_id must be a positive integer",
+        ));
+    }
     if let Some(ref tags) = body.new_tag_ids {
         validate_vec_bound("new_tag_ids", tags.len(), MAX_TAG_IDS)?;
+        if tags.iter().any(|t| t.as_i64() <= 0) {
+            return Err(ApiError::validation(
+                "new_tag_ids",
+                "new_tag_ids must contain only positive integers",
+            ));
+        }
+    }
+    if let Some(Some(rid)) = body.routed_by_rule_id
+        && rid.as_i64() <= 0
+    {
+        return Err(ApiError::validation(
+            "routed_by_rule_id",
+            "routed_by_rule_id must be a positive integer",
+        ));
+    }
+    if let Some(ref label) = body.new_label {
+        let trimmed = label.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 64
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(ApiError::validation(
+                "new_label",
+                "new_label must be 1..=64 printable characters",
+            ));
+        }
+    }
+    if let Some(Some(ref edition)) = body.new_edition
+        && (edition.chars().count() > 128 || edition.chars().any(char::is_control))
+    {
+        return Err(ApiError::validation(
+            "new_edition",
+            "new_edition must be at most 128 printable characters",
+        ));
     }
     if let Some(ref dest_path) = body.dest_folder_path
-        && (dest_path.chars().any(char::is_control)
+        && (dest_path.trim().is_empty()
+            || dest_path.chars().count() > 512
+            || dest_path.chars().any(char::is_control)
             || dest_path.split(['/', '\\']).any(|seg| seg == "..")
             || FsPath::new(dest_path)
                 .components()
@@ -65,7 +119,7 @@ pub(super) async fn move_target(
     {
         return Err(ApiError::validation(
             "dest_folder_path",
-            "dest_folder_path must not contain control characters or '..' traversal segments",
+            "dest_folder_path must be 1..=512 characters without control characters or '..' segments",
         ));
     }
 
@@ -75,6 +129,12 @@ pub(super) async fn move_target(
         MoveCollisionActionBody::KeepBoth => ("keep_both", None),
         MoveCollisionActionBody::ReplaceExisting { replace_target_id } => {
             principal.require_permission("library.delete")?;
+            if replace_target_id.as_i64() <= 0 {
+                return Err(ApiError::validation(
+                    "collision_action",
+                    "replace_target_id must be a positive integer",
+                ));
+            }
             if *replace_target_id == target_id {
                 return Err(ApiError::validation(
                     "collision_action",
@@ -84,35 +144,6 @@ pub(super) async fn move_target(
             ("replace_existing", Some(replace_target_id.as_i64()))
         }
     };
-
-    // Ensure the target exists before enqueueing background work.
-    let target = state.runtime.targets.get_target(target_id).await?;
-
-    let cfg = state
-        .runtime
-        .importer
-        .get_media_management_config()
-        .await?;
-    if cfg.read_only_mode {
-        if body.move_files && !target.files.is_empty() {
-            return Err(marquee_core::CoreError::Forbidden(
-                "Cannot move files on disk while read_only_mode is enabled".to_string(),
-            )
-            .into());
-        }
-        if let MoveCollisionActionBody::ReplaceExisting { replace_target_id } =
-            &body.collision_action
-        {
-            let rep = state.runtime.targets.get_target(*replace_target_id).await?;
-            if !rep.files.is_empty() {
-                return Err(marquee_core::CoreError::Forbidden(
-                    "Cannot replace existing target files while read_only_mode is enabled"
-                        .to_string(),
-                )
-                .into());
-            }
-        }
-    }
 
     let dest_library_id = body.dest_library_id;
     let dest_root_folder_id = body.dest_root_folder_id;
@@ -132,6 +163,14 @@ pub(super) async fn move_target(
         routed_by_rule_id: body.routed_by_rule_id,
     };
 
+    // Run full read-only preflight before enqueueing so invalid/colliding/read-only moves
+    // return 400/403/404/409 synchronously instead of queuing doomed background jobs.
+    state
+        .runtime
+        .targets
+        .preflight_move_check(&move_req, &CancellationToken::new())
+        .await?;
+
     let payload = serde_json::to_value(&move_req)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("serialize target_move payload: {e}")))?;
 
@@ -148,6 +187,12 @@ pub(super) async fn move_target(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+
+    if enqueued.deduplicated {
+        return Err(ApiError::from(CoreError::Conflict(
+            "A move job is already queued or running for this target".to_string(),
+        )));
+    }
 
     state
         .record_audit(

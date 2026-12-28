@@ -14,8 +14,9 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, ScanOptions, SecretKey, SetupRequest, UpsertEpisodeInput,
-    UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput, connect_migrate_and_bootstrap,
+    AppRuntime, CoreError, CreateVersionTargetInput, MoveCollisionAction, MoveTargetRequest,
+    ScanOptions, SecretKey, SetupRequest, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,
+    UpsertSeriesInput, connect_migrate_and_bootstrap,
 };
 use marquee_db::{
     DbEngine, create_isolated_postgres_test_db, drop_isolated_postgres_test_db,
@@ -689,6 +690,209 @@ async fn postgres_parity_scanner_and_importer_http() {
     .await;
     assert_eq!(apply_st, StatusCode::ACCEPTED, "apply body: {apply_body}");
     assert!(apply_body["job_id"].as_str().is_some());
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_parity_target_relocation_http_and_replace_existing() {
+    let Some(env) = boot_admin_env_on_postgres_when_configured("reloc_http").await else {
+        return;
+    };
+
+    let root_a = env._dir.path().join("movies_a");
+    let root_b = env._dir.path().join("movies_b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let (lib_a, rf_a) = create_library_via_api(
+        &env,
+        "PG Reloc A",
+        "movie",
+        &root_a.to_string_lossy(),
+    )
+    .await;
+    let (lib_b, rf_b) = create_library_via_api(
+        &env,
+        "PG Reloc B",
+        "movie",
+        &root_b.to_string_lossy(),
+    )
+    .await;
+
+    let movie = env
+        .runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Blade Runner 2049".to_string(),
+            year: Some(2017),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(164),
+            content_rating: Some("R".to_string()),
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: Some("2017-10-06".to_string()),
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "335984".to_string())],
+            aliases: vec![],
+            genres: vec!["Science Fiction".to_string()],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie");
+
+    let t_a = env
+        .runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib_a,
+            root_folder_id: rf_a,
+            label: "1080p".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .expect("create target a");
+    let t_b = env
+        .runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib_b,
+            root_folder_id: rf_b,
+            label: "1080p".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .expect("create target b");
+
+    // Negative HTTP validation: invalid tags / colliding Fail move return 400 / 409.
+    let (bad_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/api/v1/targets/{}/move", t_a.summary.id),
+        Some(&env.api_key),
+        Some(json!({
+            "dest_library_id": lib_b.to_string(),
+            "dest_root_folder_id": rf_b.to_string(),
+            "new_tag_ids": ["999999999"],
+            "collision_action": { "action": "keep_both" }
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+
+    let (conflict_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/api/v1/targets/{}/move", t_a.summary.id),
+        Some(&env.api_key),
+        Some(json!({
+            "dest_library_id": lib_b.to_string(),
+            "dest_root_folder_id": rf_b.to_string(),
+            "collision_action": { "action": "fail" }
+        })),
+    )
+    .await;
+    assert_eq!(conflict_st, StatusCode::CONFLICT);
+
+    // Valid ReplaceExisting move queues (202), and duplicate in-flight move rejects with 409.
+    let (ok_st, ok_body) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/api/v1/targets/{}/move", t_a.summary.id),
+        Some(&env.api_key),
+        Some(json!({
+            "dest_library_id": lib_b.to_string(),
+            "dest_root_folder_id": rf_b.to_string(),
+            "collision_action": {
+                "action": "replace_existing",
+                "replace_target_id": t_b.summary.id.to_string()
+            }
+        })),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::ACCEPTED, "move body: {ok_body}");
+
+    let (dup_st, _) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/api/v1/targets/{}/move", t_a.summary.id),
+        Some(&env.api_key),
+        Some(json!({
+            "dest_library_id": lib_b.to_string(),
+            "dest_root_folder_id": rf_b.to_string(),
+            "collision_action": { "action": "keep_both" }
+        })),
+    )
+    .await;
+    assert_eq!(dup_st, StatusCode::CONFLICT);
+
+    // Execute ReplaceExisting end-to-end on live PostgreSQL.
+    let moved = env
+        .runtime
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: t_a.summary.id,
+                dest_library_id: lib_b,
+                dest_root_folder_id: rf_b,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: t_b.summary.id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ReplaceExisting move_target on postgres");
+    assert_eq!(moved.new_library_id, lib_b);
+    assert_eq!(moved.new_root_folder_id, rf_b);
+    assert_eq!(moved.replaced_target_id, Some(t_b.summary.id));
+
+    let replaced_err = env
+        .runtime
+        .targets
+        .get_target(t_b.summary.id)
+        .await
+        .expect_err("replaced target must be deleted");
+    assert!(
+        matches!(replaced_err, CoreError::NotFound(_)),
+        "expected NotFound for replaced target, got {replaced_err:?}"
+    );
 
     env.cleanup().await;
 }

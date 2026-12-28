@@ -35,6 +35,7 @@ use crate::settings::SettingsService;
 use crate::targets::TargetService;
 
 pub use jobs::ImportListSyncJobHandler;
+pub use reconcile::ImportListTargetLifecycleHook;
 pub use oauth::{ImportListOAuthPoll, ImportListOAuthProviders, ImportListOAuthStart};
 pub use settings::{
     CONFIG_KEY_IMPORT_LISTS_SETTINGS, DEFAULT_MAX_PERSONAL_LISTS_PER_USER, ImportListsSettings,

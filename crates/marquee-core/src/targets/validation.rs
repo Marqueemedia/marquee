@@ -14,8 +14,10 @@ use marquee_domain::{
     MinimumAvailability, MonitorNewItems, MonitorPreset, QualityProfileId, RootFolderId,
     RoutingMode, RoutingRuleId, SourceKind, TagId, VersionTargetId,
 };
+use marquee_db::PgLockExt;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    QueryFilter, QueryOrder,
 };
 
 use marquee_db::entities::{
@@ -53,9 +55,9 @@ pub fn sanitize_default_folder_name(title: &str, year: Option<i32>, fallback_id:
 
 pub(super) fn validate_label(raw: &str) -> Result<String, CoreError> {
     let clean = raw.trim().to_string();
-    if clean.is_empty() || clean.len() > 64 {
+    if clean.is_empty() || clean.chars().count() > 64 || clean.chars().any(char::is_control) {
         return Err(CoreError::validation(
-            "Target label must be between 1 and 64 characters",
+            "Target label must be between 1 and 64 printable characters",
             Some("label"),
         ));
     }
@@ -64,7 +66,7 @@ pub(super) fn validate_label(raw: &str) -> Result<String, CoreError> {
 
 pub(super) fn validate_folder_path(raw: &str) -> Result<String, CoreError> {
     let clean = raw.trim().to_string();
-    if clean.is_empty() || clean.len() > 512 {
+    if clean.is_empty() || clean.chars().count() > 512 {
         return Err(CoreError::validation(
             "folder_path must be between 1 and 512 characters",
             Some("folder_path"),
@@ -85,15 +87,15 @@ pub(super) fn validate_folder_path(raw: &str) -> Result<String, CoreError> {
     Ok(clean)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum LexicalRootKind {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LexicalRootKind {
     Posix,
     Drive(String),
     Unc(String, String),
     Relative,
 }
 
-fn split_lexical_path(raw: &str) -> Result<(LexicalRootKind, Vec<String>), &'static str> {
+pub(super) fn split_lexical_path(raw: &str) -> Result<(LexicalRootKind, Vec<String>), &'static str> {
     let norm = raw.trim().replace('\\', "/");
     let stripped = norm.strip_prefix("//?/").unwrap_or(&norm);
     let (kind, rest) = if let Some(after_unc) = stripped.strip_prefix("//") {
@@ -244,15 +246,76 @@ pub(super) fn dedup_tag_ids(raw: Vec<TagId>) -> Vec<TagId> {
 
 const SQL_IN_CHUNK_SIZE: usize = 500;
 
-pub(super) async fn verify_tags_exist(tx: &DatabaseTransaction, tag_ids: &[TagId]) -> Result<(), CoreError> {
+pub(super) fn canonical_relative_folder_key(folder_path: &str, root_path: &str) -> String {
+    let clean = |raw: &str| {
+        let mut parts = Vec::new();
+        let replaced = raw.trim().replace('\\', "/");
+        for seg in replaced.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            parts.push(seg);
+        }
+        parts.join("/")
+    };
+    let root_norm = clean(root_path);
+    let mut folder_norm = clean(folder_path);
+    if !root_norm.is_empty() {
+        let root_lc = root_norm.to_ascii_lowercase();
+        let folder_lc = folder_norm.to_ascii_lowercase();
+        if folder_lc == root_lc {
+            folder_norm.clear();
+        } else if let Some(rest) = folder_lc.strip_prefix(&format!("{root_lc}/")) {
+            let start = folder_norm.len() - rest.len();
+            folder_norm = folder_norm[start..].to_string();
+        }
+    }
+    folder_norm.to_ascii_lowercase()
+}
+
+pub(super) async fn verify_tags_exist_conn<C: ConnectionTrait>(
+    conn: &C,
+    tag_ids: &[TagId],
+) -> Result<(), CoreError> {
     if tag_ids.is_empty() {
         return Ok(());
     }
-    let raw: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
+    let mut raw: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
+    raw.sort_unstable();
+    raw.dedup();
     let mut found = 0usize;
     for chunk in raw.chunks(SQL_IN_CHUNK_SIZE) {
         found += tags::Entity::find()
             .filter(tags::Column::Id.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?
+            .len();
+    }
+    if found != raw.len() {
+        return Err(CoreError::validation(
+            "One or more referenced tag IDs do not exist",
+            Some("tag_ids"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_and_lock_tags_exist_tx(
+    tx: &DatabaseTransaction,
+    tag_ids: &[TagId],
+) -> Result<(), CoreError> {
+    if tag_ids.is_empty() {
+        return Ok(());
+    }
+    let mut raw: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
+    raw.sort_unstable();
+    raw.dedup();
+    let mut found = 0usize;
+    for chunk in raw.chunks(SQL_IN_CHUNK_SIZE) {
+        found += tags::Entity::find()
+            .filter(tags::Column::Id.is_in(chunk.to_vec()))
+            .order_by_asc(tags::Column::Id)
+            .lock_shared_pg(tx)
             .all(tx)
             .await?
             .len();
@@ -264,6 +327,10 @@ pub(super) async fn verify_tags_exist(tx: &DatabaseTransaction, tag_ids: &[TagId
         ));
     }
     Ok(())
+}
+
+pub(super) async fn verify_tags_exist(tx: &DatabaseTransaction, tag_ids: &[TagId]) -> Result<(), CoreError> {
+    verify_tags_exist_conn(tx, tag_ids).await
 }
 
 pub(super) async fn load_target_tags(conn: &DatabaseConnection, target_id: i64) -> Result<Vec<TagId>, CoreError> {

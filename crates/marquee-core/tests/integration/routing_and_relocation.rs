@@ -2342,6 +2342,650 @@ async fn standalone_movie_renamed_dest_folder_updates_relative_path() {
     assert!(std::path::PathBuf::from(&rf_b.path).join("Inception (2010) - 4K.mkv").exists());
 }
 
+#[tokio::test]
+async fn relocation_rejects_cross_item_folder_and_replace_existing_queued_download() {
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item_a = create_movie_item(&rt, "Movie A", "11001").await;
+    let item_b = create_movie_item(&rt, "Movie B", "11002").await;
+
+    let t_a = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item_a.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "Movie A (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let _t_b = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item_b.id,
+            library_id: lib_b.id,
+            root_folder_id: rf_b.id,
+            label: "1080p".to_string(),
+            folder_path: "Movie B (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Cross-item folder collision must be rejected with Conflict.
+    let err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: t_a.summary.id,
+                dest_library_id: lib_b.id,
+                dest_root_folder_id: rf_b.id,
+                dest_folder_path: Some("Movie B (2024)".to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("cross-item folder hijack must fail");
+    assert!(matches!(err, CoreError::Conflict(_)));
+
+    // 2. ReplaceExisting must reject replaced sibling with submitting/queued/downloading download.
+    let t_a_sib = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item_a.id,
+            library_id: lib_b.id,
+            root_folder_id: rf_b.id,
+            label: "4K".to_string(),
+            folder_path: "Movie A (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    for state in ["submitting", "queued", "downloading"] {
+        let now = chrono::Utc::now().fixed_offset();
+        let sib_id = t_a_sib.summary.id.as_i64();
+        let td_id = rt
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    use marquee_db::entities::{download_clients, tracked_downloads};
+                    use sea_orm::ActiveModelTrait;
+                    let dc = download_clients::ActiveModel {
+                        name: sea_orm::Set(format!("dc-{state}")),
+                        client_type: sea_orm::Set("qbittorrent".to_string()),
+                        protocol: sea_orm::Set("torrent".to_string()),
+                        base_url: sea_orm::Set("http://127.0.0.1:8080".to_string()),
+                        category_movies: sea_orm::Set("movies".to_string()),
+                        category_tv: sea_orm::Set("tv".to_string()),
+                        category_anime: sea_orm::Set("anime".to_string()),
+                        enabled: sea_orm::Set(true),
+                        priority: sea_orm::Set(1),
+                        remove_completed: sea_orm::Set(false),
+                        remove_failed: sea_orm::Set(false),
+                        add_paused: sea_orm::Set(false),
+                        ignore_tls_errors: sea_orm::Set(false),
+                        options_json: sea_orm::Set("{}".to_string()),
+                        created_at: sea_orm::Set(now),
+                        updated_at: sea_orm::Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        client_id: sea_orm::Set(Some(dc.id)),
+                        external_id: sea_orm::Set(Some(format!("ext-{state}"))),
+                        protocol: sea_orm::Set("torrent".to_string()),
+                        release_title: sea_orm::Set("Movie.A.2024".to_string()),
+                        media_item_id: sea_orm::Set(Some(item_a.id.as_i64())),
+                        version_target_id: sea_orm::Set(Some(sib_id)),
+                        state: sea_orm::Set(state.to_string()),
+                        retry_count: sea_orm::Set(0),
+                        fallback_triggered: sea_orm::Set(false),
+                        files_checked: sea_orm::Set(false),
+                        grabbed_at: sea_orm::Set(now),
+                        updated_at: sea_orm::Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>(td.id)
+                })
+            })
+            .await
+            .unwrap();
+        let rep_err = rt
+            .targets
+            .move_target(
+                MoveTargetRequest {
+                    version_target_id: t_a.summary.id,
+                    dest_library_id: lib_b.id,
+                    dest_root_folder_id: rf_b.id,
+                    dest_folder_path: None,
+                    new_label: None,
+                    new_edition: None,
+                    new_tag_ids: None,
+                    move_files: false,
+                    collision_action: MoveCollisionAction::ReplaceExisting {
+                        replace_target_id: t_a_sib.summary.id,
+                    },
+                    routing_mode: None,
+                    routed_by_rule_id: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("ReplaceExisting must block on active/queued download on replaced sibling");
+        assert!(
+            matches!(rep_err, CoreError::Conflict(_)),
+            "expected Conflict for replaced state {state}, got {rep_err:?}"
+        );
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    marquee_db::entities::tracked_downloads::Entity::delete_by_id(td_id)
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replace_existing_preserves_import_list_provenance_and_syncs_request_library() {
+    use marquee_db::entities::{import_list_managed_targets, import_lists, media_requests, users};
+    use sea_orm::ActiveModelTrait;
+
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "Provenance Film", "22001").await;
+
+    let t_a = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "Provenance Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    let t_b = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_b.id,
+            root_folder_id: rf_b.id,
+            label: "4K".to_string(),
+            folder_path: "Provenance Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (list_id, req_a_id) = rt
+        .db
+        .write_tx(|tx| {
+            let now = chrono::Utc::now().fixed_offset();
+            let t_a_id = t_a.summary.id.as_i64();
+            let t_b_id = t_b.summary.id.as_i64();
+            let lib_a_id = lib_a.id.as_i64();
+            let item_id = item.id.as_i64();
+            Box::pin(async move {
+                let qp_id = marquee_db::entities::quality_profiles::Entity::find()
+                    .one(tx)
+                    .await?
+                    .expect("bootstrapped quality profile")
+                    .id;
+                let user = users::ActiveModel {
+                    id: sea_orm::Set(uuid::Uuid::new_v4().to_string()),
+                    username: sea_orm::Set("prov-user".to_string()),
+                    disabled: sea_orm::Set(false),
+                    preferences_json: sea_orm::Set("{}".to_string()),
+                    created_at: sea_orm::Set(now),
+                    updated_at: sea_orm::Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let list = import_lists::ActiveModel {
+                    name: sea_orm::Set("Prov List".to_string()),
+                    provider: sea_orm::Set("tmdb".to_string()),
+                    enabled: sea_orm::Set(true),
+                    action: sea_orm::Set("add_to_library".to_string()),
+                    media_filter: sea_orm::Set("movie".to_string()),
+                    config_json: sea_orm::Set("{}".to_string()),
+                    show_on_discover: sea_orm::Set(false),
+                    discover_sort_order: sea_orm::Set(0),
+                    target_library_id: sea_orm::Set(Some(lib_a_id)),
+                    monitored: sea_orm::Set(true),
+                    search_on_add: sea_orm::Set(false),
+                    max_items_per_sync: sea_orm::Set(100),
+                    sync_interval_minutes: sea_orm::Set(60),
+                    shared_with_users: sea_orm::Set(false),
+                    sync_level: sea_orm::Set("unmonitor".to_string()),
+                    last_item_count: sea_orm::Set(0),
+                    created_at: sea_orm::Set(now),
+                    updated_at: sea_orm::Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                import_list_managed_targets::ActiveModel {
+                    import_list_id: sea_orm::Set(list.id),
+                    version_target_id: sea_orm::Set(t_b_id),
+                    media_type: sea_orm::Set("movie".to_string()),
+                    tmdb_id: sea_orm::Set(22001),
+                    added_at: sea_orm::Set(now),
+                }
+                .insert(tx)
+                .await?;
+                let req_a = media_requests::ActiveModel {
+                    user_id: sea_orm::Set(user.id),
+                    media_type: sea_orm::Set("movie".to_string()),
+                    tmdb_id: sea_orm::Set(22001),
+                    title: sea_orm::Set("Provenance Film".to_string()),
+                    quality_profile_id: sea_orm::Set(qp_id),
+                    status: sea_orm::Set("processing".to_string()),
+                    source: sea_orm::Set("manual".to_string()),
+                    monitor_future_seasons: sea_orm::Set(false),
+                    media_item_id: sea_orm::Set(Some(item_id)),
+                    version_target_id: sea_orm::Set(Some(t_a_id)),
+                    target_library_id: sea_orm::Set(Some(lib_a_id)),
+                    created_at: sea_orm::Set(now),
+                    updated_at: sea_orm::Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((list.id, req_a.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    rt.targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: t_a.summary.id,
+                dest_library_id: lib_b.id,
+                dest_root_folder_id: rf_b.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: t_b.summary.id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ReplaceExisting succeeds");
+
+    let prov = import_list_managed_targets::Entity::find_by_id((list_id, t_a.summary.id.as_i64()))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(
+        prov.is_some(),
+        "import_list_managed_targets provenance must survive ReplaceExisting"
+    );
+
+    let req_after = media_requests::Entity::find_by_id(req_a_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        req_after.target_library_id,
+        Some(lib_b.id.as_i64()),
+        "cross-library move must update media_requests.target_library_id"
+    );
+}
+
+#[tokio::test]
+async fn relocation_chain_rename_updates_media_files_without_unique_collision() {
+    let (dir, rt) = test_runtime().await;
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "ChainFilm", "33001").await;
+
+    let src_dir = std::path::PathBuf::from(&rf_a.path).join("ChainFilm (2024)");
+    let dst_dir = std::path::PathBuf::from(&rf_b.path).join("ChainFilm (2024)");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    // Pre-existing file on disk triggers KeepBoth disambiguation `Movie.mkv -> Movie [4K].mkv`,
+    // colliding with row 2's pre-move `relative_path` (`Movie [4K].mkv -> Movie [4K] [4K].mkv`).
+    std::fs::write(dst_dir.join("Movie.mkv"), b"bystander").unwrap();
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "4K".to_string(),
+            folder_path: "ChainFilm (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+    // Scan `Movie.mkv` first so it deterministically receives the lower `media_files.id`
+    // (preflight orders `owned_files` by `id ASC`).
+    std::fs::write(src_dir.join("Movie.mkv"), b"file-1").unwrap();
+    rt.scanner
+        .scan_target(
+            target.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    std::fs::write(src_dir.join("Movie [4K].mkv"), b"file-2").unwrap();
+    rt.scanner
+        .scan_target(
+            target.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let moved = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: lib_b.id,
+                dest_root_folder_id: rf_b.id,
+                dest_folder_path: Some("ChainFilm (2024)".to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::KeepBoth,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("chain rename relocation must succeed with 2-phase DB update");
+    assert_eq!(moved.files_moved, 2);
+
+    let after = rt.targets.get_target(target.summary.id).await.unwrap();
+    let mut rels: Vec<String> = after.files.into_iter().map(|f| f.relative_path).collect();
+    rels.sort();
+    assert_eq!(rels, vec!["Movie [4K] [4K].mkv", "Movie [4K].mkv"]);
+    assert_eq!(std::fs::read(dst_dir.join("Movie.mkv")).unwrap(), b"bystander");
+}
+
+#[tokio::test]
+async fn pg_concurrent_relocation_root_folder_and_tag_locks() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+    let (iso_url, db_name) = marquee_db::create_isolated_postgres_test_db(&pg_url, "reloc_lk")
+        .await
+        .expect("create isolated pg db");
+    let db = marquee_core::connect_migrate_and_bootstrap(&iso_url)
+        .await
+        .expect("connect and migrate pg");
+    let rt = Arc::new(AppRuntime::new(
+        db.clone(),
+        Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let extra_rf_dir = dir.path().join("extra-rf");
+    std::fs::create_dir_all(&extra_rf_dir).unwrap();
+    let rf_b_extra = rt
+        .libraries
+        .add_root_folder(lib_b.id, &extra_rf_dir.to_string_lossy(), false)
+        .await
+        .unwrap();
+    let tag = rt.tags.create("pg-reloc-tag").await.unwrap();
+    let item = create_movie_item(&rt, "PgLockFilm", "44001").await;
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: "1080p".to_string(),
+            folder_path: "PgLockFilm (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let (mv_res, del_rf_res, del_tag_res) = tokio::join!(
+        rt.targets.move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: lib_b.id,
+                dest_root_folder_id: rf_b_extra.id,
+                dest_folder_path: Some("PgLockFilm (2024)".to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: Some(vec![tag.id]),
+                move_files: false,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        ),
+        rt.libraries.delete_root_folder(rf_b_extra.id),
+        rt.tags.delete(tag.id),
+    );
+    let _ = (rf_b,);
+    for label_err in [
+        mv_res.err().map(|e| e.to_string()),
+        del_rf_res.err().map(|e| e.to_string()),
+        del_tag_res.err().map(|e| e.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert!(
+            !label_err.contains("40P01") && !label_err.to_ascii_lowercase().contains("deadlock"),
+            "unexpected PostgreSQL deadlock: {label_err}"
+        );
+    }
+
+    drop(rt);
+    db.close_gracefully().await;
+    marquee_db::drop_isolated_postgres_test_db(&pg_url, &db_name)
+        .await
+        .expect("drop isolated pg db");
+}
+
+#[tokio::test]
+async fn relocation_utf8_label_and_system_auto_job_clears_deleted_rule() {
+    let (dir, rt) = test_runtime().await;
+    let rt = Arc::new(rt);
+    let (lib_a, rf_a, lib_b, rf_b) = setup_two_movie_libraries(&rt, &dir).await;
+    let item = create_movie_item(&rt, "Cafe Film", "55001").await;
+
+    // 40 UTF-8 chars (80 bytes): valid under VARCHAR(64), route, collision.rs, and validate_label.
+    let utf8_label = "é".repeat(40);
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_a.id,
+            root_folder_id: rf_a.id,
+            label: utf8_label.clone(),
+            folder_path: "Cafe Film (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    // Enqueue a system auto-retag move (`created_by_user_id: None`, `routing_mode: None`)
+    // referencing a deleted rule ID; TargetMoveJobHandler must clear it and succeed.
+    let payload = serde_json::to_value(MoveTargetRequest {
+        version_target_id: target.summary.id,
+        dest_library_id: lib_b.id,
+        dest_root_folder_id: rf_b.id,
+        dest_folder_path: None,
+        new_label: None,
+        new_edition: None,
+        new_tag_ids: None,
+        move_files: false,
+        collision_action: MoveCollisionAction::Fail,
+        routing_mode: None,
+        routed_by_rule_id: Some(Some(marquee_domain::RoutingRuleId::new(999_999))),
+    })
+    .unwrap();
+    let enqueued = rt
+        .jobs
+        .enqueue(marquee_core::EnqueueJobRequest {
+            kind: marquee_core::JOB_TARGET_MOVE.to_string(),
+            queue_class: marquee_domain::QueueClass::DiskIo,
+            dedup_key: Some(marquee_core::jobs::target_move_dedup_key(
+                target.summary.id.as_i64(),
+            )),
+            priority: 0,
+            payload,
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    let dispatched = rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    assert_eq!(dispatched, 1);
+    for _ in 0..50 {
+        let j = rt.jobs.get(enqueued.job_id).await.unwrap();
+        if j.state == marquee_domain::JobState::Succeeded {
+            break;
+        }
+        assert_ne!(
+            j.state,
+            marquee_domain::JobState::Failed,
+            "system auto-retag move job failed: {:?}",
+            j.error_message
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let after = rt.targets.get_target(target.summary.id).await.unwrap();
+    assert_eq!(after.summary.library_id, lib_b.id);
+    assert_eq!(after.summary.label, utf8_label);
+    assert_eq!(after.summary.routed_by_rule_id, None);
+}
+
 
 
 

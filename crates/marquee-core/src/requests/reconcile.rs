@@ -328,6 +328,33 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         tx: &DatabaseTransaction,
         version_target_id: VersionTargetId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
+        // Keep `media_requests.target_library_id` in sync after cross-library relocations.
+        if let Some(target) = version_targets::Entity::find_by_id(version_target_id.as_i64())
+            .one(tx)
+            .await?
+        {
+            let locked_reqs = media_requests::Entity::find()
+                .filter(media_requests::Column::VersionTargetId.eq(version_target_id.as_i64()))
+                .order_by_asc(media_requests::Column::Id)
+                .lock_exclusive_pg(tx)
+                .all(tx)
+                .await?;
+            let stale_ids: Vec<i64> = locked_reqs
+                .into_iter()
+                .filter(|r| r.target_library_id != Some(target.library_id))
+                .map(|r| r.id)
+                .collect();
+            for chunk in stale_ids.chunks(400) {
+                media_requests::Entity::update_many()
+                    .col_expr(
+                        media_requests::Column::TargetLibraryId,
+                        Expr::value(Some(target.library_id)),
+                    )
+                    .filter(media_requests::Column::Id.is_in(chunk.to_vec()))
+                    .exec(tx)
+                    .await?;
+            }
+        }
         let changed = reconcile_requests_for_target_tx(tx, version_target_id).await?;
         Ok(changed
             .into_iter()
@@ -346,6 +373,17 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
         new_target_id: VersionTargetId,
         new_library_id: LibraryId,
     ) -> Result<Vec<DomainEvent>, CoreError> {
+        // Lock requests for both targets in ascending `id` order before updating to avoid
+        // PostgreSQL AB/BA deadlocks with ascending request lockers.
+        let _locked = media_requests::Entity::find()
+            .filter(
+                media_requests::Column::VersionTargetId
+                    .is_in([replaced_target_id.as_i64(), new_target_id.as_i64()]),
+            )
+            .order_by_asc(media_requests::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
         media_requests::Entity::update_many()
             .col_expr(
                 media_requests::Column::VersionTargetId,
@@ -358,15 +396,7 @@ impl TargetLifecycleHook for RequestTargetLifecycleHook {
             .filter(media_requests::Column::VersionTargetId.eq(replaced_target_id.as_i64()))
             .exec(tx)
             .await?;
-        let changed = reconcile_requests_for_target_tx(tx, new_target_id).await?;
-        Ok(changed
-            .into_iter()
-            .map(|(request_id, user_id, status)| DomainEvent::RequestUpdated {
-                request_id,
-                user_id,
-                status,
-            })
-            .collect())
+        Ok(Vec::new())
     }
 
     async fn before_target_deleted_tx(
