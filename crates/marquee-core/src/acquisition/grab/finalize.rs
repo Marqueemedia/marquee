@@ -22,7 +22,9 @@ use marquee_domain::{
     MediaItemId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::http::redact_secrets_in_text;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
+};
 use serde_json::json;
 
 use crate::acquisition::history::episodes::{
@@ -71,6 +73,160 @@ pub(super) struct GrabFinalizeContext {
     pub protocol: DownloadProtocol,
     pub indexer_name: Option<String>,
     pub source_pending_grab_id: Option<i64>,
+}
+
+/// Parameters for recording a `Grabbed` history row, enqueueing `on_grab`, and superseding
+/// overlapping `pending_delayed_grabs` inside an already-locked write transaction.
+///
+/// Caller invariant: `version_targets` (if `live_target_id` is `Some`) and `tracked_downloads`
+/// must already be locked in canonical order (`version_targets -> tracked_downloads`).
+pub(in crate::acquisition) struct GrabbedHistoryRecord<'a> {
+    pub tracked_id: i64,
+    pub live_media_item_id: Option<i64>,
+    pub live_target_id: Option<i64>,
+    pub live_ep_ids: &'a [i64],
+    pub item_title: &'a str,
+    pub release_title: &'a str,
+    pub quality: Option<&'a str>,
+    pub custom_format_score: Option<i32>,
+    pub protocol: &'a str,
+    pub indexer_name: Option<&'a str>,
+    pub client_name: Option<&'a str>,
+    pub details: serde_json::Value,
+    pub source_pending_grab_id: Option<i64>,
+    pub now: chrono::DateTime<chrono::FixedOffset>,
+}
+
+pub(in crate::acquisition) async fn record_grabbed_history_and_supersede_tx(
+    tx: &DatabaseTransaction,
+    rec: GrabbedHistoryRecord<'_>,
+) -> Result<(), sea_orm::DbErr> {
+    let live_primary_ep_id = rec.live_ep_ids.first().copied();
+    let hist = activity_history::ActiveModel {
+        event_type: Set(ActivityEventType::Grabbed.as_str().to_string()),
+        media_item_id: Set(rec.live_media_item_id),
+        version_target_id: Set(rec.live_target_id),
+        episode_id: Set(live_primary_ep_id),
+        tracked_download_id: Set(Some(rec.tracked_id)),
+        source_title: Set(rec.release_title.to_string()),
+        quality: Set(rec.quality.map(str::to_string)),
+        custom_format_score: Set(rec.custom_format_score),
+        protocol: Set(Some(rec.protocol.to_string())),
+        indexer_name: Set(rec.indexer_name.map(str::to_string)),
+        download_client_name: Set(rec.client_name.map(str::to_string)),
+        details_json: Set(rec.details.to_string()),
+        created_at: Set(rec.now),
+        ..Default::default()
+    }
+    .insert(tx)
+    .await?;
+    record_activity_history_episodes_tx(tx, hist.id, rec.live_ep_ids).await?;
+
+    OutboxDispatcher::enqueue_in_tx(
+        tx,
+        OutboxEventInput {
+            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+            dedup_key: None,
+            payload: json!({
+                "event": "on_grab",
+                "media_item_id": rec.live_media_item_id.map(MediaItemId::new),
+                "version_target_id": rec.live_target_id.map(VersionTargetId::new),
+                "tracked_download_id": TrackedDownloadId::new(rec.tracked_id),
+                "title": rec.item_title,
+                "release_title": rec.release_title,
+                "quality": rec.quality,
+                "protocol": rec.protocol,
+                "indexer": rec.indexer_name,
+                "client": rec.client_name,
+            }),
+        },
+    )
+    .await?;
+
+    // Atomically mark the source delayed grab as Grabbed in the same tx.
+    if let Some(src_id) = rec.source_pending_grab_id {
+        let res = pending_delayed_grabs::Entity::update_many()
+            .col_expr(
+                pending_delayed_grabs::Column::State,
+                sea_orm::sea_query::Expr::value(DelayedGrabState::Grabbed.as_str()),
+            )
+            .col_expr(
+                pending_delayed_grabs::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(rec.now),
+            )
+            .filter(pending_delayed_grabs::Column::Id.eq(src_id))
+            .filter(pending_delayed_grabs::Column::State.eq(DelayedGrabState::Pending.as_str()))
+            .exec(tx)
+            .await?;
+        if res.rows_affected == 0 {
+            tracing::debug!(
+                pending_grab_id = src_id,
+                "Delayed grab state changed concurrently"
+            );
+        }
+    }
+
+    // Supersede any overlapping pending delayed grabs for this target in ascending ID order.
+    if let Some(vt_id) = rec.live_target_id {
+        let pending_rows = pending_delayed_grabs::Entity::find()
+            .filter(pending_delayed_grabs::Column::VersionTargetId.eq(vt_id))
+            .filter(pending_delayed_grabs::Column::State.eq(DelayedGrabState::Pending.as_str()))
+            .order_by_asc(pending_delayed_grabs::Column::Id)
+            .lock_exclusive_pg(tx)
+            .all(tx)
+            .await?;
+        let pending_ids: Vec<i64> = pending_rows
+            .iter()
+            .map(|p| p.id)
+            .filter(|id| Some(*id) != rec.source_pending_grab_id)
+            .collect();
+        if !pending_ids.is_empty() {
+            let mut pend_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+            for chunk in pending_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for j in pending_delayed_grab_episodes::Entity::find()
+                    .filter(
+                        pending_delayed_grab_episodes::Column::PendingGrabId
+                            .is_in(chunk.iter().copied()),
+                    )
+                    .all(tx)
+                    .await?
+                {
+                    pend_ep_map
+                        .entry(j.pending_grab_id)
+                        .or_default()
+                        .push(j.episode_id);
+                }
+            }
+            let mut supersede_ids = Vec::new();
+            for pid in pending_ids {
+                let p_eps = pend_ep_map.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                if episodes_overlap(p_eps, rec.live_ep_ids) {
+                    supersede_ids.push(pid);
+                }
+            }
+            supersede_ids.sort_unstable();
+            supersede_ids.dedup();
+            for chunk in supersede_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                pending_delayed_grabs::Entity::update_many()
+                    .col_expr(
+                        pending_delayed_grabs::Column::State,
+                        sea_orm::sea_query::Expr::value(DelayedGrabState::Superseded.as_str()),
+                    )
+                    .col_expr(
+                        pending_delayed_grabs::Column::UpdatedAt,
+                        sea_orm::sea_query::Expr::value(rec.now),
+                    )
+                    .filter(pending_delayed_grabs::Column::Id.is_in(chunk.iter().copied()))
+                    .filter(
+                        pending_delayed_grabs::Column::State.eq(DelayedGrabState::Pending.as_str()),
+                    )
+                    .exec(tx)
+                    .await?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 impl AcquisitionService {
@@ -148,147 +304,31 @@ impl AcquisitionService {
                     let live_media_item_id = saved.media_item_id;
                     let live_target_id = saved.version_target_id;
                     let live_ep_ids = load_tracked_download_episode_ids_tx(tx, saved.id).await?;
-                    let live_primary_ep_id = live_ep_ids.first().copied();
 
-                    let hist = activity_history::ActiveModel {
-                        event_type: Set(ActivityEventType::Grabbed.as_str().to_string()),
-                        media_item_id: Set(live_media_item_id),
-                        version_target_id: Set(live_target_id),
-                        episode_id: Set(live_primary_ep_id),
-                        tracked_download_id: Set(Some(saved.id)),
-                        source_title: Set(release_title.clone()),
-                        quality: Set(Some(effective_quality.clone())),
-                        custom_format_score: Set(custom_format_score),
-                        protocol: Set(Some(protocol.as_str().to_string())),
-                        indexer_name: Set(indexer_name.clone()),
-                        download_client_name: Set(Some(client_name.clone())),
-                        details_json: Set(json!({
-                            "category": category,
-                            "external_id": ext_id,
-                            "size_bytes": size_bytes,
-                        })
-                        .to_string()),
-                        created_at: Set(finalize_now),
-                        ..Default::default()
-                    }
-                    .insert(tx)
-                    .await?;
-                    record_activity_history_episodes_tx(tx, hist.id, &live_ep_ids).await?;
-
-                    OutboxDispatcher::enqueue_in_tx(
+                    record_grabbed_history_and_supersede_tx(
                         tx,
-                        OutboxEventInput {
-                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                            dedup_key: None,
-                            payload: json!({
-                                "event": "on_grab",
-                                "media_item_id": live_media_item_id.map(MediaItemId::new),
-                                "version_target_id": live_target_id.map(VersionTargetId::new),
-                                "tracked_download_id": TrackedDownloadId::new(saved.id),
-                                "title": item_title,
-                                "release_title": release_title,
-                                "quality": effective_quality,
-                                "protocol": protocol,
-                                "indexer": indexer_name,
-                                "client": client_name,
+                        GrabbedHistoryRecord {
+                            tracked_id: saved.id,
+                            live_media_item_id,
+                            live_target_id,
+                            live_ep_ids: &live_ep_ids,
+                            item_title: &item_title,
+                            release_title: &release_title,
+                            quality: Some(&effective_quality),
+                            custom_format_score,
+                            protocol: protocol.as_str(),
+                            indexer_name: indexer_name.as_deref(),
+                            client_name: Some(&client_name),
+                            details: json!({
+                                "category": category,
+                                "external_id": ext_id,
+                                "size_bytes": size_bytes,
                             }),
+                            source_pending_grab_id,
+                            now: finalize_now,
                         },
                     )
                     .await?;
-
-                    // Atomically mark the source delayed grab as Grabbed in the same tx.
-                    if let Some(src_id) = source_pending_grab_id {
-                        let res = pending_delayed_grabs::Entity::update_many()
-                            .col_expr(
-                                pending_delayed_grabs::Column::State,
-                                sea_orm::sea_query::Expr::value(DelayedGrabState::Grabbed.as_str()),
-                            )
-                            .col_expr(
-                                pending_delayed_grabs::Column::UpdatedAt,
-                                sea_orm::sea_query::Expr::value(finalize_now),
-                            )
-                            .filter(pending_delayed_grabs::Column::Id.eq(src_id))
-                            .filter(
-                                pending_delayed_grabs::Column::State
-                                    .eq(DelayedGrabState::Pending.as_str()),
-                            )
-                            .exec(tx)
-                            .await?;
-                        if res.rows_affected == 0 {
-                            tracing::debug!(
-                                pending_grab_id = src_id,
-                                "Delayed grab state changed concurrently"
-                            );
-                        }
-                    }
-
-                    // Supersede any overlapping pending delayed grabs for this target in ascending ID order.
-                    if let Some(vt_id) = live_target_id {
-                        let pending_rows = pending_delayed_grabs::Entity::find()
-                            .filter(pending_delayed_grabs::Column::VersionTargetId.eq(vt_id))
-                            .filter(
-                                pending_delayed_grabs::Column::State
-                                    .eq(DelayedGrabState::Pending.as_str()),
-                            )
-                            .order_by_asc(pending_delayed_grabs::Column::Id)
-                            .all(tx)
-                            .await?;
-                        let pending_ids: Vec<i64> = pending_rows
-                            .iter()
-                            .map(|p| p.id)
-                            .filter(|id| Some(*id) != source_pending_grab_id)
-                            .collect();
-                        if !pending_ids.is_empty() {
-                            let mut pend_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
-                            for chunk in pending_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                                for j in pending_delayed_grab_episodes::Entity::find()
-                                    .filter(
-                                        pending_delayed_grab_episodes::Column::PendingGrabId
-                                            .is_in(chunk.iter().copied()),
-                                    )
-                                    .all(tx)
-                                    .await?
-                                {
-                                    pend_ep_map
-                                        .entry(j.pending_grab_id)
-                                        .or_default()
-                                        .push(j.episode_id);
-                                }
-                            }
-                            let mut supersede_ids = Vec::new();
-                            for pid in pending_ids {
-                                let p_eps = pend_ep_map.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
-                                if episodes_overlap(p_eps, &live_ep_ids) {
-                                    supersede_ids.push(pid);
-                                }
-                            }
-                            supersede_ids.sort_unstable();
-                            supersede_ids.dedup();
-                            for chunk in supersede_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                                pending_delayed_grabs::Entity::update_many()
-                                    .col_expr(
-                                        pending_delayed_grabs::Column::State,
-                                        sea_orm::sea_query::Expr::value(
-                                            DelayedGrabState::Superseded.as_str(),
-                                        ),
-                                    )
-                                    .col_expr(
-                                        pending_delayed_grabs::Column::UpdatedAt,
-                                        sea_orm::sea_query::Expr::value(finalize_now),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::Id
-                                            .is_in(chunk.iter().copied()),
-                                    )
-                                    .filter(
-                                        pending_delayed_grabs::Column::State
-                                            .eq(DelayedGrabState::Pending.as_str()),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                        }
-                    }
 
                     Ok::<_, FinalizeSuccessErr>((saved, live_ep_ids))
                 })

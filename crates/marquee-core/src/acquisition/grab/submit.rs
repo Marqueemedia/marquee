@@ -36,7 +36,10 @@ pub(super) fn sanitize_info_hash(raw: Option<&str>) -> Option<String> {
     }
 }
 
-pub(super) fn normalize_external_id(raw: Option<String>, protocol: DownloadProtocol) -> Option<String> {
+pub(in crate::acquisition) fn normalize_external_id(
+    raw: Option<String>,
+    protocol: DownloadProtocol,
+) -> Option<String> {
     let trimmed = raw?.trim().to_string();
     if trimmed.is_empty() {
         return None;

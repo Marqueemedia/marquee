@@ -86,6 +86,9 @@ impl AcquisitionService {
             clients.iter().map(|c| (c.id, c.clone())).collect();
         let mut claimed_ext_ids: HashSet<(i64, String)> = active_rows
             .iter()
+            // Exclude imported_seeding so Migration 0032 multi-version re-grabs can auto-bind
+            // the same torrent while an earlier copy continues seeding.
+            .filter(|r| r.state != DownloadState::ImportedSeeding.as_str())
             .filter_map(|r| {
                 let cid = r.client_id?;
                 r.external_id

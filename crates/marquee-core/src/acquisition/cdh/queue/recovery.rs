@@ -11,12 +11,14 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use futures::stream::{self, StreamExt};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
-    active_download_claims, activity_history, download_clients, tracked_downloads,
+    active_download_claims, activity_history, download_clients, media_items, tracked_downloads,
+    version_targets,
 };
 use marquee_domain::{
-    ActivityEventType, DownloadClientType, DownloadState, MediaItemId, TrackedDownloadId,
-    VersionTargetId,
+    ActivityEventType, DownloadClientType, DownloadProtocol, DownloadState, MediaItemId,
+    TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{QueueItem, client_capabilities, client_external_ids_match};
 use marquee_integrations::http::redact_secrets_in_text;
@@ -25,6 +27,9 @@ use serde_json::json;
 
 use super::super::polling::vanish_grace_seconds;
 use super::super::{category_matches, external_ids_match, normalize_match_title};
+use crate::acquisition::grab::{
+    GrabbedHistoryRecord, normalize_external_id, record_grabbed_history_and_supersede_tx,
+};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE};
 use crate::error::{CoreError, is_unique_violation};
 use crate::events::DomainEvent;
@@ -162,7 +167,10 @@ impl AcquisitionService {
         let queues_by_client: HashMap<i64, Vec<QueueItem>> = polled_queues.into_iter().collect();
 
         let mut claimed_ext: HashSet<(i64, String)> = tracked_downloads::Entity::find()
-            .filter(tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]))
+            .filter(
+                tracked_downloads::Column::State
+                    .is_not_in(["imported", "imported_seeding", "failed", "removed"]),
+            )
             .all(self.db.read().conn())
             .await?
             .into_iter()
@@ -219,55 +227,113 @@ impl AcquisitionService {
 
             if let Some(ext_id) = matched_ext {
                 let td_id = td.id;
-                let ext_clone = ext_id.clone();
+                let peek_target_id = td.version_target_id;
+                let proto = td
+                    .protocol
+                    .parse::<DownloadProtocol>()
+                    .unwrap_or(DownloadProtocol::Torrent);
+                let ext_norm = normalize_external_id(Some(ext_id.clone()), proto)
+                    .unwrap_or_else(|| ext_id.trim().to_string());
+                let ext_clone = ext_norm.clone();
+                let client_name = td
+                    .client_id
+                    .and_then(|cid| clients.get(&cid).map(|c| c.name.clone()));
                 let updated = self
                     .db
-                    .write_tx(|tx| {
+                    .write_tx_retry(|tx| {
                         let ext_clone = ext_clone.clone();
+                        let client_name = client_name.clone();
                         Box::pin(async move {
-                            let exec_res = tracked_downloads::Entity::update_many()
-                                .col_expr(
-                                    tracked_downloads::Column::State,
-                                    sea_orm::sea_query::Expr::value(DownloadState::Queued.as_str()),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::ExternalId,
-                                    sea_orm::sea_query::Expr::value(Some(ext_clone)),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::StatusMessage,
-                                    sea_orm::sea_query::Expr::value(
-                                        "Reconciled in download client after interrupted submit",
-                                    ),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::UpdatedAt,
-                                    sea_orm::sea_query::Expr::value(now_fixed),
-                                )
-                                .filter(tracked_downloads::Column::Id.eq(td_id))
-                                .filter(
-                                    tracked_downloads::Column::State
-                                        .eq(DownloadState::Submitting.as_str()),
-                                )
-                                .exec(tx)
-                                .await;
-                            match exec_res {
-                                Ok(res) => Ok::<_, CoreError>(res.rows_affected == 1),
-                                Err(e) if is_unique_violation(&e) => {
-                                    tracing::warn!(
-                                        tracked_download_id = td_id,
-                                        "Skipping stale submitting reconciliation because external_id collided concurrently"
-                                    );
-                                    Ok::<_, CoreError>(false)
-                                }
-                                Err(e) => Err(e.into()),
+                            // Canonical PG lock order: version_targets (UPDATE) -> tracked_downloads (UPDATE)
+                            // -> pending_delayed_grabs (UPDATE inside helper).
+                            if let Some(vt_id) = peek_target_id {
+                                let _ = version_targets::Entity::find_by_id(vt_id)
+                                    .lock_exclusive_pg(tx)
+                                    .one(tx)
+                                    .await?;
                             }
+                            let Some(live_td) = tracked_downloads::Entity::find_by_id(td_id)
+                                .lock_exclusive_pg(tx)
+                                .one(tx)
+                                .await?
+                            else {
+                                return Ok::<_, CoreError>(false);
+                            };
+                            if live_td.state != DownloadState::Submitting.as_str() {
+                                return Ok::<_, CoreError>(false);
+                            }
+                            let mut active: tracked_downloads::ActiveModel = live_td.into();
+                            active.state = Set(DownloadState::Queued.as_str().to_string());
+                            active.external_id = Set(Some(ext_clone.clone()));
+                            active.status_message = Set(Some(
+                                "Reconciled in download client after interrupted submit"
+                                    .to_string(),
+                            ));
+                            active.updated_at = Set(now_fixed);
+                            let saved = active.update(tx).await.map_err(|e| {
+                                if is_unique_violation(&e) {
+                                    CoreError::Conflict("external_id collided".to_string())
+                                } else {
+                                    CoreError::from(e)
+                                }
+                            })?;
+                            let live_ep_ids =
+                                crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                                    tx, saved.id,
+                                )
+                                .await?;
+                            let item_title = if let Some(mid) = saved.media_item_id {
+                                media_items::Entity::find_by_id(mid)
+                                    .one(tx)
+                                    .await?
+                                    .map(|m| m.title)
+                                    .unwrap_or_else(|| saved.release_title.clone())
+                            } else {
+                                saved.release_title.clone()
+                            };
+                            record_grabbed_history_and_supersede_tx(
+                                tx,
+                                GrabbedHistoryRecord {
+                                    tracked_id: saved.id,
+                                    live_media_item_id: saved.media_item_id,
+                                    live_target_id: saved.version_target_id,
+                                    live_ep_ids: &live_ep_ids,
+                                    item_title: &item_title,
+                                    release_title: &saved.release_title,
+                                    quality: saved.quality.as_deref(),
+                                    custom_format_score: saved.custom_format_score,
+                                    protocol: &saved.protocol,
+                                    indexer_name: saved.indexer_name.as_deref(),
+                                    client_name: client_name.as_deref(),
+                                    details: json!({
+                                        "category": saved.category,
+                                        "external_id": ext_clone,
+                                        "size_bytes": saved.size_bytes,
+                                        "reconciled": true,
+                                    }),
+                                    source_pending_grab_id: None,
+                                    now: now_fixed,
+                                },
+                            )
+                            .await?;
+                            Ok::<_, CoreError>(true)
                         })
                     })
-                    .await?;
+                    .await;
+                let updated = match updated {
+                    Ok(v) => v,
+                    Err(CoreError::Conflict(_)) => {
+                        tracing::warn!(
+                            tracked_download_id = td_id,
+                            "Skipping stale submitting reconciliation because external_id collided concurrently"
+                        );
+                        false
+                    }
+                    Err(e) => return Err(e),
+                };
                 if updated {
                     if let Some(cid) = td.client_id {
-                        claimed_ext.insert((cid, ext_id.trim().to_ascii_lowercase()));
+                        claimed_ext.insert((cid, ext_norm.trim().to_ascii_lowercase()));
                     }
                     recovered += 1;
                 }
@@ -293,46 +359,47 @@ impl AcquisitionService {
                 }
 
                 let td_id = td.id;
-                let release_title = td.release_title.clone();
-                let quality = td.quality.clone();
-                let protocol = td.protocol.clone();
-                let indexer_name = td.indexer_name.clone();
+                let peek_target_id = td.version_target_id;
                 let client_name = td
                     .client_id
                     .and_then(|cid| clients.get(&cid).map(|c| c.name.clone()));
                 let reason = "Download submission stalled before confirmation in client";
                 let updated = self
                     .db
-                    .write_tx(|tx| {
-                        let release_title = release_title.clone();
-                        let quality = quality.clone();
-                        let protocol = protocol.clone();
-                        let indexer_name = indexer_name.clone();
+                    .write_tx_retry(|tx| {
                         let client_name = client_name.clone();
                         Box::pin(async move {
-                            let res = tracked_downloads::Entity::update_many()
-                                .col_expr(
-                                    tracked_downloads::Column::State,
-                                    sea_orm::sea_query::Expr::value(DownloadState::Failed.as_str()),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::StatusMessage,
-                                    sea_orm::sea_query::Expr::value(reason),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::UpdatedAt,
-                                    sea_orm::sea_query::Expr::value(now_fixed),
-                                )
-                                .filter(tracked_downloads::Column::Id.eq(td_id))
-                                .filter(
-                                    tracked_downloads::Column::State
-                                        .eq(DownloadState::Submitting.as_str()),
-                                )
-                                .exec(tx)
-                                .await?;
-                            if res.rows_affected == 0 {
+                            // Canonical PG lock order: version_targets (SHARE) -> tracked_downloads (UPDATE).
+                            if let Some(vt_id) = peek_target_id {
+                                let _ = version_targets::Entity::find_by_id(vt_id)
+                                    .lock_shared_pg(tx)
+                                    .one(tx)
+                                    .await?;
+                            }
+                            let Some(live_td) = tracked_downloads::Entity::find_by_id(td_id)
+                                .lock_exclusive_pg(tx)
+                                .one(tx)
+                                .await?
+                            else {
+                                return Ok::<_, CoreError>(false);
+                            };
+                            if live_td.state != DownloadState::Submitting.as_str() {
                                 return Ok::<_, CoreError>(false);
                             }
+                            let live_media_item_id = live_td.media_item_id;
+                            let live_target_id = live_td.version_target_id;
+                            let release_title = live_td.release_title.clone();
+                            let quality = live_td.quality.clone();
+                            let custom_format_score = live_td.custom_format_score;
+                            let protocol = live_td.protocol.clone();
+                            let indexer_name = live_td.indexer_name.clone();
+
+                            let mut active: tracked_downloads::ActiveModel = live_td.into();
+                            active.state = Set(DownloadState::Failed.as_str().to_string());
+                            active.status_message = Set(Some(reason.to_string()));
+                            active.updated_at = Set(now_fixed);
+                            active.update(tx).await?;
+
                             active_download_claims::Entity::delete_many()
                                 .filter(
                                     active_download_claims::Column::TrackedDownloadId.eq(td_id),
@@ -346,13 +413,13 @@ impl AcquisitionService {
                                 .await?;
                             let hist = activity_history::ActiveModel {
                                 event_type: Set(ActivityEventType::Failed.as_str().to_string()),
-                                media_item_id: Set(td.media_item_id),
-                                version_target_id: Set(td.version_target_id),
+                                media_item_id: Set(live_media_item_id),
+                                version_target_id: Set(live_target_id),
                                 episode_id: Set(ep_ids.first().copied()),
                                 tracked_download_id: Set(Some(td_id)),
                                 source_title: Set(release_title.clone()),
                                 quality: Set(quality.clone()),
-                                custom_format_score: Set(td.custom_format_score),
+                                custom_format_score: Set(custom_format_score),
                                 protocol: Set(Some(protocol.clone())),
                                 indexer_name: Set(indexer_name.clone()),
                                 download_client_name: Set(client_name.clone()),
@@ -373,8 +440,8 @@ impl AcquisitionService {
                                     dedup_key: Some(format!("download_failed:{td_id}")),
                                     payload: json!({
                                         "event": "download_failed",
-                                        "media_item_id": td.media_item_id.map(MediaItemId::new),
-                                        "version_target_id": td.version_target_id.map(VersionTargetId::new),
+                                        "media_item_id": live_media_item_id.map(MediaItemId::new),
+                                        "version_target_id": live_target_id.map(VersionTargetId::new),
                                         "tracked_download_id": TrackedDownloadId::new(td_id),
                                         "title": release_title,
                                         "release_title": release_title,

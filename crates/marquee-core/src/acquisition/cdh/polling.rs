@@ -12,7 +12,8 @@ use chrono::{Duration, Utc};
 use futures::stream::{self, StreamExt};
 use marquee_db::entities::{download_clients, tracked_downloads};
 use marquee_domain::{
-    ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId,
+    ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
+    EpisodeId,
 };
 use marquee_integrations::downloads::{
     DownloadClient, QueueItem, RemotePathMappingRule, client_capabilities,
@@ -393,13 +394,21 @@ impl AcquisitionService {
         }
 
         if candidates.len() == 1 {
-            let matched_ext = candidates[0].external_id.trim().to_string();
+            let proto = td
+                .protocol
+                .parse::<DownloadProtocol>()
+                .unwrap_or(DownloadProtocol::Torrent);
+            let matched_ext = crate::acquisition::grab::normalize_external_id(
+                Some(candidates[0].external_id.clone()),
+                proto,
+            )
+            .unwrap_or_else(|| candidates[0].external_id.trim().to_string());
             let td_id = td.id;
             let ext_store = matched_ext.clone();
             let now_fix = Utc::now().fixed_offset();
             let saved_res = self
                 .db
-                .write_tx(|tx| {
+                .write_tx_retry(|tx| {
                     let ext_store = ext_store.clone();
                     Box::pin(async move {
                         let res = tracked_downloads::Entity::update_many()

@@ -20,8 +20,8 @@ use marquee_db::entities::{
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, EpisodeId, MediaItemId,
-    MediaType, TrackedDownloadId, VersionTargetId,
+    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, DownloadState, EpisodeId,
+    MediaItemId, MediaType, TrackedDownloadId, VersionTargetId,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, Func, JoinType, Query};
 use sea_orm::{
@@ -35,7 +35,7 @@ use crate::error::CoreError;
 use super::AcquisitionService;
 use super::types::{ActivityHistoryFilter, ActivityHistoryView, MarkFailedResult, QueueStatusView};
 use super::validation::{SQL_IN_CHUNK_SIZE, model_to_history_view};
-use blocklist::find_existing_blocklist_id_tx;
+pub(in crate::acquisition) use blocklist::find_existing_blocklist_id_tx;
 use episodes::{
     load_activity_history_episode_ids_tx, load_activity_history_episodes_map,
     load_tracked_download_episode_ids_tx, record_activity_history_episodes_tx,
@@ -275,11 +275,27 @@ impl AcquisitionService {
         id: TrackedDownloadId,
         blocklist: bool,
     ) -> Result<MarkFailedResult, CoreError> {
+        // Pre-peek version_target_id so canonical PG lock order (version_targets SHARE ->
+        // tracked_downloads UPDATE) is respected before activity_history FK checks run.
+        let peek_target_id: Option<i64> = tracked_downloads::Entity::find_by_id(id.as_i64())
+            .select_only()
+            .column(tracked_downloads::Column::VersionTargetId)
+            .into_tuple::<Option<i64>>()
+            .one(self.db.read().conn())
+            .await?
+            .flatten();
+
         let now = Utc::now().fixed_offset();
         let res = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
+                    if let Some(vt_id) = peek_target_id {
+                        let _ = version_targets::Entity::find_by_id(vt_id)
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?;
+                    }
                     let Some(td) = tracked_downloads::Entity::find_by_id(id.as_i64())
                         .lock_exclusive_pg(tx)
                         .one(tx)
@@ -291,13 +307,29 @@ impl AcquisitionService {
                         )));
                     };
 
-                    if td.state == "imported" {
-                        return Err(CoreError::Conflict(
-                            "Cannot mark an already imported download as failed".into(),
-                        ));
+                    let cur_state = td
+                        .state
+                        .parse::<DownloadState>()
+                        .unwrap_or(DownloadState::Failed);
+                    match cur_state {
+                        DownloadState::Imported
+                        | DownloadState::ImportedSeeding
+                        | DownloadState::Importing
+                        | DownloadState::Relocating
+                        | DownloadState::Removed => {
+                            return Err(CoreError::Conflict(format!(
+                                "Cannot mark download in state '{}' as failed",
+                                cur_state.as_str()
+                            )));
+                        }
+                        DownloadState::Submitting
+                        | DownloadState::Queued
+                        | DownloadState::Downloading
+                        | DownloadState::NeedsManualImport
+                        | DownloadState::Failed => {}
                     }
 
-                    let was_already_failed = td.state == "failed";
+                    let was_already_failed = cur_state == DownloadState::Failed;
                     let release_title = td.release_title.clone();
                     let media_item_id = td.media_item_id.map(MediaItemId::new);
                     let version_target_id = td.version_target_id.map(VersionTargetId::new);
@@ -406,19 +438,22 @@ impl AcquisitionService {
                         },
                         client_id,
                         external_id,
+                        was_already_failed,
                     ))
                 })
             })
             .await?;
 
-        let (mut mark_res, client_id, external_id) = res;
-        if let (Some(cid), Some(ext)) = (
-            client_id,
-            external_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
+        let (mut mark_res, client_id, external_id, was_already_failed) = res;
+        if !was_already_failed
+            && let (Some(cid), Some(ext)) = (
+                client_id,
+                external_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+        {
             let read_only_mode = crate::media_fs::load_media_management_config(&self.config_store)
                 .await
                 .map(|c| c.read_only_mode)
@@ -455,6 +490,14 @@ impl AcquisitionService {
         &self,
         history_id: ActivityHistoryId,
     ) -> Result<MarkFailedResult, CoreError> {
+        let peek_target_id: Option<i64> = activity_history::Entity::find_by_id(history_id.as_i64())
+            .select_only()
+            .column(activity_history::Column::VersionTargetId)
+            .into_tuple::<Option<i64>>()
+            .one(self.db.read().conn())
+            .await?
+            .flatten();
+
         let now = Utc::now().fixed_offset();
         enum Outcome {
             Delegated(TrackedDownloadId),
@@ -463,9 +506,16 @@ impl AcquisitionService {
 
         let outcome = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
+                    if let Some(vt_id) = peek_target_id {
+                        let _ = version_targets::Entity::find_by_id(vt_id)
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?;
+                    }
                     let Some(row) = activity_history::Entity::find_by_id(history_id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                     else {
@@ -480,6 +530,16 @@ impl AcquisitionService {
                         )));
                     }
 
+                    match row.event_type.as_str() {
+                        "imported" | "upgraded" | "relocated" | "deleted" => {
+                            return Err(CoreError::Conflict(format!(
+                                "Cannot mark '{}' history entry as failed",
+                                row.event_type
+                            )));
+                        }
+                        _ => {}
+                    }
+
                     let protocol = row
                         .protocol
                         .as_deref()
@@ -489,11 +549,45 @@ impl AcquisitionService {
                     let media_item_id = row.media_item_id.map(MediaItemId::new);
                     let version_target_id = row.version_target_id.map(VersionTargetId::new);
                     let indexer_name = row.indexer_name.clone();
+                    let raw_ext_id = serde_json::from_str::<serde_json::Value>(&row.details_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("external_id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        });
+                    let download_id =
+                        crate::acquisition::grab::normalize_external_id(raw_ext_id, protocol);
 
-                    let already_failed = matches!(
+                    let mut already_failed = matches!(
                         row.event_type.as_str(),
-                        "failed" | "deleted" | "download_failed"
+                        "failed" | "import_failed" | "blocklisted"
                     );
+                    if !already_failed {
+                        let existing_failed_details: Vec<String> = activity_history::Entity::find()
+                            .select_only()
+                            .column(activity_history::Column::DetailsJson)
+                            .filter(
+                                activity_history::Column::EventType
+                                    .eq(ActivityEventType::Failed.as_str()),
+                            )
+                            .filter(activity_history::Column::SourceTitle.eq(&release_title))
+                            .filter(match version_target_id {
+                                Some(tid) => {
+                                    activity_history::Column::VersionTargetId.eq(tid.as_i64())
+                                }
+                                None => activity_history::Column::VersionTargetId.is_null(),
+                            })
+                            .into_tuple()
+                            .all(tx)
+                            .await?;
+                        already_failed = existing_failed_details.iter().any(|dj| {
+                            serde_json::from_str::<serde_json::Value>(dj)
+                                .ok()
+                                .and_then(|v| v.get("source_history_id").and_then(|x| x.as_i64()))
+                                == Some(history_id.as_i64())
+                        });
+                    }
 
                     let mut ep_ids = load_activity_history_episode_ids_tx(tx, row.id).await?;
                     if ep_ids.is_empty()
@@ -505,7 +599,7 @@ impl AcquisitionService {
                         tx,
                         media_item_id.map(MediaItemId::as_i64),
                         &release_title,
-                        None,
+                        download_id.as_deref(),
                     )
                     .await?
                     {
@@ -517,7 +611,7 @@ impl AcquisitionService {
                             indexer_name: Set(indexer_name.clone()),
                             protocol: Set(protocol.as_str().to_string()),
                             release_title: Set(release_title.clone()),
-                            download_id: Set(None),
+                            download_id: Set(download_id.clone()),
                             reason: Set("Marked as failed from history".to_string()),
                             created_at: Set(now),
                             ..Default::default()
@@ -529,6 +623,13 @@ impl AcquisitionService {
                     };
 
                     if !already_failed {
+                        let mut details = json!({
+                            "reason": "Marked as failed from history",
+                            "source_history_id": history_id.as_i64(),
+                        });
+                        if let (Some(obj), Some(ext)) = (details.as_object_mut(), &download_id) {
+                            obj.insert("external_id".to_string(), json!(ext));
+                        }
                         let hist = activity_history::ActiveModel {
                             event_type: Set(ActivityEventType::Failed.as_str().to_string()),
                             media_item_id: Set(media_item_id.map(MediaItemId::as_i64)),
@@ -541,11 +642,7 @@ impl AcquisitionService {
                             protocol: Set(Some(protocol.as_str().to_string())),
                             indexer_name: Set(indexer_name),
                             download_client_name: Set(row.download_client_name.clone()),
-                            details_json: Set(json!({
-                                "reason": "Marked as failed from history",
-                                "source_history_id": history_id.as_i64(),
-                            })
-                            .to_string()),
+                            details_json: Set(details.to_string()),
                             created_at: Set(now),
                             ..Default::default()
                         }

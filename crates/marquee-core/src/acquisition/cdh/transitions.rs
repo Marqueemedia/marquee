@@ -9,9 +9,10 @@
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
+use marquee_db::PgLockExt;
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients, episodes,
-    tracked_downloads,
+    tracked_downloads, version_targets,
 };
 use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadState, EpisodeId, MediaItemId,
@@ -291,47 +292,65 @@ impl AcquisitionService {
         auto_blocklist: bool,
     ) -> Result<bool, CoreError> {
         let td_id = td.id;
+        let peek_target_id = td.version_target_id;
         let now = Utc::now().fixed_offset();
         let reason_owned = redact_secrets_in_text(reason);
         let client_name = client_row.name.clone();
         let updated = self
             .db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let reason_owned = reason_owned.clone();
                 let client_name = client_name.clone();
                 Box::pin(async move {
-                    let res = tracked_downloads::Entity::update_many()
-                        .col_expr(
-                            tracked_downloads::Column::State,
-                            sea_orm::sea_query::Expr::value(next_state.as_str()),
-                        )
-                        .col_expr(
-                            tracked_downloads::Column::StatusMessage,
-                            sea_orm::sea_query::Expr::value(reason_owned.clone()),
-                        )
-                        .col_expr(
-                            tracked_downloads::Column::UpdatedAt,
-                            sea_orm::sea_query::Expr::value(now),
-                        )
-                        .filter(tracked_downloads::Column::Id.eq(td_id))
-                        .filter(tracked_downloads::Column::State.eq(expected_state.as_str()))
-                        .exec(tx)
-                        .await?;
-                    if res.rows_affected == 0 {
+                    // Canonical PG lock order: version_targets (SHARE) -> tracked_downloads (UPDATE).
+                    if let Some(vt_id) = peek_target_id {
+                        let _ = version_targets::Entity::find_by_id(vt_id)
+                            .lock_shared_pg(tx)
+                            .one(tx)
+                            .await?;
+                    }
+                    let Some(live_td) = tracked_downloads::Entity::find_by_id(td_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Ok::<_, CoreError>(false);
+                    };
+                    if live_td.state != expected_state.as_str() {
                         return Ok::<_, CoreError>(false);
                     }
-                    if let Some(row) = tracked_downloads::Entity::find_by_id(td_id).one(tx).await? {
-                        active_download_claims::Entity::delete_many()
-                            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
-                            .exec(tx)
-                            .await?;
+                    let mut active: tracked_downloads::ActiveModel = live_td.into();
+                    active.state = Set(next_state.as_str().to_string());
+                    active.status_message = Set(Some(reason_owned.clone()));
+                    active.updated_at = Set(now);
+                    let row = active.update(tx).await?;
+                    active_download_claims::Entity::delete_many()
+                        .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+                        .exec(tx)
+                        .await?;
 
-                        let ep_ids =
-                            crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
-                                tx, td_id,
+                    let ep_ids =
+                        crate::acquisition::history::episodes::load_tracked_download_episode_ids_tx(
+                            tx, td_id,
+                        )
+                        .await?;
+                    if auto_blocklist {
+                        if let Some(existing_id) =
+                            crate::acquisition::history::find_existing_blocklist_id_tx(
+                                tx,
+                                row.media_item_id,
+                                &row.release_title,
+                                row.external_id.as_deref(),
+                            )
+                            .await?
+                        {
+                            crate::acquisition::history::episodes::record_blocklist_episodes_tx(
+                                tx,
+                                existing_id.as_i64(),
+                                &ep_ids,
                             )
                             .await?;
-                        if auto_blocklist {
+                        } else {
                             let bl = download_blocklist::ActiveModel {
                                 media_item_id: Set(row.media_item_id),
                                 indexer_name: Set(row.indexer_name.clone()),
@@ -349,54 +368,54 @@ impl AcquisitionService {
                             )
                             .await?;
                         }
+                    }
 
-                        let hist = activity_history::ActiveModel {
-                            event_type: Set(history_event.as_str().to_string()),
-                            media_item_id: Set(row.media_item_id),
-                            version_target_id: Set(row.version_target_id),
-                            episode_id: Set(ep_ids.first().copied()),
-                            tracked_download_id: Set(Some(td_id)),
-                            source_title: Set(row.release_title.clone()),
-                            quality: Set(row.quality.clone()),
-                            custom_format_score: Set(row.custom_format_score),
-                            protocol: Set(Some(row.protocol.clone())),
-                            indexer_name: Set(row.indexer_name.clone()),
-                            download_client_name: Set(Some(client_name.clone())),
-                            details_json: Set(json!({ "reason": reason_owned }).to_string()),
-                            created_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
-                        crate::acquisition::history::episodes::record_activity_history_episodes_tx(
-                            tx, hist.id, &ep_ids,
+                    let hist = activity_history::ActiveModel {
+                        event_type: Set(history_event.as_str().to_string()),
+                        media_item_id: Set(row.media_item_id),
+                        version_target_id: Set(row.version_target_id),
+                        episode_id: Set(ep_ids.first().copied()),
+                        tracked_download_id: Set(Some(td_id)),
+                        source_title: Set(row.release_title.clone()),
+                        quality: Set(row.quality.clone()),
+                        custom_format_score: Set(row.custom_format_score),
+                        protocol: Set(Some(row.protocol.clone())),
+                        indexer_name: Set(row.indexer_name.clone()),
+                        download_client_name: Set(Some(client_name.clone())),
+                        details_json: Set(json!({ "reason": reason_owned }).to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    crate::acquisition::history::episodes::record_activity_history_episodes_tx(
+                        tx, hist.id, &ep_ids,
+                    )
+                    .await?;
+
+                    if next_state == DownloadState::Failed {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                dedup_key: Some(format!("download_failed:{td_id}")),
+                                payload: json!({
+                                    "event": "download_failed",
+                                    "media_item_id": row.media_item_id.map(MediaItemId::new),
+                                    "version_target_id": row.version_target_id.map(VersionTargetId::new),
+                                    "tracked_download_id": TrackedDownloadId::new(td_id),
+                                    "title": row.release_title,
+                                    "release_title": row.release_title,
+                                    "quality": row.quality,
+                                    "protocol": row.protocol,
+                                    "indexer": row.indexer_name,
+                                    "client": client_name,
+                                    "message": format!("Download failed ({}): {}", row.release_title, reason_owned),
+                                    "reason": reason_owned,
+                                }),
+                            },
                         )
                         .await?;
-
-                        if next_state == DownloadState::Failed {
-                            OutboxDispatcher::enqueue_in_tx(
-                                tx,
-                                OutboxEventInput {
-                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                                    dedup_key: Some(format!("download_failed:{td_id}")),
-                                    payload: json!({
-                                        "event": "download_failed",
-                                        "media_item_id": row.media_item_id.map(MediaItemId::new),
-                                        "version_target_id": row.version_target_id.map(VersionTargetId::new),
-                                        "tracked_download_id": TrackedDownloadId::new(td_id),
-                                        "title": row.release_title,
-                                        "release_title": row.release_title,
-                                        "quality": row.quality,
-                                        "protocol": row.protocol,
-                                        "indexer": row.indexer_name,
-                                        "client": client_name,
-                                        "message": format!("Download failed ({}): {}", row.release_title, reason_owned),
-                                        "reason": reason_owned,
-                                    }),
-                                },
-                            )
-                            .await?;
-                        }
                     }
                     Ok::<_, CoreError>(true)
                 })

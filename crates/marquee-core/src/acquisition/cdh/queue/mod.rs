@@ -15,11 +15,11 @@ use futures::stream::{self, StreamExt};
 use marquee_db::PgLockExt;
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients,
-    tracked_downloads,
+    tracked_downloads, version_targets,
 };
 use marquee_domain::{
-    ActivityEventType, DownloadClientId, DownloadClientType, DownloadEvent, DownloadProtocol,
-    DownloadState,
+    ActivityEventType, BlocklistId, DownloadClientId, DownloadClientType, DownloadEvent,
+    DownloadProtocol, DownloadState, TrackedDownloadId,
 };
 use marquee_integrations::downloads::{QueueItem, client_external_ids_match};
 use marquee_integrations::http::redact_secrets_in_text;
@@ -48,6 +48,7 @@ impl AcquisitionService {
                 .filter(
                     tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]),
                 )
+                .order_by_asc(tracked_downloads::Column::Id)
                 .all(conn)
                 .await?;
             let ep_map = load_tracked_episodes_map(conn, &active_rows).await?;
@@ -63,16 +64,26 @@ impl AcquisitionService {
         for r in active_rows {
             let eps = ep_map.get(&r.id).cloned().unwrap_or_default();
             let view = model_to_tracked_view(r.clone(), eps);
+            let is_seeding = r.state == DownloadState::ImportedSeeding.as_str();
             if let (Some(cid), Some(ext_id)) = (r.client_id, r.external_id.clone()) {
                 let norm = ext_id.trim().to_ascii_lowercase();
                 if !norm.is_empty() {
+                    // Prefer active (non-seeding) rows over imported_seeding when multiple
+                    // versions share (client_id, external_id) under Migration 0032.
                     tracked_exact
                         .entry((cid, norm.clone()))
+                        .and_modify(|existing| {
+                            if existing.state == DownloadState::ImportedSeeding && !is_seeding {
+                                *existing = view.clone();
+                            }
+                        })
                         .or_insert_with(|| view.clone());
-                    tracked_by_client
-                        .entry(cid)
-                        .or_default()
-                        .push((norm, view.clone()));
+                    let bucket = tracked_by_client.entry(cid).or_default();
+                    if is_seeding {
+                        bucket.push((norm, view.clone()));
+                    } else {
+                        bucket.insert(0, (norm, view.clone()));
+                    }
                 }
             }
             unmatched_tracked.push((r, view));
@@ -227,25 +238,154 @@ impl AcquisitionService {
         delete_files: bool,
         blocklist: bool,
     ) -> Result<(), CoreError> {
-        if remove_from_client && delete_files {
-            let media_cfg = crate::media_fs::load_media_management_config(&self.config_store).await?;
-            if media_cfg.read_only_mode {
-                return Err(CoreError::Forbidden(
-                    "Read-Only Safe Mode is enabled; deleting download files from the client is blocked"
-                        .to_string(),
-                ));
+        self.remove_queue_item_inner(
+            None,
+            client_id,
+            external_id,
+            remove_from_client,
+            delete_files,
+            blocklist,
+        )
+        .await
+    }
+
+    /// Removes a specific tracked download queue item without affecting sibling versions
+    /// sharing `(client_id, external_id)` across libraries.
+    pub async fn remove_tracked_queue_item_with_client_control(
+        &self,
+        tracked_download_id: TrackedDownloadId,
+        client_id: DownloadClientId,
+        external_id: &str,
+        remove_from_client: bool,
+        delete_files: bool,
+        blocklist: bool,
+    ) -> Result<(), CoreError> {
+        self.remove_queue_item_inner(
+            Some(tracked_download_id),
+            client_id,
+            external_id,
+            remove_from_client,
+            delete_files,
+            blocklist,
+        )
+        .await
+    }
+
+    async fn remove_queue_item_inner(
+        &self,
+        target_td_id: Option<TrackedDownloadId>,
+        client_id: DownloadClientId,
+        external_id: &str,
+        remove_from_client: bool,
+        delete_files: bool,
+        blocklist: bool,
+    ) -> Result<(), CoreError> {
+        let synthetic_td_id = external_id
+            .strip_prefix("tracked:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&id| id > 0);
+        if let (Some(tid), Some(syn_id)) = (target_td_id, synthetic_td_id)
+            && tid.as_i64() != syn_id
+        {
+            return Err(CoreError::NotFound(format!(
+                "Tracked download {} not found",
+                tid.as_i64()
+            )));
+        }
+
+        let is_synthetic = synthetic_td_id.is_some();
+        let client_row = if is_synthetic {
+            if client_id.as_i64() > 0 {
+                download_clients::Entity::find_by_id(client_id.as_i64())
+                    .one(self.db.read().conn())
+                    .await?
+            } else {
+                None
+            }
+        } else {
+            if remove_from_client && delete_files {
+                let media_cfg =
+                    crate::media_fs::load_media_management_config(&self.config_store).await?;
+                if media_cfg.read_only_mode {
+                    return Err(CoreError::Forbidden(
+                        "Read-Only Safe Mode is enabled; deleting download files from the client is blocked"
+                            .to_string(),
+                    ));
+                }
+            }
+            Some(
+                download_clients::Entity::find_by_id(client_id.as_i64())
+                    .one(self.db.read().conn())
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Download client {} not found",
+                            client_id.as_i64()
+                        ))
+                    })?,
+            )
+        };
+
+        let client_type = client_row
+            .as_ref()
+            .and_then(|c| c.client_type.parse::<DownloadClientType>().ok());
+
+        if let Some(tid) = target_td_id {
+            let td_opt = tracked_downloads::Entity::find_by_id(tid.as_i64())
+                .one(self.db.read().conn())
+                .await?;
+            let Some(td_row) = td_opt else {
+                return Err(CoreError::NotFound(format!(
+                    "Tracked download {} not found",
+                    tid.as_i64()
+                )));
+            };
+            if !is_synthetic && td_row.client_id != Some(client_id.as_i64()) {
+                return Err(CoreError::NotFound(format!(
+                    "Tracked download {} not found on client {}",
+                    tid.as_i64(),
+                    client_id.as_i64()
+                )));
+            }
+            let cur_state = td_row
+                .state
+                .parse::<DownloadState>()
+                .unwrap_or(DownloadState::Queued);
+            if matches!(
+                cur_state,
+                DownloadState::Imported
+                    | DownloadState::Importing
+                    | DownloadState::Relocating
+                    | DownloadState::Removed
+            ) || (blocklist && cur_state == DownloadState::ImportedSeeding)
+            {
+                return Err(CoreError::Conflict(format!(
+                    "Cannot remove download in state '{}' (blocklist={blocklist})",
+                    cur_state.as_str()
+                )));
             }
         }
 
-        let client_row = download_clients::Entity::find_by_id(client_id.as_i64())
-            .one(self.db.read().conn())
+        let has_sibling = if let (Some(tid), Some(c_row)) = (target_td_id, client_row.as_ref())
+            && !is_synthetic
+        {
+            self.has_non_terminal_sibling_for_external_id(
+                tid.as_i64(),
+                c_row.id,
+                client_type,
+                external_id,
+            )
             .await?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("Download client {} not found", client_id.as_i64()))
-            })?;
+        } else {
+            false
+        };
 
-        if remove_from_client {
-            let adapter = self.build_client_adapter(&client_row)?;
+        if remove_from_client
+            && !is_synthetic
+            && !has_sibling
+            && let Some(c_row) = client_row.as_ref()
+        {
+            let adapter = self.build_client_adapter(c_row)?;
             adapter
                 .remove(external_id, delete_files)
                 .await
@@ -253,38 +393,92 @@ impl AcquisitionService {
                     CoreError::BadRequest(format!(
                         "Failed removing download '{}' from '{}': {}",
                         external_id,
-                        client_row.name,
+                        c_row.name,
                         redact_secrets_in_text(&e.to_string())
                     ))
                 })?;
         }
 
         let now = Utc::now().fixed_offset();
-        let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
-        let client_id_raw = client_row.id;
-        let client_name = client_row.name.clone();
+        let client_id_raw = client_row.as_ref().map(|c| c.id).unwrap_or(0);
+        let client_name = client_row
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Unknown".to_string());
         let ext_id_owned = external_id.to_string();
+        let target_td_raw = target_td_id.map(TrackedDownloadId::as_i64);
+
+        // Pre-peek sorted distinct version_target_ids so canonical PG lock order
+        // (version_targets SHARE -> sorted tracked_downloads UPDATE) is respected.
+        let mut peek_target_ids: Vec<i64> = {
+            let conn = self.db.read().conn();
+            let q = if let Some(tid) = target_td_raw.or(synthetic_td_id) {
+                tracked_downloads::Entity::find()
+                    .filter(tracked_downloads::Column::Id.eq(tid))
+                    .all(conn)
+                    .await?
+            } else {
+                tracked_downloads::Entity::find()
+                    .filter(tracked_downloads::Column::ClientId.eq(client_id_raw))
+                    .filter(
+                        tracked_downloads::Column::State
+                            .is_not_in(["imported", "failed", "removed"]),
+                    )
+                    .all(conn)
+                    .await?
+            };
+            q.into_iter()
+                .filter_map(|t| t.version_target_id)
+                .collect()
+        };
+        peek_target_ids.sort_unstable();
+        peek_target_ids.dedup();
+
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 let client_name = client_name.clone();
                 let ext_id_owned = ext_id_owned.clone();
+                let peek_target_ids = peek_target_ids.clone();
                 Box::pin(async move {
-                    let matched_rows: Vec<_> = tracked_downloads::Entity::find()
-                        .filter(tracked_downloads::Column::ClientId.eq(client_id_raw))
-                        .filter(
-                            tracked_downloads::Column::State
-                                .is_not_in(["imported", "failed", "removed"]),
-                        )
-                        .lock_exclusive_pg(tx)
-                        .all(tx)
-                        .await?
-                        .into_iter()
-                        .filter(|t| {
-                            t.external_id.as_deref().is_some_and(|e| {
-                                external_ids_match(client_type, &ext_id_owned, e)
+                    if !peek_target_ids.is_empty() {
+                        let _ = version_targets::Entity::find()
+                            .filter(version_targets::Column::Id.is_in(peek_target_ids))
+                            .order_by_asc(version_targets::Column::Id)
+                            .lock_shared_pg(tx)
+                            .all(tx)
+                            .await?;
+                    }
+                    let matched_rows: Vec<_> = if let Some(tid) = target_td_raw.or(synthetic_td_id)
+                    {
+                        tracked_downloads::Entity::find()
+                            .filter(tracked_downloads::Column::Id.eq(tid))
+                            .filter(
+                                tracked_downloads::Column::State
+                                    .is_not_in(["imported", "failed", "removed"]),
+                            )
+                            .order_by_asc(tracked_downloads::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .all(tx)
+                            .await?
+                    } else {
+                        tracked_downloads::Entity::find()
+                            .filter(tracked_downloads::Column::ClientId.eq(client_id_raw))
+                            .filter(
+                                tracked_downloads::Column::State
+                                    .is_not_in(["imported", "failed", "removed"]),
+                            )
+                            .order_by_asc(tracked_downloads::Column::Id)
+                            .lock_exclusive_pg(tx)
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .filter(|t| {
+                                t.external_id.as_deref().is_some_and(|e| {
+                                    external_ids_match(client_type, &ext_id_owned, e)
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    };
 
                     for td in matched_rows {
                         let td_id = td.id;
@@ -292,10 +486,19 @@ impl AcquisitionService {
                             .state
                             .parse::<DownloadState>()
                             .unwrap_or(DownloadState::Queued);
+                        if matches!(
+                            cur_state,
+                            DownloadState::Imported
+                                | DownloadState::Importing
+                                | DownloadState::Relocating
+                                | DownloadState::Removed
+                        ) || (blocklist && cur_state == DownloadState::ImportedSeeding)
+                        {
+                            continue;
+                        }
                         let event = if blocklist {
                             match cur_state {
                                 DownloadState::Submitting => DownloadEvent::SubmitFailed,
-                                DownloadState::ImportedSeeding => DownloadEvent::SeedingFailed,
                                 _ => DownloadEvent::DownloadFailed,
                             }
                         } else {
@@ -341,20 +544,35 @@ impl AcquisitionService {
                                     tx, td_id,
                                 )
                                 .await?;
-                            let bl = download_blocklist::ActiveModel {
-                                media_item_id: Set(td.media_item_id),
-                                indexer_name: Set(td.indexer_name.clone()),
-                                protocol: Set(td.protocol.clone()),
-                                release_title: Set(td.release_title.clone()),
-                                download_id: Set(td.external_id.clone()),
-                                reason: Set("Removed and blocklisted from queue".to_string()),
-                                created_at: Set(now),
-                                ..Default::default()
-                            }
-                            .insert(tx)
-                            .await?;
+                            let bl_id = if let Some(existing_id) =
+                                crate::acquisition::history::find_existing_blocklist_id_tx(
+                                    tx,
+                                    td.media_item_id,
+                                    &td.release_title,
+                                    td.external_id.as_deref(),
+                                )
+                                .await?
+                            {
+                                existing_id
+                            } else {
+                                let bl = download_blocklist::ActiveModel {
+                                    media_item_id: Set(td.media_item_id),
+                                    indexer_name: Set(td.indexer_name.clone()),
+                                    protocol: Set(td.protocol.clone()),
+                                    release_title: Set(td.release_title.clone()),
+                                    download_id: Set(td.external_id.clone()),
+                                    reason: Set("Removed and blocklisted from queue".to_string()),
+                                    created_at: Set(now),
+                                    ..Default::default()
+                                }
+                                .insert(tx)
+                                .await?;
+                                BlocklistId::new(bl.id)
+                            };
                             crate::acquisition::history::episodes::record_blocklist_episodes_tx(
-                                tx, bl.id, &ep_ids,
+                                tx,
+                                bl_id.as_i64(),
+                                &ep_ids,
                             )
                             .await?;
 

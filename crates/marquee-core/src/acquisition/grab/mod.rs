@@ -17,6 +17,10 @@ pub use types::{
     TrackedDownloadView,
 };
 
+pub(in crate::acquisition) use finalize::{
+    GrabbedHistoryRecord, record_grabbed_history_and_supersede_tx,
+};
+pub(in crate::acquisition) use submit::normalize_external_id;
 pub(crate) use types::model_to_tracked_view;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) use validation::select_download_client_by_tags;

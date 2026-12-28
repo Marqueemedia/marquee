@@ -70,7 +70,7 @@ fn build_blocklist_condition(filter: &BlocklistFilter) -> Condition {
     cond
 }
 
-pub(super) async fn find_existing_blocklist_id_tx(
+pub(in crate::acquisition) async fn find_existing_blocklist_id_tx(
     tx: &DatabaseTransaction,
     media_item_id: Option<i64>,
     release_title: &str,

@@ -1414,3 +1414,658 @@ async fn cross_seed_outbox_handler_dispatches_normalized_info_hash_and_api_key()
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn wave3a_failure_fsm_history_idempotency_and_sibling_safe_queue_removal() {
+    use marquee_db::entities::{activity_history, download_blocklist, tracked_downloads};
+    use marquee_domain::{ActivityEventType, DownloadState, TrackedDownloadId};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+
+    let (dir, rt) = test_runtime().await;
+    let remove_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remove_hits_cb = std::sync::Arc::clone(&remove_hits);
+    let qbit = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(move |_req: &wiremock::Request| {
+            remove_hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_string("Ok.")
+        })
+        .mount(&qbit)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbit)
+        .await;
+
+    let mut media_cfg = marquee_domain::naming::MediaManagementConfig::preset_trash();
+    media_cfg.read_only_mode = false;
+    rt.importer
+        .update_media_management_config(media_cfg)
+        .await
+        .unwrap();
+
+    let (_lib, item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Wave3A qBit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let shared_hash = "0123456789abcdef0123456789abcdef01234567";
+    let (
+        td_seeding_id,
+        td_importing_id,
+        td_relocating_id,
+        td_removed_id,
+        td_sibling_dl_id,
+        td_synthetic_id,
+        h_imported_id,
+        h_relocated_id,
+        h_grabbed_null_id,
+    ) = rt
+        .db
+        .write_tx(|tx| {
+            let dc_id = dc.id.as_i64();
+            let item_id = item.id.as_i64();
+            let tid = target.summary.id.as_i64();
+            Box::pin(async move {
+                let make_td = |state: &str, ext: Option<&str>, title: &str| {
+                    tracked_downloads::ActiveModel {
+                        client_id: Set(Some(dc_id)),
+                        external_id: Set(ext.map(str::to_string)),
+                        protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                        release_title: Set(title.to_string()),
+                        media_item_id: Set(Some(item_id)),
+                        version_target_id: Set(Some(tid)),
+                        state: Set(state.to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                };
+                let td_seeding = make_td("imported_seeding", Some(shared_hash), "Seed.2025")
+                    .insert(tx)
+                    .await?;
+                let td_importing = make_td("importing", Some("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"), "Imp.2025")
+                    .insert(tx)
+                    .await?;
+                let td_relocating = make_td("relocating", Some("bbbb1111bbbb1111bbbb1111bbbb1111bbbb1111"), "Rel.2025")
+                    .insert(tx)
+                    .await?;
+                let td_removed = make_td("removed", Some("cccc1111cccc1111cccc1111cccc1111cccc1111"), "Rem.2025")
+                    .insert(tx)
+                    .await?;
+                let td_sibling_dl = make_td("downloading", Some(shared_hash), "Seed.2025.Copy2")
+                    .insert(tx)
+                    .await?;
+                let td_synthetic = make_td("queued", None, "Blackhole.NoExt.2025")
+                    .insert(tx)
+                    .await?;
+
+                let h_imported = activity_history::ActiveModel {
+                    event_type: Set(ActivityEventType::Imported.as_str().to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(tid)),
+                    source_title: Set("Done.2025".to_string()),
+                    protocol: Set(Some("torrent".to_string())),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let h_relocated = activity_history::ActiveModel {
+                    event_type: Set(ActivityEventType::Relocated.as_str().to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(tid)),
+                    source_title: Set("Default".to_string()),
+                    protocol: Set(Some("torrent".to_string())),
+                    details_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let h_grabbed_null = activity_history::ActiveModel {
+                    event_type: Set(ActivityEventType::Grabbed.as_str().to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(tid)),
+                    source_title: Set("Orphan.Grab.2025".to_string()),
+                    protocol: Set(Some("torrent".to_string())),
+                    details_json: Set(json!({ "external_id": "DDDDEEEE00001111222233334444555566667777" }).to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((
+                    td_seeding.id,
+                    td_importing.id,
+                    td_relocating.id,
+                    td_removed.id,
+                    td_sibling_dl.id,
+                    td_synthetic.id,
+                    h_imported.id,
+                    h_relocated.id,
+                    h_grabbed_null.id,
+                ))
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. mark_tracked_download_failed rejects imported_seeding, importing, relocating, removed.
+    for blocked_id in [td_seeding_id, td_importing_id, td_relocating_id, td_removed_id] {
+        let err = rt
+            .acquisition
+            .mark_tracked_download_failed(TrackedDownloadId::new(blocked_id), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)), "id {blocked_id}: got {err:?}");
+    }
+    // remove_tracked_queue_item_with_client_control also rejects importing/relocating/removed
+    // even when blocklist=false (must not delete active transfer files from client).
+    for (blocked_id, ext) in [
+        (td_importing_id, "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"),
+        (td_relocating_id, "bbbb1111bbbb1111bbbb1111bbbb1111bbbb1111"),
+        (td_removed_id, "cccc1111cccc1111cccc1111cccc1111cccc1111"),
+    ] {
+        let err = rt
+            .acquisition
+            .remove_tracked_queue_item_with_client_control(
+                TrackedDownloadId::new(blocked_id),
+                dc.id,
+                ext,
+                true,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Conflict(_)),
+            "remove blocklist=false id {blocked_id}: got {err:?}"
+        );
+    }
+    assert_eq!(remove_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. mark_history_failed rejects imported/relocated and deduplicates repeated grabbed calls
+    //    while preserving normalized external_id from details_json.
+    assert!(matches!(
+        rt.acquisition
+            .mark_history_failed(marquee_domain::ActivityHistoryId::new(h_imported_id))
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        rt.acquisition
+            .mark_history_failed(marquee_domain::ActivityHistoryId::new(h_relocated_id))
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    let mf1 = rt
+        .acquisition
+        .mark_history_failed(marquee_domain::ActivityHistoryId::new(h_grabbed_null_id))
+        .await
+        .unwrap();
+    let mf2 = rt
+        .acquisition
+        .mark_history_failed(marquee_domain::ActivityHistoryId::new(h_grabbed_null_id))
+        .await
+        .unwrap();
+    assert_eq!(mf1.blocklist_entry_id, mf2.blocklist_entry_id);
+    let bl_entry = rt
+        .acquisition
+        .get_blocklist_entry(mf1.blocklist_entry_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bl_entry.download_id.as_deref(),
+        Some("ddddeeee00001111222233334444555566667777")
+    );
+    let failed_hist_count = activity_history::Entity::find()
+        .filter(activity_history::Column::EventType.eq("failed"))
+        .filter(activity_history::Column::SourceTitle.eq("Orphan.Grab.2025"))
+        .count(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(failed_hist_count, 1, "repeat mark_history_failed must be idempotent");
+
+    // 3. remove_tracked_queue_item_with_client_control preserves imported_seeding sibling
+    //    and skips download-client deletion when a sibling shares (client_id, external_id).
+    rt.acquisition
+        .remove_tracked_queue_item_with_client_control(
+            TrackedDownloadId::new(td_sibling_dl_id),
+            dc.id,
+            shared_hash,
+            true,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(remove_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let seed_after = tracked_downloads::Entity::find_by_id(td_seeding_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seed_after.state, DownloadState::ImportedSeeding.as_str());
+    let sib_after = tracked_downloads::Entity::find_by_id(td_sibling_dl_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sib_after.state, DownloadState::Failed.as_str());
+
+    // 4. Synthetic tracked:<id> queue removal works without calling download client.
+    rt.acquisition
+        .remove_tracked_queue_item_with_client_control(
+            TrackedDownloadId::new(td_synthetic_id),
+            dc.id,
+            &format!("tracked:{td_synthetic_id}"),
+            true,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let syn_after = tracked_downloads::Entity::find_by_id(td_synthetic_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(syn_after.state, DownloadState::Failed.as_str());
+    assert_eq!(remove_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let bl_syn_count = download_blocklist::Entity::find()
+        .filter(download_blocklist::Column::ReleaseTitle.eq("Blackhole.NoExt.2025"))
+        .count(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(bl_syn_count, 1);
+}
+
+#[tokio::test]
+async fn wave3a_recover_stale_submitting_reconciles_history_holds_and_handles_deleted_target() {
+    use marquee_db::entities::{
+        activity_history, pending_delayed_grabs, tracked_downloads,
+    };
+    use marquee_domain::DownloadState;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let (dir, rt) = test_runtime().await;
+    let qbit = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    let upper_hash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "hash": upper_hash,
+                "name": "Reconcile.Show.2025.1080p.WEB-DL-GRP",
+                "category": "movies",
+                "size": 1000,
+                "amount_left": 1000,
+                "progress": 0.0,
+                "dlspeed": 0,
+                "state": "downloading"
+            }
+        ])))
+        .mount(&qbit)
+        .await;
+
+    let (_lib, item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: "Wave3A Recovery qBit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let old_ts = (Utc::now() - chrono::Duration::minutes(20)).fixed_offset();
+    let (td_reconcile_id, hold_id) = rt
+        .db
+        .write_tx(|tx| {
+            let dc_id = dc.id.as_i64();
+            let item_id = item.id.as_i64();
+            let tid = target.summary.id.as_i64();
+            Box::pin(async move {
+                // Existing imported_seeding row with same hash must NOT block reconciliation!
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some(upper_hash.to_ascii_lowercase())),
+                    protocol: Set("torrent".to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Old.Seeding.Copy.2025".to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(tid)),
+                    state: Set("imported_seeding".to_string()),
+                    grabbed_at: Set(old_ts),
+                    updated_at: Set(old_ts),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td_rec = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(None),
+                    protocol: Set("torrent".to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Reconcile.Show.2025.1080p.WEB-DL-GRP".to_string()),
+                    media_item_id: Set(Some(item_id)),
+                    version_target_id: Set(Some(tid)),
+                    state: Set("submitting".to_string()),
+                    grabbed_at: Set(old_ts),
+                    updated_at: Set(old_ts),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let hold = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(item_id),
+                    version_target_id: Set(tid),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Pending.Hold.2025".to_string()),
+                    download_url_enc: Set("enc".to_string()),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(old_ts),
+                    grab_after_at: Set(old_ts),
+                    state: Set("pending".to_string()),
+                    created_at: Set(old_ts),
+                    updated_at: Set(old_ts),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((td_rec.id, hold.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let recovered = rt
+        .acquisition
+        .recover_stuck_downloads(
+            chrono::Duration::minutes(5),
+            chrono::Duration::minutes(15),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered, 1);
+
+    let rec_row = tracked_downloads::Entity::find_by_id(td_reconcile_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_row.state, DownloadState::Queued.as_str());
+    assert_eq!(
+        rec_row.external_id.as_deref(),
+        Some(upper_hash.to_ascii_lowercase().as_str()),
+        "reconciled torrent hash must be lowercased"
+    );
+    let grabbed_hist = activity_history::Entity::find()
+        .filter(activity_history::Column::TrackedDownloadId.eq(td_reconcile_id))
+        .filter(activity_history::Column::EventType.eq("grabbed"))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(grabbed_hist.len(), 1, "reconciled submit must record Grabbed history");
+    let hold_after = pending_delayed_grabs::Entity::find_by_id(hold_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hold_after.state, "superseded",
+        "overlapping pending delayed grab must be superseded on reconciliation"
+    );
+}
+
+#[tokio::test]
+async fn pg_concurrent_history_and_failure_lock_ordering() {
+    use marquee_db::entities::{activity_history, download_blocklist, tracked_downloads};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        if std::env::var("REQUIRE_POSTGRES_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+        }
+        return;
+    };
+
+    let db = marquee_core::connect_migrate_and_bootstrap(&pg_url)
+        .await
+        .expect("connect, migrate, and bootstrap postgres");
+    let rt = std::sync::Arc::new(AppRuntime::new(
+        db.clone(),
+        std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests()),
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: format!("PgHistLock-{suffix}"),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![dir.path().to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: format!("PgHistMovie-{suffix}"),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".into()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".into()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(
+                ExternalIdProvider::TmdbMovie,
+                format!("99{}", u32::from_str_radix(&suffix[..5], 16).unwrap_or(10000)),
+            )],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".into(),
+            folder_path: format!("PgHistMovie-{suffix} (2025)"),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            monitor_new_items: marquee_domain::MonitorNewItems::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+            inherit_library_default_tags: None,
+        })
+        .await
+        .unwrap();
+
+    let qbit = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit)
+        .await;
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            options: Default::default(),
+            name: format!("PgHistQbit-{suffix}"),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit.uri(),
+            username: None,
+            secret: Some("tok".into()),
+            category_movies: Some("movies".into()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    for round in 0..4u32 {
+        let td = rt
+            .acquisition
+            .grab_release(marquee_core::GrabReleaseRequest {
+                version_target_id: vt.summary.id,
+                episode_ids: vec![],
+                release_title: format!("PgHistFail-{suffix}-{round}.2025.1080p.WEB-DL-GRP"),
+                download_url: format!(
+                    "magnet:?xt=urn:btih:222222222222222222222222222222222222222{round}"
+                ),
+                protocol: DownloadProtocol::Torrent,
+                indexer_id: None,
+                indexer_name: None,
+                download_client_id: Some(dc.id),
+                quality: Some("WEBDL-1080p".into()),
+                custom_format_score: Some(0),
+                size_bytes: None,
+                published_at: Some(Utc::now()),
+                info_hash: None,
+                is_season_pack: false,
+                bypass_delay: true,
+                fallback_triggered: false,
+            })
+            .await
+            .unwrap();
+        let rt1 = rt.clone();
+        let rt2 = rt.clone();
+        let (r1, r2) = tokio::join!(
+            rt1.acquisition.mark_tracked_download_failed(td.id, true),
+            rt2.acquisition.mark_tracked_download_failed(td.id, true),
+        );
+        assert!(r1.is_ok(), "round {round} r1 failed: {r1:?}");
+        assert!(r2.is_ok(), "round {round} r2 failed: {r2:?}");
+    }
+
+    // Cleanup all rows inserted on the shared PG test database.
+    let _ = db
+        .write_tx(|tx| {
+            let mid = movie.id.as_i64();
+            let tid = vt.summary.id.as_i64();
+            let cid = dc.id.as_i64();
+            Box::pin(async move {
+                download_blocklist::Entity::delete_many()
+                    .filter(download_blocklist::Column::MediaItemId.eq(mid))
+                    .exec(tx)
+                    .await?;
+                activity_history::Entity::delete_many()
+                    .filter(activity_history::Column::MediaItemId.eq(mid))
+                    .exec(tx)
+                    .await?;
+                tracked_downloads::Entity::delete_many()
+                    .filter(tracked_downloads::Column::VersionTargetId.eq(tid))
+                    .exec(tx)
+                    .await?;
+                marquee_db::entities::version_targets::Entity::delete_by_id(tid)
+                    .exec(tx)
+                    .await?;
+                marquee_db::entities::media_items::Entity::delete_by_id(mid)
+                    .exec(tx)
+                    .await?;
+                marquee_db::entities::download_clients::Entity::delete_by_id(cid)
+                    .exec(tx)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await;
+    let _ = rt.libraries.delete(lib.id).await;
+}
