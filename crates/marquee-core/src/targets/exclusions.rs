@@ -86,10 +86,18 @@ impl TargetService {
         input: AddImportExclusionInput,
     ) -> Result<ImportExclusionView, CoreError> {
         let title = input.title.trim().to_string();
-        if title.is_empty() || title.len() > 255 {
+        if title.is_empty() || title.len() > 255 || title.chars().any(char::is_control) {
             return Err(CoreError::validation(
-                "Import exclusion title must be between 1 and 255 characters",
+                "Import exclusion title must be between 1 and 255 characters with no control characters",
                 Some("title"),
+            ));
+        }
+        if let Some(y) = input.year
+            && !(1880..=2100).contains(&y)
+        {
+            return Err(CoreError::validation(
+                "year must be between 1880 and 2100",
+                Some("year"),
             ));
         }
         let tmdb_id = input.tmdb_id.filter(|&id| id > 0);

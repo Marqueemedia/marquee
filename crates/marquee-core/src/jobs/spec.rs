@@ -410,6 +410,47 @@ pub fn organize_apply_bulk_dedup_key(target_ids: &[marquee_domain::VersionTarget
     )
 }
 
+/// Deterministic SHA-256 deduplication key covering the full bulk organize scope
+/// `(library_id, sorted+deduped target_ids, sorted+deduped exclude_target_ids, normalized search)`.
+pub fn organize_apply_bulk_scope_dedup_key(
+    library_id: Option<marquee_domain::LibraryId>,
+    target_ids: Option<&[marquee_domain::VersionTargetId]>,
+    exclude_target_ids: &[marquee_domain::VersionTargetId],
+    search: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    match library_id {
+        Some(lid) => {
+            hasher.update(b"L:");
+            hasher.update(lid.as_i64().to_le_bytes());
+        }
+        None => hasher.update(b"L:all"),
+    }
+    hasher.update(b"\0");
+    match target_ids {
+        Some(ids) => {
+            hasher.update(b"T:");
+            hasher.update(sorted_target_ids_digest_hex(ids).as_bytes());
+        }
+        None => hasher.update(b"T:all"),
+    }
+    hasher.update(b"\0");
+    hasher.update(b"X:");
+    hasher.update(sorted_target_ids_digest_hex(exclude_target_ids).as_bytes());
+    hasher.update(b"\0");
+    let norm_search = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    hasher.update(b"S:");
+    hasher.update(norm_search.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("organize_apply_bulk:{}", &digest[..24])
+}
+
 pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
     format!("import_list_sync:{list_id}")
 }

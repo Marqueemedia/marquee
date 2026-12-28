@@ -140,6 +140,7 @@ pub struct AddImportExclusionBody {
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 409, description = "Conflict", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -153,6 +154,9 @@ pub(super) async fn import_file(
         || matches!(body.mode, ImportModeDto::Move | ImportModeDto::Auto)
     {
         principal.require_permission("library.delete")?;
+    }
+    if body.tracked_download_id.is_some() {
+        principal.require_permission("queue.manage")?;
     }
     state
         .check_ops_rate_limit("media_management.import", principal.user_id)
@@ -191,7 +195,6 @@ pub(super) async fn import_file(
     )
     .await?;
     if let Some(td_id) = body.tracked_download_id {
-        principal.require_permission("queue.manage")?;
         let exists = state
             .runtime
             .acquisition
@@ -213,47 +216,59 @@ pub(super) async fn import_file(
         ImportModeDto::Move => "move",
     };
     let tracked_download_id_audit = body.tracked_download_id.map(TrackedDownloadId::as_i64);
-    let res = state
-        .runtime
-        .importer
-        .import_file(ImportFileRequest {
-            source_path,
-            version_target_id: target_id,
-            episode_ids: body.episode_ids,
-            mode: body.mode.into(),
-            replace_existing: body.replace_existing,
-            tracked_download_id: body.tracked_download_id,
-            source_title: body.source_title,
-            protocol: body.protocol,
-            indexer_name: body.indexer_name,
-            download_client_name: body.download_client_name,
-        })
-        .await?;
-    let outcome_label = match res.transfer_outcome {
-        TransferOutcome::Hardlinked => "hardlinked",
-        TransferOutcome::Reflinked => "reflinked",
-        TransferOutcome::Copied => "copied",
-        TransferOutcome::Moved => "moved",
-        TransferOutcome::AlreadyInPlace => "already_in_place",
+    let replace_existing = body.replace_existing;
+    let req = ImportFileRequest {
+        source_path,
+        version_target_id: target_id,
+        episode_ids: body.episode_ids,
+        mode: body.mode.into(),
+        replace_existing,
+        tracked_download_id: body.tracked_download_id,
+        source_title: body.source_title,
+        protocol: body.protocol,
+        indexer_name: body.indexer_name,
+        download_client_name: body.download_client_name,
     };
-    state
-        .record_audit(
-            Some(principal.user_id),
-            "media_management.file_imported",
-            None,
-            &ctx,
-            json!({
-                "version_target_id": target_id.as_i64(),
-                "relative_path": res.relative_path,
-                "replace_existing": body.replace_existing,
-                "mode": mode_label,
-                "tracked_download_id": tracked_download_id_audit,
-                "transfer_outcome": outcome_label,
-                "replaced_count": res.replaced_files.len(),
-                "is_upgrade": res.is_upgrade,
-            }),
-        )
-        .await;
+    // Detach execution onto `state.runtime.tasks` so Axum's 120s HTTP timeout or a client
+    // disconnect cannot drop `import_file` mid-transfer without committing or rolling back disk.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let state_task = Arc::clone(&state);
+    let principal_user_id = principal.user_id;
+    let ctx_task = ctx.clone();
+    state.runtime.tasks.spawn(async move {
+        let result = state_task.runtime.importer.import_file(req).await;
+        if let Ok(ref res) = result {
+            let outcome_label = match res.transfer_outcome {
+                TransferOutcome::Hardlinked => "hardlinked",
+                TransferOutcome::Reflinked => "reflinked",
+                TransferOutcome::Copied => "copied",
+                TransferOutcome::Moved => "moved",
+                TransferOutcome::AlreadyInPlace => "already_in_place",
+            };
+            state_task
+                .record_audit(
+                    Some(principal_user_id),
+                    "media_management.file_imported",
+                    None,
+                    &ctx_task,
+                    json!({
+                        "version_target_id": target_id.as_i64(),
+                        "relative_path": res.relative_path,
+                        "replace_existing": replace_existing,
+                        "mode": mode_label,
+                        "tracked_download_id": tracked_download_id_audit,
+                        "transfer_outcome": outcome_label,
+                        "replaced_count": res.replaced_files.len(),
+                        "is_upgrade": res.is_upgrade,
+                    }),
+                )
+                .await;
+        }
+        let _ = tx.send(result);
+    });
+    let res = rx
+        .await
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("Import task terminated unexpectedly")))??;
     Ok(Json(res.into()))
 }
 
@@ -512,6 +527,7 @@ impl From<marquee_core::ManualImportCandidateView> for ManualImportCandidateResp
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Path or version target not found", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -521,7 +537,7 @@ pub(super) async fn scan_manual_import(
     JsonObject(body): JsonObject<ManualImportScanBody>,
 ) -> Result<Json<Vec<ManualImportCandidateResponse>>, ApiError> {
     state
-        .check_interactive_rate_limit("media_management.import_scan", principal.user_id)
+        .check_ops_rate_limit("media_management.import_scan", principal.user_id)
         .await?;
     let trimmed = body.folder.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {

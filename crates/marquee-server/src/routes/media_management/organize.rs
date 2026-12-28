@@ -162,6 +162,7 @@ pub(super) async fn organize_preview(
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Target not found", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -180,6 +181,11 @@ pub(super) async fn organize_apply(
             "target_id must be a positive integer",
         ));
     }
+    let _ = state
+        .runtime
+        .targets
+        .get_target(VersionTargetId::new(target_id))
+        .await?;
     let cfg = state
         .runtime
         .importer
@@ -227,6 +233,7 @@ pub(super) async fn organize_apply(
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Library or target not found", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -236,7 +243,7 @@ pub(super) async fn organize_preview_bulk(
     JsonObject(body): JsonObject<BulkOrganizePreviewBody>,
 ) -> Result<Json<BulkOrganizePreviewPageResponse>, ApiError> {
     state
-        .check_interactive_rate_limit("media_management.organize_preview_bulk", principal.user_id)
+        .check_ops_rate_limit("media_management.organize_preview_bulk", principal.user_id)
         .await?;
     if let Some(ref ids) = body.target_ids
         && ids.len() > 10_000
@@ -271,6 +278,7 @@ pub(super) async fn organize_preview_bulk(
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Library or target not found", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -311,6 +319,16 @@ pub(super) async fn organize_apply_bulk(
             "exclude_target_ids cannot exceed 10,000 entries".to_string(),
         ));
     }
+    state
+        .runtime
+        .importer
+        .validate_bulk_organize_scope(
+            body.library_id,
+            body.target_ids.as_deref(),
+            &body.exclude_target_ids,
+            body.search.as_deref(),
+        )
+        .await?;
 
     let target_count = body.target_ids.as_ref().map(Vec::len);
     let exclude_count = body.exclude_target_ids.len();
@@ -319,13 +337,12 @@ pub(super) async fn organize_apply_bulk(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     let library_id_for_audit = body.library_id.map(|l| l.as_i64());
-    let dedup_key = if let Some(ref ids) = body.target_ids {
-        Some(marquee_core::jobs::organize_apply_bulk_dedup_key(ids))
-    } else if let Some(lid) = body.library_id {
-        Some(format!("organize_apply_bulk:lib:{}", lid.as_i64()))
-    } else {
-        Some("organize_apply_bulk:all".to_string())
-    };
+    let dedup_key = Some(marquee_core::jobs::organize_apply_bulk_scope_dedup_key(
+        body.library_id,
+        body.target_ids.as_deref(),
+        &body.exclude_target_ids,
+        body.search.as_deref(),
+    ));
 
     let req = BulkOrganizeApplyRequest {
         library_id: body.library_id,

@@ -633,7 +633,7 @@ pub(super) async fn rescan_media_item(
     Path(id): Path<i64>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     state
-        .check_interactive_rate_limit("media.rescan", principal.user_id)
+        .check_ops_rate_limit("media.rescan", principal.user_id)
         .await?;
     let mid = MediaItemId::new(id);
     let _ = state.runtime.catalog.get_item(mid).await?;

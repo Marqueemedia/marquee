@@ -66,8 +66,9 @@ const MAX_HYGIENE_PATTERNS: usize = 200;
 const MAX_HYGIENE_PATTERN_LEN: usize = 256;
 const MAX_CUSTOM_COLON_LEN: usize = 32;
 const MIN_AVAILABILITY_DELAY_DAYS: i32 = -365;
-const MAX_AVAILABILITY_DELAY_DAYS: i32 = 3650;
+const MAX_AVAILABILITY_DELAY_DAYS: i32 = 365;
 const MAX_RECYCLE_BIN_CLEANUP_DAYS: u32 = 3650;
+const MAX_RECYCLE_BIN_PATH_LEN: usize = 4096;
 
 pub(super) fn default_true() -> bool {
     true
@@ -162,6 +163,16 @@ fn validate_media_management_config(cfg: &MediaManagementConfig) -> Result<(), A
             "custom_colon_replacement",
             format!(
                 "custom_colon_replacement must be at most {MAX_CUSTOM_COLON_LEN} characters with no control characters"
+            ),
+        ));
+    }
+    if let Some(ref bin) = cfg.recycle_bin_path
+        && (bin.chars().any(char::is_control) || bin.chars().count() > MAX_RECYCLE_BIN_PATH_LEN)
+    {
+        return Err(ApiError::validation(
+            "recycle_bin_path",
+            format!(
+                "recycle_bin_path must be at most {MAX_RECYCLE_BIN_PATH_LEN} characters with no control characters"
             ),
         ));
     }
