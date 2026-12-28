@@ -160,9 +160,9 @@ pub(super) fn ensure_folder_within_root(folder_path: &str, root_path: &str) -> R
     let (r_kind, r_comps) = split_lexical_path(root_path).map_err(|_| {
         CoreError::validation("Root folder has an invalid path", Some("root_folder_id"))
     })?;
-    if r_kind == LexicalRootKind::Relative || f_kind != r_kind || f_comps.len() < r_comps.len() {
+    if r_kind == LexicalRootKind::Relative || f_kind != r_kind || f_comps.len() <= r_comps.len() {
         return Err(CoreError::validation(
-            "folder_path must reside inside the selected root folder",
+            "folder_path must be a subdirectory inside the selected root folder",
             Some("folder_path"),
         ));
     }
@@ -490,5 +490,19 @@ pub(super) fn model_to_exclusion_view(m: import_exclusions::Model) -> ImportExcl
         title: m.title,
         year: m.year,
         created_at: m.created_at.with_timezone(&Utc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_folder_within_root;
+
+    #[test]
+    fn ensure_folder_within_root_rejects_equal_root_and_accepts_subdir() {
+        assert!(ensure_folder_within_root("/movies", "/movies").is_err());
+        assert!(ensure_folder_within_root("/movies/", "/movies").is_err());
+        assert!(ensure_folder_within_root("/movies2", "/movies").is_err());
+        assert!(ensure_folder_within_root("/movies/Inception (2010)", "/movies").is_ok());
+        assert!(ensure_folder_within_root("Inception (2010)", "/movies").is_ok());
     }
 }

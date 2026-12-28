@@ -9,6 +9,7 @@ mod core_parity;
 mod ecosystem_and_rbac;
 mod nzb360_parity;
 mod slice4_hardening;
+mod slice4_media_hardening;
 
 use std::sync::Arc;
 

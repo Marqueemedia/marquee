@@ -9,21 +9,21 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, TargetListFilter, UpdateMediaItemInput, UpdateVersionTargetInput};
 use marquee_domain::{
-    ExternalIdProvider, MediaType, MonitorNewItems, QualityProfileId, SeriesType, TagId,
-    VersionTargetId,
+    ExternalIdProvider, MediaType, MonitorNewItems, SeriesType, VersionTargetId,
 };
 
 use super::super::{
     list_scoped_targets, list_targets_with_filter, load_mediacover_ctx,
     load_scoped_target_and_item, root_folder_path_map, series_to_arr_json,
+    validate_arr_quality_profile, validate_arr_tags_exist,
 };
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrRequireLibraryManage,
-    ArrRequireLibraryView, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete,
+    ArrRequireLibraryManage, ArrRequireLibraryView, ArrScope, ArrScopeExt,
 };
 
 pub async fn list_series(
@@ -121,35 +121,56 @@ pub async fn get_series(
 pub async fn update_series_by_path(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    update_series_inner(state.0, scope.0, id, body).await
+    update_series_inner(state.0, scope.0, principal.user_id, audit_ctx, id, body).await
 }
 
 pub async fn update_series_from_body(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     let id = body
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| ArrError::bad_request("Missing series 'id'"))?;
-    update_series_inner(state.0, scope.0, id, body).await
+    update_series_inner(state.0, scope.0, principal.user_id, audit_ctx, id, body).await
 }
 
 async fn update_series_inner(
     runtime: Arc<AppRuntime>,
     scope: ArrScope,
+    actor_user_id: marquee_domain::UserId,
+    audit_ctx: marquee_core::AuditContext,
     id: i64,
     body: Value,
 ) -> Result<Json<Value>, ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let (existing, _existing_item) =
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
             .await?;
+
+    let qp = validate_arr_quality_profile(&runtime, body.get("qualityProfileId"), false)
+        .await?
+        .map(Some);
+    let monitored = body.get("monitored").and_then(Value::as_bool);
+    let monitor_new_items = body
+        .get("monitorNewItems")
+        .and_then(Value::as_str)
+        .map(|raw| match raw.to_ascii_lowercase().as_str() {
+            "none" => MonitorNewItems::None,
+            _ => MonitorNewItems::All,
+        });
+    let use_season_folders = body.get("seasonFolder").and_then(Value::as_bool);
+    let tag_ids = validate_arr_tags_exist(&runtime, body.get("tags")).await?;
 
     if let Some(raw_st) = body.get("seriesType").and_then(Value::as_str) {
         let parsed = match raw_st.trim().to_ascii_lowercase().as_str() {
@@ -174,27 +195,6 @@ async fn update_series_inner(
             .await?;
     }
 
-    let qp = body
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-        .map(|v| Some(QualityProfileId::new(v)));
-    let monitored = body.get("monitored").and_then(Value::as_bool);
-    let monitor_new_items = body
-        .get("monitorNewItems")
-        .and_then(Value::as_str)
-        .map(|raw| match raw.to_ascii_lowercase().as_str() {
-            "none" => MonitorNewItems::None,
-            _ => MonitorNewItems::All,
-        });
-    let use_season_folders = body.get("seasonFolder").and_then(Value::as_bool);
-    let tag_ids = body.get("tags").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_i64)
-            .map(TagId::new)
-            .collect()
-    });
-
     let mut updated = runtime
         .targets
         .update_target(
@@ -209,6 +209,16 @@ async fn update_series_inner(
             },
         )
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(actor_user_id),
+            "media.target_updated",
+            None,
+            audit_ctx,
+            Some(json!({ "target_id": id, "media_type": "series", "via": "arr_v3" })),
+        )
+        .await;
 
     // Honor per-season monitoring updates sent by Sonarr/Seerr/Maintainerr clients on PUT /series.
     // Compare against the season aggregate (`any(monitored)`) and never re-enable a parent series
@@ -259,7 +269,8 @@ async fn update_series_inner(
 pub async fn delete_series(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryDelete(principal): ArrRequireLibraryDelete,
     ArrId(id): ArrId,
     q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
@@ -275,5 +286,21 @@ pub async fn delete_series(
         .targets
         .delete_target(VersionTargetId::new(id), delete_files, add_excl)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.target_deleted",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_id": id,
+                "media_type": "series",
+                "delete_files": delete_files,
+                "add_exclusion": add_excl,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }

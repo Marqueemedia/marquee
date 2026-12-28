@@ -528,7 +528,11 @@ pub(crate) fn series_to_arr_json(
         item.clearlogo_url.as_deref(),
         last_write,
     );
-    let total_eps = target.episodes.len() as i32;
+    let total_eps = target
+        .episodes
+        .iter()
+        .filter(|e| e.season_number > 0)
+        .count() as i32;
     let pct = if series_episode_count > 0 {
         (f64::from(series_file_count) / f64::from(series_episode_count)) * 100.0
     } else {

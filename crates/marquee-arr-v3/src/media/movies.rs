@@ -11,26 +11,30 @@ use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH, TargetListFilter,
-    UpdateVersionTargetInput, UpsertMovieInput,
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH,
+    MoveCollisionAction, MoveTargetRequest, TargetListFilter, UpdateVersionTargetInput,
+    UpsertMovieInput,
 };
 use marquee_domain::{
-    ExternalIdProvider, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId,
-    QueueClass, SourceKind, TagId, VersionTargetId,
+    ExternalIdProvider, MediaType, MinimumAvailability, MonitorPreset, QueueClass, SourceKind,
+    VersionTargetId,
 };
 
 use super::{
-    load_mediacover_ctx, derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
-    list_targets_with_filter, load_scoped_target_and_item, movie_to_arr_json,
-    resolve_exact_scoped_root_folder, resolve_routed_target_placement,
-    resolve_scoped_root_folder, root_folder_path_map,
+    ext_id_int, list_scoped_targets, list_targets_with_filter, load_mediacover_ctx,
+    load_scoped_target_and_item, movie_to_arr_json, parse_arr_apply_tags,
+    parse_arr_min_availability_opt, resolve_exact_scoped_root_folder,
+    resolve_routed_target_placement, resolve_scoped_root_folder, root_folder_path_map,
+    validate_arr_path_and_folder, validate_arr_quality_profile, validate_arr_tags_exist,
 };
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete, ArrRequireLibraryManage,
-    ArrRequireLibraryView, ArrScope, ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryDelete,
+    ArrRequireLibraryManage, ArrRequireLibraryView, ArrScope, ArrScopeExt,
+    parse_strict_positive_i64_array,
 };
 
 const MAX_EDITOR_IDS: usize = 200;
@@ -129,9 +133,13 @@ pub async fn get_movie(
 pub async fn add_movie(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let search_for_movie = body
         .get("addOptions")
         .and_then(|o| o.get("searchForMovie"))
@@ -149,39 +157,37 @@ pub async fn add_movie(
         .get("rootFolderPath")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .filter(|s| !s.is_empty());
     let raw_path = body
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
-        if raw_req_root.is_none() {
-            match derive_root_and_folder_from_path(&runtime, scope, MediaType::Movie, path_str)
-                .await?
-            {
-                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
-                None => (None, None),
-            }
-        } else {
-            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
-            let rel = path_str
-                .trim_end_matches('/')
-                .strip_prefix(root_norm)
-                .and_then(|s| s.strip_prefix('/'))
-                .map(|s| s.trim_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            (None, rel)
-        }
-    } else {
-        (None, None)
-    };
-    let effective_root = raw_req_root.or(derived_root);
+    let explicit_folder = body
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (effective_root, validated_folder) = validate_arr_path_and_folder(
+        &runtime,
+        scope,
+        MediaType::Movie,
+        raw_req_root,
+        raw_path,
+        explicit_folder,
+    )
+    .await?;
     let req_root = effective_root.as_deref();
-    // Validate scope and explicit/derived root folder BEFORE mutating the catalog.
+    // Validate scope, root folder, tags, profile, and enums BEFORE touching the catalog.
     let (pre_lib_id, _, _) =
         resolve_scoped_root_folder(&runtime, scope, MediaType::Movie, req_root).await?;
+    let quality_profile_id =
+        validate_arr_quality_profile(&runtime, body.get("qualityProfileId"), true).await?;
+    let tag_ids = validate_arr_tags_exist(&runtime, body.get("tags"))
+        .await?
+        .unwrap_or_default();
+    let minimum_availability =
+        parse_arr_min_availability_opt(&body)?.unwrap_or(MinimumAvailability::Released);
 
     let mut tmdb_id = body
         .get("tmdbId")
@@ -207,36 +213,48 @@ pub async fn add_movie(
         .filter(|y| *y > 0)
         .and_then(|y| i32::try_from(y).ok());
 
-    if tmdb_id.is_none()
-        && let Some(ref imdb) = imdb_id
-    {
-        if let Ok(Some(local)) = runtime
+    let mut existing_local = None;
+    if let Some(tid) = tmdb_id {
+        existing_local = runtime
             .catalog
-            .find_by_external_id(ExternalIdProvider::Imdb, imdb)
-            .await
-        {
-            tmdb_id = ext_id_int(&local, ExternalIdProvider::TmdbMovie).filter(|v| *v > 0);
+            .find_by_external_id(ExternalIdProvider::TmdbMovie, &tid.to_string())
+            .await?;
+    }
+    if let Some(ref imdb) = imdb_id {
+        if existing_local.is_none() {
+            existing_local = runtime
+                .catalog
+                .find_by_external_id(ExternalIdProvider::Imdb, imdb)
+                .await?
+                .filter(|item| item.media_type == MediaType::Movie);
         }
-        if tmdb_id.is_none()
-            && let Ok(Ok(Some(resolved))) = tokio::time::timeout(
-                Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
-                runtime
-                    .catalog
-                    .resolve_movie_tmdb_by_imdb(imdb, &runtime.settings),
-            )
-            .await
-        {
-            tmdb_id = Some(resolved);
+        if tmdb_id.is_none() {
+            if let Some(ref local) = existing_local {
+                tmdb_id = ext_id_int(local, ExternalIdProvider::TmdbMovie).filter(|v| *v > 0);
+            }
+            if tmdb_id.is_none()
+                && let Ok(Ok(Some(resolved))) = tokio::time::timeout(
+                    Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
+                    runtime
+                        .catalog
+                        .resolve_movie_tmdb_by_imdb(imdb, &runtime.settings),
+                )
+                .await
+            {
+                tmdb_id = Some(resolved);
+                if existing_local.is_none() {
+                    existing_local = runtime
+                        .catalog
+                        .find_by_external_id(ExternalIdProvider::TmdbMovie, &resolved.to_string())
+                        .await?;
+                }
+            }
         }
     }
 
-    if matches!(scope, ArrScope::Library(_))
-        && let Some(tid) = tmdb_id
-        && let Ok(Some(existing_item)) = runtime
-            .catalog
-            .find_by_external_id(ExternalIdProvider::TmdbMovie, &tid.to_string())
-            .await
-        && list_targets_with_filter(
+    // Check duplicate target across ALL scopes BEFORE mutating `media_items`.
+    if let Some(ref existing_item) = existing_local
+        && !list_targets_with_filter(
             &runtime,
             TargetListFilter {
                 library_id: Some(pre_lib_id),
@@ -244,54 +262,58 @@ pub async fn add_movie(
                 ..Default::default()
             },
         )
-        .await
-        .is_ok_and(|rows| !rows.is_empty())
+        .await?
+        .is_empty()
     {
         return Err(ArrError::bad_request(
             "This movie has already been added to this library",
         ));
     }
 
-    let mut external_ids = Vec::new();
-    if let Some(tid) = tmdb_id {
-        external_ids.push((ExternalIdProvider::TmdbMovie, tid.to_string()));
-    }
-    if let Some(imdb) = imdb_id {
-        external_ids.push((ExternalIdProvider::Imdb, imdb));
-    }
-
-    let mut item = runtime
-        .catalog
-        .upsert_movie(UpsertMovieInput {
-            title: title.clone(),
-            year,
-            overview: body
-                .get("overview")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            status: body
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            poster_url: None,
-            backdrop_url: None,
-            runtime_mins: body
-                .get("runtime")
-                .and_then(Value::as_i64)
-                .filter(|r| *r > 0)
-                .and_then(|r| i32::try_from(r).ok()),
-            content_rating: None,
-            original_language: None,
-            collection_id: None,
-            in_cinemas_date: None,
-            digital_release_date: None,
-            physical_release_date: None,
-            external_ids,
-            aliases: vec![],
-            genres: vec![],
-            synced_now: false,
-        })
-        .await?;
+    let mut item = match existing_local {
+        Some(local) => local,
+        None => {
+            let mut external_ids = Vec::new();
+            if let Some(tid) = tmdb_id {
+                external_ids.push((ExternalIdProvider::TmdbMovie, tid.to_string()));
+            }
+            if let Some(imdb) = imdb_id {
+                external_ids.push((ExternalIdProvider::Imdb, imdb));
+            }
+            runtime
+                .catalog
+                .upsert_movie(UpsertMovieInput {
+                    title: title.clone(),
+                    year,
+                    overview: body
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    status: body
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    poster_url: None,
+                    backdrop_url: None,
+                    runtime_mins: body
+                        .get("runtime")
+                        .and_then(Value::as_i64)
+                        .filter(|r| *r > 0)
+                        .and_then(|r| i32::try_from(r).ok()),
+                    content_rating: None,
+                    original_language: None,
+                    collection_id: None,
+                    in_cinemas_date: None,
+                    digital_release_date: None,
+                    physical_release_date: None,
+                    external_ids,
+                    aliases: vec![],
+                    genres: vec![],
+                    synced_now: false,
+                })
+                .await?
+        }
+    };
 
     if item.last_metadata_sync_at.is_none()
         && ext_id_int(&item, ExternalIdProvider::TmdbMovie).is_some()
@@ -323,22 +345,10 @@ pub async fn add_movie(
         }
     }
 
-    let folder_name = body
-        .get("folder")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(derived_folder)
-        .unwrap_or_else(|| {
-            marquee_core::sanitize_default_folder_name(&title, year, item.id.as_i64())
-        });
+    let folder_name = validated_folder.unwrap_or_else(|| {
+        marquee_core::sanitize_default_folder_name(&title, year, item.id.as_i64())
+    });
 
-    let quality_profile_id = body
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .map(QualityProfileId::new);
     let monitor_opt = body
         .get("addOptions")
         .and_then(|o| o.get("monitor"))
@@ -351,27 +361,6 @@ pub async fn add_movie(
             .and_then(Value::as_bool)
             .unwrap_or(true)
     };
-    let minimum_availability = match body
-        .get("minimumAvailability")
-        .and_then(Value::as_str)
-        .unwrap_or("released")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "announced" => MinimumAvailability::Announced,
-        "incinemas" | "in_cinemas" => MinimumAvailability::InCinemas,
-        _ => MinimumAvailability::Released,
-    };
-    let tag_ids: Vec<TagId> = body
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .map(TagId::new)
-                .collect()
-        })
-        .unwrap_or_default();
 
     let (lib_id, rf_id, root_path, target_label, routing_mode, routed_by_rule_id) =
         resolve_routed_target_placement(
@@ -428,6 +417,23 @@ pub async fn add_movie(
         )
         .await?;
 
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.target_created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_id": detail.summary.id.as_i64(),
+                "media_item_id": item.id.as_i64(),
+                "library_id": lib_id.as_i64(),
+                "media_type": "movie",
+                "via": "arr_v3",
+            })),
+        )
+        .await;
+
     if monitor_opt.as_deref() == Some("movieandcollection")
         && let Some(cid) = item.collection_id
     {
@@ -475,56 +481,49 @@ pub async fn add_movie(
 pub async fn update_movie_by_path(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     ArrId(id): ArrId,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    update_movie_inner(state.0, scope.0, id, body).await
+    update_movie_inner(state.0, scope.0, principal.user_id, audit_ctx, id, body).await
 }
 
 pub async fn update_movie_from_body(
     state: State<Arc<AppRuntime>>,
     scope: ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     let id = body
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| ArrError::bad_request("Missing movie 'id'"))?;
-    update_movie_inner(state.0, scope.0, id, body).await
+    update_movie_inner(state.0, scope.0, principal.user_id, audit_ctx, id, body).await
 }
 
 async fn update_movie_inner(
     runtime: Arc<AppRuntime>,
     scope: ArrScope,
+    actor_user_id: marquee_domain::UserId,
+    audit_ctx: marquee_core::AuditContext,
     id: i64,
     body: Value,
 ) -> Result<Json<Value>, ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let (_existing, _existing_item) =
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
             .await?;
 
-    let qp = body
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-        .map(|v| Some(QualityProfileId::new(v)));
+    let qp = validate_arr_quality_profile(&runtime, body.get("qualityProfileId"), true)
+        .await?
+        .map(Some);
     let monitored = body.get("monitored").and_then(Value::as_bool);
-    let min_avail = body
-        .get("minimumAvailability")
-        .and_then(Value::as_str)
-        .map(|s| match s.to_ascii_lowercase().as_str() {
-            "announced" => MinimumAvailability::Announced,
-            "incinemas" | "in_cinemas" => MinimumAvailability::InCinemas,
-            _ => MinimumAvailability::Released,
-        });
-    let tag_ids = body.get("tags").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_i64)
-            .map(TagId::new)
-            .collect()
-    });
+    let min_avail = parse_arr_min_availability_opt(&body)?;
+    let tag_ids = validate_arr_tags_exist(&runtime, body.get("tags")).await?;
 
     let updated = runtime
         .targets
@@ -539,6 +538,16 @@ async fn update_movie_inner(
             },
         )
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(actor_user_id),
+            "media.target_updated",
+            None,
+            audit_ctx,
+            Some(json!({ "target_id": id, "media_type": "movie", "via": "arr_v3" })),
+        )
+        .await;
     let item = runtime
         .catalog
         .get_item(updated.summary.media_item_id)
@@ -552,7 +561,8 @@ async fn update_movie_inner(
 pub async fn delete_movie(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryDelete(principal): ArrRequireLibraryDelete,
     ArrId(id): ArrId,
     q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
@@ -567,58 +577,61 @@ pub async fn delete_movie(
         .targets
         .delete_target(VersionTargetId::new(id), delete_files, add_excl)
         .await?;
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.target_deleted",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_id": id,
+                "media_type": "movie",
+                "delete_files": delete_files,
+                "add_exclusion": add_excl,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
 pub async fn bulk_edit_movies(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    let movie_ids: Vec<i64> = body
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ArrError::bad_request("Request body must be a JSON object"))?;
+    let raw_ids = obj
         .get("movieIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| ArrError::bad_request("movieIds must be a non-empty array"))?;
+    let movie_ids = parse_strict_positive_i64_array(raw_ids, "movieIds", MAX_EDITOR_IDS)?;
     if movie_ids.is_empty() {
         return Err(ArrError::bad_request("movieIds must be a non-empty array"));
-    }
-    if movie_ids.len() > MAX_EDITOR_IDS {
-        return Err(ArrError::bad_request(format!(
-            "movieIds cannot exceed {MAX_EDITOR_IDS} entries"
-        )));
     }
 
     let move_files = body
         .get("moveFiles")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if move_files && runtime.importer.get_media_management_config().await?.read_only_mode {
-        return Err(ArrError::conflict(
-            "Cannot move files while Read-Only Safe Mode is enabled",
-        ));
-    }
+    let read_only = runtime
+        .importer
+        .get_media_management_config()
+        .await?
+        .read_only_mode;
 
     let monitored = body.get("monitored").and_then(Value::as_bool);
-    let quality_profile_id = body
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-        .map(|v| Some(QualityProfileId::new(v)));
-    let minimum_availability = body
-        .get("minimumAvailability")
-        .and_then(Value::as_str)
-        .map(|s| match s.to_ascii_lowercase().as_str() {
-            "announced" => MinimumAvailability::Announced,
-            "incinemas" | "in_cinemas" => MinimumAvailability::InCinemas,
-            _ => MinimumAvailability::Released,
-        });
+    let quality_profile_id =
+        validate_arr_quality_profile(&runtime, body.get("qualityProfileId"), true)
+            .await?
+            .map(Some);
+    let minimum_availability = parse_arr_min_availability_opt(&body)?;
+    let req_tags = validate_arr_tags_exist(&runtime, body.get("tags")).await?;
+    let apply_tags = parse_arr_apply_tags(&body)?;
     let root_folder_target = if let Some(rf_path) = body
         .get("rootFolderPath")
         .and_then(Value::as_str)
@@ -638,82 +651,162 @@ pub async fn bulk_edit_movies(
         None
     };
 
-    // Validate all requested targets belong to scope (and match destination library when moving)
-    // before mutating any of them.
+    // Validate all requested targets belong to scope (and match destination library / read-only
+    // preconditions when relocating) before mutating any target.
     let mut loaded = Vec::with_capacity(movie_ids.len());
-    let mut seen = HashSet::with_capacity(movie_ids.len());
-    for id in movie_ids {
-        if !seen.insert(id) {
-            continue;
-        }
+    for id in &movie_ids {
         let pair =
-            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(*id), true, "Movie")
                 .await?;
-        if let Some((dest_lib_id, _)) = root_folder_target
-            && pair.0.summary.library_id != dest_lib_id
-        {
-            return Err(ArrError::bad_request(format!(
-                "Movie {} belongs to a different library than the requested rootFolderPath",
-                pair.0.summary.id.as_i64()
-            )));
+        if let Some((dest_lib_id, dest_rf_id)) = root_folder_target {
+            if pair.0.summary.library_id != dest_lib_id {
+                return Err(ArrError::bad_request(format!(
+                    "Movie {} belongs to a different library than the requested rootFolderPath",
+                    pair.0.summary.id.as_i64()
+                )));
+            }
+            if move_files
+                && pair.0.summary.root_folder_id != dest_rf_id
+                && !pair.0.files.is_empty()
+                && read_only
+            {
+                return Err(ArrError::conflict(
+                    "Cannot move files while Read-Only Safe Mode is enabled",
+                ));
+            }
         }
         loaded.push(pair);
     }
+    if move_files && read_only && root_folder_target.is_none() {
+        return Err(ArrError::conflict(
+            "Cannot move files while Read-Only Safe Mode is enabled",
+        ));
+    }
 
-    let req_tags: Option<Vec<TagId>> = body.get("tags").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_i64)
-            .filter(|v| *v > 0)
-            .map(TagId::new)
-            .collect()
-    });
-    let apply_tags = body
-        .get("applyTags")
-        .and_then(Value::as_str)
-        .unwrap_or("add")
-        .to_ascii_lowercase();
+    let cancel = CancellationToken::new();
+    for (detail, _) in &loaded {
+        if let Some((dest_lib_id, dest_rf_id)) = root_folder_target
+            && detail.summary.root_folder_id != dest_rf_id
+        {
+            let check_req = MoveTargetRequest {
+                version_target_id: detail.summary.id,
+                dest_library_id: dest_lib_id,
+                dest_root_folder_id: dest_rf_id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            };
+            runtime
+                .targets
+                .preflight_move_check(&check_req, &cancel)
+                .await?;
+        }
+    }
 
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let mut out = Vec::with_capacity(loaded.len());
+    let mut applied_ids = Vec::with_capacity(loaded.len());
 
-    for (detail, item) in loaded {
-        let next_tags = req_tags.as_ref().map(|tags| match apply_tags.as_str() {
-            "add" => {
-                let mut merged = detail.summary.tag_ids.clone();
-                for t in tags {
-                    if !merged.contains(t) {
-                        merged.push(*t);
-                    }
-                }
-                merged
+    let loop_res: Result<(), ArrError> = async {
+        for (detail, item) in loaded {
+            let needs_move = root_folder_target
+                .is_some_and(|(_, dest_rf_id)| detail.summary.root_folder_id != dest_rf_id);
+            if needs_move && let Some((dest_lib_id, dest_rf_id)) = root_folder_target {
+                runtime
+                    .targets
+                    .move_target(
+                        MoveTargetRequest {
+                            version_target_id: detail.summary.id,
+                            dest_library_id: dest_lib_id,
+                            dest_root_folder_id: dest_rf_id,
+                            dest_folder_path: None,
+                            new_label: None,
+                            new_edition: None,
+                            new_tag_ids: None,
+                            move_files,
+                            collision_action: MoveCollisionAction::Fail,
+                            routing_mode: None,
+                            routed_by_rule_id: None,
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
             }
-            "remove" => detail
-                .summary
-                .tag_ids
-                .iter()
-                .copied()
-                .filter(|t| !tags.contains(t))
-                .collect(),
-            _ => tags.clone(),
-        });
-        let updated = runtime
-            .targets
-            .update_target(
-                detail.summary.id,
-                UpdateVersionTargetInput {
-                    root_folder_id: root_folder_target.map(|(_, rf_id)| rf_id),
-                    quality_profile_id,
-                    monitored,
-                    minimum_availability,
-                    tag_ids: next_tags,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        out.push(movie_to_arr_json(&updated, &item, &rf_map, &cover_ctx));
+            let next_tags = req_tags.as_ref().map(|tags| match apply_tags {
+                "add" => {
+                    let mut merged = detail.summary.tag_ids.clone();
+                    for t in tags {
+                        if !merged.contains(t) {
+                            merged.push(*t);
+                        }
+                    }
+                    merged
+                }
+                "remove" => detail
+                    .summary
+                    .tag_ids
+                    .iter()
+                    .copied()
+                    .filter(|t| !tags.contains(t))
+                    .collect(),
+                "replace" => tags.clone(),
+                _ => unreachable!("parse_arr_apply_tags validates enum"),
+            });
+            let has_meta_update = quality_profile_id.is_some()
+                || monitored.is_some()
+                || minimum_availability.is_some()
+                || next_tags.is_some();
+            let updated = if has_meta_update {
+                runtime
+                    .targets
+                    .update_target(
+                        detail.summary.id,
+                        UpdateVersionTargetInput {
+                            quality_profile_id,
+                            monitored,
+                            minimum_availability,
+                            tag_ids: next_tags,
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+            } else {
+                runtime.targets.get_target(detail.summary.id).await?
+            };
+            applied_ids.push(detail.summary.id.as_i64());
+            out.push(movie_to_arr_json(&updated, &item, &rf_map, &cover_ctx));
+        }
+        Ok(())
     }
+    .await;
+
+    let partial_failure = loop_res.is_err();
+    if !applied_ids.is_empty() {
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "media.targets_bulk_edited",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "target_ids": applied_ids,
+                    "media_type": "movie",
+                    "move_files": move_files,
+                    "partial_failure": partial_failure,
+                    "via": "arr_v3",
+                })),
+            )
+            .await;
+    }
+    loop_res?;
 
     Ok(Json(Value::Array(out)))
 }
@@ -721,26 +814,19 @@ pub async fn bulk_edit_movies(
 pub async fn bulk_delete_movies(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryDelete(principal): ArrRequireLibraryDelete,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ArrError> {
-    let movie_ids: Vec<i64> = body
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ArrError::bad_request("Request body must be a JSON object"))?;
+    let raw_ids = obj
         .get("movieIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| ArrError::bad_request("movieIds must be a non-empty array"))?;
+    let movie_ids = parse_strict_positive_i64_array(raw_ids, "movieIds", MAX_EDITOR_IDS)?;
     if movie_ids.is_empty() {
         return Err(ArrError::bad_request("movieIds must be a non-empty array"));
-    }
-    if movie_ids.len() > MAX_EDITOR_IDS {
-        return Err(ArrError::bad_request(format!(
-            "movieIds cannot exceed {MAX_EDITOR_IDS} entries"
-        )));
     }
     let delete_files = body
         .get("deleteFiles")
@@ -753,13 +839,9 @@ pub async fn bulk_delete_movies(
         .unwrap_or(false);
 
     let mut validated = Vec::with_capacity(movie_ids.len());
-    let mut seen = HashSet::with_capacity(movie_ids.len());
-    for id in movie_ids {
-        if !seen.insert(id) {
-            continue;
-        }
+    for id in &movie_ids {
         let (detail, _) =
-            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(*id), true, "Movie")
                 .await?;
         validated.push(detail.summary.id);
     }
@@ -770,5 +852,21 @@ pub async fn bulk_delete_movies(
             .delete_target(tid, delete_files, add_excl)
             .await?;
     }
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.targets_bulk_deleted",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_ids": movie_ids,
+                "media_type": "movie",
+                "delete_files": delete_files,
+                "add_exclusion": add_excl,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }

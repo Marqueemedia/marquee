@@ -7,17 +7,21 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde_json::Value;
+
 use marquee_core::{
     AppRuntime, EvaluateRoutingInput, LibraryView, MediaItemDetail, PageRequest, TargetListFilter,
     VersionTargetDetail,
 };
 use marquee_domain::{
-    EpisodeId, LibraryId, MediaType, QualityProfileId, RootFolderId, RoutingMode, RoutingRuleId,
-    RoutingStage, TagId, VersionTargetId,
+    EpisodeId, LibraryId, MediaType, MinimumAvailability, QualityProfileId, RootFolderId,
+    RoutingMode, RoutingRuleId, RoutingStage, TagId, VersionTargetId, VirtualMediaType,
 };
 
 use super::formatting::root_folder_path_map;
-use crate::{ArrError, ArrScope};
+use crate::{ArrError, ArrScope, parse_strict_positive_i64_array};
+
+pub(crate) const MAX_MEDIA_TAG_IDS: usize = 128;
 
 pub(crate) async fn load_target_detail_and_item_map(
     runtime: &AppRuntime,
@@ -363,4 +367,229 @@ pub(crate) async fn load_scoped_target_and_item(
         )));
     }
     Ok((detail, item))
+}
+
+/// Validates explicit Arr `path` / `rootFolderPath` / `folder` inputs before mutating catalog rows.
+/// Rejects control chars, `..` traversal, out-of-scope `path`, and `path == rootFolderPath`.
+pub(crate) async fn validate_arr_path_and_folder(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    media_type: MediaType,
+    raw_req_root: Option<&str>,
+    raw_path: Option<&str>,
+    raw_folder: Option<&str>,
+) -> Result<(Option<String>, Option<String>), ArrError> {
+    let check_unsafe = |val: &str, field: &str| -> Result<(), ArrError> {
+        if val.chars().any(char::is_control)
+            || val.split(['/', '\\']).any(|seg| seg == ".." || seg == ".")
+            || val.starts_with("\\\\")
+            || val.starts_with("//")
+        {
+            return Err(ArrError::bad_request(format!(
+                "Invalid '{field}': control characters, UNC paths, '.' and '..' segments are not allowed"
+            )));
+        }
+        Ok(())
+    };
+    let is_abs_like = |val: &str| -> bool {
+        let b = val.as_bytes();
+        val.starts_with('/')
+            || val.starts_with('\\')
+            || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    };
+
+    if let Some(root) = raw_req_root {
+        check_unsafe(root, "rootFolderPath")?;
+    }
+    if let Some(folder) = raw_folder {
+        check_unsafe(folder, "folder")?;
+        if is_abs_like(folder) {
+            if let Some(root) = raw_req_root {
+                let root_norm = root.trim_end_matches(['/', '\\']);
+                let folder_norm = folder.trim_end_matches(['/', '\\']);
+                let rel_ok = folder_norm
+                    .strip_prefix(root_norm)
+                    .and_then(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('\\')))
+                    .is_some_and(|s| !s.trim_matches(['/', '\\']).is_empty());
+                if !rel_ok {
+                    return Err(ArrError::bad_request(
+                        "'folder' must be a subdirectory inside 'rootFolderPath'",
+                    ));
+                }
+            } else {
+                let matched = derive_root_and_folder_from_path(runtime, scope, media_type, folder)
+                    .await?;
+                if !matched.is_some_and(|(_, f)| !f.trim().is_empty()) {
+                    return Err(ArrError::bad_request(
+                        "'folder' must be a subdirectory inside a configured root folder",
+                    ));
+                }
+            }
+        } else if folder.trim_matches(['/', '\\']).is_empty() {
+            return Err(ArrError::bad_request(
+                "'folder' must be a non-empty subdirectory name",
+            ));
+        }
+    }
+
+    let Some(path_str) = raw_path else {
+        return Ok((
+            raw_req_root.map(str::to_string),
+            raw_folder.map(str::to_string),
+        ));
+    };
+    check_unsafe(path_str, "path")?;
+
+    let (derived_root, derived_folder) = if let Some(root) = raw_req_root {
+        let root_norm = root.trim_end_matches(['/', '\\']);
+        let path_norm = path_str.trim_end_matches(['/', '\\']);
+        let rel = path_norm
+            .strip_prefix(root_norm)
+            .and_then(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('\\')))
+            .map(|s| s.trim_matches(['/', '\\']).to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ArrError::bad_request(
+                    "Requested 'path' must be a subdirectory inside 'rootFolderPath'",
+                )
+            })?;
+        (Some(root.to_string()), Some(rel))
+    } else {
+        let (r, f) = derive_root_and_folder_from_path(runtime, scope, media_type, path_str)
+            .await?
+            .ok_or_else(|| {
+                ArrError::bad_request(
+                    "Requested 'path' is outside configured root folders for this Arr scope",
+                )
+            })?;
+        if f.trim().is_empty() {
+            return Err(ArrError::bad_request(
+                "Requested 'path' must be a subdirectory inside a configured root folder",
+            ));
+        }
+        (Some(r), Some(f))
+    };
+
+    let final_folder = raw_folder.map(str::to_string).or(derived_folder);
+    Ok((derived_root, final_folder))
+}
+
+/// Strictly parses `tags` (rejecting non-arrays, non-int/non-positive entries, `> MAX_MEDIA_TAG_IDS`)
+/// and verifies every referenced tag ID exists.
+pub(crate) async fn validate_arr_tags_exist(
+    runtime: &AppRuntime,
+    raw_val: Option<&Value>,
+) -> Result<Option<Vec<TagId>>, ArrError> {
+    let Some(val) = raw_val else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let ids = parse_strict_positive_i64_array(val, "tags", MAX_MEDIA_TAG_IDS)?;
+    if ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let existing: HashSet<i64> = runtime
+        .tags
+        .list_basic()
+        .await?
+        .into_iter()
+        .map(|(id, _)| id.as_i64())
+        .collect();
+    for &id in &ids {
+        if !existing.contains(&id) {
+            return Err(ArrError::bad_request(format!(
+                "Referenced tag {id} does not exist"
+            )));
+        }
+    }
+    Ok(Some(ids.into_iter().map(TagId::new).collect()))
+}
+
+/// Strictly parses optional `qualityProfileId` (rejecting negative or non-integer values; `0`
+/// treated as omitted) and verifies the referenced profile exists and matches `is_movie`.
+pub(crate) async fn validate_arr_quality_profile(
+    runtime: &AppRuntime,
+    raw_val: Option<&Value>,
+    is_movie: bool,
+) -> Result<Option<QualityProfileId>, ArrError> {
+    let Some(val) = raw_val else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let id = val
+        .as_i64()
+        .ok_or_else(|| ArrError::bad_request("'qualityProfileId' must be an integer"))?;
+    if id < 0 {
+        return Err(ArrError::bad_request(
+            "'qualityProfileId' must be a non-negative integer",
+        ));
+    }
+    if id == 0 {
+        return Ok(None);
+    }
+    let qp_id = QualityProfileId::new(id);
+    let profile = runtime.quality.get_profile(qp_id).await?;
+    let compatible = if is_movie {
+        matches!(
+            profile.media_type,
+            VirtualMediaType::Movie | VirtualMediaType::Any
+        )
+    } else {
+        matches!(
+            profile.media_type,
+            VirtualMediaType::Series | VirtualMediaType::Anime | VirtualMediaType::Any
+        )
+    };
+    if !compatible {
+        return Err(ArrError::bad_request(format!(
+            "Quality profile {id} does not match this media type"
+        )));
+    }
+    Ok(Some(qp_id))
+}
+
+/// Strictly parses Arr bulk editor `applyTags` (`"add"`, `"remove"`, or `"replace"`).
+pub(crate) fn parse_arr_apply_tags(body: &Value) -> Result<&'static str, ArrError> {
+    match body.get("applyTags") {
+        None | Some(Value::Null) => Ok("add"),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ArrError::bad_request("'applyTags' must be a string"))?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "add" => Ok("add"),
+                "remove" => Ok("remove"),
+                "replace" => Ok("replace"),
+                _ => Err(ArrError::bad_request(
+                    "Invalid 'applyTags'; expected 'add', 'remove', or 'replace'",
+                )),
+            }
+        }
+    }
+}
+
+/// Strictly parses optional Radarr `minimumAvailability` enum values.
+pub(crate) fn parse_arr_min_availability_opt(
+    body: &Value,
+) -> Result<Option<MinimumAvailability>, ArrError> {
+    match body.get("minimumAvailability") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                ArrError::bad_request("'minimumAvailability' must be a string")
+            })?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "announced" => Ok(Some(MinimumAvailability::Announced)),
+                "incinemas" | "in_cinemas" => Ok(Some(MinimumAvailability::InCinemas)),
+                "released" => Ok(Some(MinimumAvailability::Released)),
+                _ => Err(ArrError::bad_request(format!(
+                    "Invalid 'minimumAvailability' value '{raw}'"
+                ))),
+            }
+        }
+    }
 }

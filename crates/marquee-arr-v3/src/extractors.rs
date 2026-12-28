@@ -196,6 +196,41 @@ impl ArrQuery {
         (!set.is_empty()).then_some(set)
     }
 
+    /// Parses repeated or comma-separated query parameters strictly as positive `i64` IDs.
+    /// Returns `Ok(None)` if the key is absent; returns `Err(400)` if present with an empty value,
+    /// trailing/empty CSV token, non-integer token, or value `<= 0`. Deduplicates preserving order.
+    pub fn get_strict_positive_i64_vec(&self, key: &str) -> Result<Option<Vec<i64>>, ArrError> {
+        let mut saw_key = false;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (k, v) in &self.pairs {
+            if !Self::key_matches(k, key) {
+                continue;
+            }
+            saw_key = true;
+            for part in v.split(',') {
+                let trimmed = part.trim();
+                let id = trimmed.parse::<i64>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    ArrError::bad_request(format!(
+                        "Query parameter '{key}' must contain positive integers"
+                    ))
+                })?;
+                if seen.insert(id) {
+                    out.push(id);
+                }
+            }
+        }
+        if !saw_key {
+            return Ok(None);
+        }
+        if out.is_empty() {
+            return Err(ArrError::bad_request(format!(
+                "Query parameter '{key}' must contain positive integers"
+            )));
+        }
+        Ok(Some(out))
+    }
+
     pub fn page(&self) -> Option<u64> {
         self.get_u64("page")
     }

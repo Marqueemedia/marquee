@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{Json, extract::State};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, MediaFileView, MediaItemDetail, VersionTargetDetail};
@@ -22,8 +21,9 @@ use super::{
     series_to_arr_json,
 };
 use crate::{
-    ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryManage, ArrRequireLibraryView,
-    ArrScopeExt,
+    ArrAuditContext, ArrError, ArrId, ArrPrincipal, ArrQuery, ArrRequireLibraryManage,
+    ArrRequireLibraryView, ArrScopeExt, parse_optional_strict_positive_i64,
+    parse_strict_positive_i64_array, resolve_scope_media_types,
 };
 
 const MAX_EPISODE_IDS: usize = 500;
@@ -420,7 +420,8 @@ pub async fn get_episode(
 pub async fn update_episode(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     ArrId(id): ArrId,
     q: ArrQuery,
     Json(body): Json<Value>,
@@ -447,6 +448,21 @@ pub async fn update_episode(
             .targets
             .set_episode_monitoring(target.summary.id, &[EpisodeId::new(id)], monitored)
             .await?;
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "media.episodes_monitored",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "series_id": target.summary.id.as_i64(),
+                    "episode_ids": [id],
+                    "monitored": monitored,
+                    "via": "arr_v3",
+                })),
+            )
+            .await;
     }
     let grabbed_eps = runtime
         .acquisition
@@ -472,40 +488,43 @@ pub async fn update_episode(
     Ok(Json(ep))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EpisodeMonitorBody {
-    pub episode_ids: Vec<i64>,
-    pub monitored: bool,
-    pub series_id: Option<i64>,
-}
-
 pub async fn monitor_episodes(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
-    Json(body): Json<EpisodeMonitorBody>,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    if body.episode_ids.is_empty() {
-        return Ok(Json(Value::Array(Vec::new())));
+    let allowed_mts = resolve_scope_media_types(&runtime, scope).await?;
+    let allows_episodic = allowed_mts
+        .as_ref()
+        .is_none_or(|mts| mts.contains(&MediaType::Series) || mts.contains(&MediaType::Anime));
+    if !allows_episodic || !scope.allows_media_type(MediaType::Series) {
+        return Err(ArrError::bad_request(
+            "This Arr endpoint is not a Sonarr/series scope",
+        ));
     }
-    let ep_id_set: HashSet<i64> = body
-        .episode_ids
-        .iter()
-        .copied()
-        .filter(|v| *v > 0)
-        .collect();
-    if ep_id_set.len() > MAX_EPISODE_IDS {
-        return Err(ArrError::bad_request(format!(
-            "episodeIds cannot exceed {MAX_EPISODE_IDS} entries"
-        )));
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ArrError::bad_request("Request body must be a JSON object"))?;
+    let monitored = obj
+        .get("monitored")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ArrError::bad_request("'monitored' boolean is required"))?;
+    let raw_ep_ids = obj
+        .get("episodeIds")
+        .ok_or_else(|| ArrError::bad_request("'episodeIds' array is required"))?;
+    let unique_ep_ids = parse_strict_positive_i64_array(raw_ep_ids, "episodeIds", MAX_EPISODE_IDS)?;
+    if unique_ep_ids.is_empty() {
+        return Err(ArrError::bad_request(
+            "'episodeIds' must be a non-empty array",
+        ));
     }
-    if ep_id_set.is_empty() {
-        return Ok(Json(Value::Array(Vec::new())));
-    }
-    let ep_ids: Vec<EpisodeId> = ep_id_set.iter().copied().map(EpisodeId::new).collect();
+    let explicit_series_id = parse_optional_strict_positive_i64(obj, "seriesId")?;
+    let ep_id_set: HashSet<i64> = unique_ep_ids.iter().copied().collect();
+    let ep_ids: Vec<EpisodeId> = unique_ep_ids.iter().copied().map(EpisodeId::new).collect();
 
-    if let Some(sid) = body.series_id.filter(|v| *v > 0) {
+    if let Some(sid) = explicit_series_id {
         let (target, item) = load_scoped_target_and_item(
             &runtime,
             scope,
@@ -514,10 +533,33 @@ pub async fn monitor_episodes(
             "Series",
         )
         .await?;
+        let owned: HashSet<i64> = target.episodes.iter().map(|e| e.episode_id.as_i64()).collect();
+        for &eid in &unique_ep_ids {
+            if !owned.contains(&eid) {
+                return Err(ArrError::not_found(format!(
+                    "Episode {eid} not found on series {sid}"
+                )));
+            }
+        }
         let updated = runtime
             .targets
-            .set_episode_monitoring(target.summary.id, &ep_ids, body.monitored)
+            .set_episode_monitoring(target.summary.id, &ep_ids, monitored)
             .await?;
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "media.episodes_monitored",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "series_id": target.summary.id.as_i64(),
+                    "episode_ids": unique_ep_ids,
+                    "monitored": monitored,
+                    "via": "arr_v3",
+                })),
+            )
+            .await;
         let grabbed_eps = runtime
             .acquisition
             .active_grabbed_episodes_for_targets(&[updated.summary.id])
@@ -538,17 +580,27 @@ pub async fn monitor_episodes(
         return Ok(Json(Value::Array(out)));
     }
 
-    // Without explicit seriesId, use indexed batch lookup to find matching targets in scope.
+    // Without explicit seriesId, resolve ALL requested episode IDs across in-scope targets
+    // BEFORE mutating any target so foreign/missing IDs never cause partial updates.
     let matches = runtime
         .targets
         .find_targets_for_episode_ids(&ep_ids, scope.library_id())
         .await?;
     let mut eps_by_target: HashMap<VersionTargetId, Vec<EpisodeId>> = HashMap::new();
+    let mut matched_ep_ids: HashSet<i64> = HashSet::with_capacity(unique_ep_ids.len());
     for (eid, tid, lib_id, media_type) in matches {
         if matches!(media_type, MediaType::Series | MediaType::Anime)
             && scope.allows_library(lib_id, media_type)
         {
+            matched_ep_ids.insert(eid.as_i64());
             eps_by_target.entry(tid).or_default().push(eid);
+        }
+    }
+    for &eid in &unique_ep_ids {
+        if !matched_ep_ids.contains(&eid) {
+            return Err(ArrError::not_found(format!(
+                "Episode {eid} not found in scope"
+            )));
         }
     }
     let mut ordered_tids: Vec<VersionTargetId> = eps_by_target.keys().copied().collect();
@@ -560,11 +612,11 @@ pub async fn monitor_episodes(
         .await
         .ok();
     let mut out = Vec::new();
-    for tid in ordered_tids {
-        let matching = eps_by_target.remove(&tid).unwrap_or_default();
+    for tid in &ordered_tids {
+        let matching = eps_by_target.remove(tid).unwrap_or_default();
         let updated = runtime
             .targets
-            .set_episode_monitoring(tid, &matching, body.monitored)
+            .set_episode_monitoring(*tid, &matching, monitored)
             .await?;
         let item = runtime
             .catalog
@@ -583,5 +635,20 @@ pub async fn monitor_episodes(
             None,
         ));
     }
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.episodes_monitored",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_ids": ordered_tids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
+                "episode_ids": unique_ep_ids,
+                "monitored": monitored,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(Json(Value::Array(out)))
 }

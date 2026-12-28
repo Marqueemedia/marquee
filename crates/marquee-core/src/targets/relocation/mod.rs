@@ -104,6 +104,17 @@ pub(super) fn sibling_to_info(s: &version_targets::Model) -> SiblingTargetInfo {
 
 
 impl TargetService {
+    /// Runs read-only relocation preflight validation (library/root checks, active-import guards,
+    /// folder containment, sibling collisions, and free space) without mutating disk or DB.
+    pub async fn preflight_move_check(
+        &self,
+        req: &MoveTargetRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let _ = self.preflight_move(req, cancel).await?;
+        Ok(())
+    }
+
     /// Safely relocate a version target (and optionally its owned media files + sidecars)
     /// to another library and/or root folder.
     ///

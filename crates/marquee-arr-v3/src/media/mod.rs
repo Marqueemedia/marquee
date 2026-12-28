@@ -46,9 +46,11 @@ pub use movies::{
     update_movie_by_path, update_movie_from_body,
 };
 pub(crate) use scope_queries::{
-    derive_root_and_folder_from_path, find_scoped_episode_target, list_scoped_targets,
-    list_targets_with_filter, load_scoped_target_and_item, load_target_detail_and_item_map,
-    resolve_exact_scoped_root_folder, resolve_routed_target_placement, resolve_scoped_root_folder,
+    find_scoped_episode_target, list_scoped_targets, list_targets_with_filter,
+    load_scoped_target_and_item, load_target_detail_and_item_map, parse_arr_apply_tags,
+    parse_arr_min_availability_opt, resolve_exact_scoped_root_folder,
+    resolve_routed_target_placement, resolve_scoped_root_folder, validate_arr_path_and_folder,
+    validate_arr_quality_profile, validate_arr_tags_exist,
 };
 pub use series::{
     add_series, bulk_delete_series, bulk_edit_series, delete_series, get_series, list_series,

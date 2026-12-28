@@ -215,6 +215,39 @@ impl TargetService {
         Ok(out)
     }
 
+    /// Batch-loads `(version_target_id, episode_id) -> cutoff_met` for Arr v3 `/episodefile` listings.
+    pub async fn target_episode_cutoffs_batch(
+        &self,
+        target_ids: &[VersionTargetId],
+    ) -> Result<HashMap<(VersionTargetId, EpisodeId), bool>, CoreError> {
+        let raw_ids: Vec<i64> = target_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if raw_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.db.read().conn();
+        let mut out = HashMap::new();
+        for chunk in raw_ids.chunks(BATCH_CHUNK_SIZE) {
+            let rows: Vec<(i64, i64, bool)> = version_target_episodes::Entity::find()
+                .select_only()
+                .column(version_target_episodes::Column::VersionTargetId)
+                .column(version_target_episodes::Column::EpisodeId)
+                .column(version_target_episodes::Column::CutoffMet)
+                .filter(version_target_episodes::Column::VersionTargetId.is_in(chunk.to_vec()))
+                .into_tuple()
+                .all(conn)
+                .await?;
+            for (tid, eid, cutoff_met) in rows {
+                out.insert((VersionTargetId::new(tid), EpisodeId::new(eid)), cutoff_met);
+            }
+        }
+        Ok(out)
+    }
+
     /// Batch-loads `media_item_id -> original_language` in chunked `IN` queries for Arr v3 CF scoring.
     pub async fn original_languages_for_media_ids(
         &self,

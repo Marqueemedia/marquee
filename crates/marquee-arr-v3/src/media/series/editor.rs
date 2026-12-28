@@ -5,64 +5,62 @@
 //! Invariant: pre-body `ArrRequireLibraryManage`/`ArrRequireLibraryDelete`, `applyTags` defaults
 //! to `"add"`, and `moveFiles: true` is rejected when `read_only_mode` is enabled.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-use marquee_core::{AppRuntime, UpdateVersionTargetInput};
-use marquee_domain::{MediaType, QualityProfileId, TagId, VersionTargetId};
+use marquee_core::{AppRuntime, MoveCollisionAction, MoveTargetRequest, UpdateVersionTargetInput};
+use marquee_domain::{MediaType, VersionTargetId};
 
 use super::MAX_EDITOR_IDS;
 use super::super::{
-    load_mediacover_ctx, load_scoped_target_and_item,
+    load_mediacover_ctx, load_scoped_target_and_item, parse_arr_apply_tags,
     resolve_exact_scoped_root_folder, root_folder_path_map, series_to_arr_json,
+    validate_arr_quality_profile, validate_arr_tags_exist,
 };
-use crate::{ArrError, ArrRequireLibraryDelete, ArrRequireLibraryManage, ArrScopeExt};
+use crate::{
+    ArrAuditContext, ArrError, ArrRequireLibraryDelete, ArrRequireLibraryManage, ArrScopeExt,
+    parse_strict_positive_i64_array,
+};
 
 pub async fn bulk_edit_series(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryManage(_principal): ArrRequireLibraryManage,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
-    let series_ids: Vec<i64> = body
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ArrError::bad_request("Request body must be a JSON object"))?;
+    let raw_ids = obj
         .get("seriesIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| ArrError::bad_request("seriesIds must be a non-empty array"))?;
+    let series_ids = parse_strict_positive_i64_array(raw_ids, "seriesIds", MAX_EDITOR_IDS)?;
     if series_ids.is_empty() {
         return Err(ArrError::bad_request("seriesIds must be a non-empty array"));
-    }
-    if series_ids.len() > MAX_EDITOR_IDS {
-        return Err(ArrError::bad_request(format!(
-            "seriesIds cannot exceed {MAX_EDITOR_IDS} entries"
-        )));
     }
 
     let move_files = body
         .get("moveFiles")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if move_files && runtime.importer.get_media_management_config().await?.read_only_mode {
-        return Err(ArrError::conflict(
-            "Cannot move files while Read-Only Safe Mode is enabled",
-        ));
-    }
+    let read_only = runtime
+        .importer
+        .get_media_management_config()
+        .await?
+        .read_only_mode;
 
     let monitored = body.get("monitored").and_then(Value::as_bool);
-    let quality_profile_id = body
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-        .map(|v| Some(QualityProfileId::new(v)));
+    let quality_profile_id =
+        validate_arr_quality_profile(&runtime, body.get("qualityProfileId"), false)
+            .await?
+            .map(Some);
     let use_season_folders = body.get("seasonFolder").and_then(Value::as_bool);
+    let req_tags = validate_arr_tags_exist(&runtime, body.get("tags")).await?;
+    let apply_tags = parse_arr_apply_tags(&body)?;
     let root_folder_target = if let Some(rf_path) = body
         .get("rootFolderPath")
         .and_then(Value::as_str)
@@ -82,82 +80,162 @@ pub async fn bulk_edit_series(
         None
     };
 
-    // Validate all requested targets belong to scope (and match destination library when moving)
-    // before mutating any target.
+    // Validate all requested targets belong to scope (and match destination library / read-only
+    // preconditions when relocating) before mutating any target.
     let mut loaded = Vec::with_capacity(series_ids.len());
-    let mut seen = HashSet::with_capacity(series_ids.len());
-    for id in series_ids {
-        if !seen.insert(id) {
-            continue;
-        }
+    for id in &series_ids {
         let pair =
-            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(*id), false, "Series")
                 .await?;
-        if let Some((dest_lib_id, _)) = root_folder_target
-            && pair.0.summary.library_id != dest_lib_id
-        {
-            return Err(ArrError::bad_request(format!(
-                "Series {} belongs to a different library than the requested rootFolderPath",
-                pair.0.summary.id.as_i64()
-            )));
+        if let Some((dest_lib_id, dest_rf_id)) = root_folder_target {
+            if pair.0.summary.library_id != dest_lib_id {
+                return Err(ArrError::bad_request(format!(
+                    "Series {} belongs to a different library than the requested rootFolderPath",
+                    pair.0.summary.id.as_i64()
+                )));
+            }
+            if move_files
+                && pair.0.summary.root_folder_id != dest_rf_id
+                && !pair.0.files.is_empty()
+                && read_only
+            {
+                return Err(ArrError::conflict(
+                    "Cannot move files while Read-Only Safe Mode is enabled",
+                ));
+            }
         }
         loaded.push(pair);
     }
+    if move_files && read_only && root_folder_target.is_none() {
+        return Err(ArrError::conflict(
+            "Cannot move files while Read-Only Safe Mode is enabled",
+        ));
+    }
 
-    let req_tags: Option<Vec<TagId>> = body.get("tags").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_i64)
-            .filter(|v| *v > 0)
-            .map(TagId::new)
-            .collect()
-    });
-    let apply_tags = body
-        .get("applyTags")
-        .and_then(Value::as_str)
-        .unwrap_or("add")
-        .to_ascii_lowercase();
+    let cancel = CancellationToken::new();
+    for (detail, _) in &loaded {
+        if let Some((dest_lib_id, dest_rf_id)) = root_folder_target
+            && detail.summary.root_folder_id != dest_rf_id
+        {
+            let check_req = MoveTargetRequest {
+                version_target_id: detail.summary.id,
+                dest_library_id: dest_lib_id,
+                dest_root_folder_id: dest_rf_id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            };
+            runtime
+                .targets
+                .preflight_move_check(&check_req, &cancel)
+                .await?;
+        }
+    }
 
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     let cover_ctx = load_mediacover_ctx(&runtime, scope).await;
     let mut out = Vec::with_capacity(loaded.len());
+    let mut applied_ids = Vec::with_capacity(loaded.len());
 
-    for (detail, item) in loaded {
-        let next_tags = req_tags.as_ref().map(|tags| match apply_tags.as_str() {
-            "add" => {
-                let mut merged = detail.summary.tag_ids.clone();
-                for t in tags {
-                    if !merged.contains(t) {
-                        merged.push(*t);
-                    }
-                }
-                merged
+    let loop_res: Result<(), ArrError> = async {
+        for (detail, item) in loaded {
+            let needs_move = root_folder_target
+                .is_some_and(|(_, dest_rf_id)| detail.summary.root_folder_id != dest_rf_id);
+            if needs_move && let Some((dest_lib_id, dest_rf_id)) = root_folder_target {
+                runtime
+                    .targets
+                    .move_target(
+                        MoveTargetRequest {
+                            version_target_id: detail.summary.id,
+                            dest_library_id: dest_lib_id,
+                            dest_root_folder_id: dest_rf_id,
+                            dest_folder_path: None,
+                            new_label: None,
+                            new_edition: None,
+                            new_tag_ids: None,
+                            move_files,
+                            collision_action: MoveCollisionAction::Fail,
+                            routing_mode: None,
+                            routed_by_rule_id: None,
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
             }
-            "remove" => detail
-                .summary
-                .tag_ids
-                .iter()
-                .copied()
-                .filter(|t| !tags.contains(t))
-                .collect(),
-            _ => tags.clone(),
-        });
-        let updated = runtime
-            .targets
-            .update_target(
-                detail.summary.id,
-                UpdateVersionTargetInput {
-                    root_folder_id: root_folder_target.map(|(_, rf_id)| rf_id),
-                    quality_profile_id,
-                    monitored,
-                    use_season_folders,
-                    tag_ids: next_tags,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        out.push(series_to_arr_json(&updated, &item, &rf_map, &cover_ctx));
+            let next_tags = req_tags.as_ref().map(|tags| match apply_tags {
+                "add" => {
+                    let mut merged = detail.summary.tag_ids.clone();
+                    for t in tags {
+                        if !merged.contains(t) {
+                            merged.push(*t);
+                        }
+                    }
+                    merged
+                }
+                "remove" => detail
+                    .summary
+                    .tag_ids
+                    .iter()
+                    .copied()
+                    .filter(|t| !tags.contains(t))
+                    .collect(),
+                "replace" => tags.clone(),
+                _ => unreachable!("parse_arr_apply_tags validates enum"),
+            });
+            let has_meta_update = quality_profile_id.is_some()
+                || monitored.is_some()
+                || use_season_folders.is_some()
+                || next_tags.is_some();
+            let updated = if has_meta_update {
+                runtime
+                    .targets
+                    .update_target(
+                        detail.summary.id,
+                        UpdateVersionTargetInput {
+                            quality_profile_id,
+                            monitored,
+                            use_season_folders,
+                            tag_ids: next_tags,
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+            } else {
+                runtime.targets.get_target(detail.summary.id).await?
+            };
+            applied_ids.push(detail.summary.id.as_i64());
+            out.push(series_to_arr_json(&updated, &item, &rf_map, &cover_ctx));
+        }
+        Ok(())
     }
+    .await;
+
+    let partial_failure = loop_res.is_err();
+    if !applied_ids.is_empty() {
+        let _ = runtime
+            .auth
+            .record_audit(
+                Some(principal.user_id),
+                "media.targets_bulk_edited",
+                None,
+                audit_ctx,
+                Some(json!({
+                    "target_ids": applied_ids,
+                    "media_type": "series",
+                    "move_files": move_files,
+                    "partial_failure": partial_failure,
+                    "via": "arr_v3",
+                })),
+            )
+            .await;
+    }
+    loop_res?;
 
     Ok(Json(Value::Array(out)))
 }
@@ -165,26 +243,19 @@ pub async fn bulk_edit_series(
 pub async fn bulk_delete_series(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrRequireLibraryDelete(_principal): ArrRequireLibraryDelete,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
+    ArrRequireLibraryDelete(principal): ArrRequireLibraryDelete,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ArrError> {
-    let series_ids: Vec<i64> = body
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ArrError::bad_request("Request body must be a JSON object"))?;
+    let raw_ids = obj
         .get("seriesIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .filter(|v| *v > 0)
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| ArrError::bad_request("seriesIds must be a non-empty array"))?;
+    let series_ids = parse_strict_positive_i64_array(raw_ids, "seriesIds", MAX_EDITOR_IDS)?;
     if series_ids.is_empty() {
         return Err(ArrError::bad_request("seriesIds must be a non-empty array"));
-    }
-    if series_ids.len() > MAX_EDITOR_IDS {
-        return Err(ArrError::bad_request(format!(
-            "seriesIds cannot exceed {MAX_EDITOR_IDS} entries"
-        )));
     }
     let delete_files = body
         .get("deleteFiles")
@@ -197,13 +268,9 @@ pub async fn bulk_delete_series(
         .unwrap_or(false);
 
     let mut validated = Vec::with_capacity(series_ids.len());
-    let mut seen = HashSet::with_capacity(series_ids.len());
-    for id in series_ids {
-        if !seen.insert(id) {
-            continue;
-        }
+    for id in &series_ids {
         let (detail, _) =
-            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(*id), false, "Series")
                 .await?;
         validated.push(detail.summary.id);
     }
@@ -214,5 +281,21 @@ pub async fn bulk_delete_series(
             .delete_target(tid, delete_files, add_excl)
             .await?;
     }
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.targets_bulk_deleted",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_ids": series_ids,
+                "media_type": "series",
+                "delete_files": delete_files,
+                "add_exclusion": add_excl,
+                "via": "arr_v3",
+            })),
+        )
+        .await;
     Ok(StatusCode::OK)
 }

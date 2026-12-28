@@ -199,7 +199,7 @@ async fn autobrr_release_push_movie_series_delay_scope_rejections_and_security()
             "title": "Severance",
             "year": 2022,
             "tvdbId": 371980,
-            "qualityProfileId": default_profile_id.as_i64(),
+            "qualityProfileId": default_tv_profile_id.as_i64(),
             "rootFolderPath": tv_root.to_string_lossy(),
             "monitored": true,
             "addOptions": { "searchForMissingEpisodes": false }
@@ -746,7 +746,7 @@ async fn unpackerr_path_scoped_downloaded_scans_dedup_import_and_security() {
             "title": "Andor",
             "year": 2022,
             "tvdbId": 393189,
-            "qualityProfileId": default_profile_id.as_i64(),
+            "qualityProfileId": default_tv_profile_id.as_i64(),
             "rootFolderPath": tv_root.to_string_lossy(),
             "monitored": true,
             "addOptions": { "searchForMissingEpisodes": false }

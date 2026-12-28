@@ -20,22 +20,27 @@ use marquee_core::{
 };
 use marquee_domain::{
     ExternalIdProvider, MediaType, MinimumAvailability, MonitorNewItems, MonitorPreset,
-    QualityProfileId, QueueClass, SeriesType, SourceKind, TagId,
+    QueueClass, SeriesType, SourceKind,
 };
 
 use super::METADATA_SYNC_TIMEOUT_SECS;
 use super::super::{
-    derive_root_and_folder_from_path, ext_id_int, list_targets_with_filter, load_mediacover_ctx,
-    resolve_routed_target_placement, resolve_scoped_root_folder, series_to_arr_json,
+    ext_id_int, list_targets_with_filter, load_mediacover_ctx, resolve_routed_target_placement,
+    resolve_scoped_root_folder, series_to_arr_json, validate_arr_path_and_folder,
+    validate_arr_quality_profile, validate_arr_tags_exist,
 };
-use crate::{ArrError, ArrRequireLibraryManage, ArrScope, ArrScopeExt};
+use crate::{ArrAuditContext, ArrError, ArrRequireLibraryManage, ArrScopeExt};
 
 pub async fn add_series(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
+    ArrAuditContext(audit_ctx): ArrAuditContext,
     ArrRequireLibraryManage(principal): ArrRequireLibraryManage,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
+    if !body.is_object() {
+        return Err(ArrError::bad_request("Request body must be a JSON object"));
+    }
     let search_for_missing = body
         .get("addOptions")
         .and_then(|o| o.get("searchForMissingEpisodes"))
@@ -68,16 +73,40 @@ pub async fn add_series(
         .filter(|y| *y > 0)
         .and_then(|y| i32::try_from(y).ok());
 
-    let series_type = match body
-        .get("seriesType")
-        .and_then(Value::as_str)
-        .unwrap_or("standard")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "anime" => SeriesType::Anime,
-        "daily" => SeriesType::Daily,
-        _ => SeriesType::Standard,
+    let series_type = match body.get("seriesType") {
+        None | Some(Value::Null) => SeriesType::Standard,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ArrError::bad_request("'seriesType' must be a string"))?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "standard" => SeriesType::Standard,
+                "anime" => SeriesType::Anime,
+                "daily" => SeriesType::Daily,
+                _ => {
+                    return Err(ArrError::bad_request(format!(
+                        "Invalid seriesType '{raw}'; expected 'standard', 'daily', or 'anime'"
+                    )));
+                }
+            }
+        }
+    };
+    let monitor_new_items = match body.get("monitorNewItems") {
+        None | Some(Value::Null) => MonitorNewItems::All,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ArrError::bad_request("'monitorNewItems' must be a string"))?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "all" => MonitorNewItems::All,
+                "none" => MonitorNewItems::None,
+                _ => {
+                    return Err(ArrError::bad_request(format!(
+                        "Invalid monitorNewItems '{raw}'; expected 'all' or 'none'"
+                    )));
+                }
+            }
+        }
     };
     let requested_media_type = if series_type == SeriesType::Anime {
         MediaType::Anime
@@ -88,43 +117,34 @@ pub async fn add_series(
         .get("rootFolderPath")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .filter(|s| !s.is_empty());
     let raw_path = body
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
-        if raw_req_root.is_none() {
-            match derive_root_and_folder_from_path(
-                &runtime,
-                scope,
-                requested_media_type,
-                path_str,
-            )
-            .await?
-            {
-                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
-                None => (None, None),
-            }
-        } else {
-            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
-            let rel = path_str
-                .trim_end_matches('/')
-                .strip_prefix(root_norm)
-                .and_then(|s| s.strip_prefix('/'))
-                .map(|s| s.trim_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            (None, rel)
-        }
-    } else {
-        (None, None)
-    };
-    let effective_root = raw_req_root.or(derived_root);
+    let explicit_folder = body
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (effective_root, validated_folder) = validate_arr_path_and_folder(
+        &runtime,
+        scope,
+        requested_media_type,
+        raw_req_root,
+        raw_path,
+        explicit_folder,
+    )
+    .await?;
     let req_root = effective_root.as_deref();
     let (pre_lib_id, _, _) =
         resolve_scoped_root_folder(&runtime, scope, requested_media_type, req_root).await?;
+    let quality_profile_id =
+        validate_arr_quality_profile(&runtime, body.get("qualityProfileId"), false).await?;
+    let tag_ids = validate_arr_tags_exist(&runtime, body.get("tags"))
+        .await?
+        .unwrap_or_default();
     let media_type = runtime
         .libraries
         .list()
@@ -151,15 +171,36 @@ pub async fn add_series(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let mut existing_local = None;
+    if let Some(tvdb) = tvdb_id {
+        existing_local = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
+            .await?;
+    }
+    if existing_local.is_none()
+        && let Some(tmdb) = tmdb_id
+    {
+        existing_local = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::TmdbTv, &tmdb.to_string())
+            .await?;
+    }
+    if existing_local.is_none()
+        && let Some(ref imdb) = imdb_id
+    {
+        existing_local = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::Imdb, imdb)
+            .await?
+            .filter(|item| matches!(item.media_type, MediaType::Series | MediaType::Anime));
+    }
+
     if tmdb_id.is_none()
         && let Some(tvdb) = tvdb_id
     {
-        if let Ok(Some(local)) = runtime
-            .catalog
-            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
-            .await
-        {
-            tmdb_id = ext_id_int(&local, ExternalIdProvider::TmdbTv).filter(|v| *v > 0);
+        if let Some(ref local) = existing_local {
+            tmdb_id = ext_id_int(local, ExternalIdProvider::TmdbTv).filter(|v| *v > 0);
         }
         if tmdb_id.is_none()
             && let Ok(Ok(Some(resolved))) = tokio::time::timeout(
@@ -171,95 +212,85 @@ pub async fn add_series(
             .await
         {
             tmdb_id = Some(resolved);
+            if existing_local.is_none() {
+                existing_local = runtime
+                    .catalog
+                    .find_by_external_id(ExternalIdProvider::TmdbTv, &resolved.to_string())
+                    .await?;
+            }
         }
     }
 
-    if matches!(scope, ArrScope::Library(_)) {
-        let mut existing_item = None;
-        if let Some(tvdb) = tvdb_id {
-            existing_item = runtime
+    // Check duplicate target across ALL scopes BEFORE mutating `media_items`.
+    if let Some(ref existing_item) = existing_local
+        && !list_targets_with_filter(
+            &runtime,
+            TargetListFilter {
+                library_id: Some(pre_lib_id),
+                media_item_id: Some(existing_item.id),
+                ..Default::default()
+            },
+        )
+        .await?
+        .is_empty()
+    {
+        return Err(ArrError::bad_request(
+            "This series has already been added to this library",
+        ));
+    }
+
+    let mut item = match existing_local {
+        Some(local) => local,
+        None => {
+            let mut external_ids = Vec::new();
+            if let Some(tvdb) = tvdb_id {
+                external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
+            }
+            if let Some(tmdb) = tmdb_id {
+                external_ids.push((ExternalIdProvider::TmdbTv, tmdb.to_string()));
+            }
+            if let Some(imdb) = imdb_id {
+                external_ids.push((ExternalIdProvider::Imdb, imdb));
+            }
+            runtime
                 .catalog
-                .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
-                .await
-                .ok()
-                .flatten();
+                .upsert_series(UpsertSeriesInput {
+                    media_type,
+                    title: title.clone(),
+                    year,
+                    overview: body
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    status: body
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    poster_url: None,
+                    backdrop_url: None,
+                    runtime_mins: body
+                        .get("runtime")
+                        .and_then(Value::as_i64)
+                        .filter(|r| *r > 0)
+                        .and_then(|r| i32::try_from(r).ok()),
+                    content_rating: None,
+                    original_language: None,
+                    series_type,
+                    broadcast_type: None,
+                    network_name: body
+                        .get("network")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    episode_ordering: runtime.settings.default_episode_ordering().await,
+                    tmdb_episode_group_id: None,
+                    external_ids,
+                    aliases: vec![],
+                    genres: vec![],
+                    synced_now: false,
+                })
+                .await?
         }
-        if existing_item.is_none()
-            && let Some(tmdb) = tmdb_id
-        {
-            existing_item = runtime
-                .catalog
-                .find_by_external_id(ExternalIdProvider::TmdbTv, &tmdb.to_string())
-                .await
-                .ok()
-                .flatten();
-        }
-        if let Some(existing_item) = existing_item
-            && list_targets_with_filter(
-                &runtime,
-                TargetListFilter {
-                    library_id: Some(pre_lib_id),
-                    media_item_id: Some(existing_item.id),
-                    ..Default::default()
-                },
-            )
-            .await
-            .is_ok_and(|rows| !rows.is_empty())
-        {
-            return Err(ArrError::bad_request(
-                "This series has already been added to this library",
-            ));
-        }
-    }
-
-    let mut external_ids = Vec::new();
-    if let Some(tvdb) = tvdb_id {
-        external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
-    }
-    if let Some(tmdb) = tmdb_id {
-        external_ids.push((ExternalIdProvider::TmdbTv, tmdb.to_string()));
-    }
-    if let Some(imdb) = imdb_id {
-        external_ids.push((ExternalIdProvider::Imdb, imdb));
-    }
-
-    let mut item = runtime
-        .catalog
-        .upsert_series(UpsertSeriesInput {
-            media_type,
-            title: title.clone(),
-            year,
-            overview: body
-                .get("overview")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            status: body
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            poster_url: None,
-            backdrop_url: None,
-            runtime_mins: body
-                .get("runtime")
-                .and_then(Value::as_i64)
-                .filter(|r| *r > 0)
-                .and_then(|r| i32::try_from(r).ok()),
-            content_rating: None,
-            original_language: None,
-            series_type,
-            broadcast_type: None,
-            network_name: body
-                .get("network")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            episode_ordering: runtime.settings.default_episode_ordering().await,
-            tmdb_episode_group_id: None,
-            external_ids,
-            aliases: vec![],
-            genres: vec![],
-            synced_now: false,
-        })
-        .await?;
+    };
 
     // Sync TVDB/TMDB seasons & episodes BEFORE creating the target and applying `body.seasons`
     // monitoring so `set_season_monitoring` sees real episodes and 201 Created returns populated seasons.
@@ -294,22 +325,10 @@ pub async fn add_series(
         }
     }
 
-    let folder_name = body
-        .get("folder")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(derived_folder)
-        .unwrap_or_else(|| {
-            marquee_core::sanitize_default_folder_name(&title, year, item.id.as_i64())
-        });
+    let folder_name = validated_folder.unwrap_or_else(|| {
+        marquee_core::sanitize_default_folder_name(&title, year, item.id.as_i64())
+    });
 
-    let quality_profile_id = body
-        .get("qualityProfileId")
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .map(QualityProfileId::new);
     let monitored = body
         .get("monitored")
         .and_then(Value::as_bool)
@@ -318,16 +337,6 @@ pub async fn add_series(
         .get("seasonFolder")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let tag_ids: Vec<TagId> = body
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_i64)
-                .map(TagId::new)
-                .collect()
-        })
-        .unwrap_or_default();
 
     let explicit_monitor_preset = body
         .get("addOptions")
@@ -383,17 +392,6 @@ pub async fn add_series(
         ));
     }
 
-    let monitor_new_items = match body
-        .get("monitorNewItems")
-        .and_then(Value::as_str)
-        .unwrap_or("all")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "none" => MonitorNewItems::None,
-        _ => MonitorNewItems::All,
-    };
-
     let mut detail = runtime
         .targets
         .create_target_with_routing(
@@ -420,6 +418,23 @@ pub async fn add_series(
             routed_by_rule_id,
         )
         .await?;
+
+    let _ = runtime
+        .auth
+        .record_audit(
+            Some(principal.user_id),
+            "media.target_created",
+            None,
+            audit_ctx,
+            Some(json!({
+                "target_id": detail.summary.id.as_i64(),
+                "media_item_id": item.id.as_i64(),
+                "library_id": lib_id.as_i64(),
+                "media_type": media_type.as_str(),
+                "via": "arr_v3",
+            })),
+        )
+        .await;
 
     let mut deferred_season_overrides: Vec<[Value; 2]> = Vec::new();
     if let Some(seasons_arr) = body.get("seasons").and_then(Value::as_array) {
