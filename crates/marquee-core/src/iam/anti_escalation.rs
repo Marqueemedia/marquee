@@ -4,7 +4,7 @@
 //! `resolve_actor_permissions_tx`, `ensure_perms_subset`, `fetch_and_verify_roles_tx`,
 //! `load_role_policies_*`, `load_roles_effective_permissions_*`, and canonical PG lock-order
 //! helpers (`lock_admin_role_tx`, `lock_settings_auth_tx`, `lock_roles_sorted_tx`,
-//! `lock_users_sorted_tx`).
+//! `lock_role_with_admin_anchor_tx`, `lock_users_sorted_tx`).
 //! Does *not* own user/role CRUD (`iam::users`, `iam::roles`) or HTTP routes.
 //! Invariants: canonical PG lock order is `roles(Admin, is_system=true)` -> `settings(auth)` ->
 //! other `roles` sorted by `id` -> `users` sorted by `id`; `is_effective_admin` is `false` for
@@ -67,6 +67,21 @@ pub(crate) async fn lock_roles_sorted_tx(
             .lock_exclusive_pg(tx)
             .one(tx)
             .await?;
+    }
+    Ok(())
+}
+
+/// Acquires canonical PG locks for a single role: `roles(Admin)` anchor -> `roles(role_id)`.
+/// Serializes sidecar role operations (`invites/`) with `delete_user` / `update_user` /
+/// `update_role` / `delete_role` so FK `FOR KEY SHARE` checks during `ON DELETE SET NULL`
+/// cannot deadlock with `users` row locks.
+pub(crate) async fn lock_role_with_admin_anchor_tx(
+    tx: &DatabaseTransaction,
+    role_id: i64,
+) -> Result<(), CoreError> {
+    let admin_role = lock_admin_role_tx(tx).await?;
+    if admin_role.as_ref().map(|r| r.id) != Some(role_id) {
+        lock_roles_sorted_tx(tx, &[role_id]).await?;
     }
     Ok(())
 }

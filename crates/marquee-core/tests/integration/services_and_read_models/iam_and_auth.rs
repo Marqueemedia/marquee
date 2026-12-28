@@ -4440,8 +4440,10 @@ async fn pg_concurrent_revoke_invite_and_delete_user() {
                 .await
         });
         let (r1, r2) = tokio::join!(t_revoke, t_del);
-        assert!(r1.unwrap().is_ok(), "revoke_invite must not deadlock or 500");
-        assert!(r2.unwrap().is_ok(), "delete_user must not deadlock or 500");
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert!(r1.is_ok(), "revoke_invite must not deadlock or 500: {r1:?}");
+        assert!(r2.is_ok(), "delete_user must not deadlock or 500: {r2:?}");
     }
 
     db.write_tx(|tx| {

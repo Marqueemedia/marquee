@@ -18,7 +18,6 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
 };
 
-use marquee_db::PgLockExt;
 use marquee_db::entities::{
     role_permissions, roles, user_permission_overrides, user_roles, users,
 };
@@ -537,17 +536,13 @@ impl IamService {
         Ok(live)
     }
 
-    /// Acquires an exclusive PG row lock on `roles(role_id)` so sidecars (`invites/`) preserve
-    /// canonical `roles -> user_invites` lock ordering without importing `entities::roles`.
+    /// Acquires canonical PG locks for a single role (`roles(Admin)` anchor -> `roles(role_id)`)
+    /// so sidecars (`invites/`) preserve canonical lock ordering without importing `entities::roles`.
     pub(crate) async fn lock_role_row_tx(
         tx: &DatabaseTransaction,
         role_id: i64,
     ) -> Result<(), CoreError> {
-        let _ = roles::Entity::find_by_id(role_id)
-            .lock_exclusive_pg(tx)
-            .one(tx)
-            .await?;
-        Ok(())
+        super::anti_escalation::lock_role_with_admin_anchor_tx(tx, role_id).await
     }
 
     /// Live-DB anti-escalation check for sidecar operations that manage or grant a target role.
