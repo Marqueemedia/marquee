@@ -53,6 +53,7 @@ pub struct AuthProvidersSummary {
     pub oidc_display_name: Option<String>,
     pub plex_enabled: bool,
     pub jellyfin_enabled: bool,
+    pub jellyfin_server_type: Option<String>,
     pub forward_auth_enabled: bool,
 }
 
@@ -335,6 +336,13 @@ impl ExternalAuthService {
             }),
             plex_enabled: cfg.plex.enabled,
             jellyfin_enabled,
+            jellyfin_server_type: jellyfin_enabled.then(|| {
+                if cfg.jellyfin.server_type.eq_ignore_ascii_case("emby") {
+                    "emby".to_string()
+                } else {
+                    "jellyfin".to_string()
+                }
+            }),
             forward_auth_enabled: cfg.forward_auth.enabled,
         })
     }

@@ -61,6 +61,7 @@ const emit = defineEmits<{
   delete: [user: UserResponse];
   'open-invites': [target: ExternalServerUserResponse | null];
   'open-plex-import': [];
+  'open-jellyfin-import': [];
   'edit-request-policy': [policy: UserRequestPolicyResponse];
   'refresh-plex': [];
   'import-plex-user': [user: ExternalServerUserResponse];
@@ -119,6 +120,15 @@ function profilesFor(policy: UserRequestPolicyResponse): EffectiveProfilesSummar
         >
           <Download class="h-3.5 w-3.5" />
           <span>Import from Plex</span>
+        </button>
+        <button
+          v-if="canImportPlex"
+          type="button"
+          class="btn btn-sm"
+          @click="emit('open-jellyfin-import')"
+        >
+          <Download class="h-3.5 w-3.5" />
+          <span>Import from Jellyfin / Emby</span>
         </button>
         <button
           v-if="canEditPolicies"

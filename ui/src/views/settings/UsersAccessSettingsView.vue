@@ -14,6 +14,7 @@ import IamRolesTab from '@/components/settings/iam/IamRolesTab.vue';
 import IamUserModal from '@/components/settings/iam/IamUserModal.vue';
 import IamUsersTab from '@/components/settings/iam/IamUsersTab.vue';
 import AddRequesterUserModal from '@/components/settings/requests/AddRequesterUserModal.vue';
+import BulkJellyfinImportModal from '@/components/settings/requests/BulkJellyfinImportModal.vue';
 import BulkPlexImportModal from '@/components/settings/requests/BulkPlexImportModal.vue';
 import InvitesModal from '@/components/settings/requests/InvitesModal.vue';
 import {
@@ -65,6 +66,7 @@ const {
   deleting,
   deleteError,
   plexImportOpen,
+  jellyfinImportOpen,
   invitesOpen,
   inviteTargetPlexUser,
   addRequesterOpen,
@@ -147,6 +149,7 @@ async function handleEntitySaved(message: string): Promise<void> {
         @delete="deleteError = null; deleteTarget = { kind: 'user', id: $event.id, label: $event.username }"
         @open-invites="openInvitesModal"
         @open-plex-import="plexImportOpen = true"
+        @open-jellyfin-import="jellyfinImportOpen = true"
         @edit-request-policy="editingUserPolicy = $event"
         @refresh-plex="loadPlexUsers"
         @import-plex-user="importDiscoveredPlexUser"
@@ -171,6 +174,7 @@ async function handleEntitySaved(message: string): Promise<void> {
         :can-write-policies="canWritePolicies"
         @open-add-user="addRequesterOpen = true"
         @open-plex-import="plexImportOpen = true"
+        @open-jellyfin-import="jellyfinImportOpen = true"
         @open-invites="openInvitesModal"
         @edit-user="editingUserPolicy = $event"
         @refresh-plex="loadPlexUsers"
@@ -318,7 +322,16 @@ async function handleEntitySaved(message: string): Promise<void> {
       :role-policies="requesterRolePolicies"
       :tv-quota-mode="generalForm.tv_quota_mode"
       @close="plexImportOpen = false"
-      @imported="(count) => handleEntitySaved(`Imported ${count} Plex user(s).`)"
+      @imported="(count) => handleEntitySaved(`Processed ${count} Plex user(s).`)"
+    />
+
+    <BulkJellyfinImportModal
+      :open="jellyfinImportOpen"
+      :profiles="profiles"
+      :role-policies="requesterRolePolicies"
+      :tv-quota-mode="generalForm.tv_quota_mode"
+      @close="jellyfinImportOpen = false"
+      @imported="(count) => handleEntitySaved(`Processed ${count} Jellyfin / Emby user(s).`)"
     />
 
     <InvitesModal

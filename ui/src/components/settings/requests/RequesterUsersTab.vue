@@ -45,6 +45,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'open-add-user': [];
   'open-plex-import': [];
+  'open-jellyfin-import': [];
   'open-invites': [target: ExternalServerUserResponse | null];
   'edit-user': [user: UserRequestPolicyResponse];
   'refresh-plex': [];
@@ -117,6 +118,15 @@ function profilesFor(u: UserRequestPolicyResponse): EffectiveProfilesSummary {
         >
           <Download class="h-3.5 w-3.5" />
           <span>Import from Plex</span>
+        </button>
+        <button
+          v-if="canManageIamUsers && canViewSystemSettings"
+          type="button"
+          class="btn btn-sm"
+          @click="emit('open-jellyfin-import')"
+        >
+          <Download class="h-3.5 w-3.5" />
+          <span>Import from Jellyfin / Emby</span>
         </button>
 
         <button

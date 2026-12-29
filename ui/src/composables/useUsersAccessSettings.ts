@@ -114,6 +114,7 @@ export function useUsersAccessSettings() {
 
   // Request modals
   const plexImportOpen = ref(false);
+  const jellyfinImportOpen = ref(false);
   const invitesOpen = ref(false);
   const inviteTargetPlexUser = ref<ExternalServerUserResponse | null>(null);
   const addRequesterOpen = ref(false);
@@ -516,6 +517,7 @@ export function useUsersAccessSettings() {
     deleting,
     deleteError,
     plexImportOpen,
+    jellyfinImportOpen,
     invitesOpen,
     inviteTargetPlexUser,
     addRequesterOpen,

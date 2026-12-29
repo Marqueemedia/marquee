@@ -37,7 +37,15 @@ const providers = ref<AuthProvidersResponse>({
   oidc_display_name: null,
   plex_enabled: false,
   jellyfin_enabled: false,
+  jellyfin_server_type: null,
   forward_auth_enabled: false,
+});
+
+const jellyfinLabel = computed(() => {
+  const st = (providers.value.jellyfin_server_type ?? '').trim().toLowerCase();
+  if (st === 'emby') return 'Emby';
+  if (st === 'jellyfin') return 'Jellyfin';
+  return 'Jellyfin / Emby';
 });
 
 const mode = ref<'local' | 'jellyfin'>('local');
@@ -301,14 +309,14 @@ onMounted(async () => {
             :class="mode === 'jellyfin' ? 'bg-card text-fg font-semibold border border-border-strong' : 'text-muted hover:text-fg'"
             @click="mode = 'jellyfin'"
           >
-            Jellyfin / Emby
+            {{ jellyfinLabel }}
           </button>
         </div>
 
         <form v-if="showCredentialsForm" class="space-y-4" @submit.prevent="submit">
           <div class="space-y-1.5">
             <label for="login-username" class="block text-xs font-medium text-fg">
-              {{ mode === 'jellyfin' ? 'Jellyfin / Emby Username' : t('auth.login.username') }}
+              {{ mode === 'jellyfin' ? `${jellyfinLabel} Username` : t('auth.login.username') }}
             </label>
             <input
               id="login-username"
@@ -347,7 +355,7 @@ onMounted(async () => {
                 submitting
                   ? t('auth.login.signingIn')
                   : mode === 'jellyfin'
-                    ? 'Sign in with Jellyfin / Emby'
+                    ? `Sign in with ${jellyfinLabel}`
                     : t('auth.login.submit')
               }}
             </span>

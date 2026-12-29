@@ -27704,6 +27704,12 @@
           "jellyfin_enabled": {
             "type": "boolean"
           },
+          "jellyfin_server_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "local_enabled": {
             "type": "boolean"
           },

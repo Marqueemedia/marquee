@@ -5,6 +5,8 @@ import QuotaLimitEditor from '@/components/settings/requests/QuotaLimitEditor.vu
 import RolePolicyEditorModal from '@/components/settings/requests/RolePolicyEditorModal.vue';
 import UserRequestPolicyModal from '@/components/settings/requests/UserRequestPolicyModal.vue';
 import AddRequesterUserModal from '@/components/settings/requests/AddRequesterUserModal.vue';
+import BulkJellyfinImportModal from '@/components/settings/requests/BulkJellyfinImportModal.vue';
+import BulkPlexImportModal from '@/components/settings/requests/BulkPlexImportModal.vue';
 import InvitesModal from '@/components/settings/requests/InvitesModal.vue';
 import IamUsersTab from '@/components/settings/iam/IamUsersTab.vue';
 import IamRolesTab from '@/components/settings/iam/IamRolesTab.vue';
@@ -21,6 +23,11 @@ const mockPutRoleRequestPolicy = vi.fn();
 const mockPutUserRequestPolicy = vi.fn();
 const mockCreateUser = vi.fn();
 const mockGetGeneralSettings = vi.fn();
+const mockGetAuthSettings = vi.fn();
+const mockListPlexAuthUsers = vi.fn();
+const mockListJellyfinAuthUsers = vi.fn();
+const mockListMediaServers = vi.fn();
+const mockGrantExternalAuthUser = vi.fn();
 
 vi.mock('@/api/requests', () => ({
   createInvite: (...a: unknown[]) => mockCreateInvite(...a),
@@ -53,6 +60,18 @@ vi.mock('@/api/settings', async (importOriginal) => {
   return {
     ...actual,
     getGeneralSettings: (...a: unknown[]) => mockGetGeneralSettings(...a),
+    getAuthSettings: (...a: unknown[]) => mockGetAuthSettings(...a),
+    listPlexAuthUsers: (...a: unknown[]) => mockListPlexAuthUsers(...a),
+    listJellyfinAuthUsers: (...a: unknown[]) => mockListJellyfinAuthUsers(...a),
+    grantExternalAuthUser: (...a: unknown[]) => mockGrantExternalAuthUser(...a),
+  };
+});
+
+vi.mock('@/api/integrations', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/integrations')>();
+  return {
+    ...actual,
+    listMediaServers: (...a: unknown[]) => mockListMediaServers(...a),
   };
 });
 
@@ -440,5 +459,236 @@ describe('Wave 6D users, roles, request policies, and invites regressions', () =
     for (const sel of overrideSelects) {
       expect(sel.attributes('disabled')).toBeDefined();
     }
+  });
+
+  it('BulkPlexImportModal preserves error banner and keeps only failed users checked after partial failure', async () => {
+    mockGetAuthSettings.mockResolvedValue({ plex: { allowed_machine_ids: ['mid-1'] } });
+    mockListPlexAuthUsers.mockResolvedValue({
+      server_users: [
+        {
+          external_id: 'px-1',
+          username: 'alex',
+          email: 'alex@example.com',
+          is_owner: false,
+          linked_user_id: null,
+          linked_username: null,
+          linked_roles: [],
+        },
+        {
+          external_id: 'px-2',
+          username: 'blair',
+          email: 'blair@example.com',
+          is_owner: false,
+          linked_user_id: null,
+          linked_username: null,
+          linked_roles: [],
+        },
+      ],
+      linked_users: [],
+      marquee_users: [],
+    });
+    mockGrantExternalAuthUser
+      .mockResolvedValueOnce({ user_id: 'u-alex' })
+      .mockRejectedValueOnce(new Error('Username or email already exists'));
+
+    const wrapper = mount(BulkPlexImportModal, {
+      props: {
+        open: false,
+        profiles: [],
+        rolePolicies: [ROLE_POLICY],
+      },
+      global: { stubs: { ArchitecturalModal: { template: '<div><slot /><slot name="footer" /></div>' } } },
+    });
+    await wrapper.setProps({ open: true });
+    await flushPromises();
+
+    const submitBtn = wrapper.findAll('button').find((b) => b.text().includes('Import Selected (2)'))!;
+    await submitBtn.trigger('click');
+    await flushPromises();
+
+    const alert = wrapper.find('[role="alert"]');
+    expect(alert.exists()).toBe(true);
+    expect(alert.text()).toContain('Username or email already exists');
+
+    const checkboxes = wrapper.findAll('input[type="checkbox"]').filter((c) => c.attributes('type') === 'checkbox');
+    // First two checkboxes in the list correspond to px-1 and px-2.
+    expect((checkboxes[0]!.element as HTMLInputElement).checked).toBe(false);
+    expect((checkboxes[1]!.element as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('BulkPlexImportModal defaults matching email to link mode and skips putUserRequestPolicy on link', async () => {
+    mockPutUserRequestPolicy.mockReset();
+    mockGrantExternalAuthUser.mockReset();
+    mockGetAuthSettings.mockResolvedValue({ plex: { allowed_machine_ids: ['mid-1'] } });
+    mockListPlexAuthUsers.mockResolvedValue({
+      server_users: [
+        {
+          external_id: 'px-owner',
+          username: 'kevin_plex',
+          email: 'kevin@example.com',
+          is_owner: true,
+          linked_user_id: null,
+          linked_username: null,
+          linked_roles: [],
+        },
+      ],
+      linked_users: [],
+      marquee_users: [
+        {
+          id: 'u-admin',
+          username: 'kevin',
+          email: 'KEVIN@example.com',
+          roles: ['Admin'],
+        },
+      ],
+    });
+    mockGrantExternalAuthUser.mockResolvedValueOnce({ user_id: 'u-admin' });
+
+    const wrapper = mount(BulkPlexImportModal, {
+      props: {
+        open: false,
+        profiles: [],
+        rolePolicies: [ROLE_POLICY],
+      },
+      global: { stubs: { ArchitecturalModal: { template: '<div><slot /><slot name="footer" /></div>' } } },
+    });
+    await wrapper.setProps({ open: true });
+    await flushPromises();
+
+    const actionSel = wrapper.find('select[aria-label="Import action for kevin_plex"]');
+    expect((actionSel.element as HTMLSelectElement).value).toBe('link:u-admin');
+
+    const submitBtn = wrapper.findAll('button').find((b) => b.text().includes('Link Selected (1)'))!;
+    await submitBtn.trigger('click');
+    await flushPromises();
+
+    expect(mockGrantExternalAuthUser).toHaveBeenCalledWith('plex', {
+      external_id: 'px-owner',
+      external_username: 'kevin_plex',
+      external_email: 'kevin@example.com',
+      mode: 'link',
+      marquee_user_id: 'u-admin',
+      role: null,
+    });
+    expect(mockPutUserRequestPolicy).not.toHaveBeenCalled();
+  });
+
+  it('BulkJellyfinImportModal auto-links matching Emby users, creates new ones, and preserves errors on failure', async () => {
+    mockPutUserRequestPolicy.mockReset();
+    mockGrantExternalAuthUser.mockReset();
+    mockListMediaServers.mockResolvedValue([
+      {
+        id: '10',
+        name: 'Home Emby',
+        server_type: 'emby',
+        base_url: 'http://emby.local:8096',
+        enabled: true,
+      },
+    ]);
+    mockGetAuthSettings.mockResolvedValue({
+      jellyfin: {
+        server_url: 'http://emby.local:8096/',
+        server_type: 'emby',
+      },
+    });
+    mockListJellyfinAuthUsers.mockResolvedValue({
+      server_users: [
+        {
+          external_id: 'em-1',
+          username: 'kevin',
+          email: null,
+          is_owner: false,
+          is_admin: true,
+          disabled: false,
+          linked_user_id: null,
+          linked_username: null,
+          linked_roles: [],
+        },
+        {
+          external_id: 'em-2',
+          username: 'taylor',
+          email: null,
+          is_owner: false,
+          is_admin: false,
+          disabled: false,
+          linked_user_id: null,
+          linked_username: null,
+          linked_roles: [],
+        },
+        {
+          external_id: 'em-3',
+          username: 'disabled_acct',
+          email: null,
+          is_owner: false,
+          is_admin: false,
+          disabled: true,
+          linked_user_id: null,
+          linked_username: null,
+          linked_roles: [],
+        },
+      ],
+      linked_users: [],
+      marquee_users: [
+        {
+          id: 'u-admin',
+          username: 'Kevin',
+          email: 'kevin@example.com',
+          roles: ['Admin'],
+        },
+      ],
+    });
+    mockGrantExternalAuthUser
+      .mockResolvedValueOnce({ user_id: 'u-admin' })
+      .mockRejectedValueOnce(new Error('Role forbidden'));
+
+    const wrapper = mount(BulkJellyfinImportModal, {
+      props: {
+        open: false,
+        profiles: [],
+        rolePolicies: [ROLE_POLICY],
+      },
+      global: { stubs: { ArchitecturalModal: { template: '<div><slot /><slot name="footer" /></div>' } } },
+    });
+    await wrapper.setProps({ open: true });
+    await flushPromises();
+
+    // Emby label rendered, matching username defaulted to link, disabled account unchecked by default.
+    expect(wrapper.text()).toContain('Emby Server Users');
+    const actionSel = wrapper.find('select[aria-label="Import action for kevin"]');
+    expect((actionSel.element as HTMLSelectElement).value).toBe('link:u-admin');
+    const checkboxes = wrapper.findAll('input[type="checkbox"]');
+    expect((checkboxes[0]!.element as HTMLInputElement).checked).toBe(true);
+    expect((checkboxes[1]!.element as HTMLInputElement).checked).toBe(true);
+    expect((checkboxes[2]!.element as HTMLInputElement).checked).toBe(false);
+
+    const submitBtn = wrapper.findAll('button').find((b) => b.text().includes('Import / Link Selected (2)'))!;
+    await submitBtn.trigger('click');
+    await flushPromises();
+
+    expect(mockGrantExternalAuthUser).toHaveBeenNthCalledWith(1, 'emby', {
+      external_id: 'em-1',
+      external_username: 'kevin',
+      external_email: null,
+      mode: 'link',
+      marquee_user_id: 'u-admin',
+      role: null,
+    });
+    expect(mockGrantExternalAuthUser).toHaveBeenNthCalledWith(2, 'emby', {
+      external_id: 'em-2',
+      external_username: 'taylor',
+      external_email: null,
+      mode: 'create',
+      marquee_user_id: null,
+      role: 'Requester',
+    });
+    expect(mockPutUserRequestPolicy).not.toHaveBeenCalled();
+
+    const alert = wrapper.find('[role="alert"]');
+    expect(alert.exists()).toBe(true);
+    expect(alert.text()).toContain('Role forbidden');
+    const checkboxesAfter = wrapper.findAll('input[type="checkbox"]');
+    expect((checkboxesAfter[0]!.element as HTMLInputElement).checked).toBe(false);
+    expect((checkboxesAfter[1]!.element as HTMLInputElement).checked).toBe(true);
+    expect((checkboxesAfter[2]!.element as HTMLInputElement).checked).toBe(false);
   });
 });

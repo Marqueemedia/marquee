@@ -30,6 +30,7 @@ import {
   grantExternalAuthUser,
   listPlexAuthUsers,
   type ExternalServerUserResponse,
+  type MarqueeUserOptionResponse,
 } from '@/api/settings';
 import { errorMessage } from '@/lib/api';
 import { isSafeHttpUrl } from '@/lib/navigation';
@@ -60,6 +61,8 @@ const plexDiscoveryToken = ref<string | null>(null);
 const plexServers = ref<DiscoveredPlexServer[]>([]);
 const selectedMachineId = ref('');
 const serverUsers = ref<ExternalServerUserResponse[]>([]);
+const marqueeUsers = ref<MarqueeUserOptionResponse[]>([]);
+const rowAction = reactive<Record<string, string>>({});
 const selectedExternalIds = ref<string[]>([]);
 
 const draft = reactive({
@@ -100,6 +103,42 @@ const alreadyLinkedCount = computed(() =>
   serverUsers.value.filter((u) => Boolean(u.linked_user_id)).length,
 );
 
+const submitActionLabel = computed(() => {
+  const chosen = availableToImport.value.filter((u) =>
+    selectedExternalIds.value.includes(u.external_id),
+  );
+  const linkCount = chosen.filter((u) =>
+    (rowAction[u.external_id] ?? 'create').startsWith('link:'),
+  ).length;
+  const count = selectedExternalIds.value.length;
+  if (count > 0 && linkCount === count) {
+    return `Link Selected (${count})`;
+  }
+  if (linkCount > 0) {
+    return `Import / Link Selected (${count})`;
+  }
+  return `Import Selected (${count})`;
+});
+
+function findMatchingMarqueeUser(
+  u: ExternalServerUserResponse,
+  candidates: MarqueeUserOptionResponse[],
+  alreadyLinkedUserIds: Set<string>,
+): MarqueeUserOptionResponse | null {
+  const available = candidates.filter((mu) => !alreadyLinkedUserIds.has(mu.id));
+  const email = (u.email ?? '').trim().toLowerCase();
+  if (email) {
+    const byEmail = available.find((mu) => (mu.email ?? '').trim().toLowerCase() === email);
+    if (byEmail) return byEmail;
+  }
+  const uname = u.username.trim().toLowerCase();
+  if (uname) {
+    const byUsername = available.find((mu) => mu.username.trim().toLowerCase() === uname);
+    if (byUsername) return byUsername;
+  }
+  return null;
+}
+
 const selectedRolePolicy = computed(() =>
   props.rolePolicies.find((r) => r.role_name === draft.roleName) ?? null,
 );
@@ -119,6 +158,9 @@ function parseOptionalInt(raw: string | number | null | undefined): number | nul
 async function initModal(): Promise<void> {
   modalError.value = '';
   selectedExternalIds.value = [];
+  for (const key of Object.keys(rowAction)) {
+    delete rowAction[key];
+  }
   draft.roleName = roleOptions.value.includes('Requester') ? 'Requester' : roleOptions.value[0] ?? 'Requester';
   draft.profileOverrides = [];
   draft.movie_limit = '';
@@ -141,9 +183,14 @@ async function initModal(): Promise<void> {
   await loadServerUsers();
 }
 
-async function loadServerUsers(): Promise<void> {
+async function loadServerUsers(opts?: {
+  preserveError?: boolean;
+  keepSelectedIds?: string[];
+}): Promise<void> {
   loading.value = true;
-  modalError.value = '';
+  if (!opts?.preserveError) {
+    modalError.value = '';
+  }
   try {
     const res = await listPlexAuthUsers({
       discovery_token: plexDiscoveryToken.value,
@@ -152,10 +199,35 @@ async function loadServerUsers(): Promise<void> {
     if (plexDiscoveryToken.value) {
       plexDiscoveryToken.value = null;
     }
-    serverUsers.value = res.server_users;
-    selectedExternalIds.value = res.server_users
-      .filter((u) => !u.linked_user_id)
-      .map((u) => u.external_id);
+    const nextServerUsers = res.server_users ?? [];
+    const nextLinkedUsers = res.linked_users ?? [];
+    const nextMarqueeUsers = res.marquee_users ?? [];
+    serverUsers.value = nextServerUsers;
+    marqueeUsers.value = nextMarqueeUsers;
+
+    const alreadyLinkedUserIds = new Set(nextLinkedUsers.map((lu) => lu.user_id));
+    for (const u of nextServerUsers) {
+      if (u.linked_user_id) {
+        alreadyLinkedUserIds.add(u.linked_user_id);
+      }
+    }
+
+    const unlinkedUsers = nextServerUsers.filter((u) => !u.linked_user_id);
+    for (const u of unlinkedUsers) {
+      if (!rowAction[u.external_id]) {
+        const matched = findMatchingMarqueeUser(u, nextMarqueeUsers, alreadyLinkedUserIds);
+        rowAction[u.external_id] = matched ? `link:${matched.id}` : 'create';
+      }
+    }
+
+    if (opts?.keepSelectedIds) {
+      const keepSet = new Set(opts.keepSelectedIds);
+      selectedExternalIds.value = unlinkedUsers
+        .filter((u) => keepSet.has(u.external_id))
+        .map((u) => u.external_id);
+    } else {
+      selectedExternalIds.value = unlinkedUsers.map((u) => u.external_id);
+    }
   } catch (err) {
     modalError.value = errorMessage(err, 'Unable to load Plex server users.');
   } finally {
@@ -247,6 +319,11 @@ async function handleBulkImport(): Promise<void> {
   const targets = availableToImport.value.filter((u) =>
     selectedExternalIds.value.includes(u.external_id),
   );
+  if (targets.length === 0) {
+    importing.value = false;
+    modalError.value = 'No unlinked Plex users selected.';
+    return;
+  }
   const hasPolicyOverrides =
     draft.profileOverrides.length > 0 ||
     String(draft.movie_limit ?? '').trim() !== '' ||
@@ -256,49 +333,73 @@ async function handleBulkImport(): Promise<void> {
     draft.plex_auto_request_movies ||
     draft.plex_auto_request_tv;
 
-  let importedCount = 0;
+  let createdCount = 0;
+  let linkedCount = 0;
   const failures: string[] = [];
+  const failedIds: string[] = [];
 
   for (const u of targets) {
     try {
-      const granted = await grantExternalAuthUser('plex', {
-        external_id: u.external_id,
-        external_username: u.username,
-        external_email: u.email ?? null,
-        mode: 'create',
-        role: draft.roleName,
-      });
-      if (hasPolicyOverrides && granted.user_id) {
-        await putUserRequestPolicy(String(granted.user_id), {
-          profile_overrides: draft.profileOverrides,
-          quota_override: {
-            movie_limit: parseOptionalInt(draft.movie_limit),
-            movie_window_days: parseOptionalInt(draft.movie_window_days),
-            tv_limit: parseOptionalInt(draft.tv_limit),
-            tv_window_days: parseOptionalInt(draft.tv_window_days),
-          },
-          plex_auto_request_movies: draft.plex_auto_request_movies,
-          plex_auto_request_tv: draft.plex_auto_request_tv,
+      const action = rowAction[u.external_id] ?? 'create';
+      if (action.startsWith('link:')) {
+        const marqueeUserId = action.slice('link:'.length);
+        await grantExternalAuthUser('plex', {
+          external_id: u.external_id,
+          external_username: u.username,
+          external_email: u.email ?? null,
+          mode: 'link',
+          marquee_user_id: marqueeUserId,
+          role: null,
         });
+        linkedCount += 1;
+      } else {
+        const granted = await grantExternalAuthUser('plex', {
+          external_id: u.external_id,
+          external_username: u.username,
+          external_email: u.email ?? null,
+          mode: 'create',
+          marquee_user_id: null,
+          role: draft.roleName,
+        });
+        if (hasPolicyOverrides && granted.user_id) {
+          await putUserRequestPolicy(String(granted.user_id), {
+            profile_overrides: draft.profileOverrides,
+            quota_override: {
+              movie_limit: parseOptionalInt(draft.movie_limit),
+              movie_window_days: parseOptionalInt(draft.movie_window_days),
+              tv_limit: parseOptionalInt(draft.tv_limit),
+              tv_window_days: parseOptionalInt(draft.tv_window_days),
+            },
+            plex_auto_request_movies: draft.plex_auto_request_movies,
+            plex_auto_request_tv: draft.plex_auto_request_tv,
+          });
+        }
+        createdCount += 1;
       }
-      importedCount += 1;
     } catch (err) {
+      failedIds.push(u.external_id);
       failures.push(`${u.username}: ${errorMessage(err, 'import failed')}`);
     }
   }
 
+  const totalDone = createdCount + linkedCount;
   importing.value = false;
   if (failures.length > 0) {
-    modalError.value = `Imported ${importedCount} user(s); failed: ${failures.join('; ')}`;
-    await loadServerUsers();
-    if (importedCount > 0) {
-      emit('imported', importedCount);
+    modalError.value =
+      totalDone > 0
+        ? `Processed ${totalDone} user(s), but ${failures.length} failed: ${failures.join('; ')}`
+        : `Failed to import: ${failures.join('; ')}`;
+    await loadServerUsers({ preserveError: true, keepSelectedIds: failedIds });
+    if (totalDone > 0) {
+      emit('imported', totalDone);
     }
     return;
   }
 
-  emit('imported', importedCount);
-  emit('close');
+  if (totalDone > 0) {
+    emit('imported', totalDone);
+    emit('close');
+  }
 }
 
 watch(
@@ -373,7 +474,7 @@ watch(
               type="button"
               class="btn btn-sm"
               :disabled="loading"
-              @click="loadServerUsers"
+              @click="loadServerUsers()"
             >
               <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
               <span>Refresh</span>
@@ -402,7 +503,7 @@ watch(
           <select
             v-model="selectedMachineId" aria-label="Plex server"
             class="field text-base sm:text-xs sm:w-64"
-            @change="loadServerUsers"
+            @change="loadServerUsers()"
           >
             <option v-for="srv in plexServers" :key="srv.machine_id" :value="srv.machine_id">
               {{ srv.name }} {{ srv.owned ? '(Owned)' : '' }}
@@ -450,32 +551,46 @@ watch(
 
         <div
           v-else
-          class="max-h-48 overflow-y-auto divide-y divide-border rounded-ui border border-border bg-bg"
+          class="max-h-56 overflow-y-auto divide-y divide-border rounded-ui border border-border bg-bg"
         >
-          <label
+          <div
             v-for="u in availableToImport"
             :key="u.external_id"
-            class="flex items-center justify-between gap-3 px-3 py-2 cursor-pointer hover:bg-card transition-colors"
+            class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 hover:bg-card transition-colors"
           >
-            <div class="flex items-center gap-2.5 min-w-0">
+            <label class="flex items-center gap-2.5 min-w-0 cursor-pointer flex-1">
               <input
                 type="checkbox"
                 class="h-4 w-4 accent-accent shrink-0"
                 :checked="selectedExternalIds.includes(u.external_id)"
                 @change="toggleSelectUser(u.external_id)"
               />
-              <div class="min-w-0">
-                <div class="text-xs font-medium text-fg truncate">{{ u.username }}</div>
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-xs font-medium text-fg truncate">{{ u.username }}</span>
+                  <span
+                    v-if="u.is_owner"
+                    class="rounded-chip border border-accent/40 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] text-accent shrink-0"
+                  >
+                    Owner
+                  </span>
+                </div>
                 <div v-if="u.email" class="text-[11px] text-muted truncate">{{ u.email }}</div>
               </div>
-            </div>
-            <span
-              v-if="u.is_owner"
-              class="rounded-chip border border-accent/40 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] text-accent shrink-0"
+            </label>
+            <select
+              v-model="rowAction[u.external_id]"
+              :aria-label="`Import action for ${u.username}`"
+              class="field w-full sm:w-auto sm:max-w-[14rem] min-w-0 text-base sm:text-xs shrink-0"
             >
-              Owner
-            </span>
-          </label>
+              <option value="create">Create new ({{ draft.roleName }})</option>
+              <optgroup v-if="marqueeUsers.length > 0" label="Link to Existing User">
+                <option v-for="mu in marqueeUsers" :key="mu.id" :value="`link:${mu.id}`">
+                  Link → {{ mu.username }}
+                </option>
+              </optgroup>
+            </select>
+          </div>
         </div>
 
         <p v-if="alreadyLinkedCount > 0" class="text-[11px] text-muted flex items-center gap-1">
@@ -550,7 +665,7 @@ watch(
           @click="handleBulkImport"
         >
           <Loader2 v-if="importing" class="h-3.5 w-3.5 animate-spin" />
-          <span>Import Selected ({{ selectedExternalIds.length }})</span>
+          <span>{{ submitActionLabel }}</span>
         </button>
       </div>
     </template>

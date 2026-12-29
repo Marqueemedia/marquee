@@ -9,6 +9,8 @@ pub struct AuthProvidersResponse {
     pub oidc_display_name: Option<String>,
     pub plex_enabled: bool,
     pub jellyfin_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jellyfin_server_type: Option<String>,
     pub forward_auth_enabled: bool,
 }
 
@@ -20,6 +22,7 @@ impl From<AuthProvidersSummary> for AuthProvidersResponse {
             oidc_display_name: s.oidc_display_name,
             plex_enabled: s.plex_enabled,
             jellyfin_enabled: s.jellyfin_enabled,
+            jellyfin_server_type: s.jellyfin_server_type,
             forward_auth_enabled: s.forward_auth_enabled,
         }
     }

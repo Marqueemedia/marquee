@@ -4816,6 +4816,7 @@ export interface components {
         AuthProvidersResponse: {
             forward_auth_enabled: boolean;
             jellyfin_enabled: boolean;
+            jellyfin_server_type?: string | null;
             local_enabled: boolean;
             oidc_display_name?: string | null;
             oidc_enabled: boolean;
