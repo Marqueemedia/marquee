@@ -3675,7 +3675,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_history"];
+        get: operations["list_retention_history"];
         put?: never;
         post?: never;
         delete?: never;
@@ -25937,7 +25937,7 @@ export interface operations {
             };
         };
     };
-    list_history: {
+    list_retention_history: {
         parameters: {
             query?: {
                 limit?: number | null;

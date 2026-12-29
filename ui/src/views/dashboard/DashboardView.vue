@@ -26,6 +26,7 @@ import DashboardWidgetFrame from '@/components/dashboard/DashboardWidgetFrame.vu
 import RequesterDashboardView from '@/components/dashboard/RequesterDashboardView.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
+import LeavingSoonShelf from '@/components/retention/LeavingSoonShelf.vue';
 import type { DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import type { WatchlistItemResponse } from '@/api/watchlist';
@@ -298,6 +299,8 @@ function handleWatchlistSelect(item: WatchlistItemResponse): void {
       :show-checklist="showChecklist"
       :checklist="checklist"
     />
+
+    <LeavingSoonShelf v-if="auth.hasPermission('library.view')" />
 
     <div
       v-if="loading && !dashboard"

@@ -156,6 +156,18 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         actionPrefixes: ['/settings/media-management'],
       },
       {
+        id: 'retention',
+        to: '/settings/retention',
+        labelKey: 'nav.settingsPages.retention.label',
+        descKey: 'nav.settingsPages.retention.desc',
+        keywords: [
+          'retention', 'cleanup', 'leaving soon', 'prune', 'downgrade', 'disk', 'watermark',
+          'maintainerr', 'janitorr', 'watch sync', 'grace',
+        ],
+        permissions: ['system.settings'],
+        actionPrefixes: ['/settings/retention'],
+      },
+      {
         id: 'quality',
         to: '/settings/quality',
         labelKey: 'nav.settingsPages.quality.label',

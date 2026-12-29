@@ -22120,7 +22120,7 @@
         "tags": [
           "Retention"
         ],
-        "operationId": "list_history",
+        "operationId": "list_retention_history",
         "parameters": [
           {
             "name": "limit",

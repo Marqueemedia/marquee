@@ -63,12 +63,12 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 ## 4. Frontend Layout (`ui/src/`)
 
-- `ui/src/api/` — Typed endpoint modules + generated `schema.d.ts` (synced from `ui/openapi.json` via `npm run api:gen`).
+- `ui/src/api/` — Typed endpoint modules + generated `schema.d.ts` (synced from `ui/openapi.json` via `npm run api:gen`; incl. `api/retention.ts`).
 - `ui/src/lib/` — Shared transport (`api.ts`, `http.ts`), local artwork URL helpers (`artwork.ts`), provider/target descriptors (`integrationDescriptors.ts`, `importListProviders.ts`, `targetPresentation.ts`), formatting, themes, navigation.
 - `ui/src/stores/` — Pinia stores (`auth`, `appearance`, `dashboard`, `jobs`, `preferences`, `shell`, `toasts`).
 - `ui/src/composables/` — Reactive feature state, SSE subscriptions (`useSseEvent.ts`), filtering, selection, detail/action logic.
-- `ui/src/views/` — Route-level page layouts (`account`, `activity`, `auth`, `calendar`, `collections`, `dashboard`, `discover`, `library`, `media`, `people`, `search`, `settings`).
-- `ui/src/components/` — Reusable UI primitives, modals, and feature cards.
+- `ui/src/views/` — Route-level page layouts (`account`, `activity`, `auth`, `calendar`, `collections`, `dashboard`, `discover`, `library`, `media`, `people`, `search`, `settings` incl. `RetentionSettingsView.vue`).
+- `ui/src/components/` — Reusable UI primitives, modals, and feature cards (incl. `components/retention/LeavingSoonShelf.vue`).
 - `ui/src/__tests__/` — 33 Vitest specs (`vmThreads` pool) including `DomainEvent` parity, responsive/a11y guards, and `frontend-audit-hardening.spec.ts`.
 
 ---

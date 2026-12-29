@@ -193,6 +193,9 @@ export const routes: RouteRecordRaw[] = [
   settings('media-management', 'media-management', () =>
     import('@/views/settings/MediaManagementSettingsView.vue'),
   ),
+  settings('retention', 'retention', () =>
+    import('@/views/settings/RetentionSettingsView.vue'),
+  ),
   settings('quality', 'quality', () => import('@/views/settings/QualitySettingsView.vue')),
   settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('indexers', 'indexers', () => import('@/views/settings/IndexersSettingsView.vue')),

@@ -17,6 +17,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-vue-next';
 import DiscoverShelfSection from '@/components/discover/DiscoverShelfSection.vue';
+import LeavingSoonShelf from '@/components/retention/LeavingSoonShelf.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import tmdbLogo from '@/assets/attributions/tmdb-blue-short.svg';
 import CommandBar from '@/components/primitives/CommandBar.vue';
@@ -324,6 +325,7 @@ watch(
 
     <!-- Overview Mode: Horizontal Carousel Rails -->
     <div v-else class="space-y-4 sm:space-y-5">
+      <LeavingSoonShelf v-if="auth.hasPermission('library.view')" />
       <DiscoverShelfSection
         v-for="shelf in visibleShelves"
         :key="shelf.id"

@@ -453,7 +453,7 @@ async fn preview_rule(
         (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
-async fn list_history(
+async fn list_retention_history(
     State(state): State<Arc<ServerState>>,
     RequireLibraryViewAndSystemSettings(_principal): RequireLibraryViewAndSystemSettings,
     Query(query): Query<RetentionHistoryQuery>,
@@ -646,7 +646,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(list_rules, create_rule))
         .routes(routes!(update_rule, delete_rule))
         .routes(routes!(preview_rule))
-        .routes(routes!(list_history))
+        .routes(routes!(list_retention_history))
         .routes(routes!(watch_sync_status))
         .routes(routes!(list_leaving_soon))
         .routes(routes!(keep_leaving_soon))

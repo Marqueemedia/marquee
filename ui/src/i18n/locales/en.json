@@ -81,6 +81,10 @@
         "label": "Media Management",
         "desc": "Naming templates, hardlink behavior, recycle bin, sidecars, bulk organize, and Safe Mode."
       },
+      "retention": {
+        "label": "Retention & Cleanup",
+        "desc": "Automated lifecycle rules, 4K → 1080p downgrades, dry-run safety gates, and watch-sync health."
+      },
       "quality": {
         "label": "Quality & Profiles",
         "desc": "Quality profiles, custom formats, size limits, release & delay profiles, and TRaSH/Profilarr sync."
@@ -403,6 +407,73 @@
       "tailscaleTip": "Trusts loopback and local Tailscale proxy sidecars.",
       "customLabel": "Custom CIDRs",
       "customTip": "Enter specific trusted proxy IPs or CIDR ranges (or click + Trust IP on your observed Peer IP)."
+    }
+  },
+  "retention": {
+    "title": "Retention & Cleanup",
+    "subtitle": "Manage automated lifecycle rules, dry-run safety gates, watch-sync health, and cleanup history.",
+    "evaluateNow": "Run Evaluation",
+    "executeNow": "Run Execution",
+    "presetsTitle": "One-Click Smart Presets",
+    "newRule": "New Rule",
+    "tabs": {
+      "rules": "Rules",
+      "watchSync": "Watch Sync",
+      "history": "History"
+    },
+    "permissionHint": "Creating, editing, or triggering retention rules requires both system.settings and library.delete in an interactive session.",
+    "emptyRules": "No retention rules configured yet. Pick a preset above or create a custom rule.",
+    "emptyHistory": "No retention actions have executed yet.",
+    "emptyWatchSync": "No media server watch-sync cursors recorded yet.",
+    "badges": {
+      "dryRun": "Dry Run",
+      "live": "Live",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "scheduled": "Scheduled",
+      "diskWatermark": "Disk Watermark"
+    },
+    "actions": {
+      "prune_target": "Prune Target",
+      "downgrade_to_sibling": "4K → 1080p Downgrade",
+      "rolling_series_window": "Rolling Window"
+    },
+    "previewTitle": "Dry-Run Preview",
+    "gatesTitle": "Fail-Closed Safety Gates",
+    "candidatesTitle": "Matched Candidates",
+    "noCandidates": "Zero candidates matched (or halted by a safety gate).",
+    "skippedStreaming": "Streaming",
+    "skippedInProgress": "In Progress",
+    "skippedSeeding": "Seeding",
+    "skippedHardlink": "Zero-Reclaim HL",
+    "editor": {
+      "createTitle": "Create Retention Rule",
+      "editTitle": "Edit Retention Rule",
+      "name": "Rule Name",
+      "priority": "Priority",
+      "graceDays": "Grace Days (0–90)",
+      "triggerMode": "Trigger Mode",
+      "actionKind": "Action",
+      "triggerFreeGb": "Trigger Free Space (GB)",
+      "targetFreeGb": "Target Free Space (GB)",
+      "keepNewestEpisodes": "Keep Newest Episodes",
+      "enabled": "Rule Enabled",
+      "dryRun": "Dry-Run Only (no staging or deletion)",
+      "excludeWatchlist": "Exclude watchlisted items",
+      "respectSeeding": "Protect active seeding hardlinks",
+      "addExclusion": "Add retention import exclusion",
+      "keepUnmonitored": "Keep unmonitored target instead of removing",
+      "save": "Save Rule",
+      "cancel": "Cancel"
+    },
+    "leavingSoon": {
+      "title": "Leaving Soon",
+      "rescueHint": "Play or add to Watchlist to keep",
+      "keepPermanently": "Keep Permanently",
+      "awaitingDowngrade": "Awaiting 1080p",
+      "leavesIn": "Leaves in {days}d",
+      "dueNow": "Due now",
+      "keptToast": "Tagged 'keep' and removed from Leaving Soon"
     }
   }
 }
