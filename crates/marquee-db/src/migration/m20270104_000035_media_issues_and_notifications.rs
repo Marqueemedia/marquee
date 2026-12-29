@@ -145,13 +145,13 @@ impl MigrationTrait for Migration {
                     )
                     .col(
                         ColumnDef::new(MediaIssues::Description)
-                            .string_len(1000)
+                            .text()
                             .not_null()
                             .default(""),
                     )
                     .col(
                         ColumnDef::new(MediaIssues::ResolutionNote)
-                            .string_len(1000)
+                            .text()
                             .null(),
                     )
                     .col(
